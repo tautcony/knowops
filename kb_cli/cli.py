@@ -766,3 +766,31 @@ def cmd_codegraph(
             errors=[exc.to_dict()],
             exit_code=exc.exit_code,
         )
+
+
+@app.command("web")
+def cmd_web(
+    ctx: typer.Context,
+    port: int | None = typer.Option(None, "--port", help="Port to bind on 127.0.0.1 (defaults to kb-cli.yaml web.port or 8765)."),
+    open_browser: bool = typer.Option(False, "--open", help="Open the local Web UI in the default browser."),
+    root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
+) -> None:
+    """Start the local loopback-only (127.0.0.1) FastAPI Web management UI."""
+    import threading
+    import webbrowser
+    import uvicorn
+
+    from kb_cli.core.config import load_config
+    from kb_cli.web.app import create_app
+
+    root, _ = _resolve_ctx(ctx, root_opt, False)
+    ws = require_workspace(root)
+    cfg = load_config(ws)
+    target_port = int(port if port is not None else (cfg.get("web") or {}).get("port", 8765))
+    url = f"http://127.0.0.1:{target_port}"
+
+    if open_browser:
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+
+    typer.echo(f"Starting kb-cli Web UI at {url} (workspace: {ws})")
+    uvicorn.run(create_app(ws), host="127.0.0.1", port=target_port, log_level="info")

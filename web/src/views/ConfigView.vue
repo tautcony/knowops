@@ -1,0 +1,303 @@
+<template>
+  <div class="page-wrap">
+    <n-space justify="space-between" align="center" style="margin-bottom: 12px">
+      <n-h2 style="margin: 0">工作区 YAML 配置中心</n-h2>
+      <n-button @click="loadAllConfigs" :loading="loading">刷新磁盘配置</n-button>
+    </n-space>
+
+    <n-alert v-if="conflictState" type="error" closable style="margin-bottom: 12px" @close="conflictState = null">
+      配置冲突（409）：{{ conflictState.message }}。当前表单草稿已保留，可先对比磁盘最新版本后再保存。
+      <n-button text type="primary" style="margin-left: 8px" @click="loadAllConfigs">放弃草稿并加载磁盘最新</n-button>
+    </n-alert>
+
+    <n-tabs v-model:value="activeTab" type="line">
+      <!-- Tab 1: Sources -->
+      <n-tab-pane name="sources" tab="数据源 (sources/registry.yaml)">
+        <n-space justify="space-between" align="center" style="margin-bottom: 10px">
+          <span>文件：<code>{{ states.sources?.file_path }}</code> | Revision: <code>{{ states.sources?.config_revision?.slice(0, 12) }}</code></span>
+          <n-space>
+            <n-button size="small" @click="addSourceEntry">新增数据源</n-button>
+            <n-button size="small" type="primary" @click="validateAndPreview('sources', { sources: sourcesDraft })">校验并预览 YAML Diff</n-button>
+          </n-space>
+        </n-space>
+        <n-card v-for="(src, idx) in sourcesDraft" :key="idx" size="small" style="margin-bottom: 10px">
+          <n-space justify="space-between" align="center" style="margin-bottom: 8px">
+            <strong>#{{ idx + 1 }} {{ src.id || '(未命名)' }}</strong>
+            <n-button size="tiny" type="error" @click="sourcesDraft.splice(idx, 1)">删除</n-button>
+          </n-space>
+          <n-form label-placement="left" label-width="110" size="small">
+            <n-form-item label="ID"><n-input v-model:value="src.id" /></n-form-item>
+            <n-form-item label="类型">
+              <n-select v-model:value="src.type" :options="['git', 'local_dir', 'export', 'upload'].map((v) => ({ label: v, value: v }))" />
+            </n-form-item>
+            <n-form-item v-if="src.type === 'git'" label="Git URL"><n-input v-model:value="src.url" /></n-form-item>
+            <n-form-item v-if="src.type === 'git'" label="Branch"><n-input v-model:value="src.branch" /></n-form-item>
+            <n-form-item v-if="src.type !== 'git'" label="本地路径"><n-input v-model:value="src.path" /></n-form-item>
+            <n-form-item label="凭据引用 (auth_env)"><n-input v-model:value="src.auth_env" placeholder="如 KB_GIT_TOKEN" /></n-form-item>
+          </n-form>
+        </n-card>
+      </n-tab-pane>
+
+      <!-- Tab 2: Taxonomy -->
+      <n-tab-pane name="taxonomy" tab="知识类型与解析 (rules/taxonomy.yaml)">
+        <n-space justify="space-between" align="center" style="margin-bottom: 10px">
+          <span>文件：<code>{{ states.taxonomy?.file_path }}</code> | Revision: <code>{{ states.taxonomy?.config_revision?.slice(0, 12) }}</code></span>
+          <n-button size="small" type="primary" @click="validateAndPreview('taxonomy', { categories: taxonomyDraft })">校验并预览 YAML Diff</n-button>
+        </n-space>
+        <n-card v-for="(catVal, catKey) in taxonomyDraft" :key="catKey" :title="`${catVal.label || catKey} (${catKey})`" size="small" style="margin-bottom: 10px">
+          <div v-for="(scnVal, scnKey) in catVal.scenarios" :key="scnKey" style="border-bottom: 1px solid #f0f0f0; padding: 8px 0">
+            <n-space align="center" justify="space-between">
+              <span><strong>{{ scnVal.label || scnKey }}</strong> (<code>{{ catKey }}/{{ scnKey }}</code>)</span>
+              <n-space align="center">
+                <span>Parser: <code>{{ scnVal.parser || '-' }}</code></span>
+                <n-select
+                  v-model:value="scnVal.enhancement_profile"
+                  clearable
+                  placeholder="绑定提炼 Profile"
+                  style="width: 200px"
+                  size="small"
+                  :options="profileSelectOptions"
+                />
+              </n-space>
+            </n-space>
+          </div>
+        </n-card>
+      </n-tab-pane>
+
+      <!-- Tab 3: Enhancement Profiles -->
+      <n-tab-pane name="enhancement" tab="Agent 知识提炼 (kb-cli.yaml)">
+        <n-space justify="space-between" align="center" style="margin-bottom: 10px">
+          <span>文件：<code>{{ states.workspace?.file_path }}</code> | Revision: <code>{{ states.workspace?.config_revision?.slice(0, 12) }}</code></span>
+          <n-space>
+            <n-button size="small" @click="addProfile">新增 Profile</n-button>
+            <n-button size="small" type="primary" @click="validateAndPreview('workspace', { enhancement: enhancementDraft })">校验并预览 YAML Diff</n-button>
+          </n-space>
+        </n-space>
+        <n-form label-placement="left" label-width="140" size="small" style="margin-bottom: 12px">
+          <n-form-item label="最大并发任务数">
+            <n-input-number v-model:value="enhancementDraft.max_concurrent_jobs" :min="1" />
+          </n-form-item>
+        </n-form>
+        <n-card v-for="(prof, pid) in enhancementDraft.profiles" :key="pid" :title="`Profile: ${pid}`" size="small" style="margin-bottom: 12px">
+          <n-form label-placement="left" label-width="120" size="small">
+            <n-form-item label="Agent"><n-input v-model:value="prof.agent" /></n-form-item>
+            <n-form-item label="Model"><n-input v-model:value="prof.model" /></n-form-item>
+            <n-form-item label="Skills">
+              <n-select v-model:value="prof.skills" multiple :options="skillSelectOptions" />
+            </n-form-item>
+            <n-form-item label="Timeout (sec)"><n-input-number v-model:value="prof.timeout_sec" :min="30" /></n-form-item>
+            <n-form-item label="Max Attempts"><n-input-number v-model:value="prof.max_attempts" :min="1" /></n-form-item>
+            <n-form-item label="启动提示词">
+              <MonacoEditor v-model="prof.startup_prompt" language="markdown" height="180px" />
+            </n-form-item>
+          </n-form>
+        </n-card>
+      </n-tab-pane>
+
+      <!-- Tab 4: Search / LLM / Web -->
+      <n-tab-pane name="runtime" tab="检索、问答与 Web (kb-cli.yaml)">
+        <n-space justify="space-between" align="center" style="margin-bottom: 10px">
+          <span>文件：<code>{{ states.workspace?.file_path }}</code> | Revision: <code>{{ states.workspace?.config_revision?.slice(0, 12) }}</code></span>
+          <n-button size="small" type="primary" @click="validateAndPreview('workspace', runtimeDraft)">校验并预览 YAML Diff</n-button>
+        </n-space>
+        <n-form label-placement="left" label-width="160" size="small" style="max-width: 640px">
+          <n-h4>Web 服务</n-h4>
+          <n-form-item label="默认端口 (web.port)">
+            <n-input-number v-model:value="runtimeDraft.web.port" :min="1" :max="65535" />
+          </n-form-item>
+          <n-h4>检索默认参数</n-h4>
+          <n-form-item label="默认状态 (default_status)">
+            <n-input v-model:value="runtimeDraft.search.default_status" />
+          </n-form-item>
+          <n-form-item label="包含待审核 (include_needs_review)">
+            <n-switch v-model:value="runtimeDraft.search.include_needs_review" />
+          </n-form-item>
+          <n-h4>问答模型 (llm)</n-h4>
+          <n-form-item label="Base URL"><n-input v-model:value="runtimeDraft.llm.base_url" /></n-form-item>
+          <n-form-item label="Model"><n-input v-model:value="runtimeDraft.llm.model" /></n-form-item>
+          <n-form-item label="API Key Env"><n-input v-model:value="runtimeDraft.llm.api_key_env" /></n-form-item>
+          <n-form-item label="Timeout (sec)"><n-input-number v-model:value="runtimeDraft.llm.timeout_sec" :min="1" /></n-form-item>
+        </n-form>
+      </n-tab-pane>
+    </n-tabs>
+
+    <n-modal v-model:show="previewOpen" preset="card" :title="`YAML 变更预览 (${previewConfigId})`" style="width: 90vw; max-width: 1180px">
+      <n-alert v-if="previewResult?.errors?.length" type="error" style="margin-bottom: 10px">
+        <div v-for="(err, i) in previewResult.errors" :key="i">{{ err.field }}: {{ err.message }}</div>
+      </n-alert>
+      <n-alert v-else type="success" style="margin-bottom: 10px">
+        校验通过。生效范围：{{ JSON.stringify(previewResult?.effective_scope || {}) }}
+      </n-alert>
+      <MonacoDiffEditor
+        v-if="previewOpen"
+        :original="previewResult?.original_yaml || ''"
+        :modified="previewResult?.proposed_yaml || ''"
+        language="yaml"
+        :read-only="true"
+        height="460px"
+      />
+      <template #footer>
+        <n-space justify="end">
+          <n-button @click="previewOpen = false">取消</n-button>
+          <n-button
+            type="primary"
+            :disabled="!previewResult?.valid"
+            :loading="saving"
+            @click="confirmSaveConfig"
+          >
+            确认写入磁盘
+          </n-button>
+        </n-space>
+      </template>
+    </n-modal>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { computed, onMounted, reactive, ref } from 'vue'
+import { useRoute } from 'vue-router'
+import {
+  NAlert,
+  NButton,
+  NCard,
+  NForm,
+  NFormItem,
+  NH2,
+  NH4,
+  NInput,
+  NInputNumber,
+  NModal,
+  NSelect,
+  NSpace,
+  NSwitch,
+  NTabPane,
+  NTabs,
+  useMessage,
+} from 'naive-ui'
+import { ApiError, apiFetch } from '../api/client'
+import MonacoDiffEditor from '../components/MonacoDiffEditor.vue'
+import MonacoEditor from '../components/MonacoEditor.vue'
+
+const route = useRoute()
+const message = useMessage()
+const loading = ref(false)
+const saving = ref(false)
+const activeTab = ref(String(route.query.tab || 'sources'))
+const states = reactive<Record<string, any>>({})
+const conflictState = ref<any>(null)
+
+const sourcesDraft = ref<any[]>([])
+const taxonomyDraft = ref<Record<string, any>>({})
+const enhancementDraft = reactive<{ max_concurrent_jobs: number; profiles: Record<string, any> }>({
+  max_concurrent_jobs: 1,
+  profiles: {},
+})
+const runtimeDraft = reactive<any>({
+  web: { port: 8765 },
+  search: { default_status: 'published', include_needs_review: true },
+  llm: { provider: 'openai_compatible', base_url: '', model: '', api_key_env: 'KB_LLM_API_KEY', timeout_sec: 60 },
+})
+
+const previewOpen = ref(false)
+const previewConfigId = ref<'workspace' | 'sources' | 'taxonomy'>('sources')
+const previewPatch = ref<any>(null)
+const previewResult = ref<any>(null)
+
+const profileSelectOptions = computed(() =>
+  Object.keys(enhancementDraft.profiles || {}).map((p) => ({ label: p, value: p })),
+)
+const skillSelectOptions = computed(() =>
+  (states.workspace?.options?.skills || []).map((s: string) => ({ label: s, value: s })),
+)
+
+async function loadAllConfigs() {
+  loading.value = true
+  conflictState.value = null
+  try {
+    const [ws, src, tax] = await Promise.all([
+      apiFetch('/api/config/workspace'),
+      apiFetch('/api/config/sources'),
+      apiFetch('/api/config/taxonomy'),
+    ])
+    states.workspace = ws
+    states.sources = src
+    states.taxonomy = tax
+
+    sourcesDraft.value = JSON.parse(JSON.stringify(src.data?.sources || []))
+    taxonomyDraft.value = JSON.parse(JSON.stringify(tax.data?.categories || {}))
+
+    const enh = ws.data?.enhancement || {}
+    enhancementDraft.max_concurrent_jobs = enh.max_concurrent_jobs || 1
+    enhancementDraft.profiles = JSON.parse(JSON.stringify(enh.profiles || {}))
+
+    Object.assign(runtimeDraft.web, { port: 8765, ...(ws.data?.web || {}) })
+    Object.assign(runtimeDraft.search, { default_status: 'published', include_needs_review: true, ...(ws.data?.search || {}) })
+    Object.assign(runtimeDraft.llm, { provider: 'openai_compatible', base_url: '', model: '', api_key_env: 'KB_LLM_API_KEY', timeout_sec: 60, ...(ws.data?.llm || {}) })
+  } catch (e: any) {
+    message.error(e.message || '加载配置失败')
+  } finally {
+    loading.value = false
+  }
+}
+
+function addSourceEntry() {
+  sourcesDraft.value.push({ id: `source-${sourcesDraft.value.length + 1}`, type: 'local_dir', path: '' })
+}
+
+function addProfile() {
+  const name = `profile-${Object.keys(enhancementDraft.profiles).length + 1}`
+  enhancementDraft.profiles[name] = {
+    agent: 'pi',
+    model: 'openai/gpt-4o-mini',
+    startup_prompt: '',
+    skills: [],
+    timeout_sec: 1800,
+    max_attempts: 3,
+  }
+}
+
+async function validateAndPreview(configId: 'workspace' | 'sources' | 'taxonomy', patch: any) {
+  previewConfigId.value = configId
+  previewPatch.value = patch
+  try {
+    previewResult.value = await apiFetch(`/api/config/${configId}/validate`, {
+      method: 'POST',
+      body: JSON.stringify({
+        expected_config_revision: states[configId]?.config_revision,
+        patch,
+      }),
+    })
+    previewOpen.value = true
+  } catch (e: any) {
+    message.error(e.message || '校验失败')
+  }
+}
+
+async function confirmSaveConfig() {
+  saving.value = true
+  try {
+    const cid = previewConfigId.value
+    const res = await apiFetch(`/api/config/${cid}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        expected_config_revision: states[cid]?.config_revision,
+        patch: previewPatch.value,
+      }),
+    })
+    message.success(`已保存 ${res.file_path} (Rev ${String(res.config_revision).slice(0, 8)})`)
+    previewOpen.value = false
+    await loadAllConfigs()
+  } catch (e: any) {
+    previewOpen.value = false
+    if (e instanceof ApiError && e.status === 409) {
+      conflictState.value = e.detail
+    } else {
+      message.error(e.message || '保存失败')
+    }
+  } finally {
+    saving.value = false
+  }
+}
+
+onMounted(loadAllConfigs)
+</script>

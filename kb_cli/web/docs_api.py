@@ -1,0 +1,762 @@
+"""Document, catalog, search, CodeGraph, sync, upload, merge, and validation HTTP APIs."""
+
+from __future__ import annotations
+
+import difflib
+import json
+import os
+import re
+import sqlite3
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+
+from kb_cli.core.codegraph import query_codegraph
+from kb_cli.core.config import load_config, load_taxonomy
+from kb_cli.core.doc_utils import find_doc_dir, sha256_text, utc_now_iso
+from kb_cli.core.envelope import KBError
+from kb_cli.core.index import _compute_llm_processing_state, index_db_path, run_index
+from kb_cli.core.lock import workspace_lock
+from kb_cli.core.merge_review import merge_doc
+from kb_cli.core.pipeline import run_pipeline
+from kb_cli.core.query import resolve_include_needs_review, search_docs
+from kb_cli.core.redact import detect_unredacted_secrets
+from kb_cli.core.sources import compute_degraded_sources, get_source_status, list_sources, load_sync_state
+from kb_cli.core.update import update_document
+from kb_cli.core.validate import validate_docs
+from kb_cli.web.enhance_store import append_job_event, enhance_job_dir, open_jobs_db, row_to_job
+
+ENHANCEMENT_START = "<!-- kb-cli:enhancement:start -->"
+ENHANCEMENT_END = "<!-- kb-cli:enhancement:end -->"
+DEFAULT_MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # 20 MB
+
+router = APIRouter(prefix="/api", tags=["docs"])
+
+
+class DocUpdateRequest(BaseModel):
+    expected_revision: int
+    content: str | None = None
+    title: str | None = None
+    category: str | None = None
+    scenario: str | None = None
+    tags: list[str] | None = None
+    owner: str | None = None
+    status: str | None = None
+    lock_human_edits: bool | None = None
+    curated_notes: str | None = None
+    extra_tags: list[str] | None = None
+
+
+class DocMergeRequest(BaseModel):
+    expected_revision: int
+    action: str = Field(default="accept_proposed")  # accept_proposed | keep_human | custom | accept_candidate | reject_candidate
+    job_id: str | None = None
+    merged_content: str | None = None
+
+
+class GovernanceRunRequest(BaseModel):
+    doc_id: str | None = None
+    source_id: str | None = None
+    stage: str = "all"  # all | validate | index
+
+
+def _root(request: Request) -> Path:
+    return Path(request.app.state.workspace_root)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    _atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def _sanitize_upload_filename(raw_name: str | None) -> str:
+    if not raw_name or "\x00" in raw_name:
+        raise HTTPException(status_code=400, detail={"code": "INVALID_FILENAME", "message": "Invalid upload filename."})
+    normalized = raw_name.replace("\\", "/")
+    if "/" in normalized or ".." in normalized:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "PATH_TRAVERSAL", "message": "Filename must not contain path separators or '..'."},
+        )
+    name = PurePosixPath(normalized).name
+    if not name or name in (".", ".."):
+        raise HTTPException(status_code=400, detail={"code": "INVALID_FILENAME", "message": "Invalid upload filename."})
+    return name
+
+
+def _extract_enhancement_block(md_text: str) -> str | None:
+    pattern = re.compile(
+        rf"{re.escape(ENHANCEMENT_START)}[\s\S]*?{re.escape(ENHANCEMENT_END)}",
+        re.MULTILINE,
+    )
+    m = pattern.search(md_text)
+    return m.group(0) if m else None
+
+
+def _strip_enhancement_block(md_text: str) -> str:
+    pattern = re.compile(
+        rf"\n*{re.escape(ENHANCEMENT_START)}[\s\S]*?{re.escape(ENHANCEMENT_END)}\n*",
+        re.MULTILINE,
+    )
+    return pattern.sub("", md_text).rstrip()
+
+
+def _recompute_sections(md_text: str) -> list[dict[str, Any]]:
+    lines = md_text.splitlines()
+    sections: list[dict[str, Any]] = []
+    headings: list[tuple[int, str]] = []
+    for idx, line in enumerate(lines, start=1):
+        m = re.match(r"^(#{1,6})\s+(.+?)\s*$", line)
+        if m:
+            headings.append((idx, m.group(2)))
+    if not headings:
+        return [{"section_id": "sec-1", "title": "Body", "start_line": 1, "end_line": max(1, len(lines))}]
+    for i, (start, title) in enumerate(headings):
+        end = headings[i + 1][0] - 1 if i + 1 < len(headings) else max(start, len(lines))
+        sections.append(
+            {
+                "section_id": f"sec-{i + 1}",
+                "title": title,
+                "start_line": start,
+                "end_line": end,
+            }
+        )
+    return sections
+
+
+def _assert_no_secrets(text: str) -> None:
+    findings = detect_unredacted_secrets(text)
+    if findings:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "REDACTION_LEAK",
+                "message": "Unredacted secrets detected; persistence blocked.",
+                "findings": [
+                    {"rule_type": f.rule_type, "line_no": f.line_no, "snippet": f.snippet}
+                    for f in findings
+                ],
+            },
+        )
+
+
+@router.get("/sources")
+def api_get_sources(request: Request) -> dict[str, Any]:
+    root = _root(request)
+    sources = list_sources(root)
+    status = get_source_status(root)
+    degraded = compute_degraded_sources(root)
+    state_sources = (load_sync_state(root).get("sources") or {})
+    enriched = []
+    status_by_id = {s["source_id"]: s for s in status.get("sources", [])}
+    for src in sources:
+        sid = src.get("id")
+        st = status_by_id.get(sid, {})
+        raw_st = state_sources.get(sid, {})
+        enriched.append(
+            {
+                **src,
+                "fetched_commit_sha": st.get("fetched_commit_sha"),
+                "processed_commit_sha": st.get("processed_commit_sha"),
+                "last_sync_at": st.get("last_sync_at"),
+                "last_error": st.get("last_error"),
+                "unsupported_count": st.get("unsupported_count", 0),
+                "unsupported_files": raw_st.get("unsupported_files", []),
+                "pending_merge_count": st.get("pending_merge_count", 0),
+                "failed_count": st.get("failed_count", 0),
+                "done_count": st.get("done_count", 0),
+            }
+        )
+    return {"sources": enriched, "degraded_sources": degraded}
+
+
+@router.post("/sources/{source_id}/sync")
+def api_sync_source(request: Request, source_id: str, full: bool = False) -> dict[str, Any]:
+    root = _root(request)
+    with workspace_lock(root, exclusive=True):
+        try:
+            result = run_pipeline(root, source_id=source_id, full=full)
+            return {"ok": True, "source_id": source_id, "pending_merge": [], **result}
+        except KBError as exc:
+            if exc.code == "HUMAN_LOCK_CONFLICT":
+                details = exc.details or {}
+                proposed = (details.get("meta") or {}).get("proposed") or []
+                return {
+                    "ok": True,
+                    "source_id": source_id,
+                    "pending_merge": proposed,
+                    "warning": exc.message,
+                    **details,
+                }
+            raise
+
+
+@router.get("/catalog")
+def api_get_catalog(
+    request: Request,
+    category: str | None = None,
+    scenario: str | None = None,
+    tag_type: str | None = None,
+    tags: str | None = None,
+    owner: str | None = None,
+    status: str | None = None,
+    update_state: str | None = None,
+    llm_processing_state: str | None = None,
+    source_id: str | None = None,
+    include_needs_review: bool | None = None,
+) -> dict[str, Any]:
+    root = _root(request)
+    taxonomy = load_taxonomy(root)
+    inc_nr = resolve_include_needs_review(root, include_needs_review)
+    db_path = index_db_path(root)
+    if not db_path.is_file():
+        return {"total": 0, "docs": [], "taxonomy": taxonomy, "index_ready": False}
+
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(docs_meta)").fetchall()}
+        has_llm_col = "llm_processing_state" in cols
+
+        sql = "SELECT DISTINCT d.* FROM docs_meta d"
+        joins: list[str] = []
+        where: list[str] = []
+        params: list[Any] = []
+
+        tag_list = [t.strip() for t in tags.split(",") if t.strip()] if tags else []
+        if tag_list:
+            joins.append("JOIN doc_tags dt ON d.doc_id = dt.doc_id")
+            ph = ",".join("?" for _ in tag_list)
+            where.append(f"dt.tag_lower IN ({ph})")
+            params.extend(t.lower() for t in tag_list)
+
+        if category:
+            where.append("d.category = ?")
+            params.append(category)
+        if scenario:
+            where.append("d.scenario = ?")
+            params.append(scenario)
+        if tag_type:
+            where.append("d.tag_type = ?")
+            params.append(tag_type)
+        if owner:
+            where.append("d.owner = ?")
+            params.append(owner)
+        if status:
+            where.append("d.status = ?")
+            params.append(status)
+        else:
+            where.append("d.status != 'deprecated'")
+        if update_state:
+            where.append("d.update_state = ?")
+            params.append(update_state)
+        elif not inc_nr:
+            where.append("d.update_state != 'needs_review'")
+        if source_id:
+            where.append("d.source_id = ?")
+            params.append(source_id)
+        if llm_processing_state and has_llm_col:
+            where.append("d.llm_processing_state = ?")
+            params.append(llm_processing_state)
+
+        full_sql = sql + (" " + " ".join(joins) if joins else "") + (" WHERE " + " AND ".join(where) if where else "")
+        full_sql += " ORDER BY d.category, d.scenario, d.doc_id"
+        rows = conn.execute(full_sql, params).fetchall()
+
+        docs = []
+        for r in rows:
+            llm_state = r["llm_processing_state"] if has_llm_col else "not_processed"
+            if llm_processing_state and not has_llm_col and llm_state != llm_processing_state:
+                continue
+            docs.append(
+                {
+                    "doc_id": r["doc_id"],
+                    "path": r["path"],
+                    "title": r["title"],
+                    "category": r["category"],
+                    "scenario": r["scenario"],
+                    "summary": r["summary"],
+                    "tag_type": r["tag_type"],
+                    "tags": json.loads(r["tags_json"] or "[]"),
+                    "entities": json.loads(r["entities_json"] or "[]"),
+                    "owner": r["owner"],
+                    "status": r["status"],
+                    "revision": r["revision"],
+                    "update_state": r["update_state"],
+                    "source_id": r["source_id"],
+                    "source_type": r["source_type"],
+                    "llm_processing_state": llm_state,
+                    "updated_at": r["updated_at"],
+                }
+            )
+        return {"total": len(docs), "docs": docs, "taxonomy": taxonomy, "index_ready": True}
+    finally:
+        conn.close()
+
+
+@router.get("/search")
+def api_search(
+    request: Request,
+    q: str = Query(..., min_length=1),
+    category: str | None = None,
+    scenario: str | None = None,
+    tag_type: str | None = None,
+    tags: str | None = None,
+    owner: str | None = None,
+    status: str | None = None,
+    entity: str | None = None,
+    regex: bool = False,
+    limit: int = 20,
+    include_needs_review: bool | None = None,
+) -> dict[str, Any]:
+    root = _root(request)
+    cats = [c.strip() for c in category.split(",") if c.strip()] if category else None
+    scns = [s.strip() for s in scenario.split(",") if s.strip()] if scenario else None
+    tag_list = [t.strip() for t in tags.split(",") if t.strip()] if tags else None
+    data, gen_id = search_docs(
+        root,
+        query=q,
+        categories=cats,
+        scenarios=scns,
+        tag_type=tag_type,
+        tags=tag_list,
+        status=status,
+        entity=entity,
+        regex=regex,
+        top_k=limit,
+        include_needs_review=include_needs_review,
+    )
+    return {"generation_id": gen_id, **data}
+
+
+@router.get("/docs/{doc_id}")
+def api_get_doc(request: Request, doc_id: str) -> dict[str, Any]:
+    root = _root(request)
+    ddir = find_doc_dir(root, doc_id)
+    if not ddir or not (ddir / "doc.meta.json").is_file():
+        raise HTTPException(status_code=404, detail={"code": "DOC_NOT_FOUND", "message": f"Document '{doc_id}' not found."})
+
+    meta = json.loads((ddir / "doc.meta.json").read_text(encoding="utf-8"))
+    content = (ddir / "doc.md").read_text(encoding="utf-8") if (ddir / "doc.md").is_file() else ""
+    prop_md_path = ddir / "doc.md.proposed"
+    prop_meta_path = ddir / "doc.meta.proposed.json"
+    proposed_md = prop_md_path.read_text(encoding="utf-8") if prop_md_path.is_file() else None
+    proposed_meta = json.loads(prop_meta_path.read_text(encoding="utf-8")) if prop_meta_path.is_file() else None
+
+    outgoing: list[dict[str, Any]] = []
+    incoming: list[dict[str, Any]] = []
+    db_path = index_db_path(root)
+    if db_path.is_file():
+        conn = sqlite3.connect(str(db_path))
+        conn.row_factory = sqlite3.Row
+        try:
+            outgoing = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT target_doc_id, relation_type, note FROM doc_relations WHERE source_doc_id = ?",
+                    (doc_id,),
+                ).fetchall()
+            ]
+            incoming = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT source_doc_id, relation_type, note FROM doc_relations WHERE target_doc_id = ?",
+                    (doc_id,),
+                ).fetchall()
+            ]
+        finally:
+            conn.close()
+
+    jobs_conn = open_jobs_db(root)
+    try:
+        job_rows = jobs_conn.execute(
+            "SELECT * FROM jobs WHERE doc_id = ? ORDER BY created_at DESC LIMIT 10",
+            (doc_id,),
+        ).fetchall()
+        recent_jobs = [row_to_job(r) for r in job_rows]
+        pending_job = next((j for j in recent_jobs if j["status"] == "pending_merge"), None)
+        if pending_job and pending_job.get("candidate_path"):
+            cpath = Path(pending_job["candidate_path"])
+            if cpath.is_file():
+                pending_job["candidate_content"] = cpath.read_text(encoding="utf-8")
+    finally:
+        jobs_conn.close()
+
+    return {
+        "doc_id": doc_id,
+        "content": content,
+        "meta": meta,
+        "proposed_md": proposed_md,
+        "proposed_meta": proposed_meta,
+        "pending_enhancement_job": pending_job,
+        "relations": {"outgoing": outgoing, "incoming": incoming},
+        "llm_processing_state": _compute_llm_processing_state(meta),
+        "last_applied": (meta.get("enhancement") or {}).get("last_applied"),
+        "recent_jobs": recent_jobs,
+    }
+
+
+@router.get("/docs/{doc_id}/assets/{asset_path:path}")
+def api_get_doc_asset(request: Request, doc_id: str, asset_path: str) -> FileResponse:
+    root = _root(request)
+    ddir = find_doc_dir(root, doc_id)
+    if not ddir:
+        raise HTTPException(status_code=404, detail={"code": "DOC_NOT_FOUND", "message": f"Document '{doc_id}' not found."})
+    assets_root = (ddir / "assets").resolve()
+    target = (assets_root / asset_path).resolve()
+    if not str(target).startswith(str(assets_root) + os.sep) or not target.is_file():
+        raise HTTPException(status_code=404, detail={"code": "ASSET_NOT_FOUND", "message": "Asset not found."})
+    return FileResponse(target)
+
+
+@router.put("/docs/{doc_id}")
+def api_update_doc(request: Request, doc_id: str, body: DocUpdateRequest) -> dict[str, Any]:
+    root = _root(request)
+    with workspace_lock(root, exclusive=True):
+        ddir = find_doc_dir(root, doc_id)
+        if not ddir or not (ddir / "doc.meta.json").is_file():
+            raise HTTPException(status_code=404, detail={"code": "DOC_NOT_FOUND", "message": f"Document '{doc_id}' not found."})
+
+        meta_path = ddir / "doc.meta.json"
+        md_path = ddir / "doc.md"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        gov = meta.setdefault("governance", {})
+        current_rev = int(gov.get("revision", 1))
+        if body.expected_revision != current_rev:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "REVISION_CONFLICT",
+                    "message": f"Document revision mismatch: expected {body.expected_revision}, current is {current_rev}.",
+                    "current_revision": current_rev,
+                },
+            )
+
+        current_md = md_path.read_text(encoding="utf-8") if md_path.is_file() else ""
+        new_md = body.content if body.content is not None else current_md
+        if body.content is not None:
+            _assert_no_secrets(new_md)
+            existing_enh = _extract_enhancement_block(current_md)
+            if existing_enh and ENHANCEMENT_START not in new_md:
+                new_md = new_md.rstrip() + "\n\n" + existing_enh + "\n"
+
+        if body.title is not None:
+            meta["title"] = body.title
+        if body.category is not None:
+            meta["category"] = body.category
+        if body.scenario is not None:
+            meta["scenario"] = body.scenario
+        if body.tags is not None:
+            meta["tags"] = body.tags
+        if body.owner is not None:
+            gov["owner"] = body.owner
+        if body.status is not None:
+            if body.status not in ("draft", "reviewed", "published", "deprecated"):
+                raise HTTPException(status_code=400, detail={"code": "INVALID_STATUS", "message": f"Invalid status '{body.status}'."})
+            gov["status"] = body.status
+        if body.lock_human_edits is not None:
+            gov["lock_human_edits"] = body.lock_human_edits
+
+        curated = meta.setdefault("curated", {})
+        if body.curated_notes is not None:
+            _assert_no_secrets(body.curated_notes)
+            curated["notes"] = body.curated_notes
+        if body.extra_tags is not None:
+            curated["extra_tags"] = body.extra_tags
+
+        new_rev = current_rev + 1
+        gov["revision"] = new_rev
+        gov["updated_at"] = utc_now_iso()
+        meta["sections"] = _recompute_sections(new_md)
+
+        if body.content is not None and _strip_enhancement_block(new_md) != _strip_enhancement_block(current_md):
+            base_hash = sha256_text(_strip_enhancement_block(new_md))
+            meta.setdefault("source", {})["content_hash"] = base_hash
+
+        _atomic_write_text(md_path, new_md)
+        _atomic_write_json(meta_path, meta)
+        run_index(root, rebuild=False)
+
+        return {
+            "ok": True,
+            "doc_id": doc_id,
+            "revision": new_rev,
+            "llm_processing_state": _compute_llm_processing_state(meta),
+        }
+
+
+@router.post("/docs/{doc_id}/upload")
+async def api_upload_doc(request: Request, doc_id: str, file: UploadFile = File(...), force: bool = False) -> dict[str, Any]:
+    root = _root(request)
+    safe_name = _sanitize_upload_filename(file.filename)
+    cfg = load_config(root)
+    max_mb = int((cfg.get("web") or {}).get("max_upload_mb", 20))
+    max_bytes = max_mb * 1024 * 1024
+
+    content = await file.read()
+    if len(content) > max_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail={"code": "FILE_TOO_LARGE", "message": f"File exceeds max upload size ({max_mb} MB)."},
+        )
+
+    upload_dir = root / "sources" / "staging" / "uploads" / doc_id
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    target = (upload_dir / safe_name).resolve()
+    if not str(target).startswith(str(upload_dir.resolve()) + os.sep):
+        raise HTTPException(status_code=400, detail={"code": "PATH_TRAVERSAL", "message": "Invalid upload target path."})
+    target.write_bytes(content)
+
+    with workspace_lock(root, exclusive=True):
+        try:
+            res = update_document(root, doc_id=doc_id, new_file=target, force=force)
+            return {"ok": True, "filename": safe_name, **res}
+        except KBError as exc:
+            if exc.code == "HUMAN_LOCK_CONFLICT":
+                return {
+                    "ok": True,
+                    "filename": safe_name,
+                    "doc_id": doc_id,
+                    "status": "pending_merge",
+                    "message": exc.message,
+                    **(exc.details or {}),
+                }
+            raise
+
+
+@router.post("/docs/{doc_id}/merge")
+def api_merge_doc(request: Request, doc_id: str, body: DocMergeRequest) -> dict[str, Any]:
+    root = _root(request)
+    with workspace_lock(root, exclusive=True):
+        ddir = find_doc_dir(root, doc_id)
+        if not ddir or not (ddir / "doc.meta.json").is_file():
+            raise HTTPException(status_code=404, detail={"code": "DOC_NOT_FOUND", "message": f"Document '{doc_id}' not found."})
+
+        meta_path = ddir / "doc.meta.json"
+        md_path = ddir / "doc.md"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        current_rev = int((meta.get("governance") or {}).get("revision", 1))
+        if body.expected_revision != current_rev:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "REVISION_CONFLICT",
+                    "message": f"Revision mismatch: expected {body.expected_revision}, current is {current_rev}.",
+                    "current_revision": current_rev,
+                },
+            )
+
+        prop_md_path = ddir / "doc.md.proposed"
+        prop_meta_path = ddir / "doc.meta.proposed.json"
+
+        # Job-scoped enhancement merge
+        if body.job_id:
+            if prop_md_path.is_file() or prop_meta_path.is_file():
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "UPSTREAM_PROPOSED_PENDING",
+                        "message": "Resolve upstream .proposed changes before merging an Agent enhancement candidate.",
+                    },
+                )
+            conn = open_jobs_db(root)
+            try:
+                row = conn.execute("SELECT * FROM jobs WHERE job_id = ? AND doc_id = ?", (body.job_id, doc_id)).fetchone()
+                if not row:
+                    raise HTTPException(status_code=404, detail={"code": "JOB_NOT_FOUND", "message": f"Job '{body.job_id}' not found for '{doc_id}'."})
+                if row["status"] != "pending_merge":
+                    raise HTTPException(status_code=409, detail={"code": "JOB_NOT_PENDING_MERGE", "message": f"Job '{body.job_id}' is in status '{row['status']}'."})
+
+                if body.action in ("keep_human", "reject_candidate"):
+                    conn.execute(
+                        "UPDATE jobs SET status = 'cancelled', phase = 'rejected', finished_at = ? WHERE job_id = ?",
+                        (utc_now_iso(), body.job_id),
+                    )
+                    append_job_event(conn, body.job_id, phase="rejected", event_type="cancelled", message="Candidate rejected by user.")
+                    conn.commit()
+                    return {"ok": True, "doc_id": doc_id, "job_id": body.job_id, "action": "reject_candidate", "revision": current_rev}
+
+                cand_path = Path(row["candidate_path"]) if row["candidate_path"] else enhance_job_dir(root, body.job_id) / "candidate.md"
+                if body.action == "custom" and body.merged_content is not None:
+                    merged_md = body.merged_content
+                elif cand_path.is_file():
+                    merged_md = cand_path.read_text(encoding="utf-8")
+                else:
+                    raise HTTPException(status_code=404, detail={"code": "CANDIDATE_NOT_FOUND", "message": "Enhancement candidate file not found."})
+
+                _assert_no_secrets(merged_md)
+                new_rev = current_rev + 1
+                meta.setdefault("governance", {})["revision"] = new_rev
+                meta["governance"]["update_state"] = "needs_review" if meta["governance"].get("status") == "published" else meta["governance"].get("update_state", "synced")
+                meta["governance"]["updated_at"] = utc_now_iso()
+                meta["sections"] = _recompute_sections(merged_md)
+                enh = meta.setdefault("enhancement", {})
+                enh["last_applied"] = {
+                    "job_id": body.job_id,
+                    "profile_id": row["profile_id"],
+                    "profile_version": row["profile_version"],
+                    "base_revision": current_rev,
+                    "base_content_hash": (meta.get("source") or {}).get("content_hash"),
+                    "applied_at": utc_now_iso(),
+                }
+                _atomic_write_text(md_path, merged_md)
+                _atomic_write_json(meta_path, meta)
+                conn.execute(
+                    "UPDATE jobs SET status = 'succeeded', phase = 'published', finished_at = ? WHERE job_id = ?",
+                    (utc_now_iso(), body.job_id),
+                )
+                append_job_event(conn, body.job_id, phase="published", event_type="succeeded", message="Candidate merged via Web UI.")
+                conn.commit()
+                run_index(root, rebuild=False)
+                return {"ok": True, "doc_id": doc_id, "job_id": body.job_id, "action": body.action, "revision": new_rev}
+            finally:
+                conn.close()
+
+        # Upstream .proposed merge
+        if body.action == "custom" and body.merged_content is not None:
+            if not prop_md_path.is_file() and not prop_meta_path.is_file():
+                raise HTTPException(status_code=400, detail={"code": "NO_PROPOSED_CHANGES", "message": f"No pending .proposed files for '{doc_id}'."})
+            _assert_no_secrets(body.merged_content)
+            new_rev = current_rev + 1
+            proposed_meta = json.loads(prop_meta_path.read_text(encoding="utf-8")) if prop_meta_path.is_file() else dict(meta)
+            if "curated" in meta:
+                proposed_meta["curated"] = meta["curated"]
+            proposed_meta.setdefault("governance", {})["revision"] = new_rev
+            proposed_meta["governance"]["lock_human_edits"] = meta.get("governance", {}).get("lock_human_edits", True)
+            if meta.get("governance", {}).get("status") == "published":
+                proposed_meta["governance"]["update_state"] = "needs_review"
+            proposed_meta["sections"] = _recompute_sections(body.merged_content)
+            _atomic_write_text(md_path, body.merged_content)
+            _atomic_write_json(meta_path, proposed_meta)
+            if prop_md_path.is_file():
+                prop_md_path.unlink()
+            if prop_meta_path.is_file():
+                prop_meta_path.unlink()
+            run_index(root, rebuild=False)
+            return {"ok": True, "doc_id": doc_id, "action": "custom", "revision": new_rev}
+
+        res = merge_doc(
+            root,
+            doc_id=doc_id,
+            accept_proposed=(body.action == "accept_proposed"),
+            keep_human=(body.action == "keep_human"),
+        )
+        run_index(root, rebuild=False)
+        return {"ok": True, **res}
+
+
+@router.get("/codegraph")
+def api_codegraph(
+    request: Request,
+    q: str = Query(..., min_length=1),
+    mode: str = "symbol",
+    repo_id: str | None = None,
+    lang: str | None = None,
+    depth: int = 2,
+    include_needs_review: bool | None = None,
+) -> dict[str, Any]:
+    root = _root(request)
+    data, gen_id = query_codegraph(
+        root,
+        query=q,
+        mode=mode,
+        repo_id=repo_id,
+        lang=lang,
+        depth=depth,
+        include_needs_review=include_needs_review,
+    )
+    return {"generation_id": gen_id, **data}
+
+
+@router.get("/reports/validation")
+def api_validation_report(request: Request, refresh: bool = False) -> dict[str, Any]:
+    root = _root(request)
+    rep_path = root / "reports" / "validation-report.json"
+    if refresh or not rep_path.is_file():
+        validation = validate_docs(root, strict=False)
+    else:
+        validation = json.loads(rep_path.read_text(encoding="utf-8"))
+
+    pending_merge: list[dict[str, Any]] = []
+    needs_review: list[dict[str, Any]] = []
+    deprecated: list[dict[str, Any]] = []
+
+    docs_root = root / "kb" / "docs"
+    if docs_root.is_dir():
+        for meta_file in sorted(docs_root.glob("*/*/*/doc.meta.json")):
+            ddir = meta_file.parent
+            try:
+                meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            did = meta.get("doc_id", ddir.name)
+            gov = meta.get("governance") or {}
+            entry = {
+                "doc_id": did,
+                "title": meta.get("title", did),
+                "category": meta.get("category"),
+                "scenario": meta.get("scenario"),
+                "revision": gov.get("revision", 1),
+                "status": gov.get("status"),
+                "update_state": gov.get("update_state"),
+                "updated_at": gov.get("updated_at"),
+            }
+            if (ddir / "doc.md.proposed").is_file() or (ddir / "doc.meta.proposed.json").is_file():
+                pending_merge.append({**entry, "merge_kind": "upstream_proposed", "job_id": None})
+            if gov.get("update_state") == "needs_review":
+                needs_review.append(entry)
+            if gov.get("status") == "deprecated":
+                deprecated.append(entry)
+
+    jobs_conn = open_jobs_db(root)
+    try:
+        rows = jobs_conn.execute("SELECT * FROM jobs WHERE status = 'pending_merge' ORDER BY created_at DESC").fetchall()
+        for r in rows:
+            pending_merge.append(
+                {
+                    "doc_id": r["doc_id"],
+                    "title": r["doc_id"],
+                    "revision": r["base_revision"],
+                    "merge_kind": "enhancement_candidate",
+                    "job_id": r["job_id"],
+                    "profile_id": r["profile_id"],
+                    "updated_at": r["created_at"],
+                }
+            )
+    finally:
+        jobs_conn.close()
+
+    return {
+        "validation": validation,
+        "pending_merge": pending_merge,
+        "needs_review": needs_review,
+        "deprecated": deprecated,
+    }
+
+
+@router.post("/governance/run")
+def api_governance_run(request: Request, body: GovernanceRunRequest) -> dict[str, Any]:
+    root = _root(request)
+    with workspace_lock(root, exclusive=True):
+        if body.stage == "validate":
+            res = validate_docs(root, doc_id=body.doc_id, strict=False)
+            return {"ok": True, "stage": "validate", "validate": res}
+        if body.stage == "index":
+            res = run_index(root, rebuild=False)
+            return {"ok": True, "stage": "index", "index": res}
+        try:
+            res = run_pipeline(root, source_id=body.source_id, full=False)
+            return {"ok": True, "stage": "all", **res}
+        except KBError as exc:
+            if exc.code == "HUMAN_LOCK_CONFLICT":
+                return {"ok": True, "stage": "all", "warning": exc.message, **(exc.details or {})}
+            raise
