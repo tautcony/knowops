@@ -9,11 +9,13 @@
 | Skill | 核心规则职责 | 底层调用命令 |
 |---|---|---|
 | **`gov-sync`** | 确认同步范围（单仓/全量/指定 Tag），识别变更与未完成重试项并汇总清单 | `kb-cli sync --all --json` |
-| **`gov-ingest`** | 按 6 大类 25 场景分发解析、**强制执行前置脱敏**并抽取 `code` 类 CodeGraph；未支持格式记入 `unsupported` | `kb-cli ingest --changed --json` |
-| **`gov-normalize`** | 依据 `rules/templates/` 规整标准 `doc.md`（默认确定性，可选 `--with-llm` 经 OpenAI 兼容接口润色，不破坏人工锁） | `kb-cli normalize --changed --json` |
-| **`gov-meta`** | 提取行号、哈希、Git 坐标与 CodeGraph 实体；可选 `--with-llm` 依据 `taxonomy.yaml` 补全摘要与显式关系，严禁覆盖 `curated` | `kb-cli meta --changed --json` |
+| **`gov-ingest`** | 根据知识类型的路由按格式分发解析、执行前置脱敏并按配置抽取 CodeGraph；未支持格式记入 `unsupported` | `kb-cli ingest --changed --json` |
+| **`gov-normalize`** | 依据 `rules/templates/` 以确定性规则规整标准 `doc.md`，遵循人工锁 | `kb-cli normalize --changed --json` |
+| **`gov-meta`** | 提取行号、哈希、Git 坐标与 CodeGraph 实体，保留 `curated` | `kb-cli meta --changed --json` |
 | **`gov-validate`** | 执行质量门禁（Schema、taxonomy 组合、断链、脱敏漏检），对报错项给出修复建议 | `kb-cli validate --strict --json` |
 | **`gov-index`** | 校验通过后在 SQLite 单事务内刷新索引与 CodeGraph 并导出 `catalog.json` | `kb-cli index --json` |
+
+文档知识提炼按所属类型绑定的配置或发起时显式选择的配置，从工作区的 `skills/enhancement/` 选取 Skill 组合，由 Worker 随启动提示词注入 CLI Agent。治理命令默认做确定性入库，用户可通过 `kb-cli enhance submit` 发起提炼。`kb-cli pipeline run --with-llm` 会在入库后自动发起这项功能。详见[知识提炼配置与执行契约](./06_文档Agent知识提炼与任务队列设计.md#2-提炼配置与-cli-agent)。
 
 ---
 
@@ -57,6 +59,7 @@
 ## 3. `kb-analyze` 强制分析纪律（写入 `SKILL.md`）
 
 1. **禁止凭摘要下结论**：`browse` 返回的 `summary` 仅用于路由；凡涉及具体参数、逻辑、错误码、处置步骤的结论，必须经 `kb-cli fetch` 或 `kb-cli codegraph` 核验最新原文/符号定义。
+   - Agent 知识提炼章节可用于发现证据。引用其中的事实时，按标注的来源定位回核基础正文、契约或代码符号。冲突和待确认项按其状态披露。
 2. **代码问题优先走 CodeGraph**：涉及类/方法/存储过程调用链、表读写或配置消费关系时，必须通过 `kb-cli codegraph` 获取结构化边证据，禁止仅凭全文关键词猜测调用关系；对 `resolution_status=unresolved` 的边，只能作为待核验线索，不得直接断言为已证实调用。
 3. **强制精确引用与并发一致性**：
    - `search → fetch` 必须透传 `revision`；若因并发更新返回 `REVISION_MISMATCH`，须重新检索最新位置后再作答，确保引用始终指向最新文档。

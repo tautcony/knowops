@@ -31,6 +31,7 @@ sources/git/
 sources/files/
 sources/archive/
 sources/sync-state.json
+.kb-cli/
 kb/index/
 kb/docs/**/*.proposed
 kb/docs/**/*.proposed.json

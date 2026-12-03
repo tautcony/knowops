@@ -1,18 +1,19 @@
-# Tasks: Phase 2 首批高价值富文档解析器与 LLM 增强
+# Tasks: Phase 2 首批高价值富文档解析器与 Agent 知识提炼
 
-## 1. 产品类与富文档解析器
+## 1. 富文档与领域专用解析器
 
 - [ ] 1.1 定义 `BaseParser` 多单元返回接口并支持 `source_key + "::" + sub_key` 拆分增量更新与子文档软删除，编写单元测试
-- [ ] 1.2 实现 `doc_office.py`（Word `.docx` / PDF `.pdf` 章节提取）与 `doc_table.py`（Excel `.xlsx` 多 Sheet 数据字典/用户故事），编写解析单测
+- [ ] 1.2 实现 `doc_office.py`（Word `.docx` / PDF `.pdf` 章节提取）与 `doc_table.py`（Excel `.xlsx`/`.csv` 多 Sheet 数据字典/用户故事），编写解析单测
 - [ ] 1.3 实现 `doc_api.py`（OpenAPI/Swagger/表格接口定义）与 `doc_diagram.py`（`assets/` 本地化与文字说明结构化），编写解析与资源路径单测
+- [ ] 1.4 实现 `log_pattern.py`、`config_kv.py`、`test_excel.py`、`test_issue.py`、`release_log.py`、`release_artifact.py`、`release_scan.py` 及 `normalize --reprocess`（移除旧 `--with-llm` 内联参数），编写单元测试
 
-## 2. 日志、测试、版本与配置专用解析器
+## 2. 持久化队列、Pi 适配器与增强 Skill
 
-- [ ] 2.1 实现 `log_pattern.py`（联机/批量日志模式聚合与脱敏）与 `config_kv.py`（环境变量/配置文件键值解析与脱敏），编写脱敏覆盖测试
-- [ ] 2.2 实现 `test_excel.py`、`test_issue.py` 与 `release_log.py`、`release_artifact.py`、`release_scan.py`，编写各类样例文件解析单测
-- [ ] 2.3 实现 `kb-cli normalize --reprocess --category <c1,c2>` 定向重治理并验证与人工锁兼容性
+- [ ] 2.1 实现 `kb-cli.yaml` `enhancement.profiles` 与 `taxonomy.yaml` `enhancement_profile` 解析，并编写首批 `skills/enhancement/extract-project-knowledge/SKILL.md` 与 `verify-source-evidence/SKILL.md`
+- [ ] 2.2 实现 `.kb-cli/jobs.sqlite` 队列存储、单文档活动任务唯一约束、租约领取/续租及 `kb-cli enhance submit|list|status|retry|cancel|worker`，编写队列并发与重启恢复测试
+- [ ] 2.3 实现 Pi CLI Agent 适配器（快照隔离、JSON 事件流解析、超时终止进程树）与 Mock Pi 集成测试
 
-## 3. OpenAI 兼容 LLM 增强
+## 3. 证据校验、发布与状态流转
 
-- [ ] 3.1 实现 `kb_cli/core/llm.py`（读取 `kb-cli.yaml` `llm` 配置与 `KB_LLM_API_KEY` 环境变量），编写 Mock HTTP 单元测试
-- [ ] 3.2 在 `normalize --with-llm` 与 `meta --with-llm` 接入 LLM 增强，验证前置脱敏顺序及超时/非法 JSON 时保留旧发布版本并标记 `failed`
+- [ ] 3.1 实现候选产物校验器（快照引文/行号核验、脱敏检查）、`<!-- kb-cli:enhancement:start/end -->` 章节渲染、`enhancement.last_applied` 与 `llm_processing_state`（`not_processed`/`current`/`stale`）计算
+- [ ] 3.2 实现 `kb-cli pipeline run --with-llm [--profile <id>]` 自动入队、`kb-cli merge <doc_id> --job <job_id>`、基础文档更新清理旧章节与 `superseded` 并发冲突测试

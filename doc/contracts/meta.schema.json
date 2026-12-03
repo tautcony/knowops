@@ -33,39 +33,12 @@
       "maxLength": 200
     },
     "category": {
-      "type": "string",
-      "enum": ["code", "product_doc", "log", "test", "release", "other"],
-      "description": "6 大类编码；与 scenario 的合法组合由 kb-cli validate 对照 taxonomy.yaml 强制校验"
+      "$ref": "#/$defs/taxonomy_code",
+      "description": "知识类别编码，合法值由工作区 taxonomy.yaml 定义"
     },
     "scenario": {
-      "type": "string",
-      "enum": [
-        "java",
-        "sql",
-        "shell",
-        "db_pkg_prc",
-        "overall_arch",
-        "deployment_arch",
-        "data_dictionary",
-        "core_data_flow",
-        "online_api",
-        "batch_api",
-        "requirement_spec",
-        "tech_design",
-        "user_story",
-        "online_log",
-        "batch_log",
-        "standard_test_cases",
-        "defect_drill_prod_issues",
-        "perf_test_points",
-        "non_func_test_points",
-        "deploy_log",
-        "artifact_version",
-        "pipeline_scan_issues",
-        "env_vars",
-        "config_files",
-        "product_health_profile"
-      ]
+      "$ref": "#/$defs/taxonomy_code",
+      "description": "所属类别下的知识类型编码，category/scenario 必须匹配工作区 taxonomy.yaml"
     },
     "summary": {
       "type": "string",
@@ -211,6 +184,28 @@
         "lock_human_edits": { "type": "boolean" }
       }
     },
+    "enhancement": {
+      "type": "object",
+      "description": "随正式知识版本保存的 Agent 知识提炼采用记录",
+      "additionalProperties": false,
+      "required": ["last_applied"],
+      "properties": {
+        "last_applied": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["job_id", "profile_id", "profile_version", "agent", "base_fingerprint", "output_hash", "applied_at"],
+          "properties": {
+            "job_id": { "type": "string", "minLength": 1 },
+            "profile_id": { "type": "string", "minLength": 1 },
+            "profile_version": { "$ref": "#/$defs/sha256" },
+            "agent": { "type": "string", "minLength": 1 },
+            "base_fingerprint": { "$ref": "#/$defs/sha256" },
+            "output_hash": { "$ref": "#/$defs/sha256" },
+            "applied_at": { "type": "string", "format": "date-time" }
+          }
+        }
+      }
+    },
     "curated": {
       "type": "object",
       "description": "人工维护区：任何自动治理脚本严禁覆盖此区块内已有内容",
@@ -227,5 +222,9 @@
         "reviewed_at": { "type": ["string", "null"], "format": "date-time" }
       }
     }
+  },
+  "$defs": {
+    "sha256": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" },
+    "taxonomy_code": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$" }
   }
 }

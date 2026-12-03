@@ -1,4 +1,5 @@
-# KnowOps Lite 分类体系与解析器预留配置（6 大类 × 25 场景）
+# KnowOps Lite 默认知识类型配置，可按工作区增删类别、类型与路由。
+# 带 enhancement_profile 的示例配套使用技术方案中 kb-cli.yaml 的 profiles。
 version: "1.1"
 
 categories:
@@ -7,25 +8,33 @@ categories:
     scenarios:
       java:
         label: "JAVA"
-        parser: "code_java"
+        parsers:
+          - formats: [".java"]
+            parser: code_java
         codegraph_enabled: true
         template: "templates/doc_code.md"
         default_source_types: ["git"]
       sql:
         label: "SQL"
-        parser: "code_sql"
+        parsers:
+          - formats: [".sql"]
+            parser: code_sql
         codegraph_enabled: true
         template: "templates/doc_code.md"
         default_source_types: ["git", "local_dir"]
       shell:
         label: "SHELL"
-        parser: "code_shell"
+        parsers:
+          - formats: [".sh"]
+            parser: code_shell
         codegraph_enabled: true
         template: "templates/doc_code.md"
         default_source_types: ["git", "local_dir"]
       db_pkg_prc:
         label: "数据库存储过程PKG\\PRC"
-        parser: "code_pkg_prc"
+        parsers:
+          - formats: [".sql", ".pkg", ".prc"]
+            parser: code_pkg_prc
         codegraph_enabled: true
         template: "templates/doc_code.md"
         default_source_types: ["git", "export"]
@@ -35,47 +44,97 @@ categories:
     scenarios:
       overall_arch:
         label: "总体架构图"
-        parser: "doc_diagram"
+        parsers:
+          - formats: [".drawio", ".vsdx", ".png", ".svg"]
+            parser: doc_diagram
+          - formats: [".docx", ".pdf"]
+            parser: doc_office
+          - formats: [".md"]
+            parser: generic_text
         template: "templates/doc_product.md"
         default_source_types: ["local_dir", "upload"]
       deployment_arch:
         label: "部署架构图"
-        parser: "doc_diagram"
+        parsers:
+          - formats: [".drawio", ".vsdx", ".png", ".svg"]
+            parser: doc_diagram
+          - formats: [".docx", ".pdf"]
+            parser: doc_office
+          - formats: [".md"]
+            parser: generic_text
         template: "templates/doc_product.md"
         default_source_types: ["local_dir", "upload"]
       data_dictionary:
         label: "数据字典"
-        parser: "doc_table"
+        parsers:
+          - formats: [".xlsx", ".csv"]
+            parser: doc_table
+          - formats: [".docx", ".pdf"]
+            parser: doc_office
+          - formats: [".sql"]
+            parser: code_sql
+          - formats: [".md"]
+            parser: generic_text
         template: "templates/doc_product.md"
         default_source_types: ["local_dir", "upload", "git"]
       core_data_flow:
         label: "核心数据流向图"
-        parser: "doc_diagram"
+        parsers:
+          - formats: [".drawio", ".vsdx", ".png", ".svg"]
+            parser: doc_diagram
+          - formats: [".docx", ".pdf"]
+            parser: doc_office
+          - formats: [".md"]
+            parser: generic_text
         template: "templates/doc_product.md"
         default_source_types: ["local_dir", "upload"]
       online_api:
         label: "联机接口定义"
-        parser: "doc_api"
+        parsers:
+          - formats: [".json", ".yaml", ".yml", ".docx", ".xlsx"]
+            parser: doc_api
+          - formats: [".md"]
+            parser: generic_text
         template: "templates/doc_product.md"
         default_source_types: ["git", "local_dir", "upload"]
       batch_api:
         label: "批量接口定义"
-        parser: "doc_api"
+        parsers:
+          - formats: [".json", ".yaml", ".yml", ".docx", ".xlsx"]
+            parser: doc_api
+          - formats: [".md", ".txt"]
+            parser: generic_text
         template: "templates/doc_product.md"
         default_source_types: ["git", "local_dir", "upload"]
       requirement_spec:
         label: "需求说明书"
-        parser: "doc_office"
+        parsers:
+          - formats: [".docx", ".pdf"]
+            parser: doc_office
+          - formats: [".xlsx"]
+            parser: doc_table
+          - formats: [".md"]
+            parser: generic_text
+        enhancement_profile: project-knowledge
         template: "templates/doc_product.md"
         default_source_types: ["local_dir", "upload"]
       tech_design:
         label: "技术方案"
-        parser: "doc_office"
+        parsers:
+          - formats: [".docx", ".pdf"]
+            parser: doc_office
+          - formats: [".md"]
+            parser: generic_text
+        enhancement_profile: design-knowledge
         template: "templates/doc_product.md"
         default_source_types: ["git", "local_dir", "upload"]
       user_story:
         label: "用户故事"
-        parser: "doc_table"
+        parsers:
+          - formats: [".xlsx", ".csv"]
+            parser: doc_table
+          - formats: [".md"]
+            parser: generic_text
         template: "templates/doc_product.md"
         default_source_types: ["export", "local_dir"]
 
@@ -84,13 +143,21 @@ categories:
     scenarios:
       online_log:
         label: "联机日志"
-        parser: "log_pattern"
+        parsers:
+          - formats: [".log", ".txt"]
+            parser: log_pattern
+          - formats: [".md"]
+            parser: generic_text
         template: "templates/doc_issue_log.md"
         default_source_types: ["export", "local_dir"]
         redact_sensitive: true
       batch_log:
         label: "批量日志"
-        parser: "log_pattern"
+        parsers:
+          - formats: [".log", ".txt"]
+            parser: log_pattern
+          - formats: [".md"]
+            parser: generic_text
         template: "templates/doc_issue_log.md"
         default_source_types: ["export", "local_dir"]
         redact_sensitive: true
@@ -100,22 +167,40 @@ categories:
     scenarios:
       standard_test_cases:
         label: "标准案例库测试点"
-        parser: "test_excel"
+        parsers:
+          - formats: [".xlsx", ".csv"]
+            parser: test_excel
+          - formats: [".md"]
+            parser: generic_text
         template: "templates/doc_issue_log.md"
         default_source_types: ["export", "upload"]
       defect_drill_prod_issues:
         label: "功能测试问题、演练问题、生产问题"
-        parser: "test_issue"
+        parsers:
+          - formats: [".xlsx", ".csv", ".json"]
+            parser: test_issue
+          - formats: [".docx", ".pdf"]
+            parser: doc_office
+          - formats: [".md"]
+            parser: generic_text
         template: "templates/doc_issue_log.md"
         default_source_types: ["export", "upload", "local_dir"]
       perf_test_points:
         label: "性能测试点"
-        parser: "doc_office"
+        parsers:
+          - formats: [".docx", ".pdf"]
+            parser: doc_office
+          - formats: [".md"]
+            parser: generic_text
         template: "templates/doc_issue_log.md"
         default_source_types: ["local_dir", "upload"]
       non_func_test_points:
         label: "非功能测试点"
-        parser: "doc_office"
+        parsers:
+          - formats: [".docx", ".pdf"]
+            parser: doc_office
+          - formats: [".md"]
+            parser: generic_text
         template: "templates/doc_issue_log.md"
         default_source_types: ["local_dir", "upload"]
 
@@ -124,18 +209,30 @@ categories:
     scenarios:
       deploy_log:
         label: "版本部署日志"
-        parser: "release_log"
+        parsers:
+          - formats: [".log", ".txt", ".json"]
+            parser: release_log
+          - formats: [".md"]
+            parser: generic_text
         template: "templates/doc_config_release.md"
         default_source_types: ["export", "local_dir"]
         redact_sensitive: true
       artifact_version:
         label: "制品库版本"
-        parser: "release_artifact"
+        parsers:
+          - formats: [".json", ".csv"]
+            parser: release_artifact
+          - formats: [".md"]
+            parser: generic_text
         template: "templates/doc_config_release.md"
         default_source_types: ["export", "local_dir"]
       pipeline_scan_issues:
         label: "版本流水线扫描问题"
-        parser: "release_scan"
+        parsers:
+          - formats: [".json", ".csv"]
+            parser: release_scan
+          - formats: [".md"]
+            parser: generic_text
         template: "templates/doc_config_release.md"
         default_source_types: ["export", "local_dir"]
 
@@ -144,19 +241,33 @@ categories:
     scenarios:
       env_vars:
         label: "环境变量"
-        parser: "config_kv"
+        parsers:
+          - formats: [".yaml", ".yml", ".properties", ".txt"]
+            parser: config_kv
+          - formats: [".md"]
+            parser: generic_text
         template: "templates/doc_config_release.md"
         default_source_types: ["git", "local_dir"]
         redact_sensitive: true
       config_files:
         label: "配置文件"
-        parser: "config_kv"
+        parsers:
+          - formats: [".yaml", ".yml", ".properties", ".xml", ".json"]
+            parser: config_kv
+          - formats: [".md", ".txt"]
+            parser: generic_text
         template: "templates/doc_config_release.md"
         default_source_types: ["git", "local_dir"]
         redact_sensitive: true
       product_health_profile:
         label: "产品健康档案"
-        parser: "doc_office"
+        parsers:
+          - formats: [".docx", ".pdf"]
+            parser: doc_office
+          - formats: [".xlsx"]
+            parser: doc_table
+          - formats: [".md"]
+            parser: generic_text
         template: "templates/doc_config_release.md"
         default_source_types: ["local_dir", "upload"]
 

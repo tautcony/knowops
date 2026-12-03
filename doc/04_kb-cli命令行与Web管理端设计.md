@@ -25,17 +25,27 @@ kb-cli [--root <workspace_path>] [--json]
 │
 ├── sync [--repo <id> | --source <id> | --all]                # Git clone/fetch/diff + 本地目录哈希扫描（写入待处理队列）
 │        [--ref <tag|sha>] [--full]                           # --ref 为独立只读快照，不推进默认分支水位
-├── ingest [--changed | --doc <id> | --path <file>]           # 按 6 大类 25 场景解析 + 前置脱敏 + code 类抽取 CodeGraph
+├── ingest [--changed | --doc <id> | --path <file>]           # 按知识类型的格式路由解析与脱敏
+│          [--type <category/scenario>]                       # 对直接传入的文件显式指定知识类型
 ├── update <doc_id> --file <new_file> [--force]               # 显式替换单篇文档新版本（归档旧原件 + 防覆盖）
-├── normalize [--changed | --doc <id> | --reprocess]          # 规整为标准 doc.md（默认确定性；--with-llm 调 OpenAI 兼容接口）
-│             [--category <c1,c2>] [--with-llm]
-├── meta [--changed | --doc <id>] [--with-llm]                # 抽取/刷新 doc.meta.json（保留 curated）
+├── normalize [--changed | --doc <id> | --reprocess]          # 以确定性规则规整标准 doc.md
+│             [--category <c1,c2>]
+├── meta [--changed | --doc <id>]                             # 抽取/刷新 doc.meta.json（保留 curated）
 ├── validate [--doc <id>] [--strict]                          # Schema / taxonomy 组合 / 断链 / 脱敏门禁校验
 ├── index [--doc <id> | --rebuild]                            # 在 SQLite 单事务内刷新元数据/标签/关系/CodeGraph 并导出 catalog.json
 ├── pipeline run [--source <id> | --all] [--full]             # 一键串联 sync → ingest → normalize → meta → validate → index
-│                [--with-llm]
+│                [--with-llm [--profile <id>]]                 # 入库后自动发起 Agent 知识提炼
+├── enhance
+│   ├── submit <doc_id>... [--profile <id>] [--rerun]          # 指定单篇或多篇；已提炼文档可显式重跑
+│   │          [--reference <doc_id>]...                      # 可选参考文档
+│   ├── list [--doc <id>] [--status <status>]                  # 分页查询队列与历史
+│   ├── status <job_id>                                       # 查看任务、阶段、尝试与事件
+│   ├── retry <job_id>                                        # 按原快照重试失败任务
+│   ├── cancel <job_id>                                       # 取消排队或运行任务
+│   └── worker                                                # 独立运行工作区队列消费者
 │
-├── merge <doc_id> [--diff | --accept-proposed | --keep-human] # 处理人工锁冲突 (doc.md.proposed + doc.meta.proposed.json)
+├── merge <doc_id> [--job <job_id>] [--diff | --accept-proposed | --keep-human]
+│                                                             # 查看或处置来源候选稿或指定提炼候选
 ├── review <doc_id> [--status draft|reviewed|published|deprecated]
 │                   [--note "..."] [--owner <name>] [--lock | --unlock]
 │
@@ -60,23 +70,64 @@ kb-cli [--root <workspace_path>] [--json]
 │          [--include-entity-candidates]
 │          [--include-needs-review | --exclude-needs-review]
 │
-└── web [--port 8765] [--open]                                # 单机本地 Web 管理端（固定仅监听 127.0.0.1）
+└── web [--port <port>] [--open]                              # 端口默认读 kb-cli.yaml（仅监听 127.0.0.1）
 ```
 
 ### 2.1 工作区配置（`kb-cli.yaml`）
 
 ```yaml
 version: "1.1"
+web:
+  port: 8765
 search:
   default_status: "published"
   include_needs_review: true          # 默认可检索待审核知识；设为 false 则检索默认排除 needs_review
 llm:
   provider: "openai_compatible"
-  base_url: "http://127.0.0.1:8000/v1" # 或兼容 OpenAI Completions / Chat Completions 的任意端点
+  base_url: "http://127.0.0.1:8000/v1" # 问答模型接口
   model: "gpt-4o-mini"
   api_key_env: "KB_LLM_API_KEY"        # 仅从环境变量读取，严禁明文写入
   timeout_sec: 60
+enhancement:
+  max_concurrent_jobs: 1
+  profiles:
+    project-knowledge:
+      agent: pi
+      model: "openai/gpt-4o-mini"
+      startup_prompt: |
+        从输入材料提取可独立引用的业务规则、实现约束和待确认项。
+        若资料互相冲突，分别列明出处及其影响。
+      skills:
+        - extract-project-knowledge
+        - verify-source-evidence
+      timeout_sec: 1800
+      max_attempts: 3
+    design-knowledge:
+      agent: pi
+      model: "openai/gpt-4o-mini"
+      startup_prompt: |
+        提炼技术决策、组件边界和接口依赖，列出各项决策的适用条件与依据。
+      skills:
+        - extract-project-knowledge
+        - verify-source-evidence
+      timeout_sec: 1800
+      max_attempts: 3
 ```
+
+示例中的 Skill ID 对应工作区 `skills/enhancement/<skill_id>/SKILL.md`。所有可选 Skill 由该目录提供，Web 与 YAML 可增删、排序配置中的 Skill 组合。修改 Skill 文件后，下次提交使用更新后的内容指纹。Agent 可选项由服务端注册，模型凭据由 Worker 运行环境提供。
+
+`rules/taxonomy.yaml` 中，需求说明书可绑定 `project-knowledge`，技术方案可绑定 `design-knowledge`。用户手动选择的配置以及命令中的 `--profile` 优先于类型绑定。类型配置与格式路由见[数据治理设计](./03_数据治理与更新机制设计.md#2-知识类型与解析器配置)。
+
+提炼命令示例：
+
+```bash
+kb-cli pipeline run --source local-product-docs --with-llm
+kb-cli enhance worker
+kb-cli enhance submit product-requirement-expense --profile project-knowledge --rerun
+kb-cli enhance status <job_id> --json
+```
+
+整链默认做确定性治理，随后可通过 `enhance submit` 手动发起知识提炼。添加 `--with-llm` 会在入库后自动发起这项功能。发起结果逐篇返回 `doc_id`、`job_id`（已受理或有活动任务时）和跳过或失败原因。任务执行状态通过 `enhance status` 查询，整链调用同时返回确定性治理结果。
 
 ---
 
@@ -125,41 +176,96 @@ llm:
 
 ## 4. 本地 Web 管理端设计（`kb-cli web`）
 
-单命令启动：`kb-cli web --port 8765 --open`，技术栈为 **Python FastAPI（单进程托管打包后的轻量 SPA 前端）**，零数据库依赖。
+单命令启动：`kb-cli web --open`，采用 **Python FastAPI（单进程托管静态构建产物）+ Vite + Vue 3 + Naive UI + Monaco Editor**。页面从本地 SQLite 任务库与工作区文件读取状态，由独立 Worker 执行提炼。
 
 > **单机安全与并发约束**：
-> - **仅监听回环地址**：固定绑定 `127.0.0.1`，不对外网/局域网暴露。
+> - **仅监听回环地址（无登录鉴权）**：首版固定绑定 `127.0.0.1`，严格限定单机单用户本地使用，不设登录、Token 或角色权限体系，不对外网/局域网暴露。
 > - **乐观锁防覆盖**：`PUT /api/docs/{doc_id}` 与 `POST /api/docs/{doc_id}/merge` 必须携带 `expected_revision`；正式正文修改以及 `.proposed` 候选稿的生成/替换/清除均会递增 `revision`，若磁盘上的 `revision` 已变更则返回 `409 Conflict`，防止旧浏览器标签页覆盖新修改或误合并已被替换的候选稿。
-> - **写操作串行化**：所有写接口通过工作区文件锁（`.kb-cli.lock`）与终端 CLI 互斥。
-> - **上传、编辑与渲染安全**：`POST /api/docs/{doc_id}/upload` 校验文件名防路径穿越并限制单文件体积；Web 手工编辑与合并保存落盘前同样执行 `validate` 脱敏漏检；前端 Markdown 渲染禁用原始 `<script>`/内联事件（HTML sanitize），Mermaid 启用 `securityLevel: 'strict'`。
+> - **状态与文件并发**：队列状态通过短 SQLite 事务提交。配置保存、文档发布与合并使用工作区锁（`.kb-cli.lock`），Agent 执行期间可继续编辑、上传和查看其他文档。
+> - **上传、编辑与渲染安全**：`POST /api/docs/{doc_id}/upload` 校验文件名防路径穿越并限制单文件体积；Web 手工编辑与合并保存落盘前同样执行 `validate` 脱敏漏检；前端 Markdown 渲染禁用原始 `<script>`/内联事件（`DOMPurify` 清洗），Mermaid 启用 `securityLevel: 'strict'`。
 
-### 4.1 五大核心页面
+### 4.1 前端技术栈与工程结构
 
-1. **数据源与同步面板**
-   - 展示 `registry.yaml` 中所有 Git 仓库与本地目录、当前 `commit_sha`、上次同步时间。
-   - 一键触发“拉取并增量治理”，实时展示新增/修改/重命名/删除文件清单与运行日志。
-2. **知识目录与多维筛选**
-   - 左侧按 **6 大类 → 25 场景** 树形导航；顶部支持 `owner`、`status`、`update_state`、`tag_type`、`tags`、`source_id` 组合过滤与即时全文搜索。
-3. **双栏预览与在线维护**
-   - **左栏**：Markdown 渲染（代码高亮、表格、Mermaid、本地架构图），一键切换源码编辑保存。
-   - **右栏**：Metadata 结构化表单，支持改分类/标签/责任人、写 `curated.notes`、切换审核状态、开关 `lock_human_edits`，并支持**点击“上传新版本”直接覆盖更新当前文档**。
-4. **跨类关联视图**
-   - 展示当前文档的正向依赖（Outgoing）与反向被引用（Incoming），实现“联机接口 ↔ Java/SQL/PKG ↔ 配置文件 ↔ 历史生产问题”一键跳转。
-5. **质量与更新待办看板**
-   - 集中列出 `validate` 报错、待复核（`needs_review`）、待合并冲突（`pending_merge`，页面内左右 Diff 对比合并）、以及已软删除（`deprecated`）条目，支持单篇一键重跑治理。
+前端源码置于仓库 `web/` 目录，构建产物（`dist/`）打包至 `kb_cli/web/static/` 由 FastAPI `StaticFiles` 托管（SPA fallback 到 `index.html`）：
 
-### 4.2 本地 HTTP API 契约
+- **构建与核心框架**：`Vite 5+` + `Vue 3`（`<script setup>` + TypeScript）+ `vue-router`（Hash 或 History 模式，配合 FastAPI fallback）+ `pinia`（全局工作区状态、当前 `config_revision`、Worker 心跳与轮询管理）。
+- **UI 组件库**：`Naive UI`（`NConfigProvider`、`NLayout`、`NLayoutSider`、`NMenu`、`NTree`、`NDataTable`、`NForm`、`NTabs`、`NSplit`、`NDrawer`、`NModal`、`NTag`、`NMessage`）。
+- **代码/文本与 Diff 编辑器**：`Monaco Editor`（通过 `monaco-editor` + `vite-plugin-monaco-editor` 或按需 Worker 加载）：
+  - **Markdown / YAML 源码编辑**：使用 `MonacoEditor`（`markdown` / `yaml` 语法高亮、行号、搜索替换）。
+  - **冲突合并与变更预览**：使用 `MonacoDiffEditor`（左右双栏只读/可编辑 Diff，用于 `.proposed` 人工锁合并、Agent `job_id` 候选合并，以及配置中心保存前的 YAML 变更预览）。
+- **Markdown 渲染与图表**：`markdown-it` + `highlight.js`（代码高亮）+ `DOMPurify`（HTML XSS 清洗）+ `mermaid`（`securityLevel: 'strict'`）。
+
+### 4.2 页面导航、路由与核心交互设计
+
+整体采用 Naive UI `NLayout` 经典后台布局：**左侧可折叠主导航（`NMenu`）+ 顶部状态栏（工作区路径、Worker 在线心跳指示灯、全局搜索快捷键）+ 主内容区**。
+
+| 路由 | 页面名称 | 核心 Naive UI / Monaco 组件 | 关键交互流程 |
+|---|---|---|---|
+| `/sources` | **数据源与同步面板** | `NDataTable` + `NDrawer`（日志/变更清单） | 展示 `registry.yaml` 数据源、`commit_sha`、上次同步时间与 `degraded_sources`；点击“拉取并增量治理”调用 `POST /api/sources/{id}/sync`，在抽屉实时展示新增/修改/重命名/删除及 `unsupported` 清单；提供“配置数据源”跳转 `/config?tab=sources`。 |
+| `/catalog` | **知识目录与检索工作台** | `NSplit`（左 `NTree` 动态分类树 + 右 `NDataTable`）+ 顶部筛选栏 | 按 `taxonomy.yaml` 渲染动态分类树；顶部支持 `owner`、`status`、`update_state`、`llm_processing_state`、`tag_type`、`tags`、`source_id` 组合筛选与 `rg` 即时搜索（`/api/search` 命中行号高亮）；支持多选文档后弹窗选择“按类型默认绑定”或“显式指定 Profile”批量提交 `POST /api/enhancement/jobs`，逐篇返回 `queued`/`already_active`/`already_current`/冲突提示。 |
+| `/docs/:docId` | **双栏预览与在线维护** | `NSplit`（左预览/Monaco + 右 `NTabs` 元数据/提炼/关联） | **左栏**：默认展示 `DOMPurify` 清洗后的 Markdown + Mermaid + `./assets/` 图片；点击“编辑源码”切换为 `MonacoEditor`（保护 `<!-- kb-cli:enhancement:start/end -->` 边界），保存携带 `expected_revision`（`409` 时弹窗提供刷新对照或另存草稿）。<br>**右栏 Tab 1（元数据与版本）**：`NForm` 编辑分类、标签、`owner`、`status`、`lock_human_edits`、`curated.notes`；“上传新版本”通过 `NUpload` 调 `POST /api/docs/{doc_id}/upload`。<br>**右栏 Tab 2（Agent 提炼）**：展示 `llm_processing_state`、`last_applied` 与最近任务进展，支持选择 Profile 发起/重跑或一键跳转 Diff 合并。<br>**右栏 Tab 3（跨类关联 & CodeGraph）**：展示 Outgoing/Incoming 关联一键跳转，代码类文档内嵌 `GET /api/codegraph` 调用链/表读写/配置引用列表。 |
+| `/quality` | **质量与更新待办看板** | `NTabs`（校验报错 / 待复核 / 待合并 / 已废弃）+ `NModal`（`MonacoDiffEditor`） | 集中展示 `GET /api/reports/validation` 与待处理条目；支持单篇重跑治理（`POST /api/governance/run`）。点击 `pending_merge` 弹出全屏 `NModal` 嵌入 `MonacoDiffEditor`：左栏为当前线上 `doc.md`（若同时存在上游 `.proposed` 与 Agent `job_id` 候选，优先引导先合并上游 `.proposed`），右栏为候选稿，支持“采纳候选 / 保留人工 / 手工编辑合并结果”提交 `POST /api/docs/{doc_id}/merge`（校验 `expected_revision`）。 |
+| `/jobs` | **提炼任务队列** | `NDataTable` + `NDrawer`（任务详情与阶段事件流） | 按 `doc_id` 与 `status` 筛选，顶部显示最近 Worker 心跳状态；页面定时轮询 `GET /api/enhancement/jobs` 刷新摘要，点击任务打开 `NDrawer` 通过 `after_event` 游标增量拉取阶段事件与失败堆栈，支持“重试”（`retry`）、“取消”（`cancel`）与跳转 `/docs/:docId`。 |
+| `/config` | **工作区配置中心** | `NTabs`（数据源 / 知识类型与解析 / Agent 提炼 / 检索与 Web）+ `NModal`（`MonacoDiffEditor` YAML 预览） | 表单直接映射 3 份 YAML（`sources`/`taxonomy`/`workspace`），每页显示文件路径与当前 `config_revision`；其中 **Agent 提炼启动提示词** 与 **高级 YAML 预览** 使用 `MonacoEditor` / `MonacoDiffEditor`。点击保存前先调 `POST /api/config/{config_id}/validate` 预览 YAML Diff 与生效范围，确认后调 `PATCH /api/config/{config_id}` 写盘；若 `409` 冲突则保留表单草稿并提示刷新对比。 |
+
+### 4.3 本地 HTTP API 契约
 
 | Method & Path | 职责 | 底层复用 |
 |---|---|---|
 | `GET /api/sources` | 获取数据源列表与同步状态 | `kb_cli.core.sync` |
 | `POST /api/sources/{id}/sync` | 触发指定数据源拉取/扫描与增量治理 | `kb_cli.core.pipeline` |
-| `GET /api/catalog` | 获取筛选后的目录清单 | `kb_cli.core.index` |
+| `GET /api/catalog` | 获取筛选后的目录清单及工作区分类树，支持 `llm_processing_state` 过滤 | 索引与类型配置 |
 | `GET /api/search` | 分类/标签/实体缩圈 + 定向 `rg` 正文检索 | `kb_cli.core.search` |
-| `GET /api/docs/{doc_id}` | 获取 `doc.md`、`doc.meta.json`、`doc.md.proposed`、`doc.meta.proposed.json` 及双向关联 | `kb_cli.core.store` |
+| `GET /api/docs/{doc_id}` | 获取正文、元数据、上游候选稿、双向关联、`llm_processing_state` 与最近提炼任务摘要 | 文档存储与任务查询 |
 | `PUT /api/docs/{doc_id}` | 保存正文/元数据编辑（校验 `expected_revision` 防覆盖）并自动事务刷新索引 | `kb_cli.core.store + index` |
 | `POST /api/docs/{doc_id}/upload` | 上传新版本原件（路径/大小校验），归档旧件至本地 `sources/archive/` 并触发单篇增量治理 | `kb_cli.core.update` |
-| `POST /api/docs/{doc_id}/merge` | 提交人工锁 Diff 合并结果（校验 `expected_revision`），合并并清理 `.proposed*` | `kb_cli.core.merge` |
+| `POST /api/docs/{doc_id}/merge` | 校验 `expected_revision` 后合并或驳回候选，有 `job_id` 时处理指定 Agent 候选 | 治理合并服务 |
 | `GET /api/codegraph` | 查询代码符号定义、调用链与表/配置引用图 | `kb_cli.core.codegraph` |
 | `GET /api/reports/validation` | 获取最新质量校验与更新待办清单 | `kb_cli.core.validate` |
 | `POST /api/governance/run` | 对单篇文档或目录重跑指定治理阶段 | `kb_cli.core.pipeline` |
+| `GET /api/config/{config_id}` | 从磁盘读取实际配置及 `config_revision`，返回表单所需的关联选项 | 工作区配置加载器 |
+| `POST /api/config/{config_id}/validate` | 校验表单草稿，返回字段错误、YAML 变更预览与生效范围 | 工作区配置校验器 |
+| `PATCH /api/config/{config_id}` | 按文件版本校验修改、写回本地 YAML 并读回确认 | 工作区配置写入器 |
+| `POST /api/enhancement/jobs` | 提交单篇或多篇文档，受理后返回 `202` 与逐篇结果 | 队列提交服务 |
+| `GET /api/enhancement/jobs` | 按 `doc_id`、`status` 分页列出任务，附 Worker 心跳摘要 | 队列查询服务 |
+| `GET /api/enhancement/jobs/{job_id}` | 获取任务详情、候选 Diff、增量阶段事件（`after_event`） | 队列查询服务 |
+| `POST /api/enhancement/jobs/{job_id}/retry` | 对失败任务按原快照受理新任务，返回新 `job_id` | 队列提交服务 |
+| `POST /api/enhancement/jobs/{job_id}/cancel` | 取消排队任务或请求终止正在运行的任务 | 队列控制服务 |
+
+提交请求体包含 `docs: [{doc_id, expected_revision}]`、可选 `profile_id` 与 `reference_doc_ids`，以及 `mode: submit|rerun`。请求使用 `Idempotency-Key` 重放原受理结果。批量结果逐篇返回 `queued`、`already_active`、`already_current` 或错误码，成功受理的文档可独立执行。文档版本冲突单篇返回 `409`，批量在相应条目中标明冲突及当前版本。
+
+---
+
+## 5. 配置中心与生效机制
+
+### 5.1 本地 YAML 与可视化表单
+
+工作区的持久化配置以**本地 YAML 文件为唯一信源**。CLI、Web 和 Worker 通过同一个工作区配置加载器读取文件。`kb-cli init` 把默认值和示例配置写入对应文件，初始化后的操作直接使用这些文件。CLI 参数可覆盖当次操作。模型密钥和 Git 凭据等通过 YAML 中配置的引用名从运行环境解析。任务库记录任务及其执行快照。
+
+| 配置文件 | Web 配置分组 | 可视化编辑 |
+|---|---|---|
+| `sources/registry.yaml` | 数据源 | 新建、编辑、删除 Git 与本地数据源。编辑仓库地址、分支、凭据引用、稀疏目录、本地路径和路径映射。通过类型选择器绑定分类，支持输入示例路径预览匹配结果。 |
+| `rules/taxonomy.yaml` | 知识类型与解析 | 在分类树中管理类别、类型和显示名称。按文件格式编辑解析器路由，选择模板和提炼配置，配置 CodeGraph、脱敏及来源类型。可编辑文件名版本归一规则和冲突策略。 |
+| `kb-cli.yaml` | Agent 知识提炼 | 使用 `Monaco Editor` 编辑启动提示词，增删与排序工作区 Skill，选择 Agent、模型及超时、重试、并发参数。可查看引用该配置的所有知识类型。 |
+| `kb-cli.yaml` | 检索、问答与 Web | 编辑检索默认值、审核可见性、问答模型地址与参数、凭据引用、Web 默认端口等设置。 |
+
+所有可配置字段都提供表单控件。以同一文件为目标的表单分组修改各自的字段，并提供 YAML 变更预览。每页标注所编辑的工作区文件及其版本。目录树、解析器和 Skill 的选择项来自当前 YAML 与工作区已注册能力。选择需要引用另一文件的条目时，界面展示引用对象及其配置入口。配置 API 用 `workspace` 定位 `kb-cli.yaml`，用 `sources` 定位 `sources/registry.yaml`，用 `taxonomy` 定位 `rules/taxonomy.yaml`。
+
+### 5.2 保存与生效
+
+1. **从实际文件打开。** 服务端读取磁盘内容，用文件内容哈希生成 `config_revision`。用户直接编辑 YAML 后，刷新页面即可看到新值。配置文件缺失或内容无效时显示文件名、定位信息与错误原因，受影响的新操作报告配置错误。
+2. **校验并写回。** 保存请求包含 `expected_config_revision` 和字段变更。后端在工作区锁内重读 YAML，检查文件版本、字段值和跨文件引用，例如数据源路径映射指向的知识类型、类型指向的提炼配置。校验成功后保留未编辑字段及其注释，原子替换目标 YAML，读回确认并返回写盘后的 `config_revision`。版本冲突返回 `409` 并保留页面草稿以便对照，配置不合法或写盘失败时明确报错。
+3. **由实际执行路径应用。** Web 与 CLI 发起新操作时读取已保存的配置版本，Worker 在下一轮领取任务时读取工作区运行参数。保存成功后，分类名称、类型树等界面配置通过重新读取生效。搜索、问答、数据源映射及解析规则分别用于下一次对应操作。启动提示词、Skill 组合和类型绑定用于之后新发起的提炼任务，已经入队的任务按其快照执行。
+4. **展示具体影响。** 保存结果显示文件路径、已保存版本和生效时机。数据源或解析规则的更改应用到下一次同步或入库，页面提供同步或重跑入口以处理存量文档。Web 端口在下次启动时读取，页面标明何时启用新端口。
+
+每次保存写回一个 YAML 文件。涉及多个文件的新增或修改时，配置中心可在各步骤间跳转，使用已保存的对象作为引用选项。例如先保存新的提炼配置，再在类型表单中绑定，最后在数据源表单中选择该类型。
+
+### 5.3 验收
+
+| 场景 | 可观察结果 |
+|---|---|
+| Web 修改数据源映射 | 保存后的 `sources/registry.yaml` 包含新规则。CLI 下一次同步按新规则确定知识类型。 |
+| Web 修改解析路由与类型绑定 | `rules/taxonomy.yaml` 包含新值。下一次入库选择新的解析器，新提炼任务采用新绑定。 |
+| Web 修改提示词、Skill 或检索 | `kb-cli.yaml` 包含新值。新任务记录新版提炼配置，下一次查询采用更新后的默认检索参数。 |
+| 直接编辑 YAML | 已运行的 Web 刷新后显示新值，下一次对应操作使用同一个版本。Web 重启后读取的值一致。 |
+| 冲突或写入失败 | 旧版本页面保存时显示冲突。无效引用与文件不可写时页面报告错误，磁盘保持原有配置。 |

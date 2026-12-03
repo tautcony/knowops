@@ -6,9 +6,9 @@
 
 ## What Changes
 
-- 创建 Part 1 数据治理 Skill 组（`skills/governance/`）：`gov-sync`、`gov-ingest`、`gov-normalize`、`gov-meta`、`gov-validate`、`gov-index`，全部通过 `kb-cli <cmd> --json` 驱动。
+- 创建 Part 1 数据治理 Skill 组（`skills/governance/`）：`gov-sync`、`gov-ingest`、`gov-normalize`、`gov-meta`、`gov-validate`、`gov-index`，全部通过 `kb-cli <cmd> --json` 驱动（`gov-ingest` 按知识类型格式路由与配置化 CodeGraph 分发；`gov-normalize`/`gov-meta` 保持纯确定性，知识提炼由 `kb-cli enhance submit` 或 `pipeline run --with-llm` 异步执行）。
 - 创建 Part 2 提问分析 Agent Skill 组（`skills/agent/`）：`kb-browse`、`kb-search`、`kb-codegraph`、`kb-fetch`、`kb-expand`、`kb-analyze`，严格限定只读命令权限，禁止访问 `sources/archive/` 或调用治理写入命令。
-- 在 `kb-analyze/SKILL.md` 中固化 6 项强制分析纪律（禁止凭摘要下结论、代码优先 CodeGraph、透传 `revision` 与标准引用格式、`[待审核]` 与 `curated.notes` 透明处理、放宽召回规则与冲突并列展示、`degraded_sources` 缺口分类披露与标准回答结构）。
+- 在 `kb-analyze/SKILL.md` 中固化 6 项强制分析纪律（禁止凭摘要下结论、对 Agent 知识提炼章节发现的事实须按标注来源定位回核基础正文/契约/代码符号、代码优先 CodeGraph、透传 `revision` 与标准引用格式、`[待审核]` 与 `curated.notes` 透明处理、放宽召回规则与冲突并列展示、`degraded_sources` 缺口分类披露与标准回答结构）。
 - 建立真实排障问题评测集与 Skill 行为校验清单。
 
 ## Capabilities

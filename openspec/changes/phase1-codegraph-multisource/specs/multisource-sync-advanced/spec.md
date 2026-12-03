@@ -27,3 +27,10 @@ The system SHALL provide `kb-cli update <doc_id> --file <new_file> [--force]` to
 #### Scenario: Updating a document with explicit file replacement
 - **WHEN** the user runs `kb-cli update api-online-pay --file /tmp/api_v2.md`
 - **THEN** the previous raw source is archived under `sources/archive/api-online-pay/`, the new file is ingested under `api-online-pay`, and human-lock rules apply if locked
+
+### Requirement: Extensible Taxonomy, Format Routing, and Rule-Upgrade Rescan
+The system SHALL validate `category/scenario` against workspace `rules/taxonomy.yaml` (using `taxonomy_code` format in `meta.schema.json`), route files by `parsers[].formats`, support `kb-cli ingest --type <category/scenario>` for direct paths, and compute `pipeline_version` from matched parser, template, and deterministic rules so `kb-cli pipeline run --full` reprocesses unchanged raw files when rules change.
+
+#### Scenario: Custom knowledge type routes by file format and migrates index schema
+- **WHEN** a workspace defines a custom `category/scenario` in `rules/taxonomy.yaml` with `parsers` format mappings and runs `kb-cli index` on an existing SQLite index
+- **THEN** `docs_meta` migrates `llm_processing_state` in a transaction, and `kb-cli ingest` dispatches each file by its extension to the configured parser

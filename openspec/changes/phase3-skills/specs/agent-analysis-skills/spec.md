@@ -8,7 +8,7 @@ The system SHALL provide six read-only `SKILL.md` files under `skills/agent/` (`
 - **THEN** it permits only read-only `kb-cli` commands and explicitly forbids reading `sources/archive/` or invoking `sync/ingest/normalize/meta/index/merge/review/update`
 
 ### Requirement: Progressive Evidence Retrieval and Citation Discipline
-The system SHALL enforce the progressive workflow (`kb-browse` -> `kb-search`/`kb-codegraph` -> `kb-fetch` with `--revision` -> `kb-expand` -> `kb-analyze`) and require `kb-analyze/SKILL.md` to cite verified lines (`[<doc_id>@rev<N>#<section>](kb/docs/...#L<start>-L<end>)`), label `needs_review` citations with `[待审核]`, prioritize `curated.notes`, treat `unresolved` CodeGraph edges and `shared_entity_candidates` as clues only, and disclose `degraded_sources` on zero hits.
+The system SHALL enforce progressive retrieval (`kb-browse` -> `kb-search`/`kb-codegraph` -> `kb-fetch --revision` -> `kb-expand` -> `kb-analyze`) and require `kb-analyze/SKILL.md` to verify Agent enhancement facts against cited base sources, cite verified lines, mark `needs_review` as `[待审核]`, prioritize `curated.notes`, treat `unresolved` edges/entity candidates as clues, and disclose `degraded_sources`.
 
 #### Scenario: Analyzing a production error with needs_review and revision check
 - **WHEN** `kb-analyze` orchestrates troubleshooting for an error code and `kb-fetch` returns `REVISION_MISMATCH` or a `needs_review` document

@@ -1,5 +1,6 @@
 # sources/registry.yaml 配置示例
-# 支持 Git 仓库与本地静态目录两类数据源，按路径规则映射到 6 大类 × 25 场景
+# 支持 Git 仓库与本地静态目录，按路径映射到 rules/taxonomy.yaml 中的知识类型。
+# 类型确定后，按该类型的格式路由选取解析器。
 version: "1.1"
 
 sources:

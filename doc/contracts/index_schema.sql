@@ -29,6 +29,8 @@ CREATE TABLE IF NOT EXISTS docs_meta (
     status          TEXT NOT NULL,                -- draft | reviewed | published | deprecated
     revision        INTEGER NOT NULL DEFAULT 1,
     update_state    TEXT NOT NULL DEFAULT 'synced', -- synced | needs_review（pending_merge 由本地 .proposed 判定）
+    llm_processing_state TEXT NOT NULL DEFAULT 'not_processed'
+                        CHECK (llm_processing_state IN ('not_processed', 'current', 'stale')),
     source_id       TEXT NOT NULL,
     source_type     TEXT NOT NULL,
     source_key      TEXT NOT NULL,
@@ -39,6 +41,7 @@ CREATE TABLE IF NOT EXISTS docs_meta (
 
 CREATE INDEX IF NOT EXISTS idx_docs_cat_scn ON docs_meta(category, scenario);
 CREATE INDEX IF NOT EXISTS idx_docs_status ON docs_meta(status, update_state);
+CREATE INDEX IF NOT EXISTS idx_docs_llm_processing ON docs_meta(llm_processing_state);
 CREATE INDEX IF NOT EXISTS idx_docs_tag_type ON docs_meta(tag_type);
 CREATE INDEX IF NOT EXISTS idx_docs_owner ON docs_meta(owner);
 CREATE INDEX IF NOT EXISTS idx_docs_source ON docs_meta(source_id);
