@@ -11,8 +11,8 @@ from typing import Any
 
 from kb_cli.core.config import load_taxonomy
 from kb_cli.core.doc_utils import (
-    ALLOWED_PLAIN_EXTENSIONS,
     find_doc_dir,
+    is_supported_extension,
     make_doc_id,
     match_path_mapping,
     normalize_source_key,
@@ -80,16 +80,17 @@ def _queue_file_item(
     commit_time: str | None,
     full: bool,
     unsupported_list: list[dict[str, Any]],
+    taxonomy: dict[str, Any] | None = None,
 ) -> str:
     """Queue a matched file or record it as unsupported. Returns action: queued|skipped|unsupported."""
     ext = abs_path.suffix.lower()
-    if ext not in ALLOWED_PLAIN_EXTENSIONS:
+    if not is_supported_extension(ext, taxonomy, mapping.get("category"), mapping.get("scenario")):
         unsupported_list.append(
             {
                 "source_id": source_id,
                 "rel_path": rel_path,
                 "extension": ext or "(none)",
-                "reason": "unsupported_format_in_m0",
+                "reason": "unsupported_format",
             }
         )
         return "unsupported"
@@ -222,6 +223,7 @@ def _sync_git_source(
     branch = src_cfg.get("branch", "main")
     sparse_paths = src_cfg.get("sparse_paths") or []
     path_mappings = src_cfg.get("path_mappings") or []
+    taxonomy = load_taxonomy(root)
 
     if not (repo_dir / ".git").is_dir():
         repo_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -341,6 +343,7 @@ def _sync_git_source(
             commit_time=commit_time,
             full=full,
             unsupported_list=unsupported_list,
+            taxonomy=taxonomy,
         )
         if action == "queued":
             queued += 1
@@ -369,6 +372,7 @@ def _sync_git_source(
             commit_time=commit_time,
             full=full,
             unsupported_list=unsupported_list,
+            taxonomy=taxonomy,
         )
         if action == "queued":
             queued += 1
@@ -383,6 +387,12 @@ def _sync_git_source(
             item["updated_at"] = utc_now_iso()
             if _mark_doc_deprecated(root, item.get("doc_id")):
                 deprecated += 1
+        for child_key, child_item in items.items():
+            if child_item.get("parent_source_key") == skey and child_item.get("status") != "deleted":
+                child_item["status"] = "deleted"
+                child_item["updated_at"] = utc_now_iso()
+                if _mark_doc_deprecated(root, child_item.get("doc_id")):
+                    deprecated += 1
 
     src_state["unsupported_files"] = unsupported_list
     src_state["unsupported_count"] = len(unsupported_list)
@@ -423,6 +433,7 @@ def _sync_local_dir_source(
         raise KBError(code="LOCAL_DIR_NOT_FOUND", message=err_msg, exit_code=EXIT_ERROR)
 
     path_mappings = src_cfg.get("path_mappings") or []
+    taxonomy = load_taxonomy(root)
     queued = 0
     skipped = 0
     deprecated = 0
@@ -485,14 +496,18 @@ def _sync_local_dir_source(
             commit_time=None,
             full=full,
             unsupported_list=unsupported_list,
+            taxonomy=taxonomy,
         )
         if action == "queued":
             queued += 1
         elif action == "skipped":
             skipped += 1
 
-    # Detect deleted files
+    # Detect deleted files (and propagate to split children if parent is missing)
     for skey, item in list((src_state.get("items") or {}).items()):
+        parent_skey = item.get("parent_source_key")
+        if parent_skey and parent_skey in seen_keys:
+            continue
         if item.get("status") != "deleted" and skey not in seen_keys:
             item["status"] = "deleted"
             item["updated_at"] = utc_now_iso()

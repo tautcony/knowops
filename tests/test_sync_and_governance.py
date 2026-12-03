@@ -51,7 +51,7 @@ def test_sync_idempotent_and_unsupported_does_not_block(tmp_path: Path) -> None:
     docs_dir = ws / "sources" / "files" / "product_doc"
     docs_dir.mkdir(parents=True, exist_ok=True)
     (docs_dir / "arch_v1.0.md").write_text("# 总体架构\n\n## 1. 背景\n\n这是系统总体架构说明。\n", encoding="utf-8")
-    (docs_dir / "spec.docx").write_bytes(b"PK\x03\x04fake-docx")
+    (docs_dir / "spec.bin").write_bytes(b"\x00\x01\x02fake-binary")
 
     reg = {
         "version": "1.1",
@@ -78,7 +78,7 @@ def test_sync_idempotent_and_unsupported_does_not_block(tmp_path: Path) -> None:
     data1 = json.loads(res1.output)["data"]
     assert data1["total_queued"] == 1
     assert len(data1["unsupported"]) == 1
-    assert data1["unsupported"][0]["extension"] == ".docx"
+    assert data1["unsupported"][0]["extension"] == ".bin"
 
     # Mark item done to simulate completed pipeline
     state_path = ws / "sources" / "sync-state.json"

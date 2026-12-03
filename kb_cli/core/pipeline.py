@@ -21,8 +21,10 @@ def run_pipeline(
     *,
     source_id: str | None = None,
     full: bool = False,
+    with_llm: bool = False,
+    profile: str | None = None,
 ) -> dict[str, Any]:
-    """Execute sync -> ingest -> normalize -> meta -> validate -> index with recovery and watermarks."""
+    """Execute sync -> ingest -> normalize -> meta -> validate -> index (and optional --with-llm enqueue)."""
     sync_rep = sync_sources(root, source_id=source_id, full=full)
     ingest_rep = ingest_items(root, changed=True)
     norm_rep = normalize_items(root, changed=True)
@@ -58,7 +60,33 @@ def run_pipeline(
 
     save_sync_state(root, state)
 
-    result = {
+    enhancement_rep: dict[str, Any] | None = None
+    if with_llm and not proposed_set:
+        from kb_cli.core.enhance.queue import submit_job
+
+        candidate_doc_ids: list[str] = []
+        for sid, src_state in (state.get("sources") or {}).items():
+            if source_id and sid != source_id:
+                continue
+            for item in (src_state.get("items") or {}).values():
+                if item.get("is_split_parent"):
+                    continue
+                if item.get("status") == "done" and item.get("doc_id"):
+                    candidate_doc_ids.append(item["doc_id"])
+
+        enh_results: list[dict[str, Any]] = []
+        submitted_count = 0
+        for did in candidate_doc_ids:
+            try:
+                res = submit_job(root, doc_id=did, profile_id=profile, skip_if_current=True)
+                if res.get("accepted"):
+                    submitted_count += 1
+                enh_results.append(res)
+            except Exception as exc:
+                enh_results.append({"doc_id": did, "accepted": False, "reason": "error", "error": str(exc)})
+        enhancement_rep = {"submitted": submitted_count, "results": enh_results}
+
+    result: dict[str, Any] = {
         "sync": sync_rep,
         "ingest": ingest_rep,
         "normalize": norm_rep,
@@ -66,6 +94,8 @@ def run_pipeline(
         "validate": validate_rep,
         "index": index_rep,
     }
+    if enhancement_rep is not None:
+        result["enhancement"] = enhancement_rep
 
     if proposed_set:
         raise KBError(

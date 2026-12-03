@@ -126,7 +126,7 @@ db.password=SuperSecret123!
     )
 
     # Unsupported file format to trigger degraded_sources
-    (ops_dir / "issues" / "legacy_runbook.docx").write_bytes(b"PK\x03\x04fake-docx")
+    (ops_dir / "issues" / "legacy_runbook.bin").write_bytes(b"\x00\x01\x02fake-binary")
 
     _invoke_json(ws, ["init"])
 

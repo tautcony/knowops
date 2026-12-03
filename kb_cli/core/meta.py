@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -114,7 +115,7 @@ def _build_meta_dict(
         "source_key": payload["source_key"],
         "source_type": source_type,
         "standard_source": payload.get("standard_source"),
-        "source_section": None,
+        "source_section": payload.get("source_section"),
         "git": git_obj,
         "raw_path": payload["raw_path"],
         "content_hash": payload["content_hash"],
@@ -269,6 +270,15 @@ def apply_meta_items(
 
         os.replace(meta_tmp, meta_path)
         os.replace(md_tmp, md_path)
+
+        staged_assets = sdir / "assets"
+        if staged_assets.is_dir():
+            target_assets = ddir / "assets"
+            target_assets.mkdir(parents=True, exist_ok=True)
+            for af in staged_assets.iterdir():
+                if af.is_file():
+                    shutil.copy2(af, target_assets / af.name)
+
         updated_docs.append(did)
 
     return {"updated": updated_docs, "proposed": proposed_docs}

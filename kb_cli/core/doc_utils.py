@@ -25,6 +25,58 @@ ALLOWED_PLAIN_EXTENSIONS = {
     ".log",
 }
 
+ALLOWED_RICH_EXTENSIONS = ALLOWED_PLAIN_EXTENSIONS | {
+    ".docx",
+    ".pdf",
+    ".xlsx",
+    ".xlsm",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".svg",
+    ".drawio",
+    ".puml",
+    ".mmd",
+    ".mermaid",
+    ".out",
+    ".err",
+    ".conf",
+    ".ini",
+    ".env",
+    ".toml",
+}
+
+
+def is_supported_extension(
+    ext: str,
+    taxonomy: dict[str, Any] | None = None,
+    category: str | None = None,
+    scenario: str | None = None,
+) -> bool:
+    """Check whether file extension is supported by built-in parsers or taxonomy parsers[].formats."""
+    norm = ext.lower() if ext.startswith(".") else f".{ext.lower()}" if ext else ""
+    if not norm:
+        return False
+    if norm in ALLOWED_RICH_EXTENSIONS:
+        return True
+    if taxonomy and category and scenario:
+        scn_cfg = (
+            (taxonomy.get("categories") or {})
+            .get(category, {})
+            .get("scenarios", {})
+            .get(scenario, {})
+        )
+        for entry in scn_cfg.get("parsers") or []:
+            if not isinstance(entry, dict):
+                continue
+            formats = [
+                str(f).lower() if str(f).startswith(".") else f".{str(f).lower()}"
+                for f in (entry.get("formats") or [])
+            ]
+            if norm in formats:
+                return True
+    return False
+
 DEFAULT_NORMALIZE_PATTERNS = [
     r"_v\d+(\.\d+)*$",
     r"-v\d+(\.\d+)*$",

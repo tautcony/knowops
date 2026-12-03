@@ -21,6 +21,9 @@ llm:
   model: "gpt-4o-mini"
   api_key_env: "KB_LLM_API_KEY"
   timeout_sec: 60
+enhancement:
+  max_concurrent_jobs: 1
+  profiles: {}
 """
 
 DEFAULT_REGISTRY_YAML = """version: "1.1"
@@ -38,6 +41,7 @@ DEFAULT_GITIGNORE_ENTRIES = [
     "kb/docs/**/*.proposed.json",
     "kb/docs/**/doc.meta.proposed.json",
     "reports/",
+    ".kb-cli/",
     ".kb-cli.lock",
     ".env*",
 ]

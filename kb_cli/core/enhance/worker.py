@@ -1,0 +1,357 @@
+"""Enhancement worker and controlled publish/merge execution."""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from kb_cli.core.doc_utils import find_doc_dir, utc_now_iso
+from kb_cli.core.enhance.pi_adapter import PiExecutionError, run_pi_agent
+from kb_cli.core.enhance.queue import (
+    claim_next_job,
+    finish_job_status,
+    get_job_status,
+    record_job_event,
+    renew_lease,
+    requeue_or_fail_job,
+    update_job_phase,
+    upsert_worker_heartbeat,
+)
+from kb_cli.core.enhance.state import (
+    compute_base_fingerprint,
+    compute_enhancement_output_hash,
+    strip_enhancement_section,
+)
+from kb_cli.core.enhance.validator import (
+    assert_valid_candidate,
+    load_snapshot_inputs,
+    render_enhancement_section,
+)
+from kb_cli.core.envelope import EXIT_ERROR, EXIT_MERGE_CONFLICT, KBError
+from kb_cli.core.index import run_index
+from kb_cli.core.lock import workspace_lock
+from kb_cli.core.meta import extract_sections
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def apply_validated_candidate(
+    root: Path,
+    *,
+    doc_id: str,
+    job: dict[str, Any],
+    candidate: dict[str, Any],
+    expected_revision: int | None = None,
+    respect_lock: bool = True,
+) -> dict[str, Any]:
+    """Verify base_fingerprint & lock status under workspace_lock, then render and commit doc.md + meta + index."""
+    ddir = find_doc_dir(root, doc_id)
+    if not ddir or not (ddir / "doc.meta.json").is_file() or not (ddir / "doc.md").is_file():
+        finish_job_status(
+            root,
+            job_id=job["job_id"],
+            status="superseded",
+            error_code="DOC_NOT_FOUND",
+            error_message=f"Document '{doc_id}' no longer exists.",
+        )
+        return {"status": "superseded", "reason": "doc_not_found"}
+
+    meta_path = ddir / "doc.meta.json"
+    md_path = ddir / "doc.md"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    cur_md = md_path.read_text(encoding="utf-8")
+    base_md, _ = strip_enhancement_section(cur_md)
+
+    cur_rev = int((meta.get("governance") or {}).get("revision", 1))
+    if expected_revision is not None and cur_rev != expected_revision:
+        raise KBError(
+            code="REVISION_MISMATCH",
+            message=f"Expected revision {expected_revision}, but current revision is {cur_rev}.",
+            exit_code=EXIT_MERGE_CONFLICT,
+            details={"doc_id": doc_id, "current_revision": cur_rev},
+        )
+
+    cur_fp = compute_base_fingerprint(
+        category=str(meta.get("category") or ""),
+        scenario=str(meta.get("scenario") or ""),
+        source_content_hash=str((meta.get("source") or {}).get("content_hash") or ""),
+        base_md=base_md,
+    )
+    if cur_fp != job["base_fingerprint"]:
+        finish_job_status(
+            root,
+            job_id=job["job_id"],
+            status="superseded",
+            error_code="VERSION_CONFLICT",
+            error_message="Base document changed while enhancement job was in flight.",
+        )
+        record_job_event(
+            root,
+            job["job_id"],
+            phase="publish",
+            event_type="superseded",
+            message="Base document fingerprint changed; marked superseded.",
+        )
+        return {"status": "superseded", "reason": "base_fingerprint_mismatch"}
+
+    has_upstream_proposed = (ddir / "doc.md.proposed").is_file() or (ddir / "doc.meta.proposed.json").is_file()
+    is_locked = bool((meta.get("governance") or {}).get("lock_human_edits"))
+
+    if respect_lock and (is_locked or has_upstream_proposed):
+        sdir = Path(job["snapshot_dir"])
+        (sdir / "candidate.validated.json").write_text(
+            json.dumps(candidate, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        finish_job_status(root, job_id=job["job_id"], status="pending_merge", phase="publish")
+        record_job_event(
+            root,
+            job["job_id"],
+            phase="publish",
+            event_type="pending_merge",
+            message="Document is human-locked or has pending .proposed; awaiting kb-cli merge --job.",
+        )
+        return {"status": "pending_merge", "doc_id": doc_id, "job_id": job["job_id"]}
+
+    if has_upstream_proposed:
+        raise KBError(
+            code="UPSTREAM_PROPOSED_PENDING",
+            message=f"Document '{doc_id}' has unresolved .proposed changes; resolve them before merging enhancement job.",
+            exit_code=EXIT_MERGE_CONFLICT,
+        )
+
+    enh_block = render_enhancement_section(
+        candidate,
+        job_id=job["job_id"],
+        profile_id=job["profile_id"],
+        profile_version=job["profile_version"],
+        doc_id=doc_id,
+        base_fingerprint=cur_fp,
+    )
+    new_md = f"{base_md.rstrip()}\n\n{enh_block}\n"
+    out_hash = compute_enhancement_output_hash(new_md)
+
+    profile_json_path = Path(job["snapshot_dir"]) / "profile.json"
+    agent_name = "pi"
+    if profile_json_path.is_file():
+        agent_name = str(json.loads(profile_json_path.read_text(encoding="utf-8")).get("agent") or "pi")
+
+    meta["sections"] = extract_sections(new_md)
+    meta["governance"]["revision"] = cur_rev + 1
+    if meta["governance"].get("status") == "published":
+        meta["governance"]["update_state"] = "needs_review"
+
+    meta.setdefault("enhancement", {})["last_applied"] = {
+        "job_id": job["job_id"],
+        "profile_id": job["profile_id"],
+        "profile": job["profile_id"],
+        "profile_version": job["profile_version"],
+        "agent": agent_name,
+        "base_fingerprint": cur_fp,
+        "base_content_hash": (meta.get("source") or {}).get("content_hash"),
+        "base_revision": cur_rev + 1,
+        "output_hash": out_hash,
+        "applied_at": utc_now_iso(),
+    }
+
+    _atomic_write_text(meta_path, json.dumps(meta, ensure_ascii=False, indent=2))
+    _atomic_write_text(md_path, new_md)
+    run_index(root, doc_id=doc_id, rebuild=False)
+
+    finish_job_status(root, job_id=job["job_id"], status="succeeded", phase="done")
+    record_job_event(
+        root,
+        job["job_id"],
+        phase="done",
+        event_type="succeeded",
+        message=f"Applied enhancement to {doc_id} (revision={cur_rev + 1}).",
+    )
+    return {"status": "succeeded", "doc_id": doc_id, "job_id": job["job_id"], "revision": cur_rev + 1}
+
+
+def process_one_job(
+    root: Path,
+    *,
+    worker_id: str,
+    lease_sec: int = 120,
+    pi_bin: str | None = None,
+) -> dict[str, Any] | None:
+    """Claim and execute a single queued enhancement job."""
+    upsert_worker_heartbeat(root, worker_id, status="active")
+    job = claim_next_job(root, worker_id=worker_id, lease_sec=lease_sec)
+    if job is None:
+        upsert_worker_heartbeat(root, worker_id, status="idle")
+        return None
+
+    job_id = job["job_id"]
+    lease_token = job["lease_token"]
+    sdir = Path(job["snapshot_dir"])
+
+    try:
+        profile_meta = json.loads((sdir / "profile.json").read_text(encoding="utf-8"))
+        skill_files = [sdir / "skills" / sid / "SKILL.md" for sid in (profile_meta.get("skills") or [])]
+
+        update_job_phase(root, job_id=job_id, lease_token=lease_token, phase="agent_exec")
+        record_job_event(root, job_id, phase="agent_exec", event_type="started", message="Starting Pi agent.")
+
+        def _on_ev(ev: dict[str, Any]) -> None:
+            renew_lease(root, job_id=job_id, lease_token=lease_token, lease_sec=lease_sec)
+            ev_type = str(ev.get("type") or "event")
+            record_job_event(root, job_id, phase="agent_exec", event_type=ev_type, message=json.dumps(ev, ensure_ascii=False)[:300])
+
+        pi_res = run_pi_agent(
+            snapshot_dir=sdir,
+            model=str(profile_meta.get("model") or "openai/gpt-4o-mini"),
+            prompt=str(profile_meta.get("prompt") or ""),
+            skill_files=skill_files,
+            timeout_sec=int(profile_meta.get("timeout_sec") or 1800),
+            pi_bin=pi_bin,
+            on_event=_on_ev,
+        )
+
+        update_job_phase(root, job_id=job_id, lease_token=lease_token, phase="validate")
+        inputs_map = load_snapshot_inputs(sdir)
+        assert_valid_candidate(pi_res.candidate, inputs_map)
+        (sdir / "candidate.validated.json").write_text(
+            json.dumps(pi_res.candidate, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+        update_job_phase(root, job_id=job_id, lease_token=lease_token, phase="publish")
+        if not renew_lease(root, job_id=job_id, lease_token=lease_token, lease_sec=lease_sec):
+            raise PiExecutionError("LEASE_LOST", "Worker lost lease before publish.", transient=True)
+
+        # Acquire workspace lock ONLY for final version check & atomic commit
+        with workspace_lock(root, exclusive=True):
+            res = apply_validated_candidate(
+                root,
+                doc_id=job["doc_id"],
+                job=job,
+                candidate=pi_res.candidate,
+                respect_lock=True,
+            )
+        return {"job_id": job_id, **res}
+
+    except PiExecutionError as exc:
+        new_status = requeue_or_fail_job(
+            root,
+            job_id=job_id,
+            lease_token=lease_token,
+            error_code=exc.code,
+            error_message=exc.message,
+            transient=exc.transient,
+        )
+        return {"job_id": job_id, "status": new_status, "error_code": exc.code, "error": exc.message}
+    except KBError as exc:
+        new_status = requeue_or_fail_job(
+            root,
+            job_id=job_id,
+            lease_token=lease_token,
+            error_code=exc.code,
+            error_message=exc.message,
+            transient=False,
+        )
+        return {"job_id": job_id, "status": new_status, "error_code": exc.code, "error": exc.message}
+    except Exception as exc:
+        new_status = requeue_or_fail_job(
+            root,
+            job_id=job_id,
+            lease_token=lease_token,
+            error_code="WORKER_ERROR",
+            error_message=str(exc),
+            transient=False,
+        )
+        return {"job_id": job_id, "status": new_status, "error_code": "WORKER_ERROR", "error": str(exc)}
+
+
+def run_worker(
+    root: Path,
+    *,
+    worker_id: str | None = None,
+    once: bool = False,
+    max_jobs: int | None = None,
+    poll_interval: float = 1.0,
+    lease_sec: int = 120,
+    pi_bin: str | None = None,
+) -> dict[str, Any]:
+    """Run enhancement worker loop (or single pass when once=True)."""
+    wid = worker_id or f"worker-{uuid.uuid4().hex[:8]}"
+    processed: list[dict[str, Any]] = []
+
+    while True:
+        res = process_one_job(root, worker_id=wid, lease_sec=lease_sec, pi_bin=pi_bin)
+        if res is not None:
+            processed.append(res)
+            if max_jobs is not None and len(processed) >= max_jobs:
+                break
+            if once:
+                continue
+        else:
+            if once:
+                break
+            time.sleep(poll_interval)
+
+    upsert_worker_heartbeat(root, wid, status="stopped")
+    return {"worker_id": wid, "processed_count": len(processed), "results": processed}
+
+
+def merge_enhancement_job(
+    root: Path,
+    *,
+    doc_id: str,
+    job_id: str,
+    expected_revision: int | None = None,
+    reject: bool = False,
+) -> dict[str, Any]:
+    """Apply or reject a pending_merge enhancement job via kb-cli merge <doc_id> --job <job_id>."""
+    job = get_job_status(root, job_id)
+    if job["doc_id"] != doc_id:
+        raise KBError(
+            code="JOB_DOC_MISMATCH",
+            message=f"Job '{job_id}' belongs to '{job['doc_id']}', not '{doc_id}'.",
+            exit_code=EXIT_ERROR,
+        )
+    if job["status"] not in ("pending_merge", "queued", "running"):
+        raise KBError(
+            code="INVALID_JOB_STATE",
+            message=f"Job '{job_id}' has status '{job['status']}' and cannot be merged.",
+            exit_code=EXIT_ERROR,
+        )
+
+    if reject:
+        finish_job_status(root, job_id=job_id, status="cancelled", phase="done")
+        record_job_event(root, job_id, phase="done", event_type="rejected", message="Enhancement candidate rejected.")
+        return {"doc_id": doc_id, "job_id": job_id, "action": "reject_enhancement", "revision": expected_revision}
+
+    cand_path = Path(job["snapshot_dir"]) / "candidate.validated.json"
+    if not cand_path.is_file():
+        raise KBError(
+            code="CANDIDATE_NOT_FOUND",
+            message=f"Validated candidate not found for job '{job_id}'.",
+            exit_code=EXIT_ERROR,
+        )
+    candidate = json.loads(cand_path.read_text(encoding="utf-8"))
+    res = apply_validated_candidate(
+        root,
+        doc_id=doc_id,
+        job=job,
+        candidate=candidate,
+        expected_revision=expected_revision,
+        respect_lock=False,
+    )
+    if res.get("status") == "superseded":
+        raise KBError(
+            code="VERSION_CONFLICT",
+            message=f"Enhancement job '{job_id}' is superseded because base document '{doc_id}' changed.",
+            exit_code=EXIT_MERGE_CONFLICT,
+            details=res,
+        )
+    return {"doc_id": doc_id, "job_id": job_id, "action": "merge_enhancement", **res}
