@@ -9,8 +9,10 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-from kb_cli.core.config import load_index_schema_sql
-from kb_cli.core.doc_utils import find_doc_dir, staging_dir, utc_now_iso
+from dataclasses import asdict
+
+from kb_cli.core.config import load_index_schema_sql, load_taxonomy
+from kb_cli.core.doc_utils import find_doc_dir, resolve_parser_name, staging_dir, utc_now_iso
 from kb_cli.core.envelope import EXIT_ERROR, KBError
 from kb_cli.parsers.code_java import parse_java
 from kb_cli.parsers.code_pkg_prc import parse_pkg_prc
@@ -55,6 +57,42 @@ def _ensure_schema(conn: sqlite3.Connection, root: Path) -> None:
     conn.executescript(ddl)
 
 
+def _compute_llm_processing_state(meta: dict[str, Any]) -> str:
+    enh = meta.get("enhancement")
+    if not isinstance(enh, dict):
+        return "not_processed"
+    last = enh.get("last_applied")
+    if not isinstance(last, dict):
+        return "not_processed"
+    base_hash = last.get("base_content_hash")
+    cur_hash = (meta.get("source") or {}).get("content_hash")
+    if base_hash and cur_hash and base_hash == cur_hash:
+        return "current"
+    base_rev = last.get("base_revision")
+    cur_rev = (meta.get("governance") or {}).get("revision")
+    if not base_hash and base_rev is not None and cur_rev is not None and int(base_rev) == int(cur_rev):
+        return "current"
+    return "stale"
+
+
+def _migrate_docs_meta_in_tx(conn: sqlite3.Connection, root: Path) -> None:
+    """Transactionally add docs_meta.llm_processing_state if missing and backfill existing rows."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(docs_meta)").fetchall()}
+    if "llm_processing_state" in cols:
+        return
+    conn.execute("ALTER TABLE docs_meta ADD COLUMN llm_processing_state TEXT NOT NULL DEFAULT 'not_processed'")
+    rows = conn.execute("SELECT doc_id, path FROM docs_meta").fetchall()
+    for did, rel_path in rows:
+        meta_path = root / rel_path / "doc.meta.json"
+        if meta_path.is_file():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                state = _compute_llm_processing_state(meta)
+            except Exception:
+                state = "not_processed"
+            conn.execute("UPDATE docs_meta SET llm_processing_state = ? WHERE doc_id = ?", (state, did))
+
+
 def _upsert_doc_in_tx(conn: sqlite3.Connection, ddir: Path) -> None:
     meta = json.loads((ddir / "doc.meta.json").read_text(encoding="utf-8"))
     did = meta["doc_id"]
@@ -67,14 +105,16 @@ def _upsert_doc_in_tx(conn: sqlite3.Connection, ddir: Path) -> None:
     entities = list(meta.get("entities") or [])
     gov = meta.get("governance") or {}
     src = meta.get("source") or {}
+    llm_state = _compute_llm_processing_state(meta)
 
     conn.execute(
         """
         INSERT INTO docs_meta (
             doc_id, path, title, category, scenario, summary, tag_type,
             tags_json, entities_json, owner, status, revision, update_state,
-            source_id, source_type, source_key, content_hash, curated_notes, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            source_id, source_type, source_key, content_hash, curated_notes,
+            llm_processing_state, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(doc_id) DO UPDATE SET
             path=excluded.path,
             title=excluded.title,
@@ -93,6 +133,7 @@ def _upsert_doc_in_tx(conn: sqlite3.Connection, ddir: Path) -> None:
             source_key=excluded.source_key,
             content_hash=excluded.content_hash,
             curated_notes=excluded.curated_notes,
+            llm_processing_state=excluded.llm_processing_state,
             updated_at=excluded.updated_at
         """,
         (
@@ -114,6 +155,7 @@ def _upsert_doc_in_tx(conn: sqlite3.Connection, ddir: Path) -> None:
             src["source_key"],
             src["content_hash"],
             curated.get("notes"),
+            llm_state,
             src.get("ingested_at") or utc_now_iso(),
         ),
     )
@@ -179,36 +221,69 @@ def _extract_code_from_doc_or_staging(root: Path, ddir: Path) -> tuple[list[dict
         m = re.search(r"```[a-zA-Z0-9_-]*\n([\s\S]*?)\n```", md_text)
         code_text = m.group(1) if m else md_text
 
-    scenario = meta.get("scenario")
-    if scenario == "java":
+    taxonomy = load_taxonomy(root)
+    parser_name = resolve_parser_name(taxonomy, meta.get("category", ""), meta.get("scenario", ""), file_path)
+    if parser_name == "code_java":
         pr = parse_java(code_text, doc_id=did, repo_id=repo_id, commit_sha=commit_sha, file_path=file_path)
-    elif scenario == "sql":
+    elif parser_name == "code_sql":
         pr = parse_sql(code_text, doc_id=did, repo_id=repo_id, commit_sha=commit_sha, file_path=file_path)
-    elif scenario == "shell":
+    elif parser_name == "code_shell":
         pr = parse_shell(code_text, doc_id=did, repo_id=repo_id, commit_sha=commit_sha, file_path=file_path)
-    elif scenario == "db_pkg_prc":
+    elif parser_name == "code_pkg_prc":
         pr = parse_pkg_prc(code_text, doc_id=did, repo_id=repo_id, commit_sha=commit_sha, file_path=file_path)
     else:
         return [], [], repo_id
 
-    from dataclasses import asdict
-
     return [asdict(s) for s in pr.symbols], [asdict(e) for e in pr.edges], repo_id
 
 
-def _rebuild_repo_codegraph_in_tx(
-    conn: sqlite3.Connection,
-    repo_id: str,
-    symbols: list[dict[str, Any]],
-    edges: list[dict[str, Any]],
-) -> None:
-    """Atomically replace all CodeGraph symbols and edges for repo_id and resolve intra-repo edges."""
-    conn.execute("DELETE FROM code_edges WHERE source_symbol_id LIKE ?", (f"{repo_id}::%",))
-    conn.execute("DELETE FROM code_symbols WHERE repo_id = ?", (repo_id,))
+_RESOLVABLE_EDGE_TYPES = ("calls", "extends", "implements", "reads_table", "writes_table")
 
-    # Build lookup tables for static resolution
+
+def _build_symbol_lookup(conn: sqlite3.Connection) -> tuple[dict[str, str], dict[str, list[str]]]:
+    """Build global cross-repo/cross-language symbol lookup tables from code_symbols."""
     by_qname: dict[str, str] = {}
     by_name: dict[str, list[str]] = {}
+    for sym_id, name, qname in conn.execute("SELECT symbol_id, name, qualified_name FROM code_symbols").fetchall():
+        by_qname[qname] = sym_id
+        by_qname[qname.upper()] = sym_id
+        by_name.setdefault(name, []).append(sym_id)
+        by_name.setdefault(name.upper(), []).append(sym_id)
+    return by_qname, by_name
+
+
+def _resolve_edge_target(
+    tname: str,
+    edge_type: str,
+    by_qname: dict[str, str],
+    by_name: dict[str, list[str]],
+) -> tuple[str | None, str]:
+    """Resolve target_symbol_id and resolution_status across languages and repositories."""
+    if edge_type not in _RESOLVABLE_EDGE_TYPES:
+        return None, "unresolved"
+
+    norm_path = tname.lstrip("./")
+    for cand in (tname, tname.upper(), norm_path, norm_path.upper()):
+        if cand in by_qname:
+            return by_qname[cand], "resolved"
+
+    # Suffix match for qualified names (e.g. Target.ping -> p.Target.ping, scripts/notify.sh -> a/scripts/notify.sh)
+    upper_dot = "." + tname.upper()
+    upper_slash = "/" + norm_path.upper()
+    for qk, sym_id in by_qname.items():
+        qu = qk.upper()
+        if qu.endswith(upper_dot) or qu.endswith(upper_slash):
+            return sym_id, "resolved"
+
+    short_name = norm_path.rsplit("/", 1)[-1] if "/" in norm_path else tname.split(".")[-1]
+    candidates = by_name.get(short_name) or by_name.get(short_name.upper()) or []
+    if candidates:
+        return candidates[0], "resolved"
+
+    return None, "unresolved"
+
+
+def _insert_symbols_in_tx(conn: sqlite3.Connection, symbols: list[dict[str, Any]]) -> None:
     for sym in symbols:
         conn.execute(
             """
@@ -232,29 +307,20 @@ def _rebuild_repo_codegraph_in_tx(
                 int(sym["end_line"]),
             ),
         )
-        by_qname[sym["qualified_name"]] = sym["symbol_id"]
-        by_qname[sym["qualified_name"].upper()] = sym["symbol_id"]
-        by_name.setdefault(sym["name"], []).append(sym["symbol_id"])
-        by_name.setdefault(sym["name"].upper(), []).append(sym["symbol_id"])
 
+
+def _insert_edges_in_tx(
+    conn: sqlite3.Connection,
+    edges: list[dict[str, Any]],
+    by_qname: dict[str, str],
+    by_name: dict[str, list[str]],
+) -> None:
     for edge in edges:
         target_sym_id = edge.get("target_symbol_id")
         res_status = edge.get("resolution_status", "unresolved")
         tname = edge["target_name"]
-
-        if edge["edge_type"] in ("calls", "extends", "implements", "reads_table", "writes_table") and not target_sym_id:
-            if tname in by_qname:
-                target_sym_id = by_qname[tname]
-                res_status = "resolved"
-            elif tname.upper() in by_qname:
-                target_sym_id = by_qname[tname.upper()]
-                res_status = "resolved"
-            else:
-                short_name = tname.split(".")[-1]
-                candidates = by_name.get(short_name) or by_name.get(short_name.upper()) or []
-                if len(candidates) >= 1:
-                    target_sym_id = candidates[0]
-                    res_status = "resolved"
+        if edge["edge_type"] in _RESOLVABLE_EDGE_TYPES and not target_sym_id:
+            target_sym_id, res_status = _resolve_edge_target(tname, edge["edge_type"], by_qname, by_name)
 
         conn.execute(
             """
@@ -275,6 +341,13 @@ def _rebuild_repo_codegraph_in_tx(
                 int(edge.get("col_no", 0)),
             ),
         )
+
+
+def _delete_doc_from_meta_in_tx(conn: sqlite3.Connection, did: str) -> None:
+    conn.execute("DELETE FROM doc_relations WHERE source_doc_id = ?", (did,))
+    conn.execute("DELETE FROM doc_entities WHERE doc_id = ?", (did,))
+    conn.execute("DELETE FROM doc_tags WHERE doc_id = ?", (did,))
+    conn.execute("DELETE FROM docs_meta WHERE doc_id = ?", (did,))
 
 
 def _export_catalog(conn: sqlite3.Connection, root: Path, generation_id: int) -> None:
@@ -346,10 +419,14 @@ def run_index(
     try:
         _ensure_schema(conn, root)
         conn.execute("BEGIN IMMEDIATE")
+        _migrate_docs_meta_in_tx(conn, root)
 
         cur = conn.execute("SELECT value FROM index_meta WHERE key = 'generation_id'")
         row = cur.fetchone()
         new_gen = (int(row[0]) + 1) if row else 1
+
+        recomputed_edges = 0
+        indexed_docs_count = 0
 
         if rebuild:
             conn.execute(
@@ -362,34 +439,115 @@ def run_index(
             conn.execute("DELETE FROM code_edges")
             conn.execute("DELETE FROM code_symbols")
 
-        repo_symbols: dict[str, list[dict[str, Any]]] = {}
-        repo_edges: dict[str, list[dict[str, Any]]] = {}
-        affected_repos: set[str] = set()
+            all_syms: list[dict[str, Any]] = []
+            all_edges: list[dict[str, Any]] = []
+            for ddir in doc_dirs:
+                _upsert_doc_in_tx(conn, ddir)
+                indexed_docs_count += 1
+                meta = json.loads((ddir / "doc.meta.json").read_text(encoding="utf-8"))
+                if meta.get("category") == "code" and (meta.get("governance") or {}).get("status") != "deprecated":
+                    syms, edgs, _ = _extract_code_from_doc_or_staging(root, ddir)
+                    all_syms.extend(syms)
+                    all_edges.extend(edgs)
 
-        for ddir in doc_dirs:
-            _upsert_doc_in_tx(conn, ddir)
-            meta = json.loads((ddir / "doc.meta.json").read_text(encoding="utf-8"))
-            if meta.get("category") == "code":
-                syms, edgs, rid = _extract_code_from_doc_or_staging(root, ddir)
-                affected_repos.add(rid)
-                repo_symbols.setdefault(rid, []).extend(syms)
-                repo_edges.setdefault(rid, []).extend(edgs)
+            _insert_symbols_in_tx(conn, all_syms)
+            by_qname, by_name = _build_symbol_lookup(conn)
+            _insert_edges_in_tx(conn, all_edges, by_qname, by_name)
+            recomputed_edges = len(all_edges)
+        else:
+            existing_hashes = {
+                r[0]: r[1] for r in conn.execute("SELECT doc_id, content_hash FROM docs_meta").fetchall()
+            }
+            existing_statuses = {
+                r[0]: r[1] for r in conn.execute("SELECT doc_id, status FROM docs_meta").fetchall()
+            }
+            disk_doc_ids = {ddir.name for ddir in doc_dirs}
+            deleted_doc_ids = (
+                [did for did in existing_hashes if did not in disk_doc_ids] if doc_id is None else []
+            )
 
-        # If updating a single doc_id in a repo, gather all code docs for that repo_id so resolution is complete
-        if doc_id and affected_repos and not rebuild:
-            for rid in list(affected_repos):
-                repo_symbols[rid] = []
-                repo_edges[rid] = []
-                all_code_dirs = sorted(docs_root.glob("code/*/*/doc.meta.json")) if docs_root.is_dir() else []
-                for mp in all_code_dirs:
-                    m = json.loads(mp.read_text(encoding="utf-8"))
-                    if (m.get("source") or {}).get("source_id") == rid and (m.get("governance") or {}).get("status") != "deprecated":
-                        syms, edgs, _ = _extract_code_from_doc_or_staging(root, mp.parent)
-                        repo_symbols[rid].extend(syms)
-                        repo_edges[rid].extend(edgs)
+            changed_code_dirs: list[Path] = []
+            removed_code_doc_ids: set[str] = set(deleted_doc_ids)
 
-        for rid in affected_repos:
-            _rebuild_repo_codegraph_in_tx(conn, rid, repo_symbols.get(rid, []), repo_edges.get(rid, []))
+            for did in deleted_doc_ids:
+                _delete_doc_from_meta_in_tx(conn, did)
+
+            for ddir in doc_dirs:
+                did = ddir.name
+                meta = json.loads((ddir / "doc.meta.json").read_text(encoding="utf-8"))
+                _upsert_doc_in_tx(conn, ddir)
+                indexed_docs_count += 1
+                cur_hash = (meta.get("source") or {}).get("content_hash")
+                cur_status = (meta.get("governance") or {}).get("status", "draft")
+                code_changed = (
+                    doc_id is not None
+                    or did not in existing_hashes
+                    or existing_hashes.get(did) != cur_hash
+                    or existing_statuses.get(did) != cur_status
+                )
+                if code_changed and meta.get("category") == "code":
+                    if cur_status == "deprecated":
+                        removed_code_doc_ids.add(did)
+                    else:
+                        changed_code_dirs.append(ddir)
+
+            # Dependency-graph-based incremental invalidation & local edge recomputation
+            invalidated_doc_ids = {d.name for d in changed_code_dirs} | removed_code_doc_ids
+            if invalidated_doc_ids:
+                ph = ",".join("?" for _ in invalidated_doc_ids)
+                old_sym_ids = [
+                    r[0]
+                    for r in conn.execute(
+                        f"SELECT symbol_id FROM code_symbols WHERE doc_id IN ({ph})",
+                        list(invalidated_doc_ids),
+                    ).fetchall()
+                ]
+                if old_sym_ids:
+                    sph = ",".join("?" for _ in old_sym_ids)
+                    conn.execute(f"DELETE FROM code_edges WHERE source_symbol_id IN ({sph})", old_sym_ids)
+                conn.execute(f"DELETE FROM code_symbols WHERE doc_id IN ({ph})", list(invalidated_doc_ids))
+
+                new_syms: list[dict[str, Any]] = []
+                new_edges: list[dict[str, Any]] = []
+                for ddir in changed_code_dirs:
+                    syms, edgs, _ = _extract_code_from_doc_or_staging(root, ddir)
+                    new_syms.extend(syms)
+                    new_edges.extend(edgs)
+
+                _insert_symbols_in_tx(conn, new_syms)
+                by_qname, by_name = _build_symbol_lookup(conn)
+                _insert_edges_in_tx(conn, new_edges, by_qname, by_name)
+                recomputed_edges += len(new_edges)
+
+                # Re-evaluate ONLY incoming edges that pointed to old_sym_ids or were unresolved
+                edge_conds = ["resolution_status = 'unresolved'"]
+                edge_params: list[Any] = []
+                if old_sym_ids:
+                    sph = ",".join("?" for _ in old_sym_ids)
+                    edge_conds.append(f"target_symbol_id IN ({sph})")
+                    edge_params.extend(old_sym_ids)
+                affected_rows = conn.execute(
+                    f"""
+                    SELECT source_symbol_id, edge_type, target_name, line_no, col_no,
+                           target_symbol_id, resolution_status
+                    FROM code_edges
+                    WHERE edge_type IN ('calls', 'extends', 'implements', 'reads_table', 'writes_table')
+                      AND ({' OR '.join(edge_conds)})
+                    """,
+                    edge_params,
+                ).fetchall()
+                for src_id, etype, tname, lno, cno, cur_tid, cur_status in affected_rows:
+                    new_tid, new_status = _resolve_edge_target(tname, etype, by_qname, by_name)
+                    if new_tid != cur_tid or new_status != cur_status:
+                        conn.execute(
+                            """
+                            UPDATE code_edges
+                            SET target_symbol_id = ?, resolution_status = ?
+                            WHERE source_symbol_id = ? AND edge_type = ? AND target_name = ? AND line_no = ? AND col_no = ?
+                            """,
+                            (new_tid, new_status, src_id, etype, tname, lno, cno),
+                        )
+                        recomputed_edges += 1
 
         now = utc_now_iso()
         conn.execute("INSERT OR REPLACE INTO index_meta (key, value) VALUES ('generation_id', ?)", (str(new_gen),))
@@ -410,8 +568,9 @@ def run_index(
 
     return {
         "generation_id": new_gen,
-        "indexed_docs": len(doc_dirs),
+        "indexed_docs": indexed_docs_count,
         "code_symbols": sym_count,
         "code_edges": edge_count,
+        "recomputed_edges": recomputed_edges,
         "rebuild_state": "ready",
     }

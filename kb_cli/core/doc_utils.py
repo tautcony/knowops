@@ -113,8 +113,15 @@ def normalize_source_key(
         return f"{source_id}:{rel_posix}"
     p = PurePosixPath(rel_posix)
     stem = p.stem
-    for pat in patterns or DEFAULT_NORMALIZE_PATTERNS:
-        stem = re.sub(pat, "", stem)
+    pats = patterns or DEFAULT_NORMALIZE_PATTERNS
+    changed = True
+    while changed:
+        changed = False
+        for pat in pats:
+            new_stem = re.sub(pat, "", stem)
+            if new_stem != stem:
+                stem = new_stem
+                changed = True
     norm_name = f"{stem}{p.suffix}"
     norm_rel = str(p.parent / norm_name) if str(p.parent) != "." else norm_name
     return f"{source_id}:{norm_rel}"
@@ -151,3 +158,75 @@ def find_doc_dir(root: Path, doc_id: str) -> Path | None:
 
 def staging_dir(root: Path, doc_id: str) -> Path:
     return root / "sources" / "staging" / doc_id
+
+
+def resolve_parser_name(
+    taxonomy: dict[str, Any],
+    category: str,
+    scenario: str,
+    file_path: str,
+) -> str:
+    """Resolve parser name from taxonomy.yaml parsers[].formats or fallback parser."""
+    scn_cfg = (
+        (taxonomy.get("categories") or {})
+        .get(category, {})
+        .get("scenarios", {})
+        .get(scenario, {})
+    )
+    ext = Path(file_path).suffix.lower()
+    for entry in scn_cfg.get("parsers") or []:
+        if not isinstance(entry, dict):
+            continue
+        formats = [str(f).lower() if str(f).startswith(".") else f".{str(f).lower()}" for f in (entry.get("formats") or [])]
+        if ext in formats and entry.get("parser"):
+            return str(entry["parser"])
+    if scn_cfg.get("parser"):
+        return str(scn_cfg["parser"])
+    # Fallback by extension for code category
+    if category == "code":
+        ext_map = {".java": "code_java", ".sql": "code_sql", ".sh": "code_shell", ".pkg": "code_pkg_prc", ".prc": "code_pkg_prc"}
+        if ext in ext_map:
+            return ext_map[ext]
+    return "text"
+
+
+def compute_pipeline_version(
+    root: Path,
+    *,
+    category: str,
+    scenario: str,
+    parser_name: str,
+    taxonomy: dict[str, Any],
+    cli_version: str,
+) -> str:
+    """Compute deterministic pipeline_version from parser, template, and workspace rules."""
+    scn_cfg = (
+        (taxonomy.get("categories") or {})
+        .get(category, {})
+        .get("scenarios", {})
+        .get(scenario, {})
+    )
+    template_rel = scn_cfg.get("template") or ""
+    template_bytes = b""
+    if template_rel:
+        for cand in (
+            root / "rules" / template_rel,
+            root / "rules" / "templates" / Path(template_rel).name,
+            Path(__file__).resolve().parent.parent / "resources" / "templates" / Path(template_rel).name,
+        ):
+            if cand.is_file():
+                template_bytes = cand.read_bytes()
+                break
+
+    h = hashlib.sha256()
+    h.update(cli_version.encode("utf-8"))
+    h.update(b"|")
+    h.update(f"{category}/{scenario}:{parser_name}".encode("utf-8"))
+    h.update(b"|")
+    h.update(template_bytes)
+    for rule_name in ("taxonomy.yaml", "meta.schema.json"):
+        rp = root / "rules" / rule_name
+        if rp.is_file():
+            h.update(b"|")
+            h.update(rp.read_bytes())
+    return f"{cli_version}+{h.hexdigest()[:12]}"

@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import re
 
+from kb_cli.parsers.code_sql import _extract_sql_edges
 from kb_cli.parsers.models import CodeEdge, CodeSymbol, ParseResult
 
 _FUNC_DEF_RE = re.compile(r"^\s*(?:function\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)\s*\{?|^\s*function\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{?")
 _ENV_VAR_RE = re.compile(r"\$\{?([A-Z][A-Z0-9_]{2,})\}?")
 _SCRIPT_CALL_RE = re.compile(r"(?:^|[;&|]\s*|\s)(?:sh|bash|source|\.)\s+([^\s;|&]+)")
 _EXEC_SCRIPT_RE = re.compile(r"(?:^|[;&|]\s*)([A-Za-z0-9_./-]+\.sh)\b")
+_JAVA_CALL_RE = re.compile(r"\bjava\b[^\n;|&]*?\s([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)*\.[A-Z][A-Za-z0-9_]*)\b")
+_SQL_FILE_CALL_RE = re.compile(r"(?:@|-f\s+|<\s*)([A-Za-z0-9_./-]+\.sql)\b")
+_PLSQL_EXEC_RE = re.compile(r"(?i)\b(?:EXEC(?:UTE)?|CALL)\s+([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)")
+_PLSQL_HEREDOC_CALL_RE = re.compile(r"(?i)^\s*(?:EXEC(?:UTE)?\s+|CALL\s+)?([A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*)\s*(?:\(|;|$)")
+_HEREDOC_START_RE = re.compile(r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?")
 
 
 def parse_shell(
@@ -49,11 +55,78 @@ def parse_shell(
     in_func = False
     func_start = 1
     func_name = ""
+    heredoc_delim: str | None = None
+    heredoc_is_sql = False
+    heredoc_lines: list[str] = []
+    heredoc_start = 1
+    heredoc_sym_id = script_sym_id
 
     for idx, line in enumerate(lines, start=1):
         stripped = line.strip()
+        if heredoc_delim is not None:
+            if stripped == heredoc_delim:
+                if heredoc_is_sql and heredoc_lines:
+                    sql_edges, reads, writes = _extract_sql_edges(
+                        "\n".join(heredoc_lines),
+                        source_symbol_id=heredoc_sym_id,
+                        commit_sha=commit_sha,
+                        file_path=file_path,
+                        line_offset=heredoc_start - 1,
+                        dialect="oracle",
+                    )
+                    edges.extend(sql_edges)
+                    entities.extend(reads)
+                    entities.extend(writes)
+                heredoc_delim = None
+                heredoc_is_sql = False
+                heredoc_lines = []
+                continue
+            if heredoc_is_sql:
+                for sm in _SQL_FILE_CALL_RE.finditer(line):
+                    target = sm.group(1)
+                    edges.append(
+                        CodeEdge(
+                            source_symbol_id=heredoc_sym_id,
+                            edge_type="calls",
+                            target_symbol_id=None,
+                            target_name=target,
+                            resolution_status="unresolved",
+                            commit_sha=commit_sha,
+                            file_path=file_path,
+                            line_no=idx,
+                            col_no=sm.start(1),
+                        )
+                    )
+                pm = _PLSQL_HEREDOC_CALL_RE.match(line)
+                if pm:
+                    target = pm.group(1).upper()
+                    edges.append(
+                        CodeEdge(
+                            source_symbol_id=heredoc_sym_id,
+                            edge_type="calls",
+                            target_symbol_id=None,
+                            target_name=target,
+                            resolution_status="unresolved",
+                            commit_sha=commit_sha,
+                            file_path=file_path,
+                            line_no=idx,
+                            col_no=pm.start(1),
+                        )
+                    )
+                else:
+                    heredoc_lines.append(line)
+            continue
+
         if stripped.startswith("#"):
             continue
+
+        hm = _HEREDOC_START_RE.search(line)
+        if hm and any(kw in line.lower() for kw in ("sqlplus", "psql", "mysql")):
+            heredoc_delim = hm.group(1)
+            heredoc_is_sql = True
+            heredoc_start = idx + 1
+            heredoc_sym_id = current_sym_id
+            heredoc_lines = []
 
         fm = _FUNC_DEF_RE.match(line)
         if fm and not in_func:
@@ -155,6 +228,54 @@ def parse_shell(
                     file_path=file_path,
                     line_no=idx,
                     col_no=em.start(1),
+                )
+            )
+        # Java main class invocations
+        for jm in _JAVA_CALL_RE.finditer(line):
+            target = jm.group(1)
+            edges.append(
+                CodeEdge(
+                    source_symbol_id=current_sym_id,
+                    edge_type="calls",
+                    target_symbol_id=None,
+                    target_name=target,
+                    resolution_status="unresolved",
+                    commit_sha=commit_sha,
+                    file_path=file_path,
+                    line_no=idx,
+                    col_no=jm.start(1),
+                )
+            )
+        # SQL file invocations (@script.sql, -f script.sql, < script.sql)
+        for qm in _SQL_FILE_CALL_RE.finditer(line):
+            target = qm.group(1)
+            edges.append(
+                CodeEdge(
+                    source_symbol_id=current_sym_id,
+                    edge_type="calls",
+                    target_symbol_id=None,
+                    target_name=target,
+                    resolution_status="unresolved",
+                    commit_sha=commit_sha,
+                    file_path=file_path,
+                    line_no=idx,
+                    col_no=qm.start(1),
+                )
+            )
+        # Inline PL/SQL EXEC/CALL
+        for pm in _PLSQL_EXEC_RE.finditer(line):
+            target = pm.group(1).upper()
+            edges.append(
+                CodeEdge(
+                    source_symbol_id=current_sym_id,
+                    edge_type="calls",
+                    target_symbol_id=None,
+                    target_name=target,
+                    resolution_status="unresolved",
+                    commit_sha=commit_sha,
+                    file_path=file_path,
+                    line_no=idx,
+                    col_no=pm.start(1),
                 )
             )
         # Calls to defined functions in the same script

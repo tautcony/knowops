@@ -7,9 +7,13 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from kb_cli import __version__
+from kb_cli.core.config import load_taxonomy
 from kb_cli.core.doc_utils import (
     ALLOWED_PLAIN_EXTENSIONS,
+    compute_pipeline_version,
     make_doc_id,
+    resolve_parser_name,
     sha256_text,
     staging_dir,
     utc_now_iso,
@@ -34,17 +38,38 @@ def _dispatch_parser(
     source_id: str,
     commit_sha: str,
     rel_path: str,
-) -> ParseResult:
-    if category == "code":
-        if scenario == "java":
-            return parse_java(text, doc_id=doc_id, repo_id=source_id, commit_sha=commit_sha, file_path=rel_path)
-        if scenario == "sql":
-            return parse_sql(text, doc_id=doc_id, repo_id=source_id, commit_sha=commit_sha, file_path=rel_path)
-        if scenario == "shell":
-            return parse_shell(text, doc_id=doc_id, repo_id=source_id, commit_sha=commit_sha, file_path=rel_path)
-        if scenario == "db_pkg_prc":
-            return parse_pkg_prc(text, doc_id=doc_id, repo_id=source_id, commit_sha=commit_sha, file_path=rel_path)
-    return parse_plain_text(text, category=category, scenario=scenario, file_path=rel_path)
+    taxonomy: dict[str, Any],
+) -> tuple[ParseResult, str]:
+    parser_name = resolve_parser_name(taxonomy, category, scenario, rel_path)
+    if parser_name == "code_java":
+        return parse_java(text, doc_id=doc_id, repo_id=source_id, commit_sha=commit_sha, file_path=rel_path), parser_name
+    if parser_name == "code_sql":
+        return parse_sql(text, doc_id=doc_id, repo_id=source_id, commit_sha=commit_sha, file_path=rel_path), parser_name
+    if parser_name == "code_shell":
+        return parse_shell(text, doc_id=doc_id, repo_id=source_id, commit_sha=commit_sha, file_path=rel_path), parser_name
+    if parser_name == "code_pkg_prc":
+        return parse_pkg_prc(text, doc_id=doc_id, repo_id=source_id, commit_sha=commit_sha, file_path=rel_path), parser_name
+    return parse_plain_text(text, category=category, scenario=scenario, file_path=rel_path), parser_name
+
+
+def _parse_doc_type(doc_type: str | None, taxonomy: dict[str, Any]) -> tuple[str, str]:
+    if not doc_type:
+        return "other", "config_files"
+    if "/" not in doc_type:
+        raise KBError(
+            code="INVALID_TAXONOMY_TYPE",
+            message=f"Invalid --type '{doc_type}'. Expected '<category>/<scenario>'.",
+            exit_code=EXIT_ERROR,
+        )
+    cat, scn = (part.strip() for part in doc_type.split("/", 1))
+    cats = taxonomy.get("categories") or {}
+    if cat not in cats or scn not in ((cats[cat] or {}).get("scenarios") or {}):
+        raise KBError(
+            code="INVALID_TAXONOMY_TYPE",
+            message=f"Unknown category/scenario '{cat}/{scn}' in rules/taxonomy.yaml.",
+            exit_code=EXIT_ERROR,
+        )
+    return cat, scn
 
 
 def ingest_items(
@@ -53,8 +78,10 @@ def ingest_items(
     changed: bool = True,
     doc_id: str | None = None,
     path: Path | None = None,
+    doc_type: str | None = None,
 ) -> dict[str, Any]:
     """Ingest queued items (or a specific doc/file) into sources/staging/ with redaction."""
+    taxonomy = load_taxonomy(root)
     if path is not None:
         raw_path = path if path.is_absolute() else (root / path)
         if not raw_path.is_file():
@@ -62,11 +89,29 @@ def ingest_items(
         ext = raw_path.suffix.lower()
         if ext not in ALLOWED_PLAIN_EXTENSIONS:
             raise KBError(code="UNSUPPORTED_FORMAT", message=f"Unsupported extension '{ext}' in M0.", exit_code=EXIT_ERROR)
+        cat, scn = _parse_doc_type(doc_type, taxonomy)
         raw_text = raw_path.read_text(encoding="utf-8", errors="replace")
         redacted_text, redactions = redact_text(raw_text)
         rel = raw_path.name
         did = doc_id or make_doc_id(f"manual:{rel}")
-        parsed = parse_plain_text(redacted_text, category="other", scenario="config_files", file_path=rel)
+        parsed, parser_name = _dispatch_parser(
+            text=redacted_text,
+            category=cat,
+            scenario=scn,
+            doc_id=did,
+            source_id="manual",
+            commit_sha="local",
+            rel_path=rel,
+            taxonomy=taxonomy,
+        )
+        pver = compute_pipeline_version(
+            root,
+            category=cat,
+            scenario=scn,
+            parser_name=parser_name,
+            taxonomy=taxonomy,
+            cli_version=__version__,
+        )
         sdir = staging_dir(root, did)
         sdir.mkdir(parents=True, exist_ok=True)
         payload = {
@@ -76,13 +121,15 @@ def ingest_items(
             "source_key": f"manual:{rel}",
             "raw_path": str(raw_path),
             "rel_path": rel,
-            "category": "other",
-            "scenario": "config_files",
+            "category": cat,
+            "scenario": scn,
             "owner": None,
             "standard_source": None,
             "commit_sha": None,
             "commit_time": None,
             "content_hash": sha256_text(raw_text),
+            "pipeline_version": pver,
+            "parser_name": parser_name,
             "redacted_count": redactions,
             "redacted_text": redacted_text,
             "parse_result": {
@@ -129,7 +176,7 @@ def ingest_items(
 
                 did = item["doc_id"]
                 commit_sha = item.get("commit_sha") or "local"
-                parsed = _dispatch_parser(
+                parsed, parser_name = _dispatch_parser(
                     text=redacted_text,
                     category=item["category"],
                     scenario=item["scenario"],
@@ -137,6 +184,15 @@ def ingest_items(
                     source_id=source_id,
                     commit_sha=commit_sha,
                     rel_path=item["rel_path"],
+                    taxonomy=taxonomy,
+                )
+                pver = compute_pipeline_version(
+                    root,
+                    category=item["category"],
+                    scenario=item["scenario"],
+                    parser_name=parser_name,
+                    taxonomy=taxonomy,
+                    cli_version=__version__,
                 )
 
                 sdir = staging_dir(root, did)
@@ -155,6 +211,8 @@ def ingest_items(
                     "commit_sha": item.get("commit_sha"),
                     "commit_time": item.get("commit_time"),
                     "content_hash": item["content_hash"],
+                    "pipeline_version": pver,
+                    "parser_name": parser_name,
                     "redacted_count": redactions,
                     "redacted_text": redacted_text,
                     "parse_result": {

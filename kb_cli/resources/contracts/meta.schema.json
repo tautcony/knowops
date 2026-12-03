@@ -34,38 +34,15 @@
     },
     "category": {
       "type": "string",
-      "enum": ["code", "product_doc", "log", "test", "release", "other"],
-      "description": "6 大类编码；与 scenario 的合法组合由 kb-cli validate 对照 taxonomy.yaml 强制校验"
+      "format": "taxonomy_code",
+      "pattern": "^[a-z][a-z0-9_]{0,63}$",
+      "description": "分类编码；与 scenario 的合法组合由 kb-cli validate 对照 rules/taxonomy.yaml 强制校验"
     },
     "scenario": {
       "type": "string",
-      "enum": [
-        "java",
-        "sql",
-        "shell",
-        "db_pkg_prc",
-        "overall_arch",
-        "deployment_arch",
-        "data_dictionary",
-        "core_data_flow",
-        "online_api",
-        "batch_api",
-        "requirement_spec",
-        "tech_design",
-        "user_story",
-        "online_log",
-        "batch_log",
-        "standard_test_cases",
-        "defect_drill_prod_issues",
-        "perf_test_points",
-        "non_func_test_points",
-        "deploy_log",
-        "artifact_version",
-        "pipeline_scan_issues",
-        "env_vars",
-        "config_files",
-        "product_health_profile"
-      ]
+      "format": "taxonomy_code",
+      "pattern": "^[a-z][a-z0-9_]{0,63}$",
+      "description": "场景编码；须在 rules/taxonomy.yaml 对应 category.scenarios 中定义"
     },
     "summary": {
       "type": "string",
@@ -225,6 +202,24 @@
         },
         "reviewer": { "type": ["string", "null"] },
         "reviewed_at": { "type": ["string", "null"], "format": "date-time" }
+      }
+    },
+    "enhancement": {
+      "type": ["object", "null"],
+      "description": "可选 Agent 知识提炼元数据（last_applied 记录基线哈希与修订号）",
+      "additionalProperties": true,
+      "properties": {
+        "last_applied": {
+          "type": ["object", "null"],
+          "additionalProperties": true,
+          "properties": {
+            "job_id": { "type": "string" },
+            "profile": { "type": ["string", "null"] },
+            "base_content_hash": { "type": ["string", "null"] },
+            "base_revision": { "type": ["integer", "null"] },
+            "applied_at": { "type": ["string", "null"], "format": "date-time" }
+          }
+        }
       }
     }
   }

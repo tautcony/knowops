@@ -119,7 +119,7 @@ def _build_meta_dict(
         "raw_path": payload["raw_path"],
         "content_hash": payload["content_hash"],
         "ingested_at": payload["ingested_at"],
-        "pipeline_version": __version__,
+        "pipeline_version": payload.get("pipeline_version") or __version__,
     }
 
     old_gov = (existing_meta or {}).get("governance") or {}
@@ -152,9 +152,11 @@ def _build_meta_dict(
         },
     }
 
-    # Preserve curated block intact
+    # Preserve curated and enhancement blocks intact
     if existing_meta and "curated" in existing_meta:
         meta["curated"] = existing_meta["curated"]
+    if existing_meta and "enhancement" in existing_meta:
+        meta["enhancement"] = existing_meta["enhancement"]
 
     return meta
 
@@ -165,6 +167,7 @@ def apply_meta_items(
     changed: bool = True,
     doc_id: str | None = None,
     mark_committing: bool = False,
+    force: bool = False,
 ) -> dict[str, Any]:
     """Generate/refresh doc.meta.json and write doc.md (or .proposed* when locked)."""
     staging_root = root / "sources" / "staging"
@@ -222,7 +225,7 @@ def apply_meta_items(
         new_meta = _build_meta_dict(payload, md_text, existing_meta)
         is_locked = bool(existing_meta and (existing_meta.get("governance") or {}).get("lock_human_edits"))
 
-        if is_locked and existing_meta is not None:
+        if is_locked and not force and existing_meta is not None:
             # Check if substantive change
             old_hash = (existing_meta.get("source") or {}).get("content_hash")
             if old_hash != payload["content_hash"] or existing_md != md_text:
@@ -242,10 +245,12 @@ def apply_meta_items(
         # Unlocked path
         if existing_meta is not None:
             old_hash = (existing_meta.get("source") or {}).get("content_hash")
+            old_pver = (existing_meta.get("source") or {}).get("pipeline_version")
             content_changed = (old_hash != payload["content_hash"]) or (existing_md != md_text)
-            if content_changed:
+            pver_changed = old_pver != new_meta["source"].get("pipeline_version")
+            if content_changed or pver_changed:
                 new_meta["governance"]["revision"] = int((existing_meta.get("governance") or {}).get("revision", 1)) + 1
-                if (existing_meta.get("governance") or {}).get("status") == "published":
+                if content_changed and (existing_meta.get("governance") or {}).get("status") == "published":
                     new_meta["governance"]["update_state"] = "needs_review"
 
         # Atomic commit ordering: write .tmp -> mark committing -> os.replace(meta) -> os.replace(md)

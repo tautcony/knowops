@@ -21,6 +21,7 @@ from kb_cli.core.pipeline import run_pipeline
 from kb_cli.core.query import browse_docs, expand_doc, fetch_doc, search_docs
 from kb_cli.core.sources import add_source, compute_degraded_sources, get_source_status, list_sources
 from kb_cli.core.sync import sync_sources
+from kb_cli.core.update import update_document
 from kb_cli.core.validate import validate_docs
 
 
@@ -256,6 +257,7 @@ def cmd_ingest(
     changed: bool = typer.Option(True, "--changed/--all", help="Ingest pending/failed items."),
     doc_id: str | None = typer.Option(None, "--doc", help="Ingest a specific doc_id."),
     path: Path | None = typer.Option(None, "--path", help="Ingest a specific file path."),
+    doc_type: str | None = typer.Option(None, "--type", help="Category/scenario type (e.g. code/java) for --path ingestion."),
     root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
     json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
 ) -> None:
@@ -265,11 +267,32 @@ def cmd_ingest(
     def _exec() -> tuple[dict[str, Any], str]:
         ws = require_workspace(root)
         with workspace_lock(ws, exclusive=True):
-            res = ingest_items(ws, changed=changed, doc_id=doc_id, path=path)
+            res = ingest_items(ws, changed=changed, doc_id=doc_id, path=path, doc_type=doc_type)
         text = f"Ingested {res['processed']} doc(s), redactions={res['redactions']}, failed={len(res['failed'])}"
         return res, text
 
     _run_command(command_name="ingest", json_mode=json_mode, fn=_exec)
+
+
+@app.command("update")
+def cmd_update(
+    ctx: typer.Context,
+    doc_id: str = typer.Argument(..., help="Existing doc_id to update."),
+    file: Path = typer.Option(..., "--file", help="Path to the new source file."),
+    force: bool = typer.Option(False, "--force", help="Force overwrite even if lock_human_edits is true."),
+    root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
+    json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
+) -> None:
+    """Explicitly replace a document's source file, archiving the prior raw source."""
+    root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
+
+    def _exec() -> tuple[dict[str, Any], str]:
+        ws = require_workspace(root)
+        with workspace_lock(ws, exclusive=True):
+            res = update_document(ws, doc_id=doc_id, new_file=file, force=force)
+        return res, f"Updated '{doc_id}' (archived_to={res.get('archived_to')}, forced={force})."
+
+    _run_command(command_name="update", json_mode=json_mode, fn=_exec)
 
 
 @app.command("normalize")
