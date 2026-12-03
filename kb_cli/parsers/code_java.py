@@ -8,11 +8,15 @@ from typing import Any
 import tree_sitter
 import tree_sitter_java
 
+from kb_cli.parsers.code_sql import _extract_sql_edges
 from kb_cli.parsers.models import CodeEdge, CodeSymbol, ParseResult
 
 _JAVA_LANGUAGE = tree_sitter.Language(tree_sitter_java.language())
 _ERROR_CODE_RE = re.compile(r"\b[A-Z]{2,6}_[A-Z0-9_]{2,}\b")
 _VALUE_EXPR_RE = re.compile(r"\$\{([A-Za-z0-9_.-]+)(?::[^}]*)?\}")
+_JDBC_PROC_CALL_RE = re.compile(r"(?i)\{\s*(?:\?\s*=\s*)?call\s+([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)")
+_SQL_LITERAL_RE = re.compile(r"(?i)\b(?:SELECT\s+.+?\s+FROM|INSERT\s+INTO|UPDATE\s+[A-Za-z0-9_.$]+\s+SET|DELETE\s+FROM|MERGE\s+INTO)\b")
+_PROC_ANN_RE = re.compile(r"""(?i)@Procedure\s*\(\s*(?:(?:value|procedureName)\s*=\s*)?"([^"]+)"\s*\)""")
 
 
 def _node_text(node: tree_sitter.Node, src: bytes) -> str:
@@ -212,9 +216,63 @@ def parse_java(
                     )
                     entities.append(m_name)
 
-                    # Extract calls and config references inside method
+                    # Extract calls, config, JDBC/DAO SQL & PL/SQL procedure calls inside method
+                    catalog_hint: str | None = None
                     for sub in _walk(member):
-                        if sub.type == "method_invocation":
+                        if sub.type in ("annotation", "marker_annotation"):
+                            ann_text = _node_text(sub, src)
+                            pm = _PROC_ANN_RE.search(ann_text)
+                            if pm:
+                                proc_target = pm.group(1).upper()
+                                entities.append(proc_target)
+                                edges.append(
+                                    CodeEdge(
+                                        source_symbol_id=m_sym_id,
+                                        edge_type="calls",
+                                        target_symbol_id=None,
+                                        target_name=proc_target,
+                                        resolution_status="unresolved",
+                                        commit_sha=commit_sha,
+                                        file_path=file_path,
+                                        line_no=sub.start_point[0] + 1,
+                                        col_no=sub.start_point[1],
+                                    )
+                                )
+                        elif sub.type == "string_literal":
+                            lit_val = _node_text(sub, src)
+                            if len(lit_val) >= 2 and lit_val.startswith('"') and lit_val.endswith('"'):
+                                lit_val = lit_val[1:-1]
+                            lno = sub.start_point[0] + 1
+                            cno = sub.start_point[1]
+                            jpm = _JDBC_PROC_CALL_RE.search(lit_val)
+                            if jpm:
+                                proc_target = jpm.group(1).upper()
+                                entities.append(proc_target)
+                                edges.append(
+                                    CodeEdge(
+                                        source_symbol_id=m_sym_id,
+                                        edge_type="calls",
+                                        target_symbol_id=None,
+                                        target_name=proc_target,
+                                        resolution_status="unresolved",
+                                        commit_sha=commit_sha,
+                                        file_path=file_path,
+                                        line_no=lno,
+                                        col_no=cno,
+                                    )
+                                )
+                            elif _SQL_LITERAL_RE.search(lit_val):
+                                sql_edges, reads, writes = _extract_sql_edges(
+                                    lit_val,
+                                    source_symbol_id=m_sym_id,
+                                    commit_sha=commit_sha,
+                                    file_path=file_path,
+                                    line_offset=lno - 1,
+                                )
+                                edges.extend(sql_edges)
+                                entities.extend(reads)
+                                entities.extend(writes)
+                        elif sub.type == "method_invocation":
                             inv_name_node = sub.child_by_field_name("name")
                             if inv_name_node is None:
                                 continue
@@ -224,6 +282,30 @@ def parse_java(
                             target_call = f"{obj_text}.{inv_name}" if obj_text else inv_name
                             lno = sub.start_point[0] + 1
                             cno = sub.start_point[1]
+                            if inv_name in ("withCatalogName", "withProcedureName"):
+                                args_node = sub.child_by_field_name("arguments")
+                                if args_node is not None:
+                                    for arg in args_node.children:
+                                        if arg.type == "string_literal":
+                                            val = _node_text(arg, src).strip('"').upper()
+                                            if inv_name == "withCatalogName":
+                                                catalog_hint = val
+                                            elif val:
+                                                proc_target = f"{catalog_hint}.{val}" if catalog_hint else val
+                                                entities.append(proc_target)
+                                                edges.append(
+                                                    CodeEdge(
+                                                        source_symbol_id=m_sym_id,
+                                                        edge_type="calls",
+                                                        target_symbol_id=None,
+                                                        target_name=proc_target,
+                                                        resolution_status="unresolved",
+                                                        commit_sha=commit_sha,
+                                                        file_path=file_path,
+                                                        line_no=lno,
+                                                        col_no=cno,
+                                                    )
+                                                )
                             edges.append(
                                 CodeEdge(
                                     source_symbol_id=m_sym_id,

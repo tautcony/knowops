@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS docs_meta (
     source_key      TEXT NOT NULL,
     content_hash    TEXT NOT NULL,
     curated_notes   TEXT,
+    llm_processing_state TEXT NOT NULL DEFAULT 'not_processed',
     updated_at      TEXT NOT NULL
 );
 

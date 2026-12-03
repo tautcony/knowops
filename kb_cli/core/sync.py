@@ -142,6 +142,72 @@ def _queue_file_item(
     return "queued"
 
 
+def _materialize_git_snapshot_file(repo_dir: Path, commit_sha: str, rel_path: str, snapshot_root: Path) -> Path:
+    """Write a file from git object store at commit_sha into snapshot_root without touching repo_dir worktree."""
+    proc = subprocess.run(
+        ["git", "show", f"{commit_sha}:{rel_path}"],
+        cwd=str(repo_dir),
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise KBError(
+            code="GIT_COMMAND_FAILED",
+            message=f"git show {commit_sha}:{rel_path} failed: {proc.stderr.decode('utf-8', errors='replace').strip()}",
+            exit_code=EXIT_ERROR,
+        )
+    dst = snapshot_root / rel_path
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_bytes(proc.stdout)
+    return dst
+
+
+def _find_doc_id_by_source_key(root: Path, source_key: str) -> str | None:
+    docs_root = root / "kb" / "docs"
+    if not docs_root.is_dir():
+        return None
+    for meta_path in docs_root.glob("*/*/*/doc.meta.json"):
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if (meta.get("source") or {}).get("source_key") == source_key:
+            return meta.get("doc_id")
+    return None
+
+
+def _update_renamed_doc_meta(
+    root: Path,
+    doc_id: str,
+    *,
+    new_source_key: str,
+    new_rel_path: str,
+    new_raw_path: str,
+    commit_sha: str,
+    commit_time: str | None,
+) -> bool:
+    """Update source.git.file_path and source.source_key in existing doc.meta.json, preserving doc_id & curated."""
+    ddir = find_doc_dir(root, doc_id)
+    if not ddir:
+        return False
+    meta_path = ddir / "doc.meta.json"
+    if not meta_path.is_file():
+        return False
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    src = meta.setdefault("source", {})
+    src["source_key"] = new_source_key
+    src["raw_path"] = new_raw_path
+    if isinstance(src.get("git"), dict):
+        src["git"]["file_path"] = new_rel_path
+        src["git"]["commit_sha"] = commit_sha
+        if commit_time:
+            src["git"]["commit_time"] = commit_time
+    tmp = meta_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, meta_path)
+    return True
+
+
 def _sync_git_source(
     root: Path,
     src_cfg: dict[str, Any],
@@ -167,7 +233,7 @@ def _sync_git_source(
         else:
             _run_git(["clone", "--branch", branch, url, str(repo_dir)])
     else:
-        _run_git(["fetch", "--all", "--prune"], cwd=repo_dir)
+        _run_git(["fetch", "--all", "--tags", "--prune"], cwd=repo_dir)
         if not ref:
             # Fast-forward local tracking branch if possible, or reset to origin/<branch>
             origin_ref = f"origin/{branch}"
@@ -191,6 +257,7 @@ def _sync_git_source(
     prev_sha = None if (full or ref) else src_state.get("processed_commit_sha")
 
     changed_files: list[tuple[str, str]] = []
+    renamed_files: list[tuple[str, str]] = []
     deleted_files: list[str] = []
 
     if prev_sha and prev_sha != head_sha:
@@ -201,8 +268,7 @@ def _sync_git_source(
             parts = line.split("\t")
             status_code = parts[0]
             if status_code.startswith("R") and len(parts) >= 3:
-                deleted_files.append(parts[1])
-                changed_files.append(("A", parts[2]))
+                renamed_files.append((parts[1], parts[2]))
             elif status_code in ("A", "M") and len(parts) >= 2:
                 changed_files.append((status_code, parts[1]))
             elif status_code == "D" and len(parts) >= 2:
@@ -216,15 +282,81 @@ def _sync_git_source(
     queued = 0
     skipped = 0
     deprecated = 0
+    renamed_count = 0
     unsupported_list: list[dict[str, Any]] = []
+    snapshot_root = (root / "sources" / "staging" / "_snapshots" / source_id / head_sha) if ref else None
 
-    for _status_code, rel_path in changed_files:
-        abs_path = repo_dir / rel_path
+    items = src_state.setdefault("items", {})
+
+    # Handle Git R (rename) entries first: preserve doc_id & curated, update source_key & source.git.file_path
+    for old_rel, new_rel in renamed_files:
+        old_skey = normalize_source_key(source_id, old_rel, "git", normalize_patterns)
+        new_skey = normalize_source_key(source_id, new_rel, "git", normalize_patterns)
+        old_item = items.pop(old_skey, None)
+        preserved_doc_id = (old_item or {}).get("doc_id") or _find_doc_id_by_source_key(root, old_skey)
+
+        abs_path = (
+            _materialize_git_snapshot_file(repo_dir, head_sha, new_rel, snapshot_root)
+            if snapshot_root is not None
+            else (repo_dir / new_rel)
+        )
         if not abs_path.is_file():
             continue
+        mapping = match_path_mapping(new_rel, path_mappings)
+        if not mapping:
+            if preserved_doc_id and _mark_doc_deprecated(root, preserved_doc_id):
+                deprecated += 1
+            continue
+
+        if preserved_doc_id:
+            _update_renamed_doc_meta(
+                root,
+                preserved_doc_id,
+                new_source_key=new_skey,
+                new_rel_path=new_rel,
+                new_raw_path=str(abs_path),
+                commit_sha=head_sha,
+                commit_time=commit_time,
+            )
+            # Seed items[new_skey] with preserved doc_id so _queue_file_item keeps it
+            items[new_skey] = {
+                **(old_item or {}),
+                "source_key": new_skey,
+                "doc_id": preserved_doc_id,
+                "rel_path": new_rel,
+                "raw_path": str(abs_path),
+                "status": "pending",
+            }
+            renamed_count += 1
+
+        action = _queue_file_item(
+            src_state=src_state,
+            source_id=source_id,
+            source_type="git",
+            rel_path=new_rel,
+            abs_path=abs_path,
+            mapping=mapping,
+            normalize_patterns=normalize_patterns,
+            commit_sha=head_sha,
+            commit_time=commit_time,
+            full=full,
+            unsupported_list=unsupported_list,
+        )
+        if action == "queued":
+            queued += 1
+        elif action == "skipped":
+            skipped += 1
+
+    for _status_code, rel_path in changed_files:
         mapping = match_path_mapping(rel_path, path_mappings)
         if not mapping:
             continue
+        if snapshot_root is not None:
+            abs_path = _materialize_git_snapshot_file(repo_dir, head_sha, rel_path, snapshot_root)
+        else:
+            abs_path = repo_dir / rel_path
+            if not abs_path.is_file():
+                continue
         action = _queue_file_item(
             src_state=src_state,
             source_id=source_id,
@@ -243,7 +375,6 @@ def _sync_git_source(
         elif action == "skipped":
             skipped += 1
 
-    items = src_state.get("items") or {}
     for del_rel in deleted_files:
         skey = normalize_source_key(source_id, del_rel, "git", normalize_patterns)
         item = items.get(skey)
@@ -261,12 +392,17 @@ def _sync_git_source(
     return {
         "source_id": source_id,
         "source_type": "git",
+        "ref": ref,
+        "snapshot_sha": head_sha if ref else None,
+        "full": full,
         "fetched_commit_sha": src_state.get("fetched_commit_sha"),
         "processed_commit_sha": src_state.get("processed_commit_sha"),
         "queued": queued,
         "skipped": skipped,
+        "renamed": renamed_count,
         "deprecated": deprecated,
         "unsupported": unsupported_list,
+        "warnings": [],
     }
 
 
@@ -275,6 +411,7 @@ def _sync_local_dir_source(
     src_cfg: dict[str, Any],
     src_state: dict[str, Any],
     normalize_patterns: list[str],
+    conflict_policy: str,
     full: bool,
 ) -> dict[str, Any]:
     source_id = src_cfg["source_id"]
@@ -290,8 +427,11 @@ def _sync_local_dir_source(
     skipped = 0
     deprecated = 0
     unsupported_list: list[dict[str, Any]] = []
+    warnings: list[str] = []
     seen_keys: set[str] = set()
 
+    # Group matched files by normalized source_key to detect version-suffix collisions
+    grouped: dict[str, list[tuple[Path, str, dict[str, Any]]]] = {}
     for file_path in sorted(base_dir.rglob("*")):
         if not file_path.is_file():
             continue
@@ -300,6 +440,38 @@ def _sync_local_dir_source(
         if not mapping:
             continue
         skey = normalize_source_key(source_id, rel_path, "local_dir", normalize_patterns)
+        grouped.setdefault(skey, []).append((file_path, rel_path, mapping))
+
+    selected_entries: list[tuple[str, Path, str, dict[str, Any]]] = []
+    for skey, entries in grouped.items():
+        if len(entries) > 1:
+            colliding_rels = [e[1] for e in entries]
+            if conflict_policy == "latest_mtime":
+                chosen = max(entries, key=lambda e: (e[0].stat().st_mtime, e[1]))
+                warnings.append(
+                    f"Source key conflict for '{skey}' in '{source_id}': selected '{chosen[1]}' "
+                    f"by latest_mtime over {colliding_rels}"
+                )
+                selected_entries.append((skey, chosen[0], chosen[1], chosen[2]))
+            else:
+                raise KBError(
+                    code="SOURCE_KEY_CONFLICT",
+                    message=(
+                        f"Source key conflict for '{skey}' in source '{source_id}': {colliding_rels}. "
+                        "Clean up duplicate versioned files manually or bind explicitly with 'kb-cli update <doc_id> --file <new_file>'."
+                    ),
+                    exit_code=EXIT_ERROR,
+                    details={
+                        "source_id": source_id,
+                        "source_key": skey,
+                        "files": colliding_rels,
+                    },
+                )
+        else:
+            file_path, rel_path, mapping = entries[0]
+            selected_entries.append((skey, file_path, rel_path, mapping))
+
+    for skey, file_path, rel_path, mapping in selected_entries:
         seen_keys.add(skey)
         action = _queue_file_item(
             src_state=src_state,
@@ -339,6 +511,7 @@ def _sync_local_dir_source(
         "skipped": skipped,
         "deprecated": deprecated,
         "unsupported": unsupported_list,
+        "warnings": warnings,
     }
 
 
@@ -353,6 +526,7 @@ def sync_sources(
     registry = load_registry(root)
     taxonomy = load_taxonomy(root)
     normalize_patterns = taxonomy.get("source_key_normalize_patterns") or []
+    conflict_policy = str(taxonomy.get("source_key_conflict_policy") or "error")
     state = load_sync_state(root)
 
     targets = [
@@ -368,6 +542,7 @@ def sync_sources(
 
     source_reports: list[dict[str, Any]] = []
     all_unsupported: list[dict[str, Any]] = []
+    all_warnings: list[str] = []
     total_queued = 0
 
     for src_cfg in targets:
@@ -378,9 +553,17 @@ def sync_sources(
             if stype == "git":
                 rep = _sync_git_source(root, src_cfg, src_state, normalize_patterns, ref, full)
             else:
-                rep = _sync_local_dir_source(root, src_cfg, src_state, normalize_patterns, full)
+                rep = _sync_local_dir_source(
+                    root,
+                    src_cfg,
+                    src_state,
+                    normalize_patterns,
+                    conflict_policy,
+                    full,
+                )
             source_reports.append(rep)
             all_unsupported.extend(rep["unsupported"])
+            all_warnings.extend(rep.get("warnings") or [])
             total_queued += rep["queued"]
         except KBError as exc:
             src_state["last_error"] = exc.message
@@ -393,6 +576,7 @@ def sync_sources(
         "generated_at": utc_now_iso(),
         "total_queued": total_queued,
         "unsupported": all_unsupported,
+        "warnings": all_warnings,
         "sources": source_reports,
     }
     report_path = root / "reports" / "sync-report.json"

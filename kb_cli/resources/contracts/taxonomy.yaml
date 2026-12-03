@@ -8,24 +8,36 @@ categories:
       java:
         label: "JAVA"
         parser: "code_java"
+        parsers:
+          - formats: [".java"]
+            parser: "code_java"
         codegraph_enabled: true
         template: "templates/doc_code.md"
         default_source_types: ["git"]
       sql:
         label: "SQL"
         parser: "code_sql"
+        parsers:
+          - formats: [".sql"]
+            parser: "code_sql"
         codegraph_enabled: true
         template: "templates/doc_code.md"
         default_source_types: ["git", "local_dir"]
       shell:
         label: "SHELL"
         parser: "code_shell"
+        parsers:
+          - formats: [".sh"]
+            parser: "code_shell"
         codegraph_enabled: true
         template: "templates/doc_code.md"
         default_source_types: ["git", "local_dir"]
       db_pkg_prc:
         label: "数据库存储过程PKG\\PRC"
         parser: "code_pkg_prc"
+        parsers:
+          - formats: [".pkg", ".prc"]
+            parser: "code_pkg_prc"
         codegraph_enabled: true
         template: "templates/doc_code.md"
         default_source_types: ["git", "export"]
