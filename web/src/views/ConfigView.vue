@@ -44,6 +44,10 @@
           <span>文件：<code>{{ states.taxonomy?.file_path }}</code> | Revision: <code>{{ states.taxonomy?.config_revision?.slice(0, 12) }}</code></span>
           <n-button size="small" type="primary" @click="validateAndPreview('taxonomy', { categories: taxonomyDraft })">校验并预览 YAML Diff</n-button>
         </n-space>
+        <n-alert v-if="profileSelectOptions.length === 0" type="info" style="margin-bottom: 10px">
+          尚未配置知识萃取 Profile，绑定下拉列表为空。
+          <n-button text type="primary" @click="activeTab = 'enhancement'">前往「Agent 知识萃取」新增 Profile</n-button>
+        </n-alert>
         <n-card v-for="(catVal, catKey) in taxonomyDraft" :key="catKey" :title="`${catVal.label || catKey} (${catKey})`" size="small" style="margin-bottom: 10px">
           <div v-for="(scnVal, scnKey) in catVal.scenarios" :key="scnKey" style="border-bottom: 1px solid #f0f0f0; padding: 8px 0">
             <n-space align="center" justify="space-between">
@@ -53,7 +57,7 @@
                 <n-select
                   v-model:value="scnVal.enhancement_profile"
                   clearable
-                  placeholder="绑定提炼 Profile"
+                  placeholder="绑定萃取 Profile"
                   style="width: 200px"
                   size="small"
                   :options="profileSelectOptions"
@@ -65,10 +69,11 @@
       </n-tab-pane>
 
       <!-- Tab 3: Enhancement Profiles -->
-      <n-tab-pane name="enhancement" tab="Agent 知识提炼 (kb-cli.yaml)">
+      <n-tab-pane name="enhancement" tab="Agent 知识萃取 (kb-cli.yaml)">
         <n-space justify="space-between" align="center" style="margin-bottom: 10px">
           <span>文件：<code>{{ states.workspace?.file_path }}</code> | Revision: <code>{{ states.workspace?.config_revision?.slice(0, 12) }}</code></span>
           <n-space>
+            <n-input v-model:value="newProfileId" size="small" placeholder="新 Profile ID (如 project-knowledge)" style="width: 230px" />
             <n-button size="small" @click="addProfile">新增 Profile</n-button>
             <n-button size="small" type="primary" @click="validateAndPreview('workspace', { enhancement: enhancementDraft })">校验并预览 YAML Diff</n-button>
           </n-space>
@@ -78,7 +83,16 @@
             <n-input-number v-model:value="enhancementDraft.max_concurrent_jobs" :min="1" />
           </n-form-item>
         </n-form>
-        <n-card v-for="(prof, pid) in enhancementDraft.profiles" :key="pid" :title="`Profile: ${pid}`" size="small" style="margin-bottom: 12px">
+        <n-alert v-if="Object.keys(enhancementDraft.profiles).length === 0" type="info" style="margin-bottom: 12px">
+          当前尚未定义任何知识萃取 Profile。请在上方输入 Profile ID 并点击「新增 Profile」。
+        </n-alert>
+        <n-card v-for="(prof, pid) in enhancementDraft.profiles" :key="pid" size="small" style="margin-bottom: 12px">
+          <template #header>
+            <n-space align="center" justify="space-between">
+              <span>Profile: <code>{{ pid }}</code></span>
+              <n-button size="tiny" type="error" @click="deleteProfile(String(pid))">删除</n-button>
+            </n-space>
+          </template>
           <n-form label-placement="left" label-width="120" size="small">
             <n-form-item label="Agent"><n-input v-model:value="prof.agent" /></n-form-item>
             <n-form-item label="Model"><n-input v-model:value="prof.model" /></n-form-item>
@@ -244,9 +258,15 @@ function addSourceEntry() {
   sourcesDraft.value.push({ id: `source-${sourcesDraft.value.length + 1}`, type: 'local_dir', path: '' })
 }
 
+const newProfileId = ref('')
+
 function addProfile() {
-  const name = `profile-${Object.keys(enhancementDraft.profiles).length + 1}`
-  enhancementDraft.profiles[name] = {
+  const candidate = newProfileId.value.trim() || `profile-${Object.keys(enhancementDraft.profiles).length + 1}`
+  if (enhancementDraft.profiles[candidate]) {
+    message.warning(`Profile "${candidate}" 已存在`)
+    return
+  }
+  enhancementDraft.profiles[candidate] = {
     agent: 'pi',
     model: 'openai/gpt-4o-mini',
     startup_prompt: '',
@@ -254,6 +274,11 @@ function addProfile() {
     timeout_sec: 1800,
     max_attempts: 3,
   }
+  newProfileId.value = ''
+}
+
+function deleteProfile(pid: string) {
+  delete enhancementDraft.profiles[pid]
 }
 
 async function validateAndPreview(configId: 'workspace' | 'sources' | 'taxonomy', patch: any) {

@@ -57,17 +57,17 @@
               </n-upload>
             </n-tab-pane>
 
-            <n-tab-pane name="enhance" tab="Agent 提炼">
+            <n-tab-pane name="enhance" tab="Agent 萃取">
               <n-descriptions bordered :column="1" size="small" style="margin-bottom: 12px">
-                <n-descriptions-item label="提炼状态">{{ doc.llm_processing_state }}</n-descriptions-item>
+                <n-descriptions-item label="萃取状态">{{ doc.llm_processing_state }}</n-descriptions-item>
                 <n-descriptions-item label="上次采用 Profile">{{ doc.last_applied?.profile_id || '-' }}</n-descriptions-item>
                 <n-descriptions-item label="上次采用时间">{{ doc.last_applied?.applied_at || '-' }}</n-descriptions-item>
               </n-descriptions>
               <n-space vertical>
-                <n-select v-model:value="selectedProfile" placeholder="选择提炼 Profile (可选)" clearable :options="profileOptions" />
+                <n-select v-model:value="selectedProfile" placeholder="选择萃取 Profile (可选)" clearable :options="profileOptions" />
                 <n-space>
-                  <n-button size="small" type="primary" @click="submitEnhance('submit')">发起提炼</n-button>
-                  <n-button size="small" @click="submitEnhance('rerun')">重跑提炼</n-button>
+                  <n-button size="small" type="primary" @click="submitEnhance('submit')">发起萃取</n-button>
+                  <n-button size="small" @click="submitEnhance('rerun')">重跑萃取</n-button>
                   <n-button v-if="doc.pending_enhancement_job" size="small" type="warning" @click="router.push('/quality')">
                     前往 Diff 合并
                   </n-button>

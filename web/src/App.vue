@@ -66,7 +66,7 @@ const menuOptions = [
   { label: '数据源同步', key: '/sources' },
   { label: '知识目录与检索', key: '/catalog' },
   { label: '质量与待办', key: '/quality' },
-  { label: '提炼任务队列', key: '/jobs' },
+  { label: '萃取任务队列', key: '/jobs' },
   { label: '配置中心', key: '/config' },
 ]
 

@@ -1,7 +1,7 @@
 <template>
   <div class="page-wrap">
     <n-space justify="space-between" align="center" style="margin-bottom: 12px">
-      <n-h2 style="margin: 0">Agent 提炼任务队列</n-h2>
+      <n-h2 style="margin: 0">Agent 萃取任务队列</n-h2>
       <n-space>
         <n-input v-model:value="filterDocId" placeholder="按 doc_id 筛选" clearable style="width: 180px" @change="loadJobs" />
         <n-select v-model:value="filterStatus" placeholder="按状态筛选" clearable style="width: 150px" :options="statusOptions" @update:value="loadJobs" />

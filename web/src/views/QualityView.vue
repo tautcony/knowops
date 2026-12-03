@@ -24,7 +24,7 @@
 
     <n-modal v-model:show="diffModalOpen" preset="card" :title="`Diff 合并：${mergeTarget?.doc_id || ''}`" style="width: 92vw; max-width: 1280px">
       <n-alert v-if="mergeTarget?.job_id" type="info" style="margin-bottom: 10px">
-        Agent 提炼候选（Job ID: {{ mergeTarget.job_id }}）。右侧可编辑合并结果。
+        Agent 萃取候选（Job ID: {{ mergeTarget.job_id }}）。右侧可编辑合并结果。
       </n-alert>
       <MonacoDiffEditor
         v-if="diffModalOpen"
