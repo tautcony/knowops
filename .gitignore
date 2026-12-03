@@ -1,0 +1,38 @@
+# Python & packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.uv-cache/
+
+# Testing & linters
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# OS & editors
+.DS_Store
+
+# Credentials & environment
+.env
+.env.*
+*.key
+*.pem
+
+# kb-cli workspace runtime & derived data (if repo is used as a workspace)
+sources/git/
+sources/files/
+sources/archive/
+sources/sync-state.json
+kb/index/
+kb/docs/**/*.proposed
+kb/docs/**/*.proposed.json
+reports/
+.kb-cli.lock

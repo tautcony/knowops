@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kb-cli"
+version = "0.1.0"
+description = "File-First Knowledge Base CLI with CodeGraph and Scoped Ripgrep Search"
+requires-python = ">=3.10"
+dependencies = [
+    "typer>=0.12.0",
+    "pyyaml>=6.0",
+    "jsonschema>=4.20.0",
+    "tree-sitter>=0.23.0",
+    "tree-sitter-java>=0.23.0",
+    "sqlglot>=25.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+kb-cli = "kb_cli.cli:app"
+
+[tool.setuptools.packages.find]
+include = ["kb_cli*"]
+
+[tool.setuptools.package-data]
+kb_cli = ["resources/contracts/*", "resources/templates/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,745 @@
+"""Main Typer CLI entry point for kb-cli."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+import typer
+
+from kb_cli.core.codegraph import query_codegraph
+from kb_cli.core.config import init_workspace, require_workspace
+from kb_cli.core.envelope import EXIT_ERROR, EXIT_OK, KBError, emit_response
+from kb_cli.core.index import get_generation_id, run_index
+from kb_cli.core.ingest import ingest_items
+from kb_cli.core.lock import workspace_lock
+from kb_cli.core.merge_review import merge_doc, review_doc
+from kb_cli.core.meta import apply_meta_items
+from kb_cli.core.normalize import normalize_items
+from kb_cli.core.pipeline import run_pipeline
+from kb_cli.core.query import browse_docs, expand_doc, fetch_doc, search_docs
+from kb_cli.core.sources import add_source, compute_degraded_sources, get_source_status, list_sources
+from kb_cli.core.sync import sync_sources
+from kb_cli.core.validate import validate_docs
+
+
+@dataclass
+class CLIContext:
+    root: Path
+    json_mode: bool = False
+
+
+app = typer.Typer(
+    name="kb-cli",
+    help="File-First Knowledge Base CLI with CodeGraph and Scoped Ripgrep Search.",
+    no_args_is_help=True,
+)
+source_app = typer.Typer(help="Manage data sources in sources/registry.yaml.", no_args_is_help=True)
+pipeline_app = typer.Typer(help="Run full governance pipeline.", no_args_is_help=True)
+app.add_typer(source_app, name="source")
+app.add_typer(pipeline_app, name="pipeline")
+
+
+@app.callback()
+def main_callback(
+    ctx: typer.Context,
+    root: Path = typer.Option(
+        Path("."),
+        "--root",
+        help="Workspace root directory.",
+    ),
+    json_mode: bool = typer.Option(
+        False,
+        "--json",
+        help="Output structured JSON envelope.",
+    ),
+) -> None:
+    ctx.obj = CLIContext(root=root, json_mode=json_mode)
+
+
+def _resolve_ctx(ctx: typer.Context, root_opt: Path | None, json_opt: bool) -> tuple[Path, bool]:
+    obj: CLIContext = ctx.obj or CLIContext(root=Path("."), json_mode=False)
+    root = root_opt if root_opt is not None else obj.root
+    json_mode = obj.json_mode or json_opt
+    return root, json_mode
+
+
+def _run_command(
+    *,
+    command_name: str,
+    json_mode: bool,
+    fn: Callable[[], tuple[dict[str, Any], str]],
+    generation_id: int | None = None,
+    degraded_sources: list[dict[str, Any]] | None = None,
+    warnings: list[str] | None = None,
+) -> None:
+    try:
+        data, human_text = fn()
+        emit_response(
+            json_mode=json_mode,
+            command=command_name,
+            ok=True,
+            generation_id=generation_id,
+            degraded_sources=degraded_sources,
+            data=data,
+            warnings=warnings,
+            errors=[],
+            human_text=human_text,
+            exit_code=EXIT_OK,
+        )
+    except KBError as exc:
+        emit_response(
+            json_mode=json_mode,
+            command=command_name,
+            ok=False,
+            generation_id=generation_id,
+            degraded_sources=degraded_sources,
+            data=exc.details or {},
+            warnings=warnings,
+            errors=[exc.to_dict()],
+            human_text=None,
+            exit_code=exc.exit_code,
+        )
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        err = KBError(code="RUNTIME_ERROR", message=str(exc), exit_code=EXIT_ERROR)
+        emit_response(
+            json_mode=json_mode,
+            command=command_name,
+            ok=False,
+            generation_id=generation_id,
+            degraded_sources=degraded_sources,
+            data={},
+            warnings=warnings,
+            errors=[err.to_dict()],
+            human_text=None,
+            exit_code=EXIT_ERROR,
+        )
+
+
+@app.command("init")
+def cmd_init(
+    ctx: typer.Context,
+    dir_path: Path | None = typer.Option(None, "--dir", help="Target directory to initialize."),
+    root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
+    json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
+) -> None:
+    """Initialize a standard knowledge base workspace."""
+    root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
+    target = dir_path if dir_path is not None else root
+
+    def _exec() -> tuple[dict[str, Any], str]:
+        data = init_workspace(target)
+        text = f"Initialized workspace at {data['root']} (created: {len(data['created'])}, preserved: {len(data['preserved'])})"
+        return data, text
+
+    _run_command(command_name="init", json_mode=json_mode, fn=_exec)
+
+
+@source_app.command("list")
+def cmd_source_list(
+    ctx: typer.Context,
+    root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
+    json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
+) -> None:
+    """List all registered sources and their sync watermarks."""
+    root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
+
+    def _exec() -> tuple[dict[str, Any], str]:
+        ws = require_workspace(root)
+        with workspace_lock(ws, exclusive=False):
+            items = list_sources(ws)
+        lines = [f"- {s['source_id']} ({s['source_type']}) pending={s['pending_count']} failed={s['failed_count']}" for s in items]
+        return {"sources": items}, "\n".join(lines) if lines else "No sources registered."
+
+    _run_command(command_name="source list", json_mode=json_mode, fn=_exec)
+
+
+@source_app.command("add")
+def cmd_source_add(
+    ctx: typer.Context,
+    source_id: str = typer.Option(..., "--id", help="Unique source identifier."),
+    source_type: str = typer.Option(..., "--type", help="Source type: git or local_dir."),
+    url: str | None = typer.Option(None, "--url", help="Git repository URL."),
+    branch: str = typer.Option("main", "--branch", help="Git branch."),
+    auth_env: str | None = typer.Option(None, "--auth-env", help="Environment variable for Git credentials."),
+    sparse_path: list[str] = typer.Option([], "--sparse-path", help="Sparse checkout path (repeatable)."),
+    path: str | None = typer.Option(None, "--path", help="Local directory path."),
+    category: str | None = typer.Option(None, "--category", help="Default category for path mapping."),
+    scenario: str | None = typer.Option(None, "--scenario", help="Default scenario for path mapping."),
+    owner: str | None = typer.Option(None, "--owner", help="Default owner for path mapping."),
+    glob: str = typer.Option("**/*", "--glob", help="Glob pattern for default path mapping."),
+    root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
+    json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
+) -> None:
+    """Register a git or local_dir source in sources/registry.yaml."""
+    root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
+
+    def _exec() -> tuple[dict[str, Any], str]:
+        ws = require_workspace(root)
+        with workspace_lock(ws, exclusive=True):
+            entry = add_source(
+                ws,
+                source_id=source_id,
+                source_type=source_type,
+                url=url,
+                branch=branch,
+                auth_env=auth_env,
+                sparse_paths=sparse_path or None,
+                path=path,
+                category=category,
+                scenario=scenario,
+                owner=owner,
+                glob=glob,
+            )
+        return {"source": entry}, f"Added source '{source_id}' ({source_type})."
+
+    _run_command(command_name="source add", json_mode=json_mode, fn=_exec)
+
+
+@source_app.command("status")
+def cmd_source_status(
+    ctx: typer.Context,
+    source_id: str | None = typer.Option(None, "--source", help="Filter by source_id."),
+    root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
+    json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
+) -> None:
+    """Query sync watermarks and queue counts for sources."""
+    root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
+
+    def _exec() -> tuple[dict[str, Any], str]:
+        ws = require_workspace(root)
+        with workspace_lock(ws, exclusive=False):
+            statuses = get_source_status(ws, source_id=source_id)
+        lines = [
+            f"{s['source_id']}: fetched={s['fetched_commit_sha']} processed={s['processed_commit_sha']} "
+            f"pending={s['pending_count']} failed={s['failed_count']} unsupported={s['unsupported_count']}"
+            for s in statuses
+        ]
+        return {"sources": statuses}, "\n".join(lines) if lines else "No sources registered."
+
+    _run_command(command_name="source status", json_mode=json_mode, fn=_exec)
+
+
+@app.command("sync")
+def cmd_sync(
+    ctx: typer.Context,
+    repo: str | None = typer.Option(None, "--repo", help="Git source_id to sync."),
+    source: str | None = typer.Option(None, "--source", help="Source_id to sync."),
+    all_sources: bool = typer.Option(False, "--all", help="Sync all registered sources."),
+    ref: str | None = typer.Option(None, "--ref", help="Read-only Git ref/tag/sha snapshot."),
+    full: bool = typer.Option(False, "--full", help="Force full rescan."),
+    root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
+    json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
+) -> None:
+    """Sync Git repositories and local directories into sources/sync-state.json."""
+    root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
+    target_source = repo or source
+    if all_sources:
+        target_source = None
+
+    def _exec() -> tuple[dict[str, Any], str]:
+        ws = require_workspace(root)
+        with workspace_lock(ws, exclusive=True):
+            rep = sync_sources(ws, source_id=target_source, ref=ref, full=full)
+        text = f"Synced {len(rep['sources'])} source(s): queued={rep['total_queued']}, unsupported={len(rep['unsupported'])}"
+        return rep, text
+
+    _run_command(command_name="sync", json_mode=json_mode, fn=_exec)
+
+
+@app.command("ingest")
+def cmd_ingest(
+    ctx: typer.Context,
+    changed: bool = typer.Option(True, "--changed/--all", help="Ingest pending/failed items."),
+    doc_id: str | None = typer.Option(None, "--doc", help="Ingest a specific doc_id."),
+    path: Path | None = typer.Option(None, "--path", help="Ingest a specific file path."),
+    root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
+    json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
+) -> None:
+    """Parse whitelisted plain-text files with pre-persistence redaction and CodeGraph extraction."""
+    root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
+
+    def _exec() -> tuple[dict[str, Any], str]:
+        ws = require_workspace(root)
+        with workspace_lock(ws, exclusive=True):
+            res = ingest_items(ws, changed=changed, doc_id=doc_id, path=path)
+        text = f"Ingested {res['processed']} doc(s), redactions={res['redactions']}, failed={len(res['failed'])}"
+        return res, text
+
+    _run_command(command_name="ingest", json_mode=json_mode, fn=_exec)
+
+
+@app.command("normalize")
+def cmd_normalize(
+    ctx: typer.Context,
+    changed: bool = typer.Option(True, "--changed/--all", help="Normalize staged items."),
+    doc_id: str | None = typer.Option(None, "--doc", help="Normalize a specific doc_id."),
+    reprocess: bool = typer.Option(False, "--reprocess", help="Reprocess existing doc.md."),
+    category: str | None = typer.Option(None, "--category", help="Comma-separated category filter."),
+    root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
+    json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
+) -> None:
+    """Deterministically normalize staged documents into standard Markdown."""
+    root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
+    cats = [c.strip() for c in category.split(",") if c.strip()] if category else None
+
+    def _exec() -> tuple[dict[str, Any], str]:
+        ws = require_workspace(root)
+        with workspace_lock(ws, exclusive=True):
+            res = normalize_items(ws, changed=changed, doc_id=doc_id, reprocess=reprocess, categories=cats)
+        return res, f"Normalized {res['normalized']} doc(s)."
+
+    _run_command(command_name="normalize", json_mode=json_mode, fn=_exec)
+
+
+@app.command("meta")
+def cmd_meta(
+    ctx: typer.Context,
+    changed: bool = typer.Option(True, "--changed/--all", help="Process changed docs."),
+    doc_id: str | None = typer.Option(None, "--doc", help="Process a specific doc_id."),
+    root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
+    json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
+) -> None:
+    """Extract/refresh doc.meta.json (preserving curated) and handle human-lock .proposed isolation."""
+    root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
+
+    def _exec() -> tuple[dict[str, Any], str]:
+        ws = require_workspace(root)
+        with workspace_lock(ws, exclusive=True):
+            res = apply_meta_items(ws, changed=changed, doc_id=doc_id)
+        return res, f"Meta updated={len(res['updated'])}, proposed={len(res['proposed'])}"
+
+    _run_command(command_name="meta", json_mode=json_mode, fn=_exec)
+
+
+@app.command("merge")
+def cmd_merge(
+    ctx: typer.Context,
+    doc_id: str = typer.Argument(..., help="Target doc_id with .proposed changes."),
+    diff: bool = typer.Option(False, "--diff", help="Show unified diff between doc.md and doc.md.proposed."),
+    accept_proposed: bool = typer.Option(False, "--accept-proposed", help="Accept .proposed changes."),
+    keep_human: bool = typer.Option(False, "--keep-human", help="Reject .proposed and record ignored hash."),
+    root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
+    json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
+) -> None:
+    """Resolve human-locked .proposed merge conflicts."""
+    root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
+
+    def _exec() -> tuple[dict[str, Any], str]:
+        ws = require_workspace(root)
+        with workspace_lock(ws, exclusive=not diff):
+            res = merge_doc(
+                ws,
+                doc_id=doc_id,
+                diff=diff,
+                accept_proposed=accept_proposed,
+                keep_human=keep_human,
+            )
+        text = res.get("diff") or f"Merge {res['action']} completed for {doc_id} (revision={res['revision']})."
+        return res, text
+
+    _run_command(command_name="merge", json_mode=json_mode, fn=_exec)
+
+
+@app.command("review")
+def cmd_review(
+    ctx: typer.Context,
+    doc_id: str = typer.Argument(..., help="Target doc_id to review."),
+    status: str | None = typer.Option(None, "--status", help="draft|reviewed|published|deprecated"),
+    note: str | None = typer.Option(None, "--note", help="Curated review note."),
+    owner: str | None = typer.Option(None, "--owner", help="Governance owner."),
+    lock: bool = typer.Option(False, "--lock", help="Enable lock_human_edits."),
+    unlock: bool = typer.Option(False, "--unlock", help="Disable lock_human_edits."),
+    root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
+    json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
+) -> None:
+    """Update document governance status, owner, curated note, or human lock."""
+    root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
+
+    def _exec() -> tuple[dict[str, Any], str]:
+        ws = require_workspace(root)
+        with workspace_lock(ws, exclusive=True):
+            res = review_doc(
+                ws,
+                doc_id=doc_id,
+                status=status,
+                note=note,
+                owner=owner,
+                lock=lock,
+                unlock=unlock,
+            )
+        return res, f"Reviewed {doc_id}: status={res['status']} lock={res['lock_human_edits']} rev={res['revision']}"
+
+    _run_command(command_name="review", json_mode=json_mode, fn=_exec)
+
+
+@app.command("validate")
+def cmd_validate(
+    ctx: typer.Context,
+    doc_id: str | None = typer.Option(None, "--doc", help="Validate a specific doc_id."),
+    strict: bool = typer.Option(False, "--strict", help="Strict validation mode."),
+    root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
+    json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
+) -> None:
+    """Validate doc.meta.json, taxonomy, sections, relations, and redaction in read-only mode."""
+    root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
+
+    def _exec() -> tuple[dict[str, Any], str]:
+        ws = require_workspace(root)
+        with workspace_lock(ws, exclusive=False):
+            rep = validate_docs(ws, doc_id=doc_id, strict=strict)
+        return rep, f"Validation passed ({rep['checked_docs']} doc(s) checked)."
+
+    _run_command(command_name="validate", json_mode=json_mode, fn=_exec)
+
+
+@app.command("index")
+def cmd_index(
+    ctx: typer.Context,
+    doc_id: str | None = typer.Option(None, "--doc", help="Index a specific doc_id."),
+    rebuild: bool = typer.Option(False, "--rebuild", help="Rebuild index.sqlite and catalog.json from kb/docs/."),
+    root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
+    json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
+) -> None:
+    """Refresh SQLite index and CodeGraph in a single transaction and export catalog.json."""
+    root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
+
+    def _exec() -> tuple[dict[str, Any], str]:
+        ws = require_workspace(root)
+        with workspace_lock(ws, exclusive=True):
+            rep = run_index(ws, doc_id=doc_id, rebuild=rebuild)
+        return rep, f"Indexed {rep['indexed_docs']} doc(s), gen={rep['generation_id']}, symbols={rep['code_symbols']}, edges={rep['code_edges']}"
+
+    _run_command(command_name="index", json_mode=json_mode, fn=_exec)
+
+
+@pipeline_app.command("run")
+def cmd_pipeline_run(
+    ctx: typer.Context,
+    source_id: str | None = typer.Option(None, "--source", help="Run pipeline for a specific source_id."),
+    all_sources: bool = typer.Option(False, "--all", help="Run pipeline for all registered sources."),
+    full: bool = typer.Option(False, "--full", help="Force full rescan."),
+    root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
+    json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
+) -> None:
+    """Run sync -> ingest -> normalize -> meta -> validate -> index."""
+    root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
+    target_source = None if all_sources else source_id
+
+    def _exec() -> tuple[dict[str, Any], str]:
+        ws = require_workspace(root)
+        with workspace_lock(ws, exclusive=True):
+            rep = run_pipeline(ws, source_id=target_source, full=full)
+        idx = rep["index"]
+        return rep, f"Pipeline complete: gen={idx['generation_id']}, docs={idx['indexed_docs']}, symbols={idx['code_symbols']}"
+
+    _run_command(command_name="pipeline run", json_mode=json_mode, fn=_exec)
+
+
+def _split_csv(val: str | None) -> list[str] | None:
+    if not val:
+        return None
+    parts = [p.strip() for p in val.split(",") if p.strip()]
+    return parts or None
+
+
+def _resolve_nr_flag(include_nr: bool, exclude_nr: bool) -> bool | None:
+    if include_nr and exclude_nr:
+        raise KBError(code="INVALID_ARGUMENTS", message="Cannot pass both --include-needs-review and --exclude-needs-review.")
+    if include_nr:
+        return True
+    if exclude_nr:
+        return False
+    return None
+
+
+@app.command("browse")
+def cmd_browse(
+    ctx: typer.Context,
+    category: str | None = typer.Option(None, "--category", help="Comma-separated category filter."),
+    scenario: str | None = typer.Option(None, "--scenario", help="Comma-separated scenario filter."),
+    tag_type: str | None = typer.Option(None, "--tag-type", help="Tag type filter."),
+    tags: str | None = typer.Option(None, "--tags", help="Comma-separated tags filter."),
+    owner: str | None = typer.Option(None, "--owner", help="Owner filter."),
+    status: str | None = typer.Option(None, "--status", help="Status filter."),
+    include_needs_review: bool = typer.Option(False, "--include-needs-review", help="Include needs_review docs."),
+    exclude_needs_review: bool = typer.Option(False, "--exclude-needs-review", help="Exclude needs_review docs."),
+    root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
+    json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
+) -> None:
+    """Browse knowledge metadata and tags from index.sqlite."""
+    root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
+    gen_id: int | None = None
+    degraded: list[dict[str, Any]] = []
+
+    def _exec() -> tuple[dict[str, Any], str]:
+        nonlocal gen_id, degraded
+        ws = require_workspace(root)
+        nr = _resolve_nr_flag(include_needs_review, exclude_needs_review)
+        with workspace_lock(ws, exclusive=False):
+            degraded = compute_degraded_sources(ws)
+            data, gen_id = browse_docs(
+                ws,
+                categories=_split_csv(category),
+                scenarios=_split_csv(scenario),
+                tag_type=tag_type,
+                tags=_split_csv(tags),
+                owner=owner,
+                status=status,
+                include_needs_review=nr,
+            )
+        lines = [f"- {d['doc_id']} [{d['category']}/{d['scenario']}] {d['title']}" for d in data["docs"]]
+        return data, "\n".join(lines) if lines else "No matching documents."
+
+    try:
+        data, human_text = _exec()
+        emit_response(
+            json_mode=json_mode,
+            command="browse",
+            ok=True,
+            generation_id=gen_id,
+            degraded_sources=degraded,
+            data=data,
+            human_text=human_text,
+        )
+    except KBError as exc:
+        emit_response(
+            json_mode=json_mode,
+            command="browse",
+            ok=False,
+            generation_id=gen_id,
+            degraded_sources=degraded,
+            data=exc.details or {},
+            errors=[exc.to_dict()],
+            exit_code=exc.exit_code,
+        )
+
+
+@app.command("search")
+def cmd_search(
+    ctx: typer.Context,
+    query: str = typer.Argument(..., help="Search query or regex."),
+    category: str | None = typer.Option(None, "--category", help="Comma-separated category filter."),
+    scenario: str | None = typer.Option(None, "--scenario", help="Comma-separated scenario filter."),
+    tag_type: str | None = typer.Option(None, "--tag-type", help="Tag type filter."),
+    tags: str | None = typer.Option(None, "--tags", help="Comma-separated tags filter."),
+    entity: str | None = typer.Option(None, "--entity", help="Entity filter."),
+    related_to: str | None = typer.Option(None, "--related-to", help="Filter to docs related to doc_id."),
+    status: str | None = typer.Option(None, "--status", help="Status filter."),
+    top_k: int = typer.Option(10, "--top-k", help="Max hits to return."),
+    regex: bool = typer.Option(False, "--regex", help="Treat query as regular expression."),
+    include_needs_review: bool = typer.Option(False, "--include-needs-review", help="Include needs_review docs."),
+    exclude_needs_review: bool = typer.Option(False, "--exclude-needs-review", help="Exclude needs_review docs."),
+    root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
+    json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
+) -> None:
+    """Narrow candidates via SQLite and execute targeted ripgrep (rg) on doc.md files."""
+    root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
+    gen_id: int | None = None
+    degraded: list[dict[str, Any]] = []
+
+    try:
+        ws = require_workspace(root)
+        nr = _resolve_nr_flag(include_needs_review, exclude_needs_review)
+        with workspace_lock(ws, exclusive=False):
+            degraded = compute_degraded_sources(ws)
+            data, gen_id = search_docs(
+                ws,
+                query=query,
+                categories=_split_csv(category),
+                scenarios=_split_csv(scenario),
+                tag_type=tag_type,
+                tags=_split_csv(tags),
+                entity=entity,
+                related_to=related_to,
+                status=status,
+                top_k=top_k,
+                include_needs_review=nr,
+                regex=regex,
+            )
+        lines = [f"- {h['doc_id']} ({h['heading']} L{h['matched_lines']}): {h['title']}" for h in data["hits"]]
+        emit_response(
+            json_mode=json_mode,
+            command="search",
+            ok=True,
+            generation_id=gen_id,
+            degraded_sources=degraded,
+            data=data,
+            human_text="\n".join(lines) if lines else "No hits found.",
+        )
+    except KBError as exc:
+        emit_response(
+            json_mode=json_mode,
+            command="search",
+            ok=False,
+            generation_id=gen_id,
+            degraded_sources=degraded,
+            data=exc.details or {},
+            errors=[exc.to_dict()],
+            exit_code=exc.exit_code,
+        )
+
+
+@app.command("fetch")
+def cmd_fetch(
+    ctx: typer.Context,
+    doc_id: str = typer.Argument(..., help="Document ID to fetch."),
+    section: str | None = typer.Option(None, "--section", help="Section anchor or heading."),
+    lines: str | None = typer.Option(None, "--lines", help="Line range A-B."),
+    revision: int | None = typer.Option(None, "--revision", help="Expected revision for optimistic check."),
+    with_meta: bool = typer.Option(False, "--with-meta", help="Include full doc.meta.json."),
+    include_needs_review: bool = typer.Option(False, "--include-needs-review", help="Include needs_review docs."),
+    exclude_needs_review: bool = typer.Option(False, "--exclude-needs-review", help="Exclude needs_review docs."),
+    root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
+    json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
+) -> None:
+    """Fetch exact section or line range from doc.md under shared LOCK_SH."""
+    root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
+    gen_id: int | None = None
+    degraded: list[dict[str, Any]] = []
+
+    try:
+        ws = require_workspace(root)
+        nr = _resolve_nr_flag(include_needs_review, exclude_needs_review)
+        with workspace_lock(ws, exclusive=False):
+            degraded = compute_degraded_sources(ws)
+            data, gen_id = fetch_doc(
+                ws,
+                doc_id=doc_id,
+                section=section,
+                lines=lines,
+                revision=revision,
+                with_meta=with_meta,
+                include_needs_review=nr,
+            )
+        emit_response(
+            json_mode=json_mode,
+            command="fetch",
+            ok=True,
+            generation_id=gen_id,
+            degraded_sources=degraded,
+            data=data,
+            human_text=data["content"],
+        )
+    except KBError as exc:
+        emit_response(
+            json_mode=json_mode,
+            command="fetch",
+            ok=False,
+            generation_id=gen_id,
+            degraded_sources=degraded,
+            data=exc.details or {},
+            errors=[exc.to_dict()],
+            exit_code=exc.exit_code,
+        )
+
+
+@app.command("expand")
+def cmd_expand(
+    ctx: typer.Context,
+    doc_id: str = typer.Argument(..., help="Document ID to expand."),
+    depth: int = typer.Option(1, "--depth", help="Traversal depth."),
+    direction: str = typer.Option("both", "--direction", help="both|out|in"),
+    include_entity_candidates: bool = typer.Option(False, "--include-entity-candidates", help="Include shared-entity candidates."),
+    include_needs_review: bool = typer.Option(False, "--include-needs-review", help="Include needs_review docs."),
+    exclude_needs_review: bool = typer.Option(False, "--exclude-needs-review", help="Exclude needs_review docs."),
+    root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
+    json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
+) -> None:
+    """Expand explicit relations and optional shared-entity candidates."""
+    root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
+    gen_id: int | None = None
+    degraded: list[dict[str, Any]] = []
+
+    try:
+        ws = require_workspace(root)
+        nr = _resolve_nr_flag(include_needs_review, exclude_needs_review)
+        with workspace_lock(ws, exclusive=False):
+            degraded = compute_degraded_sources(ws)
+            data, gen_id = expand_doc(
+                ws,
+                doc_id=doc_id,
+                depth=depth,
+                direction=direction,
+                include_entity_candidates=include_entity_candidates,
+                include_needs_review=nr,
+            )
+        text = f"Explicit relations: {len(data['explicit_relations'])}, Entity candidates: {len(data['shared_entity_candidates'])}"
+        emit_response(
+            json_mode=json_mode,
+            command="expand",
+            ok=True,
+            generation_id=gen_id,
+            degraded_sources=degraded,
+            data=data,
+            human_text=text,
+        )
+    except KBError as exc:
+        emit_response(
+            json_mode=json_mode,
+            command="expand",
+            ok=False,
+            generation_id=gen_id,
+            degraded_sources=degraded,
+            data=exc.details or {},
+            errors=[exc.to_dict()],
+            exit_code=exc.exit_code,
+        )
+
+
+@app.command("codegraph")
+def cmd_codegraph(
+    ctx: typer.Context,
+    query: str = typer.Argument(..., help="Symbol, table, or config key query."),
+    mode: str = typer.Option("symbol", "--mode", help="symbol|callers|callees|refs|tables|config"),
+    repo: str | None = typer.Option(None, "--repo", help="Filter by repo_id."),
+    lang: str | None = typer.Option(None, "--lang", help="Filter by language: java|sql|shell|plsql"),
+    depth: int = typer.Option(2, "--depth", help="Traversal depth."),
+    include_needs_review: bool = typer.Option(False, "--include-needs-review", help="Include needs_review docs."),
+    exclude_needs_review: bool = typer.Option(False, "--exclude-needs-review", help="Exclude needs_review docs."),
+    root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
+    json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
+) -> None:
+    """Query structured CodeGraph symbols and edges."""
+    root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
+    gen_id: int | None = None
+    degraded: list[dict[str, Any]] = []
+
+    try:
+        ws = require_workspace(root)
+        nr = _resolve_nr_flag(include_needs_review, exclude_needs_review)
+        with workspace_lock(ws, exclusive=False):
+            degraded = compute_degraded_sources(ws)
+            data, gen_id = query_codegraph(
+                ws,
+                query=query,
+                mode=mode,
+                repo_id=repo,
+                lang=lang,
+                depth=depth,
+                include_needs_review=nr,
+            )
+        text = f"CodeGraph [{mode}]: {len(data['symbols'])} symbol(s), {len(data['edges'])} edge(s)"
+        emit_response(
+            json_mode=json_mode,
+            command="codegraph",
+            ok=True,
+            generation_id=gen_id,
+            degraded_sources=degraded,
+            data=data,
+            human_text=text,
+        )
+    except KBError as exc:
+        emit_response(
+            json_mode=json_mode,
+            command="codegraph",
+            ok=False,
+            generation_id=gen_id,
+            degraded_sources=degraded,
+            data=exc.details or {},
+            errors=[exc.to_dict()],
+            exit_code=exc.exit_code,
+        )

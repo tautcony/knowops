@@ -1,0 +1,269 @@
+"""Metadata extraction, curated preservation, and human-lock .proposed isolation."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from pathlib import Path
+from typing import Any
+
+from kb_cli import __version__
+from kb_cli.core.doc_utils import doc_dir, find_doc_dir, sha256_text, staging_dir, utc_now_iso
+from kb_cli.core.sources import load_sync_state, save_sync_state
+
+
+def _slugify_anchor(heading: str, fallback_line: int) -> str:
+    slug = re.sub(r"[^\w\u4e00-\u9fff-]+", "-", heading.strip().lower()).strip("-")
+    if not slug:
+        return f"#section-{fallback_line}"
+    return f"#{slug}"
+
+
+def extract_sections(md_text: str) -> list[dict[str, Any]]:
+    """Extract ## / ### sections with accurate 1-based start_line and end_line."""
+    lines = md_text.splitlines()
+    total_lines = max(1, len(lines))
+    headings: list[tuple[int, str, str]] = []
+    in_fence = False
+
+    for idx, line in enumerate(lines, start=1):
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        m = re.match(r"^(#{1,6})\s+(.+)$", line)
+        if m:
+            level = len(m.group(1))
+            if level >= 2:
+                title = m.group(2).strip()
+                headings.append((idx, title, _slugify_anchor(title, idx)))
+
+    if not headings:
+        # Fallback to H1 or full document
+        first_title = "Document"
+        for line in lines:
+            m = re.match(r"^#\s+(.+)$", line)
+            if m:
+                first_title = m.group(1).strip()
+                break
+        return [
+            {
+                "heading": first_title,
+                "anchor": _slugify_anchor(first_title, 1),
+                "start_line": 1,
+                "end_line": total_lines,
+            }
+        ]
+
+    sections: list[dict[str, Any]] = []
+    seen_anchors: dict[str, int] = {}
+    for i, (start_line, heading, anchor) in enumerate(headings):
+        end_line = headings[i + 1][0] - 1 if i + 1 < len(headings) else total_lines
+        if end_line < start_line:
+            end_line = start_line
+        count = seen_anchors.get(anchor, 0) + 1
+        seen_anchors[anchor] = count
+        unique_anchor = anchor if count == 1 else f"{anchor}-{count}"
+        sections.append(
+            {
+                "heading": heading,
+                "anchor": unique_anchor,
+                "start_line": start_line,
+                "end_line": end_line,
+            }
+        )
+    return sections
+
+
+def _atomic_write_text(target: Path, content: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(target.name + ".tmp")
+    tmp.write_text(content, encoding="utf-8")
+    os.replace(tmp, target)
+
+
+def _build_meta_dict(
+    payload: dict[str, Any],
+    md_text: str,
+    existing_meta: dict[str, Any] | None,
+) -> dict[str, Any]:
+    pr = payload["parse_result"]
+    sections = extract_sections(md_text)
+    source_type = payload["source_type"]
+
+    git_obj: dict[str, Any] | None = None
+    if source_type == "git":
+        registry_url = payload.get("repo_url") or ""
+        # Try to keep existing repo_url if available
+        if not registry_url and existing_meta:
+            git_obj_old = (existing_meta.get("source") or {}).get("git")
+            if isinstance(git_obj_old, dict):
+                registry_url = git_obj_old.get("repo_url", "")
+        git_obj = {
+            "repo_url": registry_url or f"sources/git/{payload['source_id']}",
+            "branch": payload.get("branch") or "main",
+            "commit_sha": payload.get("commit_sha") or "0000000",
+            "file_path": payload["rel_path"],
+            "commit_time": payload.get("commit_time"),
+        }
+
+    source_block: dict[str, Any] = {
+        "source_id": payload["source_id"],
+        "source_key": payload["source_key"],
+        "source_type": source_type,
+        "standard_source": payload.get("standard_source"),
+        "source_section": None,
+        "git": git_obj,
+        "raw_path": payload["raw_path"],
+        "content_hash": payload["content_hash"],
+        "ingested_at": payload["ingested_at"],
+        "pipeline_version": __version__,
+    }
+
+    old_gov = (existing_meta or {}).get("governance") or {}
+    old_status = old_gov.get("status", "draft")
+    old_rev = int(old_gov.get("revision", 0))
+    old_lock = bool(old_gov.get("lock_human_edits", False))
+    old_owner = old_gov.get("owner") or payload.get("owner")
+
+    meta: dict[str, Any] = {
+        "schema_version": "1.1",
+        "doc_id": payload["doc_id"],
+        "title": pr["title"],
+        "category": payload["category"],
+        "scenario": payload["scenario"],
+        "summary": pr["summary"],
+        "tag_type": (existing_meta or {}).get("tag_type"),
+        "tags": pr.get("tags") or [],
+        "entities": pr.get("entities") or [],
+        "relations": (existing_meta or {}).get("relations") or [],
+        "sections": sections,
+        "source": source_block,
+        "governance": {
+            "owner": old_owner,
+            "status": old_status,
+            "revision": max(1, old_rev),
+            "update_state": old_gov.get("update_state", "synced"),
+            "confidence": old_gov.get("confidence", 1.0),
+            "issues": old_gov.get("issues", []),
+            "lock_human_edits": old_lock,
+        },
+    }
+
+    # Preserve curated block intact
+    if existing_meta and "curated" in existing_meta:
+        meta["curated"] = existing_meta["curated"]
+
+    return meta
+
+
+def apply_meta_items(
+    root: Path,
+    *,
+    changed: bool = True,
+    doc_id: str | None = None,
+    mark_committing: bool = False,
+) -> dict[str, Any]:
+    """Generate/refresh doc.meta.json and write doc.md (or .proposed* when locked)."""
+    staging_root = root / "sources" / "staging"
+    state = load_sync_state(root)
+
+    # Build lookup of source_cfg info if needed
+    updated_docs: list[str] = []
+    proposed_docs: list[str] = []
+
+    # Case 1: Refreshing metadata on an existing doc_id directly when no staging exists
+    if doc_id and not (staging_dir(root, doc_id) / "ingested.json").is_file():
+        ddir = find_doc_dir(root, doc_id)
+        if ddir and (ddir / "doc.md").is_file() and (ddir / "doc.meta.json").is_file():
+            md_text = (ddir / "doc.md").read_text(encoding="utf-8")
+            meta = json.loads((ddir / "doc.meta.json").read_text(encoding="utf-8"))
+            meta["sections"] = extract_sections(md_text)
+            # curated is untouched!
+            _atomic_write_text(ddir / "doc.meta.json", json.dumps(meta, ensure_ascii=False, indent=2))
+            return {"updated": [doc_id], "proposed": []}
+
+    if not staging_root.is_dir():
+        return {"updated": [], "proposed": []}
+
+    target_ids: set[str] | None = None
+    if doc_id:
+        target_ids = {doc_id}
+    elif changed:
+        target_ids = set()
+        for src_state in (state.get("sources") or {}).values():
+            for item in (src_state.get("items") or {}).values():
+                if item.get("status") in ("pending", "committing", "failed"):
+                    target_ids.add(item["doc_id"])
+
+    for sdir in sorted(staging_root.iterdir()):
+        if not sdir.is_dir():
+            continue
+        did = sdir.name
+        if target_ids is not None and did not in target_ids:
+            continue
+        ingested_file = sdir / "ingested.json"
+        norm_file = sdir / "normalized.md"
+        if not ingested_file.is_file() or not norm_file.is_file():
+            continue
+
+        payload = json.loads(ingested_file.read_text(encoding="utf-8"))
+        md_text = norm_file.read_text(encoding="utf-8")
+        ddir = doc_dir(root, payload["category"], payload["scenario"], did)
+        ddir.mkdir(parents=True, exist_ok=True)
+
+        meta_path = ddir / "doc.meta.json"
+        md_path = ddir / "doc.md"
+        existing_meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else None
+        existing_md = md_path.read_text(encoding="utf-8") if md_path.is_file() else None
+
+        new_meta = _build_meta_dict(payload, md_text, existing_meta)
+        is_locked = bool(existing_meta and (existing_meta.get("governance") or {}).get("lock_human_edits"))
+
+        if is_locked and existing_meta is not None:
+            # Check if substantive change
+            old_hash = (existing_meta.get("source") or {}).get("content_hash")
+            if old_hash != payload["content_hash"] or existing_md != md_text:
+                # Write .proposed* without overwriting doc.md or published metadata
+                new_rev = int((existing_meta.get("governance") or {}).get("revision", 1)) + 1
+                new_meta["governance"]["revision"] = new_rev
+                _atomic_write_text(ddir / "doc.md.proposed", md_text)
+                _atomic_write_text(
+                    ddir / "doc.meta.proposed.json",
+                    json.dumps(new_meta, ensure_ascii=False, indent=2),
+                )
+                existing_meta["governance"]["revision"] = new_rev
+                _atomic_write_text(meta_path, json.dumps(existing_meta, ensure_ascii=False, indent=2))
+                proposed_docs.append(did)
+                continue
+
+        # Unlocked path
+        if existing_meta is not None:
+            old_hash = (existing_meta.get("source") or {}).get("content_hash")
+            content_changed = (old_hash != payload["content_hash"]) or (existing_md != md_text)
+            if content_changed:
+                new_meta["governance"]["revision"] = int((existing_meta.get("governance") or {}).get("revision", 1)) + 1
+                if (existing_meta.get("governance") or {}).get("status") == "published":
+                    new_meta["governance"]["update_state"] = "needs_review"
+
+        # Atomic commit ordering: write .tmp -> mark committing -> os.replace(meta) -> os.replace(md)
+        meta_tmp = ddir / "doc.meta.json.tmp"
+        md_tmp = ddir / "doc.md.tmp"
+        meta_tmp.write_text(json.dumps(new_meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        md_tmp.write_text(md_text, encoding="utf-8")
+
+        if mark_committing:
+            for src_state in (state.get("sources") or {}).values():
+                for item in (src_state.get("items") or {}).values():
+                    if item.get("doc_id") == did:
+                        item["status"] = "committing"
+                        item["updated_at"] = utc_now_iso()
+            save_sync_state(root, state)
+
+        os.replace(meta_tmp, meta_path)
+        os.replace(md_tmp, md_path)
+        updated_docs.append(did)
+
+    return {"updated": updated_docs, "proposed": proposed_docs}

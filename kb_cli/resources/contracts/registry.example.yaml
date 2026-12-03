@@ -1,0 +1,134 @@
+# sources/registry.yaml 配置示例
+# 支持 Git 仓库与本地静态目录两类数据源，按路径规则映射到 6 大类 × 25 场景
+version: "1.1"
+
+sources:
+  # 1. Git 代码与配置仓（支持 sparse_paths 裁剪与增量 commit diff）
+  - source_id: core-backend-git
+    source_type: git
+    url: "ssh://git@git.internal/team/core-backend.git"
+    branch: "main"
+    auth_env: "KNOWOPS_GIT_SSH_KEY"
+    sync_mode: "incremental"
+    sparse_paths:
+      - "src/main/java"
+      - "src/main/resources"
+      - "db/sql"
+      - "db/procedures"
+      - "scripts/shell"
+    path_mappings:
+      - glob: "src/main/java/**/*.java"
+        category: code
+        scenario: java
+        owner: "code-owner"
+      - glob: "db/sql/**/*.sql"
+        category: code
+        scenario: sql
+        owner: "code-owner"
+      - glob: "db/procedures/**/*.{sql,pkg,prc}"
+        category: code
+        scenario: db_pkg_prc
+        owner: "code-owner"
+      - glob: "scripts/shell/**/*.sh"
+        category: code
+        scenario: shell
+        owner: "code-owner"
+      - glob: "src/main/resources/**/*.{yml,yaml,properties,xml}"
+        category: other
+        scenario: config_files
+        owner: "ops-owner"
+
+  # 2. 本地产品类文档目录（ISO 标准文档 / 架构图 / 数据字典 / 接口定义）
+  - source_id: local-product-docs
+    source_type: local_dir
+    path: "sources/files/product_doc"
+    path_mappings:
+      - glob: "arch/overall/**"
+        category: product_doc
+        scenario: overall_arch
+        standard_source: "ISO-总体架构设计文档"
+        owner: "arch-owner"
+      - glob: "arch/deployment/**"
+        category: product_doc
+        scenario: deployment_arch
+        standard_source: "ISO-部署架构设计文档"
+        owner: "arch-owner"
+      - glob: "data_dictionary/**"
+        category: product_doc
+        scenario: data_dictionary
+        standard_source: "ISO-数据字典"
+        owner: "arch-owner"
+      - glob: "api/online/**"
+        category: product_doc
+        scenario: online_api
+        standard_source: "ISO-联机接口说明书"
+        owner: "doc-owner"
+      - glob: "api/batch/**"
+        category: product_doc
+        scenario: batch_api
+        standard_source: "ISO-批量接口说明书"
+        owner: "doc-owner"
+      - glob: "requirements/**"
+        category: product_doc
+        scenario: requirement_spec
+        owner: "doc-owner"
+      - glob: "tech_design/**"
+        category: product_doc
+        scenario: tech_design
+        owner: "doc-owner"
+
+  # 3. 测试类导出目录（案例库 / 缺陷演练生产问题 / 性能与非功能测试点）
+  - source_id: local-test-assets
+    source_type: local_dir
+    path: "sources/files/test"
+    path_mappings:
+      - glob: "cases/**"
+        category: test
+        scenario: standard_test_cases
+        owner: "qa-owner"
+      - glob: "issues/**"
+        category: test
+        scenario: defect_drill_prod_issues
+        owner: "qa-owner"
+      - glob: "perf/**"
+        category: test
+        scenario: perf_test_points
+        owner: "qa-owner"
+      - glob: "non_func/**"
+        category: test
+        scenario: non_func_test_points
+        owner: "qa-owner"
+
+  # 4. 日志、版本与其他类本地目录
+  - source_id: local-ops-and-release
+    source_type: local_dir
+    path: "sources/files"
+    path_mappings:
+      - glob: "log/online/**"
+        category: log
+        scenario: online_log
+        owner: "ops-owner"
+      - glob: "log/batch/**"
+        category: log
+        scenario: batch_log
+        owner: "ops-owner"
+      - glob: "release/deploy/**"
+        category: release
+        scenario: deploy_log
+        owner: "release-owner"
+      - glob: "release/artifacts/**"
+        category: release
+        scenario: artifact_version
+        owner: "release-owner"
+      - glob: "release/scan/**"
+        category: release
+        scenario: pipeline_scan_issues
+        owner: "release-owner"
+      - glob: "other/env/**"
+        category: other
+        scenario: env_vars
+        owner: "ops-owner"
+      - glob: "other/health/**"
+        category: other
+        scenario: product_health_profile
+        owner: "ops-owner"
