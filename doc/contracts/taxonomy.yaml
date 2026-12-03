@@ -1,0 +1,164 @@
+# KnowOps Lite 分类体系与解析器预留配置（6 大类 × 25 场景）
+version: "1.1"
+
+categories:
+  code:
+    label: "代码类"
+    scenarios:
+      java:
+        label: "JAVA"
+        parser: "code_java"
+        template: "templates/doc_code.md"
+        default_source_types: ["git"]
+      sql:
+        label: "SQL"
+        parser: "code_sql"
+        template: "templates/doc_code.md"
+        default_source_types: ["git", "local_dir"]
+      shell:
+        label: "SHELL"
+        parser: "code_shell"
+        template: "templates/doc_code.md"
+        default_source_types: ["git", "local_dir"]
+      db_pkg_prc:
+        label: "数据库存储过程PKG\\PRC"
+        parser: "code_pkg_prc"
+        template: "templates/doc_code.md"
+        default_source_types: ["git", "export"]
+
+  product_doc:
+    label: "产品类文档"
+    scenarios:
+      overall_arch:
+        label: "总体架构图"
+        parser: "doc_diagram"
+        template: "templates/doc_product.md"
+        default_source_types: ["local_dir", "upload"]
+      deployment_arch:
+        label: "部署架构图"
+        parser: "doc_diagram"
+        template: "templates/doc_product.md"
+        default_source_types: ["local_dir", "upload"]
+      data_dictionary:
+        label: "数据字典"
+        parser: "doc_table"
+        template: "templates/doc_product.md"
+        default_source_types: ["local_dir", "upload", "git"]
+      core_data_flow:
+        label: "核心数据流向图"
+        parser: "doc_diagram"
+        template: "templates/doc_product.md"
+        default_source_types: ["local_dir", "upload"]
+      online_api:
+        label: "联机接口定义"
+        parser: "doc_api"
+        template: "templates/doc_product.md"
+        default_source_types: ["git", "local_dir", "upload"]
+      batch_api:
+        label: "批量接口定义"
+        parser: "doc_api"
+        template: "templates/doc_product.md"
+        default_source_types: ["git", "local_dir", "upload"]
+      requirement_spec:
+        label: "需求说明书"
+        parser: "doc_office"
+        template: "templates/doc_product.md"
+        default_source_types: ["local_dir", "upload"]
+      tech_design:
+        label: "技术方案"
+        parser: "doc_office"
+        template: "templates/doc_product.md"
+        default_source_types: ["git", "local_dir", "upload"]
+      user_story:
+        label: "用户故事"
+        parser: "doc_table"
+        template: "templates/doc_product.md"
+        default_source_types: ["export", "local_dir"]
+
+  log:
+    label: "日志类"
+    scenarios:
+      online_log:
+        label: "联机日志"
+        parser: "log_pattern"
+        template: "templates/doc_issue_log.md"
+        default_source_types: ["export", "local_dir"]
+        redact_sensitive: true
+      batch_log:
+        label: "批量日志"
+        parser: "log_pattern"
+        template: "templates/doc_issue_log.md"
+        default_source_types: ["export", "local_dir"]
+        redact_sensitive: true
+
+  test:
+    label: "测试类"
+    scenarios:
+      standard_test_cases:
+        label: "标准案例库测试点"
+        parser: "test_excel"
+        template: "templates/doc_issue_log.md"
+        default_source_types: ["export", "upload"]
+      defect_drill_prod_issues:
+        label: "功能测试问题、演练问题、生产问题"
+        parser: "test_issue"
+        template: "templates/doc_issue_log.md"
+        default_source_types: ["export", "upload", "local_dir"]
+      perf_test_points:
+        label: "性能测试点"
+        parser: "doc_office"
+        template: "templates/doc_issue_log.md"
+        default_source_types: ["local_dir", "upload"]
+      non_func_test_points:
+        label: "非功能测试点"
+        parser: "doc_office"
+        template: "templates/doc_issue_log.md"
+        default_source_types: ["local_dir", "upload"]
+
+  release:
+    label: "版本类"
+    scenarios:
+      deploy_log:
+        label: "版本部署日志"
+        parser: "release_log"
+        template: "templates/doc_config_release.md"
+        default_source_types: ["export", "local_dir"]
+        redact_sensitive: true
+      artifact_version:
+        label: "制品库版本"
+        parser: "release_artifact"
+        template: "templates/doc_config_release.md"
+        default_source_types: ["export", "local_dir"]
+      pipeline_scan_issues:
+        label: "版本流水线扫描问题"
+        parser: "release_scan"
+        template: "templates/doc_config_release.md"
+        default_source_types: ["export", "local_dir"]
+
+  other:
+    label: "其他类"
+    scenarios:
+      env_vars:
+        label: "环境变量"
+        parser: "config_kv"
+        template: "templates/doc_config_release.md"
+        default_source_types: ["git", "local_dir"]
+        redact_sensitive: true
+      config_files:
+        label: "配置文件"
+        parser: "config_kv"
+        template: "templates/doc_config_release.md"
+        default_source_types: ["git", "local_dir"]
+        redact_sensitive: true
+      product_health_profile:
+        label: "产品健康档案"
+        parser: "doc_office"
+        template: "templates/doc_config_release.md"
+        default_source_types: ["local_dir", "upload"]
+
+# 非 Git 文件名版本/日期后缀剥离正则（用于归一生成稳定 source_key）
+source_key_normalize_patterns:
+  - "_v\\d+(\\.\\d+)*$"
+  - "-v\\d+(\\.\\d+)*$"
+  - "_20\\d{6}$"
+  - "-20\\d{6}$"

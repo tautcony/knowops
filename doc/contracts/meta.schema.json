@@ -1,0 +1,228 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://knowops-lite.local/schemas/v1.1/doc.meta.schema.json",
+  "title": "KnowOps Lite Document Metadata Schema",
+  "description": "每个标准知识对象 (kb/docs/<category>/<scenario>/<doc_id>/doc.meta.json) 的元数据契约。",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "doc_id",
+    "title",
+    "category",
+    "scenario",
+    "summary",
+    "tags",
+    "sections",
+    "source",
+    "governance"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.1"
+    },
+    "doc_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{2,96}$",
+      "description": "全局唯一稳定文档 ID，不因源文件改名轻易变更"
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200
+    },
+    "category": {
+      "type": "string",
+      "enum": ["code", "product_doc", "log", "test", "release", "other"]
+    },
+    "scenario": {
+      "type": "string",
+      "enum": [
+        "java",
+        "sql",
+        "shell",
+        "db_pkg_prc",
+        "overall_arch",
+        "deployment_arch",
+        "data_dictionary",
+        "core_data_flow",
+        "online_api",
+        "batch_api",
+        "requirement_spec",
+        "tech_design",
+        "user_story",
+        "online_log",
+        "batch_log",
+        "standard_test_cases",
+        "defect_drill_prod_issues",
+        "perf_test_points",
+        "non_func_test_points",
+        "deploy_log",
+        "artifact_version",
+        "pipeline_scan_issues",
+        "env_vars",
+        "config_files",
+        "product_health_profile"
+      ]
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 10,
+      "maxLength": 600,
+      "description": "供 catalog.json 路由与快速预览的核心摘要"
+    },
+    "tag_type": {
+      "type": ["string", "null"],
+      "description": "标签类型分组（对齐采集标签表，待定词表可在 taxonomy.yaml 扩展）"
+    },
+    "tags": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1, "maxLength": 64 },
+      "uniqueItems": true
+    },
+    "entities": {
+      "type": "array",
+      "default": [],
+      "items": { "type": "string", "minLength": 1, "maxLength": 128 },
+      "uniqueItems": true,
+      "description": "核心业务/技术实体（类名、表名、接口码、错误码、配置项等）"
+    },
+    "relations": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "object",
+        "required": ["type", "target_doc_id"],
+        "additionalProperties": false,
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "implements",
+              "depends_on",
+              "references",
+              "uses_config",
+              "reads_table",
+              "writes_table",
+              "tests",
+              "causes",
+              "resolves",
+              "supersedes"
+            ]
+          },
+          "target_doc_id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{2,96}$"
+          },
+          "note": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "sections": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["heading", "anchor", "start_line", "end_line"],
+        "additionalProperties": false,
+        "properties": {
+          "heading": { "type": "string", "minLength": 1 },
+          "anchor": { "type": "string", "pattern": "^#.+" },
+          "start_line": { "type": "integer", "minimum": 1 },
+          "end_line": { "type": "integer", "minimum": 1 }
+        }
+      }
+    },
+    "source": {
+      "type": "object",
+      "required": [
+        "source_id",
+        "source_key",
+        "source_type",
+        "raw_path",
+        "content_hash",
+        "ingested_at"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "source_id": { "type": "string", "minLength": 1 },
+        "source_key": {
+          "type": "string",
+          "minLength": 1,
+          "description": "跨版本稳定逻辑键，决定更新时是覆盖既有 doc_id 还是新建"
+        },
+        "source_type": {
+          "type": "string",
+          "enum": ["git", "local_dir", "upload", "export"]
+        },
+        "standard_source": {
+          "type": ["string", "null"],
+          "description": "标准文档来源名称（如 ISO 对应标准文档）"
+        },
+        "source_section": {
+          "type": ["string", "null"],
+          "description": "对应标准文档的章节位置"
+        },
+        "git": {
+          "type": ["object", "null"],
+          "required": ["repo_url", "branch", "commit_sha", "file_path"],
+          "additionalProperties": false,
+          "properties": {
+            "repo_url": { "type": "string" },
+            "branch": { "type": "string" },
+            "commit_sha": { "type": "string", "minLength": 7, "maxLength": 64 },
+            "file_path": { "type": "string" },
+            "commit_time": { "type": ["string", "null"], "format": "date-time" }
+          }
+        },
+        "raw_path": { "type": "string" },
+        "content_hash": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{16,64}$"
+        },
+        "ingested_at": { "type": "string", "format": "date-time" },
+        "pipeline_version": { "type": ["string", "null"] }
+      }
+    },
+    "governance": {
+      "type": "object",
+      "required": ["status", "revision", "update_state", "lock_human_edits"],
+      "additionalProperties": false,
+      "properties": {
+        "owner": { "type": ["string", "null"] },
+        "status": {
+          "type": "string",
+          "enum": ["draft", "reviewed", "published", "deprecated"]
+        },
+        "revision": { "type": "integer", "minimum": 1 },
+        "update_state": {
+          "type": "string",
+          "enum": ["synced", "needs_review", "pending_merge"]
+        },
+        "confidence": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+        "issues": {
+          "type": "array",
+          "default": [],
+          "items": { "type": "string" }
+        },
+        "lock_human_edits": { "type": "boolean" }
+      }
+    },
+    "curated": {
+      "type": "object",
+      "description": "人工维护区：任何自动治理脚本严禁覆盖此区块内已有内容",
+      "additionalProperties": false,
+      "properties": {
+        "notes": { "type": ["string", "null"] },
+        "extra_tags": {
+          "type": "array",
+          "default": [],
+          "items": { "type": "string" },
+          "uniqueItems": true
+        },
+        "reviewer": { "type": ["string", "null"] },
+        "reviewed_at": { "type": ["string", "null"], "format": "date-time" }
+      }
+    }
+  }
+}
