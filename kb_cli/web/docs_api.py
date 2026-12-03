@@ -157,14 +157,20 @@ def api_get_sources(request: Request) -> dict[str, Any]:
     degraded = compute_degraded_sources(root)
     state_sources = (load_sync_state(root).get("sources") or {})
     enriched = []
-    status_by_id = {s["source_id"]: s for s in status.get("sources", [])}
+    status_list = status.get("sources", []) if isinstance(status, dict) else (status or [])
+    status_by_id = {s["source_id"]: s for s in status_list if isinstance(s, dict) and "source_id" in s}
     for src in sources:
-        sid = src.get("id")
+        sid = src.get("source_id") or src.get("id")
+        stype = src.get("source_type") or src.get("type")
         st = status_by_id.get(sid, {})
         raw_st = state_sources.get(sid, {})
         enriched.append(
             {
                 **src,
+                "id": sid,
+                "source_id": sid,
+                "type": stype,
+                "source_type": stype,
                 "fetched_commit_sha": st.get("fetched_commit_sha"),
                 "processed_commit_sha": st.get("processed_commit_sha"),
                 "last_sync_at": st.get("last_sync_at"),

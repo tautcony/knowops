@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -85,12 +86,21 @@ def enhance_snapshots_root(root: Path) -> Path:
     return root / ".kb-cli" / "enhance"
 
 
+_INIT_LOCK = threading.Lock()
+
+
 def _connect(root: Path) -> sqlite3.Connection:
     db_path = jobs_db_path(root)
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path), isolation_level=None, timeout=10.0)
+    conn = sqlite3.connect(str(db_path), isolation_level=None, timeout=30.0)
     conn.row_factory = sqlite3.Row
-    conn.executescript(_JOBS_DDL)
+    conn.execute("PRAGMA busy_timeout = 30000;")
+    with _INIT_LOCK:
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='enhancement_jobs'"
+        ).fetchone()
+        if row is None:
+            conn.executescript(_JOBS_DDL)
     return conn
 
 

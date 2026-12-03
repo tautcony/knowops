@@ -332,3 +332,23 @@ def test_frontend_xss_sanitization_and_mermaid_strict_config() -> None:
     assert "'script'" in md_util
     assert "securityLevel: 'strict'" in md_comp
     assert (repo_root / "kb_cli" / "web" / "static" / "index.html").is_file()
+
+
+def test_sources_list_and_sync_endpoint(tmp_path: Path) -> None:
+    ws, _ = _setup_workspace(tmp_path)
+    client = TestClient(create_app(ws))
+
+    res = client.get("/api/sources")
+    assert res.status_code == 200
+    body = res.json()
+    assert len(body["sources"]) == 1
+    src = body["sources"][0]
+    assert src["id"] == "local-prod"
+    assert src["source_id"] == "local-prod"
+    assert src["type"] == "local_dir"
+    assert src["source_type"] == "local_dir"
+    assert src["done_count"] == 1
+
+    sync_res = client.post("/api/sources/local-prod/sync")
+    assert sync_res.status_code == 200
+    assert sync_res.json()["ok"] is True
