@@ -13,6 +13,7 @@ from dataclasses import asdict
 
 from kb_cli.core.config import load_index_schema_sql, load_taxonomy
 from kb_cli.core.doc_utils import find_doc_dir, resolve_parser_name, staging_dir, utc_now_iso
+from kb_cli.core.enhance.state import compute_llm_processing_state
 from kb_cli.core.envelope import EXIT_ERROR, KBError
 from kb_cli.parsers.code_java import parse_java
 from kb_cli.parsers.code_pkg_prc import parse_pkg_prc
@@ -57,22 +58,8 @@ def _ensure_schema(conn: sqlite3.Connection, root: Path) -> None:
     conn.executescript(ddl)
 
 
-def _compute_llm_processing_state(meta: dict[str, Any]) -> str:
-    enh = meta.get("enhancement")
-    if not isinstance(enh, dict):
-        return "not_processed"
-    last = enh.get("last_applied")
-    if not isinstance(last, dict):
-        return "not_processed"
-    base_hash = last.get("base_content_hash")
-    cur_hash = (meta.get("source") or {}).get("content_hash")
-    if base_hash and cur_hash and base_hash == cur_hash:
-        return "current"
-    base_rev = last.get("base_revision")
-    cur_rev = (meta.get("governance") or {}).get("revision")
-    if not base_hash and base_rev is not None and cur_rev is not None and int(base_rev) == int(cur_rev):
-        return "current"
-    return "stale"
+def _compute_llm_processing_state(meta: dict[str, Any], md_text: str | None = None) -> str:
+    return compute_llm_processing_state(meta, md_text)
 
 
 def _migrate_docs_meta_in_tx(conn: sqlite3.Connection, root: Path) -> None:
@@ -84,10 +71,12 @@ def _migrate_docs_meta_in_tx(conn: sqlite3.Connection, root: Path) -> None:
     rows = conn.execute("SELECT doc_id, path FROM docs_meta").fetchall()
     for did, rel_path in rows:
         meta_path = root / rel_path / "doc.meta.json"
+        md_path = root / rel_path / "doc.md"
         if meta_path.is_file():
             try:
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                state = _compute_llm_processing_state(meta)
+                md_text = md_path.read_text(encoding="utf-8") if md_path.is_file() else None
+                state = _compute_llm_processing_state(meta, md_text)
             except Exception:
                 state = "not_processed"
             conn.execute("UPDATE docs_meta SET llm_processing_state = ? WHERE doc_id = ?", (state, did))
@@ -105,7 +94,9 @@ def _upsert_doc_in_tx(conn: sqlite3.Connection, ddir: Path) -> None:
     entities = list(meta.get("entities") or [])
     gov = meta.get("governance") or {}
     src = meta.get("source") or {}
-    llm_state = _compute_llm_processing_state(meta)
+    md_path = ddir / "doc.md"
+    md_text = md_path.read_text(encoding="utf-8") if md_path.is_file() else None
+    llm_state = _compute_llm_processing_state(meta, md_text)
 
     conn.execute(
         """

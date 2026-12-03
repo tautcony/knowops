@@ -134,7 +134,7 @@ def test_m0_end_to_end_vertical_slice(tmp_path: Path) -> None:
         "# 统一鉴权技术方案\n\n## 1. 鉴权流程\n\n核心鉴权服务负责校验 Token，异常返回 KP_AUTH_001。\n",
         encoding="utf-8",
     )
-    (local_docs / "legacy.docx").write_bytes(b"PK\x03\x04binary-docx")
+    (local_docs / "legacy.bin").write_bytes(b"\x00\x01\x02binary-blob")
 
     reg = {
         "version": "1.1",

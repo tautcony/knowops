@@ -175,9 +175,27 @@ def normalize_doc_payload(payload: dict[str, Any]) -> str:
 
     if category == "code":
         return _render_code_doc(payload)
+    if payload.get("markdown_body"):
+        return normalize_markdown_body(payload["markdown_body"], title)
     if ext == ".md":
         return normalize_markdown_body(payload["redacted_text"], title)
     return _render_structured_plain_doc(payload)
+
+
+_ENH_START = "<!-- kb-cli:enhancement:start -->"
+_ENH_END = "<!-- kb-cli:enhancement:end -->"
+
+
+def split_enhancement_section(md_text: str) -> tuple[str, str | None]:
+    """Split a doc.md into (base_md, enhancement_block_with_markers | None)."""
+    s_idx = md_text.find(_ENH_START)
+    e_idx = md_text.find(_ENH_END)
+    if s_idx != -1 and e_idx != -1 and e_idx > s_idx:
+        end_pos = e_idx + len(_ENH_END)
+        enh_block = md_text[s_idx:end_pos]
+        base = (md_text[:s_idx].rstrip() + "\n" + md_text[end_pos:].lstrip()).rstrip() + "\n"
+        return base, enh_block
+    return md_text, None
 
 
 def normalize_items(
@@ -190,23 +208,79 @@ def normalize_items(
 ) -> dict[str, Any]:
     """Normalize staged documents (or reprocess existing docs) into sources/staging/<doc_id>/normalized.md."""
     normalized_ids: list[str] = []
+    proposed_ids: list[str] = []
 
-    if reprocess and doc_id:
-        ddir = find_doc_dir(root, doc_id)
-        if ddir and (ddir / "doc.md").is_file() and (ddir / "doc.meta.json").is_file():
-            meta = json.loads((ddir / "doc.meta.json").read_text(encoding="utf-8"))
+    if reprocess:
+        import os
+        from kb_cli.core.meta import extract_sections
+
+        docs_root = root / "kb" / "docs"
+        if not docs_root.is_dir():
+            return {"normalized": 0, "doc_ids": [], "proposed": []}
+
+        if doc_id:
+            ddir = find_doc_dir(root, doc_id)
+            doc_dirs = [ddir] if ddir else []
+        else:
+            doc_dirs = sorted(p.parent for p in docs_root.glob("*/*/*/doc.meta.json"))
+
+        for ddir in doc_dirs:
+            meta_path = ddir / "doc.meta.json"
+            md_path = ddir / "doc.md"
+            if not meta_path.is_file() or not md_path.is_file():
+                continue
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            did = meta["doc_id"]
             if categories and meta.get("category") not in categories:
-                return {"normalized": 0, "doc_ids": []}
-            md_text = (ddir / "doc.md").read_text(encoding="utf-8")
-            norm_md = normalize_markdown_body(md_text, meta["title"])
-            sdir = staging_dir(root, doc_id)
+                continue
+
+            existing_md = md_path.read_text(encoding="utf-8")
+            base_existing, enh_block = split_enhancement_section(existing_md)
+            sdir = staging_dir(root, did)
+            ingested_file = sdir / "ingested.json"
+            if ingested_file.is_file():
+                payload = json.loads(ingested_file.read_text(encoding="utf-8"))
+                norm_base = normalize_doc_payload(payload)
+            else:
+                norm_base = normalize_markdown_body(base_existing, meta["title"])
+
+            norm_md = f"{norm_base.rstrip()}\n\n{enh_block}\n" if enh_block else norm_base
             sdir.mkdir(parents=True, exist_ok=True)
             (sdir / "normalized.md").write_text(norm_md, encoding="utf-8")
-            return {"normalized": 1, "doc_ids": [doc_id]}
+
+            is_locked = bool((meta.get("governance") or {}).get("lock_human_edits"))
+            if is_locked:
+                if norm_md != existing_md:
+                    prop_meta = json.loads(json.dumps(meta))
+                    prop_meta["sections"] = extract_sections(norm_md)
+                    new_rev = int((meta.get("governance") or {}).get("revision", 1)) + 1
+                    prop_meta["governance"]["revision"] = new_rev
+                    (ddir / "doc.md.proposed").write_text(norm_md, encoding="utf-8")
+                    (ddir / "doc.meta.proposed.json").write_text(
+                        json.dumps(prop_meta, ensure_ascii=False, indent=2), encoding="utf-8"
+                    )
+                    meta["governance"]["revision"] = new_rev
+                    tmp_m = ddir / "doc.meta.json.tmp"
+                    tmp_m.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+                    os.replace(tmp_m, meta_path)
+                    proposed_ids.append(did)
+            else:
+                if norm_md != existing_md:
+                    meta["sections"] = extract_sections(norm_md)
+                    meta["governance"]["revision"] = int((meta.get("governance") or {}).get("revision", 1)) + 1
+                    tmp_m = ddir / "doc.meta.json.tmp"
+                    tmp_md = ddir / "doc.md.tmp"
+                    tmp_m.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+                    tmp_md.write_text(norm_md, encoding="utf-8")
+                    os.replace(tmp_m, meta_path)
+                    os.replace(tmp_md, md_path)
+                normalized_ids.append(did)
+
+        return {"normalized": len(normalized_ids), "doc_ids": normalized_ids, "proposed": proposed_ids}
 
     staging_root = root / "sources" / "staging"
     if not staging_root.is_dir():
-        return {"normalized": 0, "doc_ids": []}
+        return {"normalized": 0, "doc_ids": [], "proposed": []}
 
     target_ids: set[str] | None = None
     if doc_id:
@@ -235,4 +309,4 @@ def normalize_items(
         (sdir / "normalized.md").write_text(norm_md, encoding="utf-8")
         normalized_ids.append(did)
 
-    return {"normalized": len(normalized_ids), "doc_ids": normalized_ids}
+    return {"normalized": len(normalized_ids), "doc_ids": normalized_ids, "proposed": proposed_ids}

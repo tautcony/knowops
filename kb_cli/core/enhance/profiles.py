@@ -1,0 +1,178 @@
+"""Enhancement profile resolution, skill snapshotting, and profile_version fingerprinting."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from kb_cli.core.config import load_config, load_taxonomy
+from kb_cli.core.envelope import EXIT_ERROR, KBError
+
+
+@dataclass
+class ResolvedProfile:
+    profile_id: str
+    agent: str
+    model: str
+    prompt: str
+    skills: list[str]
+    timeout_sec: int
+    max_attempts: int
+    max_concurrency: int
+    skill_paths: dict[str, Path] = field(default_factory=dict)
+    profile_version: str = ""
+
+
+def _builtin_skills_root() -> Path:
+    return Path(__file__).resolve().parent.parent.parent.parent / "skills" / "enhancement"
+
+
+def resolve_skill_dir(root: Path, skill_id: str) -> Path:
+    """Resolve skills/enhancement/<skill_id>/ from workspace first, then repo built-in skills."""
+    ws_dir = root / "skills" / "enhancement" / skill_id
+    if (ws_dir / "SKILL.md").is_file():
+        return ws_dir
+    builtin_dir = _builtin_skills_root() / skill_id
+    if (builtin_dir / "SKILL.md").is_file():
+        return builtin_dir
+    raise KBError(
+        code="SKILL_NOT_FOUND",
+        message=f"Enhancement skill '{skill_id}' not found in skills/enhancement/{skill_id}/SKILL.md.",
+        exit_code=EXIT_ERROR,
+    )
+
+
+def get_enhancement_config(root: Path) -> dict[str, Any]:
+    cfg = load_config(root)
+    enh = cfg.get("enhancement") or {}
+    if not isinstance(enh, dict):
+        return {"max_concurrent_jobs": 1, "profiles": {}}
+    enh.setdefault("max_concurrent_jobs", 1)
+    enh.setdefault("profiles", {})
+    return enh
+
+
+def resolve_profile_id_for_doc(
+    root: Path,
+    *,
+    category: str,
+    scenario: str,
+    explicit_profile: str | None = None,
+) -> str | None:
+    """Resolve profile_id: explicit --profile overrides taxonomy enhancement_profile."""
+    if explicit_profile:
+        return explicit_profile
+    taxonomy = load_taxonomy(root)
+    scn_cfg = (
+        (taxonomy.get("categories") or {})
+        .get(category, {})
+        .get("scenarios", {})
+        .get(scenario, {})
+    )
+    bound = scn_cfg.get("enhancement_profile")
+    return str(bound).strip() if bound else None
+
+
+def resolve_profile(
+    root: Path,
+    *,
+    category: str,
+    scenario: str,
+    explicit_profile: str | None = None,
+) -> ResolvedProfile | None:
+    """Resolve full enhancement profile & compute deterministic profile_version SHA-256."""
+    profile_id = resolve_profile_id_for_doc(
+        root, category=category, scenario=scenario, explicit_profile=explicit_profile
+    )
+    if not profile_id:
+        return None
+
+    enh = get_enhancement_config(root)
+    profiles = enh.get("profiles") or {}
+    raw = profiles.get(profile_id)
+    if not isinstance(raw, dict):
+        raise KBError(
+            code="PROFILE_NOT_FOUND",
+            message=f"Enhancement profile '{profile_id}' is not defined in kb-cli.yaml.",
+            exit_code=EXIT_ERROR,
+        )
+
+    agent = str(raw.get("agent") or "pi")
+    model = str(raw.get("model") or "openai/gpt-4o-mini")
+    prompt = str(raw.get("prompt") or raw.get("startup_prompt") or "").strip()
+    skills = [str(s) for s in (raw.get("skills") or [])]
+    timeout_sec = int(raw.get("timeout_sec") or 1800)
+    max_attempts = int(raw.get("max_attempts") or 3)
+    max_concurrency = int(raw.get("max_concurrency") or enh.get("max_concurrent_jobs") or 1)
+
+    skill_paths: dict[str, Path] = {}
+    h = hashlib.sha256()
+    h.update(
+        json.dumps(
+            {
+                "profile_id": profile_id,
+                "agent": agent,
+                "model": model,
+                "prompt": prompt,
+                "skills": skills,
+                "timeout_sec": timeout_sec,
+                "max_attempts": max_attempts,
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        ).encode("utf-8")
+    )
+    for sid in skills:
+        sdir = resolve_skill_dir(root, sid)
+        skill_paths[sid] = sdir
+        for fpath in sorted(p for p in sdir.rglob("*") if p.is_file()):
+            rel = fpath.relative_to(sdir).as_posix()
+            h.update(f"|{sid}/{rel}|".encode("utf-8"))
+            h.update(fpath.read_bytes())
+
+    return ResolvedProfile(
+        profile_id=profile_id,
+        agent=agent,
+        model=model,
+        prompt=prompt,
+        skills=skills,
+        timeout_sec=timeout_sec,
+        max_attempts=max_attempts,
+        max_concurrency=max_concurrency,
+        skill_paths=skill_paths,
+        profile_version=f"sha256:{h.hexdigest()}",
+    )
+
+
+def snapshot_profile_to_dir(profile: ResolvedProfile, dest_dir: Path) -> list[Path]:
+    """Copy profile config and skill directories into job snapshot dir. Returns snapped SKILL.md paths."""
+    skills_dest = dest_dir / "skills"
+    skills_dest.mkdir(parents=True, exist_ok=True)
+    snapped_skill_files: list[Path] = []
+    for sid in profile.skills:
+        src_dir = profile.skill_paths[sid]
+        dst_dir = skills_dest / sid
+        if dst_dir.exists():
+            shutil.rmtree(dst_dir)
+        shutil.copytree(src_dir, dst_dir)
+        snapped_skill_files.append(dst_dir / "SKILL.md")
+
+    profile_meta = {
+        "profile_id": profile.profile_id,
+        "profile_version": profile.profile_version,
+        "agent": profile.agent,
+        "model": profile.model,
+        "prompt": profile.prompt,
+        "skills": profile.skills,
+        "timeout_sec": profile.timeout_sec,
+        "max_attempts": profile.max_attempts,
+    }
+    (dest_dir / "profile.json").write_text(
+        json.dumps(profile_meta, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    return snapped_skill_files

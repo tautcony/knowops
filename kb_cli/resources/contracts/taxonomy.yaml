@@ -48,46 +48,87 @@ categories:
       overall_arch:
         label: "总体架构图"
         parser: "doc_diagram"
+        parsers:
+          - formats: [".png", ".jpg", ".jpeg", ".svg", ".drawio", ".puml", ".mmd", ".mermaid"]
+            parser: "doc_diagram"
+          - formats: [".md", ".txt"]
+            parser: "text"
         template: "templates/doc_product.md"
         default_source_types: ["local_dir", "upload"]
       deployment_arch:
         label: "部署架构图"
         parser: "doc_diagram"
+        parsers:
+          - formats: [".png", ".jpg", ".jpeg", ".svg", ".drawio", ".puml", ".mmd", ".mermaid"]
+            parser: "doc_diagram"
+          - formats: [".md", ".txt"]
+            parser: "text"
         template: "templates/doc_product.md"
         default_source_types: ["local_dir", "upload"]
       data_dictionary:
         label: "数据字典"
         parser: "doc_table"
+        parsers:
+          - formats: [".xlsx", ".xlsm", ".csv"]
+            parser: "doc_table"
+          - formats: [".md", ".txt"]
+            parser: "text"
         template: "templates/doc_product.md"
         default_source_types: ["local_dir", "upload", "git"]
       core_data_flow:
         label: "核心数据流向图"
         parser: "doc_diagram"
+        parsers:
+          - formats: [".png", ".jpg", ".jpeg", ".svg", ".drawio", ".puml", ".mmd", ".mermaid"]
+            parser: "doc_diagram"
+          - formats: [".md", ".txt"]
+            parser: "text"
         template: "templates/doc_product.md"
         default_source_types: ["local_dir", "upload"]
       online_api:
         label: "联机接口定义"
         parser: "doc_api"
+        parsers:
+          - formats: [".json", ".yaml", ".yml", ".md", ".txt", ".csv"]
+            parser: "doc_api"
         template: "templates/doc_product.md"
         default_source_types: ["git", "local_dir", "upload"]
       batch_api:
         label: "批量接口定义"
         parser: "doc_api"
+        parsers:
+          - formats: [".json", ".yaml", ".yml", ".md", ".txt", ".csv"]
+            parser: "doc_api"
         template: "templates/doc_product.md"
         default_source_types: ["git", "local_dir", "upload"]
       requirement_spec:
         label: "需求说明书"
         parser: "doc_office"
+        parsers:
+          - formats: [".docx", ".pdf"]
+            parser: "doc_office"
+          - formats: [".md", ".txt"]
+            parser: "text"
         template: "templates/doc_product.md"
         default_source_types: ["local_dir", "upload"]
       tech_design:
         label: "技术方案"
         parser: "doc_office"
+        parsers:
+          - formats: [".docx", ".pdf"]
+            parser: "doc_office"
+          - formats: [".md", ".txt"]
+            parser: "text"
         template: "templates/doc_product.md"
         default_source_types: ["git", "local_dir", "upload"]
       user_story:
         label: "用户故事"
         parser: "doc_table"
+        parsers:
+          - formats: [".xlsx", ".xlsm", ".csv"]
+            parser: "doc_table"
+          - formats: [".md", ".txt"]
+            parser: "text"
         template: "templates/doc_product.md"
         default_source_types: ["export", "local_dir"]
 
