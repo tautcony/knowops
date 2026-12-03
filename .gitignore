@@ -37,3 +37,6 @@ kb/docs/**/*.proposed
 kb/docs/**/*.proposed.json
 reports/
 .kb-cli.lock
+
+# Node
+node_modules/

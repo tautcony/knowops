@@ -1,0 +1,465 @@
+"""Agent knowledge enhancement queue HTTP APIs."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, Header, HTTPException, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+
+from kb_cli.core.config import load_config, load_taxonomy
+from kb_cli.core.doc_utils import find_doc_dir, sha256_text, utc_now_iso
+from kb_cli.core.index import _compute_llm_processing_state
+from kb_cli.web.enhance_store import (
+    ACTIVE_JOB_STATUSES,
+    append_job_event,
+    compute_profile_version,
+    enhance_job_dir,
+    get_latest_worker_heartbeat,
+    new_job_id,
+    open_jobs_db,
+    row_to_job,
+)
+
+router = APIRouter(prefix="/api/enhancement", tags=["enhancement"])
+
+
+class EnhancementDocRef(BaseModel):
+    doc_id: str
+    expected_revision: int
+
+
+class EnhancementSubmitRequest(BaseModel):
+    docs: list[EnhancementDocRef] = Field(min_length=1)
+    profile_id: str | None = None
+    reference_doc_ids: list[str] = Field(default_factory=list)
+    mode: str = Field(default="submit")  # submit | rerun
+
+
+def _root(request: Request) -> Path:
+    return Path(request.app.state.workspace_root)
+
+
+def _list_available_skills(root: Path) -> list[dict[str, Any]]:
+    skills_dir = root / "skills" / "enhancement"
+    if not skills_dir.is_dir():
+        return []
+    items: list[dict[str, Any]] = []
+    for child in sorted(skills_dir.iterdir()):
+        skill_md = child / "SKILL.md"
+        if child.is_dir() and skill_md.is_file():
+            items.append(
+                {
+                    "skill_id": child.name,
+                    "path": f"skills/enhancement/{child.name}/SKILL.md",
+                    "content": skill_md.read_text(encoding="utf-8"),
+                }
+            )
+    return items
+
+
+def _resolve_profile_id(
+    doc_meta: dict[str, Any],
+    explicit_profile_id: str | None,
+    taxonomy: dict[str, Any],
+) -> str | None:
+    if explicit_profile_id:
+        return explicit_profile_id
+    cat = doc_meta.get("category")
+    scn = doc_meta.get("scenario")
+    scn_cfg = ((taxonomy.get("categories") or {}).get(cat) or {}).get("scenarios", {}).get(scn) or {}
+    return scn_cfg.get("enhancement_profile")
+
+
+def _snapshot_job_inputs(
+    root: Path,
+    *,
+    job_id: str,
+    ddir: Path,
+    meta: dict[str, Any],
+    profile_id: str,
+    profile: dict[str, Any],
+    skills_contents: dict[str, str],
+    reference_doc_ids: list[str],
+) -> Path:
+    jdir = enhance_job_dir(root, job_id)
+    jdir.mkdir(parents=True, exist_ok=True)
+    md_text = (ddir / "doc.md").read_text(encoding="utf-8") if (ddir / "doc.md").is_file() else ""
+    (jdir / "input.md").write_text(md_text, encoding="utf-8")
+    (jdir / "input.meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    (jdir / "profile.json").write_text(
+        json.dumps({"profile_id": profile_id, **profile}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    if skills_contents:
+        sdir = jdir / "skills"
+        sdir.mkdir(parents=True, exist_ok=True)
+        for sid, scontent in skills_contents.items():
+            (sdir / f"{sid}.md").write_text(scontent, encoding="utf-8")
+    if reference_doc_ids:
+        refs = []
+        for rdoc_id in reference_doc_ids:
+            rddir = find_doc_dir(root, rdoc_id)
+            if rddir and (rddir / "doc.md").is_file():
+                refs.append({"doc_id": rdoc_id, "content": (rddir / "doc.md").read_text(encoding="utf-8")})
+        (jdir / "references.json").write_text(json.dumps(refs, ensure_ascii=False, indent=2), encoding="utf-8")
+    return jdir
+
+
+@router.get("/profiles")
+def api_get_profiles(request: Request) -> dict[str, Any]:
+    root = _root(request)
+    cfg = load_config(root)
+    enh = cfg.get("enhancement") or {}
+    profiles = enh.get("profiles") or {}
+    skills = _list_available_skills(root)
+    return {
+        "max_concurrent_jobs": enh.get("max_concurrent_jobs", 1),
+        "profiles": profiles,
+        "available_skills": [{"skill_id": s["skill_id"], "path": s["path"]} for s in skills],
+        "available_agents": ["pi"],
+    }
+
+
+@router.get("/jobs")
+def api_list_jobs(
+    request: Request,
+    doc_id: str | None = None,
+    status: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> dict[str, Any]:
+    root = _root(request)
+    conn = open_jobs_db(root)
+    try:
+        where: list[str] = []
+        params: list[Any] = []
+        if doc_id:
+            where.append("doc_id = ?")
+            params.append(doc_id)
+        if status:
+            where.append("status = ?")
+            params.append(status)
+        where_sql = (" WHERE " + " AND ".join(where)) if where else ""
+        total = conn.execute(f"SELECT COUNT(*) FROM jobs{where_sql}", params).fetchone()[0]
+        rows = conn.execute(
+            f"SELECT * FROM jobs{where_sql} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+            [*params, limit, offset],
+        ).fetchall()
+        heartbeat = get_latest_worker_heartbeat(conn)
+        return {
+            "total": total,
+            "jobs": [row_to_job(r) for r in rows],
+            "worker_heartbeat": heartbeat,
+        }
+    finally:
+        conn.close()
+
+
+@router.post("/jobs", status_code=202)
+def api_submit_jobs(
+    request: Request,
+    body: EnhancementSubmitRequest,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> JSONResponse:
+    root = _root(request)
+    if body.mode not in ("submit", "rerun"):
+        raise HTTPException(status_code=400, detail={"code": "INVALID_MODE", "message": "mode must be 'submit' or 'rerun'."})
+
+    req_hash = sha256_text(body.model_dump_json())
+    conn = open_jobs_db(root)
+    try:
+        if idempotency_key:
+            idem_row = conn.execute(
+                "SELECT * FROM idempotency_keys WHERE idempotency_key = ?",
+                (idempotency_key,),
+            ).fetchone()
+            if idem_row:
+                if idem_row["request_hash"] != req_hash:
+                    raise HTTPException(
+                        status_code=409,
+                        detail={"code": "IDEMPOTENCY_CONFLICT", "message": "Idempotency-Key reused with different payload."},
+                    )
+                return JSONResponse(
+                    status_code=int(idem_row["status_code"]),
+                    content=json.loads(idem_row["response_json"]),
+                )
+
+        cfg = load_config(root)
+        taxonomy = load_taxonomy(root)
+        profiles = (cfg.get("enhancement") or {}).get("profiles") or {}
+        all_skills = {s["skill_id"]: s["content"] for s in _list_available_skills(root)}
+
+        results: list[dict[str, Any]] = []
+        single_doc_mode = len(body.docs) == 1
+
+        for ref in body.docs:
+            ddir = find_doc_dir(root, ref.doc_id)
+            if not ddir or not (ddir / "doc.meta.json").is_file():
+                if single_doc_mode:
+                    raise HTTPException(status_code=404, detail={"code": "DOC_NOT_FOUND", "message": f"Document '{ref.doc_id}' not found."})
+                results.append({"doc_id": ref.doc_id, "outcome": "not_found", "message": "Document not found."})
+                continue
+
+            meta = json.loads((ddir / "doc.meta.json").read_text(encoding="utf-8"))
+            current_rev = int((meta.get("governance") or {}).get("revision", 1))
+            if ref.expected_revision != current_rev:
+                if single_doc_mode:
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "code": "REVISION_CONFLICT",
+                            "message": f"Revision mismatch for '{ref.doc_id}': expected {ref.expected_revision}, current is {current_rev}.",
+                            "current_revision": current_rev,
+                        },
+                    )
+                results.append(
+                    {
+                        "doc_id": ref.doc_id,
+                        "outcome": "revision_conflict",
+                        "expected_revision": ref.expected_revision,
+                        "current_revision": current_rev,
+                    }
+                )
+                continue
+
+            # Check active job
+            ph = ",".join("?" for _ in ACTIVE_JOB_STATUSES)
+            active_row = conn.execute(
+                f"SELECT * FROM jobs WHERE doc_id = ? AND status IN ({ph}) LIMIT 1",
+                [ref.doc_id, *ACTIVE_JOB_STATUSES],
+            ).fetchone()
+            if active_row:
+                results.append(
+                    {
+                        "doc_id": ref.doc_id,
+                        "outcome": "already_active",
+                        "job_id": active_row["job_id"],
+                        "status": active_row["status"],
+                        "profile_id": active_row["profile_id"],
+                    }
+                )
+                continue
+
+            # Check already_current when mode == submit
+            llm_state = _compute_llm_processing_state(meta)
+            if body.mode == "submit" and llm_state == "current":
+                results.append({"doc_id": ref.doc_id, "outcome": "already_current", "llm_processing_state": llm_state})
+                continue
+
+            pid = _resolve_profile_id(meta, body.profile_id, taxonomy)
+            if not pid:
+                results.append({"doc_id": ref.doc_id, "outcome": "no_profile", "message": "No enhancement profile configured for this document."})
+                continue
+            if pid not in profiles:
+                if single_doc_mode:
+                    raise HTTPException(status_code=400, detail={"code": "PROFILE_NOT_FOUND", "message": f"Enhancement profile '{pid}' not found."})
+                results.append({"doc_id": ref.doc_id, "outcome": "profile_not_found", "profile_id": pid})
+                continue
+
+            profile = profiles[pid]
+            skill_ids = list(profile.get("skills") or [])
+            skills_contents = {sid: all_skills.get(sid, "") for sid in skill_ids}
+            prof_ver = compute_profile_version(profile, skills_contents)
+            base_fp = (meta.get("source") or {}).get("content_hash") or sha256_text(
+                (ddir / "doc.md").read_text(encoding="utf-8") if (ddir / "doc.md").is_file() else ""
+            )
+
+            job_id = new_job_id()
+            snap_dir = _snapshot_job_inputs(
+                root,
+                job_id=job_id,
+                ddir=ddir,
+                meta=meta,
+                profile_id=pid,
+                profile=profile,
+                skills_contents=skills_contents,
+                reference_doc_ids=body.reference_doc_ids,
+            )
+            now = utc_now_iso()
+            max_attempts = int(profile.get("max_attempts", 3))
+            conn.execute(
+                """
+                INSERT INTO jobs (
+                    job_id, doc_id, base_revision, base_fingerprint, profile_id, profile_version,
+                    mode, status, phase, attempt, max_attempts, reference_doc_ids_json,
+                    snapshot_dir, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 'queued', 0, ?, ?, ?, ?)
+                """,
+                (
+                    job_id,
+                    ref.doc_id,
+                    current_rev,
+                    base_fp,
+                    pid,
+                    prof_ver,
+                    body.mode,
+                    max_attempts,
+                    json.dumps(body.reference_doc_ids, ensure_ascii=False),
+                    str(snap_dir),
+                    now,
+                ),
+            )
+            append_job_event(
+                conn,
+                job_id,
+                phase="queued",
+                event_type="submitted",
+                message=f"Queued enhancement job ({pid}, mode={body.mode}).",
+                payload={"profile_id": pid, "profile_version": prof_ver, "base_revision": current_rev},
+            )
+            results.append(
+                {
+                    "doc_id": ref.doc_id,
+                    "outcome": "queued",
+                    "job_id": job_id,
+                    "profile_id": pid,
+                    "profile_version": prof_ver,
+                }
+            )
+
+        payload = {"ok": True, "mode": body.mode, "results": results}
+        if idempotency_key:
+            conn.execute(
+                """
+                INSERT INTO idempotency_keys (idempotency_key, request_hash, status_code, response_json, created_at)
+                VALUES (?, ?, 202, ?, ?)
+                """,
+                (idempotency_key, req_hash, json.dumps(payload, ensure_ascii=False), utc_now_iso()),
+            )
+        conn.commit()
+        return JSONResponse(status_code=202, content=payload)
+    finally:
+        conn.close()
+
+
+@router.get("/jobs/{job_id}")
+def api_get_job(request: Request, job_id: str, after_event: int = 0) -> dict[str, Any]:
+    root = _root(request)
+    conn = open_jobs_db(root)
+    try:
+        row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail={"code": "JOB_NOT_FOUND", "message": f"Job '{job_id}' not found."})
+        job = row_to_job(row)
+        event_rows = conn.execute(
+            "SELECT * FROM job_events WHERE job_id = ? AND event_id > ? ORDER BY event_id ASC",
+            (job_id, after_event),
+        ).fetchall()
+        events = [
+            {
+                "event_id": r["event_id"],
+                "job_id": r["job_id"],
+                "phase": r["phase"],
+                "event_type": r["event_type"],
+                "message": r["message"],
+                "payload": json.loads(r["payload_json"] or "{}"),
+                "created_at": r["created_at"],
+            }
+            for r in event_rows
+        ]
+        last_event_id = events[-1]["event_id"] if events else after_event
+
+        candidate_content = None
+        if job.get("candidate_path") and Path(job["candidate_path"]).is_file():
+            candidate_content = Path(job["candidate_path"]).read_text(encoding="utf-8")
+
+        return {
+            "job": job,
+            "candidate_content": candidate_content,
+            "events": events,
+            "last_event_id": last_event_id,
+        }
+    finally:
+        conn.close()
+
+
+@router.post("/jobs/{job_id}/retry", status_code=202)
+def api_retry_job(request: Request, job_id: str) -> dict[str, Any]:
+    root = _root(request)
+    conn = open_jobs_db(root)
+    try:
+        row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail={"code": "JOB_NOT_FOUND", "message": f"Job '{job_id}' not found."})
+        if row["status"] not in ("failed", "cancelled", "superseded"):
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "JOB_NOT_RETRYABLE", "message": f"Cannot retry job in status '{row['status']}'."},
+            )
+        ph = ",".join("?" for _ in ACTIVE_JOB_STATUSES)
+        active = conn.execute(
+            f"SELECT job_id FROM jobs WHERE doc_id = ? AND status IN ({ph}) LIMIT 1",
+            [row["doc_id"], *ACTIVE_JOB_STATUSES],
+        ).fetchone()
+        if active:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "JOB_ALREADY_ACTIVE", "message": f"Document already has active job '{active['job_id']}'."},
+            )
+
+        new_id = new_job_id()
+        now = utc_now_iso()
+        conn.execute(
+            """
+            INSERT INTO jobs (
+                job_id, doc_id, base_revision, base_fingerprint, profile_id, profile_version,
+                mode, status, phase, attempt, max_attempts, reference_doc_ids_json,
+                snapshot_dir, parent_job_id, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 'queued', 0, ?, ?, ?, ?, ?)
+            """,
+            (
+                new_id,
+                row["doc_id"],
+                row["base_revision"],
+                row["base_fingerprint"],
+                row["profile_id"],
+                row["profile_version"],
+                row["mode"],
+                row["max_attempts"],
+                row["reference_doc_ids_json"],
+                row["snapshot_dir"],
+                job_id,
+                now,
+            ),
+        )
+        append_job_event(
+            conn,
+            new_id,
+            phase="queued",
+            event_type="retried",
+            message=f"Retried from job {job_id}.",
+            payload={"parent_job_id": job_id},
+        )
+        conn.commit()
+        return {"ok": True, "job_id": new_id, "parent_job_id": job_id, "status": "queued"}
+    finally:
+        conn.close()
+
+
+@router.post("/jobs/{job_id}/cancel")
+def api_cancel_job(request: Request, job_id: str) -> dict[str, Any]:
+    root = _root(request)
+    conn = open_jobs_db(root)
+    try:
+        row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail={"code": "JOB_NOT_FOUND", "message": f"Job '{job_id}' not found."})
+        if row["status"] in ("succeeded", "cancelled", "failed", "superseded"):
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "JOB_ALREADY_TERMINAL", "message": f"Job '{job_id}' is already '{row['status']}'."},
+            )
+        conn.execute(
+            "UPDATE jobs SET status = 'cancelled', phase = 'cancelled', finished_at = ? WHERE job_id = ?",
+            (utc_now_iso(), job_id),
+        )
+        append_job_event(conn, job_id, phase="cancelled", event_type="cancelled", message="Job cancelled via Web UI.")
+        conn.commit()
+        return {"ok": True, "job_id": job_id, "status": "cancelled"}
+    finally:
+        conn.close()

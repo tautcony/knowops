@@ -75,6 +75,8 @@ def load_config(root: Path) -> dict[str, Any]:
     search_cfg = data.setdefault("search", {})
     search_cfg.setdefault("default_status", "published")
     search_cfg.setdefault("include_needs_review", True)
+    web_cfg = data.setdefault("web", {})
+    web_cfg.setdefault("port", 8765)
     return data
 
 
