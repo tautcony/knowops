@@ -34,7 +34,8 @@
     },
     "category": {
       "type": "string",
-      "enum": ["code", "product_doc", "log", "test", "release", "other"]
+      "enum": ["code", "product_doc", "log", "test", "release", "other"],
+      "description": "6 大类编码；与 scenario 的合法组合由 kb-cli validate 对照 taxonomy.yaml 强制校验"
     },
     "scenario": {
       "type": "string",
@@ -178,7 +179,8 @@
         "raw_path": { "type": "string" },
         "content_hash": {
           "type": "string",
-          "pattern": "^sha256:[a-f0-9]{16,64}$"
+          "pattern": "^sha256:[a-f0-9]{64}$",
+          "description": "完整 64 位小写十六进制 SHA-256 哈希"
         },
         "ingested_at": { "type": "string", "format": "date-time" },
         "pipeline_version": { "type": ["string", "null"] }
@@ -197,7 +199,8 @@
         "revision": { "type": "integer", "minimum": 1 },
         "update_state": {
           "type": "string",
-          "enum": ["synced", "needs_review", "pending_merge"]
+          "enum": ["synced", "needs_review"],
+          "description": "入 Git 的审核同步态；人工锁冲突 pending_merge 仅作为本地态由 .proposed 与 sync-state.json 维护"
         },
         "confidence": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
         "issues": {

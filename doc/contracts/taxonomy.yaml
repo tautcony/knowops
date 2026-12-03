@@ -8,21 +8,25 @@ categories:
       java:
         label: "JAVA"
         parser: "code_java"
+        codegraph_enabled: true
         template: "templates/doc_code.md"
         default_source_types: ["git"]
       sql:
         label: "SQL"
         parser: "code_sql"
+        codegraph_enabled: true
         template: "templates/doc_code.md"
         default_source_types: ["git", "local_dir"]
       shell:
         label: "SHELL"
         parser: "code_shell"
+        codegraph_enabled: true
         template: "templates/doc_code.md"
         default_source_types: ["git", "local_dir"]
       db_pkg_prc:
         label: "数据库存储过程PKG\\PRC"
         parser: "code_pkg_prc"
+        codegraph_enabled: true
         template: "templates/doc_code.md"
         default_source_types: ["git", "export"]
 
@@ -157,8 +161,10 @@ categories:
         default_source_types: ["local_dir", "upload"]
 
 # 非 Git 文件名版本/日期后缀剥离正则（用于归一生成稳定 source_key）
+# 若同目录同时存在多个文件归一后命中同一 source_key，sync 报错并提示人工清理或用 kb-cli update 显式绑定
 source_key_normalize_patterns:
   - "_v\\d+(\\.\\d+)*$"
   - "-v\\d+(\\.\\d+)*$"
   - "_20\\d{6}$"
   - "-20\\d{6}$"
+source_key_conflict_policy: "error" # error（默认阻断并报错）| latest_mtime（仅按配置启用并输出 warning）

@@ -8,61 +8,70 @@
 
 | Skill | 核心规则职责 | 底层调用命令 |
 |---|---|---|
-| **`gov-sync`** | 确认同步范围（单仓/全量/指定 Tag），识别变更文件并汇总增量清单 | `kb-cli sync --all --json` |
-| **`gov-ingest`** | 校验文件是否命中 6 大类 25 场景解析器；对架构图等非纯文本调用多模态提取结构化说明；核查脱敏结果 | `kb-cli ingest --changed --json` |
-| **`gov-normalize`** | 依据 `rules/templates/` 与场景规范，指导 LLM 将非结构化原始文本规整为标准 `doc.md`（不破坏人工锁） | `kb-cli normalize --changed --json` |
-| **`gov-meta`** | 依据 `rules/taxonomy.yaml` 受控词表抽取摘要、标签、实体与跨类关系（`implements`、`uses_config`、`causes` 等），严禁覆盖 `curated` | `kb-cli meta --changed --json` |
-| **`gov-validate`** | 执行质量门禁，对报错项给出具体修复建议（缺字段、断链、敏感词残留） | `kb-cli validate --strict --json` |
-| **`gov-index`** | 校验通过后增量刷新本地索引，确保管理端与 Agent 立即可查 | `kb-cli index --json` |
+| **`gov-sync`** | 确认同步范围（单仓/全量/指定 Tag），识别变更与未完成重试项并汇总清单 | `kb-cli sync --all --json` |
+| **`gov-ingest`** | 按 6 大类 25 场景分发解析、**强制执行前置脱敏**并抽取 `code` 类 CodeGraph；未支持格式记入 `unsupported` | `kb-cli ingest --changed --json` |
+| **`gov-normalize`** | 依据 `rules/templates/` 规整标准 `doc.md`（默认确定性，可选 `--with-llm` 经 OpenAI 兼容接口润色，不破坏人工锁） | `kb-cli normalize --changed --json` |
+| **`gov-meta`** | 提取行号、哈希、Git 坐标与 CodeGraph 实体；可选 `--with-llm` 依据 `taxonomy.yaml` 补全摘要与显式关系，严禁覆盖 `curated` | `kb-cli meta --changed --json` |
+| **`gov-validate`** | 执行质量门禁（Schema、taxonomy 组合、断链、脱敏漏检），对报错项给出修复建议 | `kb-cli validate --strict --json` |
+| **`gov-index`** | 校验通过后在 SQLite 单事务内刷新索引与 CodeGraph 并导出 `catalog.json` | `kb-cli index --json` |
 
 ---
 
 ## 2. Part 2：提问分析 Agent Skill 组（`skills/agent/`）
 
-### 2.1 五步渐进式取数与分析流程
+> **只读权限边界**：Part 2 问答 Skill 仅允许调用只读命令（`browse`、`search`、`codegraph`、`fetch`、`expand` 以及只读状态查询 `source status`），严禁读取 `sources/archive/` 原始未脱敏件或调用任何治理写入命令。（注：`SKILL.md` 属于 Agent 行为规范；若宿主环境开放了通用 Shell/文件工具，硬权限隔离需由宿主工具/路径白名单配合。）
 
-避免把整库文档塞入上下文，强制遵循“先粗筛 → 再精查 → 按需拉片段 → 跨类扩展 → 核验作答”：
+### 2.1 渐进式取数与双引擎分析流程
+
+避免把整库文档塞入上下文，强制遵循“目录路由 → 文档检索 / 代码 CodeGraph 检索 → 带版本校验拉取原文 → 跨类扩展 → 核验作答”：
 
 ```text
-用户提问（例："批量跑批失败报 ORA-01555，涉及哪些 PKG、批量接口、配置和历史生产问题？"）
+用户提问（例："批量跑批失败报 ORA-01555，涉及哪些 PKG、Java 调用链、批量接口、配置和历史生产问题？"）
   │
-  ├─ Step 1: kb-browse  ──▶ kb-cli browse --category code,product_doc,log,test,other --json
-  │                         扫描 catalog.json，锁定相关大类与候选 doc_id
-  ├─ Step 2: kb-search  ──▶ kb-cli search "ORA-01555" --category code,log,test --top-k 10 --json
-  │                         定位具体命中的文档、章节锚点与行号区间
-  ├─ Step 3: kb-fetch   ──▶ kb-cli fetch <doc_id> --lines <start>-<end> --with-meta --json
-  │                         仅读取命中的原文片段 + curated.notes
-  ├─ Step 4: kb-expand  ──▶ kb-cli expand <doc_id> --depth 1 --json
-  │                         沿 relations / entities 展开关联的批量接口、配置项与历史生产问题
-  └─ Step 5: kb-analyze ──▶ 综合多源证据，输出带精确引用的分析结论与证据缺口说明
+  ├─ Step 1: kb-browse     ──▶ kb-cli browse --category code,product_doc,log,test,other --tags <t1,t2> --json
+  │                            充分利用分类分层、tag_type 与标签先锁定候选大类与 doc_id
+  ├─ Step 2a: kb-search    ──▶ kb-cli search "ORA-01555" --category product_doc,log,test,other --top-k 10 --json
+  │                            先按分类/标签/实体/关联缩圈，再对候选 doc.md 直接 rg 命中精确行号与章节
+  ├─ Step 2b: kb-codegraph ──▶ kb-cli codegraph "PKG_BATCH_SETTLE" --mode callers --depth 2 --json
+  │                            对 code 类（Java/SQL/Shell/PKG）通过 CodeGraph 追查符号定义、调用链、表读写与配置引用
+  ├─ Step 3: kb-fetch      ──▶ kb-cli fetch <doc_id> --lines <start>-<end> --revision <rev> --with-meta --json
+  │                            读取最新原文片段 + curated.notes；若返回 REVISION_MISMATCH 则重查最新行号
+  ├─ Step 4: kb-expand     ──▶ kb-cli expand <doc_id> --depth 1 --json
+  │                            沿显式 relations 展开上下游（共享实体候选仅作线索，不当直接因果证据）
+  └─ Step 5: kb-analyze    ──▶ 综合多源证据，输出带精确引用的分析结论（标明待审核状态与缺口原因）
 ```
 
 ### 2.2 各 Agent Skill 职责定义
 
 | Skill | 触发时机 | 标准调用 |
 |---|---|---|
-| **`kb-browse`** | 面对宽泛/探索性问题，先摸清知识库覆盖哪些大类与文档 | `kb-cli browse --category <cat> --scenario <sc> --status published --json` |
-| **`kb-search`** | 已知具体错误码、接口名、表名、配置项或业务关键词 | `kb-cli search "<query>" --category <c1,c2> --top-k 10 --json` |
-| **`kb-fetch`** | 已锁定候选 `doc_id` 与章节/行号，拉取精确原文进行核验 | `kb-cli fetch <doc_id> --section "<anchor>" --with-meta --json` |
+| **`kb-browse`** | 面对宽泛/探索性问题，先用分类分层与标签体系摸清覆盖范围与候选文档 | `kb-cli browse --category <c1,c2> --scenario <s1,s2> --tags <t1,t2> --status published --json` |
+| **`kb-search`** | 充分利用分类、标签、实体与关联邻域缩圈后，直接对候选 `doc.md` 定向 `rg` 检索（支持任意长度中文词、错误码、配置键与正则） | `kb-cli search "<query>" --category <c1,c2> --tags <t1,t2> --top-k 10 --json` |
+| **`kb-codegraph`** | 涉及代码实现（Java/SQL/Shell/PKG\PRC）、方法调用链、表读写或配置引用时**优先使用** | `kb-cli codegraph "<symbol>" --mode symbol\|callers\|callees\|tables\|config --depth 2 --json` |
+| **`kb-fetch`** | 已锁定候选 `doc_id` 与章节/行号，拉取最新原文核验（透传 `revision` 防并发错行） | `kb-cli fetch <doc_id> --section "<anchor>" --revision <rev> --with-meta --json` |
 | **`kb-expand`** | 单篇文档信息不足，需要跨类追查上下游依赖（代码 ↔ 接口 ↔ 配置 ↔ 生产问题） | `kb-cli expand <doc_id> --depth 1 --direction both --json` |
-| **`kb-analyze`** | 最终综合分析与回答生成（主控编排 Skill） | 编排调用上述 4 个 Skill |
+| **`kb-analyze`** | 最终综合分析与回答生成（主控编排 Skill） | 编排调用上述 5 个只读 Skill |
 
 ---
 
 ## 3. `kb-analyze` 强制分析纪律（写入 `SKILL.md`）
 
-1. **禁止凭摘要下结论**：`catalog.json` 中的 `summary` 仅用于路由；凡涉及具体参数、逻辑、错误码、处置步骤的结论，必须经 `kb-cli fetch` 读取原文核验。
-2. **强制精确引用**：每条关键结论后必须附带来源链接：
-   - 标准格式：`[<doc_id>#<章节>](kb/docs/<category>/<scenario>/<doc_id>/doc.md#L<start>-L<end>)`
-   - 若来源于 Git 仓，补充标注 `repo + file_path + commit_sha`（便于开发直接定位代码行）。
-3. **优先采信人工修订与已发布状态**：
-   - 默认只检索 `status=published`（排除 `deprecated`）；
-   - 当 `doc.meta.json` 包含 `curated.notes` 时，必须将其作为高优先级补充依据。
-4. **冲突与缺口透明披露**：
-   - 多篇文档结论不一致时，明确并列展示冲突文档、状态及 `revision`/更新时间，不擅自掩盖；
-   - 检索不到依据时，明确说明“知识库当前未覆盖该问题”，列出已检索的大类/关键词及可能缺失的数据源类别，**严禁编造**。
-5. **标准回答结构**：
+1. **禁止凭摘要下结论**：`browse` 返回的 `summary` 仅用于路由；凡涉及具体参数、逻辑、错误码、处置步骤的结论，必须经 `kb-cli fetch` 或 `kb-cli codegraph` 核验最新原文/符号定义。
+2. **代码问题优先走 CodeGraph**：涉及类/方法/存储过程调用链、表读写或配置消费关系时，必须通过 `kb-cli codegraph` 获取结构化边证据，禁止仅凭全文关键词猜测调用关系；对 `resolution_status=unresolved` 的边，只能作为待核验线索，不得直接断言为已证实调用。
+3. **强制精确引用与并发一致性**：
+   - `search → fetch` 必须透传 `revision`；若因并发更新返回 `REVISION_MISMATCH`，须重新检索最新位置后再作答，确保引用始终指向最新文档。
+   - 标准格式：`[<doc_id>@rev<N>#<章节>](kb/docs/<category>/<scenario>/<doc_id>/doc.md#L<start>-L<end>)`
+   - 若来源于 Git 仓或 CodeGraph，补充标注 `repo + file_path + symbol/行号 + commit_sha`。
+4. **待审核状态与人工修订透明处理**：
+   - 默认检索 `status=published`（排除 `deprecated`），是否包含 `update_state=needs_review`（待审核）遵循 `kb-cli.yaml` 的 `search.include_needs_review` 配置（默认 `true`）；
+   - 若引用的文档处于 `update_state=needs_review`，必须在引用处显式标注 **`[待审核]`**；
+   - 当 `doc.meta.json` 包含 `curated.notes` 时，将其作为高优先级补充依据；`expand` 返回的 `shared_entity_candidates` 仅作为进一步核验线索，不得直接当作因果结论。
+5. **冲突、放宽召回与缺口分类披露**：
+   - 自动缩圈（Agent 自行推断的 `--category`/`--tags`）零命中时，可放宽为全库检索重试；但**用户显式指定的过滤条件不得擅自丢弃**；
+   - 多篇文档结论不一致时，并列展示冲突文档、状态、`update_state` 及 `revision`/更新时间，不擅自掩盖；
+   - 零命中或证据不足时，必须检查响应中的 `degraded_sources`（或调用只读 `kb-cli source status --json`），明确区分原因：**知识库无匹配** / **相关数据源同步或解析失败** / **文件格式未支持或索引/CodeGraph 未就绪**，列出已检索范围，**严禁编造**。
+6. **标准回答结构**：
    - **结论摘要**（直接回答核心问题）
-   - **详细分析与证据链**（按因果或跨类维度展开，逐条附带精确引用）
-   - **引用来源清单**（汇总涉及的 `doc_id`、类别、版本/Commit）
+   - **详细分析与证据链**（按因果或跨类维度展开，逐条附带精确引用；待审核文档标注 `[待审核]`）
+   - **引用来源清单**（汇总涉及的 `doc_id@rev`、类别、CodeGraph 符号/Commit）
    - **缺口或待确认项**（如有）
