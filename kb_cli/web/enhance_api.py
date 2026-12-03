@@ -145,9 +145,9 @@ def api_list_jobs(
             where.append("status = ?")
             params.append(status)
         where_sql = (" WHERE " + " AND ".join(where)) if where else ""
-        total = conn.execute(f"SELECT COUNT(*) FROM jobs{where_sql}", params).fetchone()[0]
+        total = conn.execute(f"SELECT COUNT(*) FROM enhancement_jobs{where_sql}", params).fetchone()[0]
         rows = conn.execute(
-            f"SELECT * FROM jobs{where_sql} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+            f"SELECT * FROM enhancement_jobs{where_sql} ORDER BY submitted_at DESC LIMIT ? OFFSET ?",
             [*params, limit, offset],
         ).fetchall()
         heartbeat = get_latest_worker_heartbeat(conn)
@@ -230,7 +230,7 @@ def api_submit_jobs(
             # Check active job
             ph = ",".join("?" for _ in ACTIVE_JOB_STATUSES)
             active_row = conn.execute(
-                f"SELECT * FROM jobs WHERE doc_id = ? AND status IN ({ph}) LIMIT 1",
+                f"SELECT * FROM enhancement_jobs WHERE doc_id = ? AND status IN ({ph}) LIMIT 1",
                 [ref.doc_id, *ACTIVE_JOB_STATUSES],
             ).fetchone()
             if active_row:
@@ -284,11 +284,11 @@ def api_submit_jobs(
             max_attempts = int(profile.get("max_attempts", 3))
             conn.execute(
                 """
-                INSERT INTO jobs (
+                INSERT INTO enhancement_jobs (
                     job_id, doc_id, base_revision, base_fingerprint, profile_id, profile_version,
-                    mode, status, phase, attempt, max_attempts, reference_doc_ids_json,
-                    snapshot_dir, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 'queued', 0, ?, ?, ?, ?)
+                    mode, status, phase, attempt, max_attempts, available_at, ref_doc_ids_json,
+                    snapshot_dir, submitted_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 'queued', 0, ?, ?, ?, ?, ?)
                 """,
                 (
                     job_id,
@@ -299,6 +299,7 @@ def api_submit_jobs(
                     prof_ver,
                     body.mode,
                     max_attempts,
+                    now,
                     json.dumps(body.reference_doc_ids, ensure_ascii=False),
                     str(snap_dir),
                     now,
@@ -342,7 +343,7 @@ def api_get_job(request: Request, job_id: str, after_event: int = 0) -> dict[str
     root = _root(request)
     conn = open_jobs_db(root)
     try:
-        row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+        row = conn.execute("SELECT * FROM enhancement_jobs WHERE job_id = ?", (job_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail={"code": "JOB_NOT_FOUND", "message": f"Job '{job_id}' not found."})
         job = row_to_job(row)
@@ -383,7 +384,7 @@ def api_retry_job(request: Request, job_id: str) -> dict[str, Any]:
     root = _root(request)
     conn = open_jobs_db(root)
     try:
-        row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+        row = conn.execute("SELECT * FROM enhancement_jobs WHERE job_id = ?", (job_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail={"code": "JOB_NOT_FOUND", "message": f"Job '{job_id}' not found."})
         if row["status"] not in ("failed", "cancelled", "superseded"):
@@ -393,7 +394,7 @@ def api_retry_job(request: Request, job_id: str) -> dict[str, Any]:
             )
         ph = ",".join("?" for _ in ACTIVE_JOB_STATUSES)
         active = conn.execute(
-            f"SELECT job_id FROM jobs WHERE doc_id = ? AND status IN ({ph}) LIMIT 1",
+            f"SELECT job_id FROM enhancement_jobs WHERE doc_id = ? AND status IN ({ph}) LIMIT 1",
             [row["doc_id"], *ACTIVE_JOB_STATUSES],
         ).fetchone()
         if active:
@@ -406,11 +407,11 @@ def api_retry_job(request: Request, job_id: str) -> dict[str, Any]:
         now = utc_now_iso()
         conn.execute(
             """
-            INSERT INTO jobs (
+            INSERT INTO enhancement_jobs (
                 job_id, doc_id, base_revision, base_fingerprint, profile_id, profile_version,
-                mode, status, phase, attempt, max_attempts, reference_doc_ids_json,
-                snapshot_dir, parent_job_id, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 'queued', 0, ?, ?, ?, ?, ?)
+                mode, status, phase, attempt, max_attempts, available_at, ref_doc_ids_json,
+                snapshot_dir, parent_job_id, submitted_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 'queued', 0, ?, ?, ?, ?, ?, ?)
             """,
             (
                 new_id,
@@ -421,7 +422,8 @@ def api_retry_job(request: Request, job_id: str) -> dict[str, Any]:
                 row["profile_version"],
                 row["mode"],
                 row["max_attempts"],
-                row["reference_doc_ids_json"],
+                now,
+                row["ref_doc_ids_json"],
                 row["snapshot_dir"],
                 job_id,
                 now,
@@ -446,7 +448,7 @@ def api_cancel_job(request: Request, job_id: str) -> dict[str, Any]:
     root = _root(request)
     conn = open_jobs_db(root)
     try:
-        row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+        row = conn.execute("SELECT * FROM enhancement_jobs WHERE job_id = ?", (job_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail={"code": "JOB_NOT_FOUND", "message": f"Job '{job_id}' not found."})
         if row["status"] in ("succeeded", "cancelled", "failed", "superseded"):
@@ -455,7 +457,7 @@ def api_cancel_job(request: Request, job_id: str) -> dict[str, Any]:
                 detail={"code": "JOB_ALREADY_TERMINAL", "message": f"Job '{job_id}' is already '{row['status']}'."},
             )
         conn.execute(
-            "UPDATE jobs SET status = 'cancelled', phase = 'cancelled', finished_at = ? WHERE job_id = ?",
+            "UPDATE enhancement_jobs SET status = 'cancelled', phase = 'cancelled', finished_at = ? WHERE job_id = ?",
             (utc_now_iso(), job_id),
         )
         append_job_event(conn, job_id, phase="cancelled", event_type="cancelled", message="Job cancelled via Web UI.")

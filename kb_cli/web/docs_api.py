@@ -385,7 +385,7 @@ def api_get_doc(request: Request, doc_id: str) -> dict[str, Any]:
     jobs_conn = open_jobs_db(root)
     try:
         job_rows = jobs_conn.execute(
-            "SELECT * FROM jobs WHERE doc_id = ? ORDER BY created_at DESC LIMIT 10",
+            "SELECT * FROM enhancement_jobs WHERE doc_id = ? ORDER BY submitted_at DESC LIMIT 10",
             (doc_id,),
         ).fetchall()
         recent_jobs = [row_to_job(r) for r in job_rows]
@@ -576,7 +576,7 @@ def api_merge_doc(request: Request, doc_id: str, body: DocMergeRequest) -> dict[
                 )
             conn = open_jobs_db(root)
             try:
-                row = conn.execute("SELECT * FROM jobs WHERE job_id = ? AND doc_id = ?", (body.job_id, doc_id)).fetchone()
+                row = conn.execute("SELECT * FROM enhancement_jobs WHERE job_id = ? AND doc_id = ?", (body.job_id, doc_id)).fetchone()
                 if not row:
                     raise HTTPException(status_code=404, detail={"code": "JOB_NOT_FOUND", "message": f"Job '{body.job_id}' not found for '{doc_id}'."})
                 if row["status"] != "pending_merge":
@@ -584,7 +584,7 @@ def api_merge_doc(request: Request, doc_id: str, body: DocMergeRequest) -> dict[
 
                 if body.action in ("keep_human", "reject_candidate"):
                     conn.execute(
-                        "UPDATE jobs SET status = 'cancelled', phase = 'rejected', finished_at = ? WHERE job_id = ?",
+                        "UPDATE enhancement_jobs SET status = 'cancelled', phase = 'rejected', finished_at = ? WHERE job_id = ?",
                         (utc_now_iso(), body.job_id),
                     )
                     append_job_event(conn, body.job_id, phase="rejected", event_type="cancelled", message="Candidate rejected by user.")
@@ -617,7 +617,7 @@ def api_merge_doc(request: Request, doc_id: str, body: DocMergeRequest) -> dict[
                 _atomic_write_text(md_path, merged_md)
                 _atomic_write_json(meta_path, meta)
                 conn.execute(
-                    "UPDATE jobs SET status = 'succeeded', phase = 'published', finished_at = ? WHERE job_id = ?",
+                    "UPDATE enhancement_jobs SET status = 'succeeded', phase = 'published', finished_at = ? WHERE job_id = ?",
                     (utc_now_iso(), body.job_id),
                 )
                 append_job_event(conn, body.job_id, phase="published", event_type="succeeded", message="Candidate merged via Web UI.")
@@ -725,7 +725,7 @@ def api_validation_report(request: Request, refresh: bool = False) -> dict[str, 
 
     jobs_conn = open_jobs_db(root)
     try:
-        rows = jobs_conn.execute("SELECT * FROM jobs WHERE status = 'pending_merge' ORDER BY created_at DESC").fetchall()
+        rows = jobs_conn.execute("SELECT * FROM enhancement_jobs WHERE status = 'pending_merge' ORDER BY submitted_at DESC").fetchall()
         for r in rows:
             pending_merge.append(
                 {

@@ -241,7 +241,7 @@ def test_enhancement_queue_idempotency_events_and_job_scoped_merge(tmp_path: Pat
     conn = open_jobs_db(ws)
     try:
         conn.execute(
-            "UPDATE jobs SET status = 'pending_merge', phase = 'pending_merge', candidate_path = ?, last_heartbeat_at = ? WHERE job_id = ?",
+            "UPDATE enhancement_jobs SET status = 'pending_merge', phase = 'pending_merge', candidate_path = ?, heartbeat_at = ? WHERE job_id = ?",
             (str(cand_path), utc_now_iso(), job_id),
         )
         append_job_event(conn, job_id, phase="pending_merge", event_type="candidate_ready", message="Candidate ready for merge.")
@@ -352,3 +352,29 @@ def test_sources_list_and_sync_endpoint(tmp_path: Path) -> None:
     sync_res = client.post("/api/sources/local-prod/sync")
     assert sync_res.status_code == 200
     assert sync_res.json()["ok"] is True
+
+
+def test_web_submitted_job_claimed_by_worker_and_heartbeat_visible(tmp_path: Path) -> None:
+    from kb_cli.core.enhance.queue import claim_next_job, upsert_worker_heartbeat
+
+    ws, doc_id = _setup_workspace(tmp_path)
+    client = TestClient(create_app(ws))
+    doc = client.get(f"/api/docs/{doc_id}").json()
+    rev = doc["meta"]["governance"]["revision"]
+
+    sub = client.post(
+        "/api/enhancement/jobs",
+        json={"docs": [{"doc_id": doc_id, "expected_revision": rev}], "profile_id": "project-knowledge"},
+    )
+    assert sub.status_code == 202
+    job_id = sub.json()["results"][0]["job_id"]
+
+    claimed = claim_next_job(ws, worker_id="worker-test-1")
+    assert claimed is not None
+    assert claimed["job_id"] == job_id
+
+    upsert_worker_heartbeat(ws, "worker-test-1", status="idle")
+    health = client.get("/api/health").json()
+    assert health["worker_heartbeat"] is not None
+    assert health["worker_heartbeat"]["worker_id"] == "worker-test-1"
+    assert health["worker_heartbeat"]["last_heartbeat_at"]
