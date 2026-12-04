@@ -124,7 +124,7 @@ def ensure_source_state(state: dict[str, Any], source_id: str, source_type: str)
 def summarize_source_state(source_cfg: dict[str, Any], src_state: dict[str, Any] | None) -> dict[str, Any]:
     src_state = src_state or {}
     items = src_state.get("items") or {}
-    counts = {"pending": 0, "committing": 0, "done": 0, "failed": 0, "deleted": 0}
+    counts = {"pending": 0, "committing": 0, "pending_merge": 0, "done": 0, "failed": 0, "deleted": 0}
     for item in items.values():
         st = item.get("status", "pending")
         if st in counts:
@@ -139,6 +139,7 @@ def summarize_source_state(source_cfg: dict[str, Any], src_state: dict[str, Any]
         "last_error": src_state.get("last_error"),
         "pending_count": counts["pending"],
         "committing_count": counts["committing"],
+        "pending_merge_count": counts["pending_merge"],
         "done_count": counts["done"],
         "failed_count": counts["failed"],
         "unsupported_count": unsupported_count,

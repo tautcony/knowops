@@ -8,6 +8,7 @@ import os
 import re
 import sqlite3
 from pathlib import Path, PurePosixPath
+from tempfile import mkdtemp
 from typing import Any
 
 from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
@@ -27,7 +28,7 @@ from kb_cli.core.envelope import KBError
 from kb_cli.core.db import index_db_file, open_index_db
 from kb_cli.core.search.index import _compute_llm_processing_state, run_index
 from kb_cli.core.lock import workspace_lock
-from kb_cli.core.pipeline.merge_review import merge_doc
+from kb_cli.core.pipeline.merge_review import merge_doc, set_review_status
 from kb_cli.core.pipeline.meta import extract_sections
 from kb_cli.core.pipeline.runner import run_pipeline
 from kb_cli.core.search.query import fetch_doc, resolve_include_needs_review, search_docs
@@ -348,9 +349,8 @@ async def api_upload_source_file(
     target = (upload_dir / safe_name).resolve()
     if not str(target).startswith(str(upload_dir.resolve()) + os.sep):
         raise HTTPException(status_code=400, detail={"code": "PATH_TRAVERSAL", "message": "Invalid upload target path."})
-    target.write_bytes(content)
-
     with workspace_lock(root, exclusive=True):
+        target.write_bytes(content)
         try:
             result = run_pipeline(root, source_id=source_id, full=full)
             return {"ok": True, "source_id": source_id, "filename": safe_name, "pending_merge": [], **result}
@@ -493,19 +493,20 @@ def api_search(
     cats = [c.strip() for c in category.split(",") if c.strip()] if category else None
     scns = [s.strip() for s in scenario.split(",") if s.strip()] if scenario else None
     tag_list = [t.strip() for t in tags.split(",") if t.strip()] if tags else None
-    data, gen_id = search_docs(
-        root,
-        query=q,
-        categories=cats,
-        scenarios=scns,
-        tag_type=tag_type,
-        tags=tag_list,
-        status=status,
-        entity=entity,
-        regex=regex,
-        top_k=limit,
-        include_needs_review=include_needs_review,
-    )
+    with workspace_lock(root):
+        data, gen_id = search_docs(
+            root,
+            query=q,
+            categories=cats,
+            scenarios=scns,
+            tag_type=tag_type,
+            tags=tag_list,
+            status=status,
+            entity=entity,
+            regex=regex,
+            top_k=limit,
+            include_needs_review=include_needs_review,
+        )
     return {"generation_id": gen_id, **data}
 
 
@@ -789,7 +790,8 @@ def api_get_doc_codegraph(request: Request, doc_id: str) -> dict[str, Any]:
 @router.get("/docs/{doc_id}/raw")
 def api_get_doc_raw(request: Request, doc_id: str, lines: str | None = None) -> dict[str, Any]:
     root = _root(request)
-    data, gen_id = fetch_doc(root, doc_id=doc_id, file="raw", lines=lines, include_needs_review=True)
+    with workspace_lock(root):
+        data, gen_id = fetch_doc(root, doc_id=doc_id, file="raw", lines=lines, include_needs_review=True)
     return {"ok": True, "generation_id": gen_id, **data}
 
 
@@ -847,10 +849,6 @@ def api_update_doc(request: Request, doc_id: str, body: DocUpdateRequest) -> dic
             meta["tags"] = body.tags
         if body.owner is not None:
             gov["owner"] = body.owner
-        if body.status is not None:
-            if body.status not in ("draft", "reviewed", "published", "deprecated"):
-                raise HTTPException(status_code=400, detail={"code": "INVALID_STATUS", "message": f"Invalid status '{body.status}'."})
-            gov["status"] = body.status
         if body.lock_human_edits is not None:
             gov["lock_human_edits"] = body.lock_human_edits
 
@@ -868,6 +866,11 @@ def api_update_doc(request: Request, doc_id: str, body: DocUpdateRequest) -> dic
         if body.content is not None and _strip_extraction_block(new_md) != _strip_extraction_block(current_md):
             base_hash = sha256_text(_strip_extraction_block(new_md))
             meta.setdefault("source", {})["content_hash"] = base_hash
+            if gov.get("status") in ("reviewed", "published"):
+                gov["update_state"] = "needs_review"
+
+        if body.status is not None:
+            set_review_status(meta, body.status)
 
         _atomic_write_text(md_path, new_md)
         _atomic_write_json(meta_path, meta)
@@ -877,7 +880,7 @@ def api_update_doc(request: Request, doc_id: str, body: DocUpdateRequest) -> dic
             "ok": True,
             "doc_id": doc_id,
             "revision": new_rev,
-            "llm_processing_state": _compute_llm_processing_state(meta, body.content, doc_dir=ddir),
+            "llm_processing_state": _compute_llm_processing_state(meta, new_md, doc_dir=ddir),
         }
 
 
@@ -896,14 +899,12 @@ async def api_upload_doc(request: Request, doc_id: str, file: UploadFile = File(
             detail={"code": "FILE_TOO_LARGE", "message": f"File exceeds max upload size ({max_mb} MB)."},
         )
 
-    upload_dir = root / "kb" / "sources" / "staging" / "uploads" / doc_id
-    upload_dir.mkdir(parents=True, exist_ok=True)
-    target = (upload_dir / safe_name).resolve()
-    if not str(target).startswith(str(upload_dir.resolve()) + os.sep):
-        raise HTTPException(status_code=400, detail={"code": "PATH_TRAVERSAL", "message": "Invalid upload target path."})
-    target.write_bytes(content)
-
     with workspace_lock(root, exclusive=True):
+        uploads = root / "kb" / "sources" / "staging" / "uploads"
+        uploads.mkdir(parents=True, exist_ok=True)
+        upload_dir = Path(mkdtemp(dir=uploads))
+        target = upload_dir / safe_name
+        target.write_bytes(content)
         try:
             res = update_document(root, doc_id=doc_id, new_file=target, force=force)
             return {"ok": True, "filename": safe_name, **res}
@@ -917,6 +918,9 @@ async def api_upload_doc(request: Request, doc_id: str, file: UploadFile = File(
                     "message": exc.message,
                     **(exc.details or {}),
                 }
+            if exc.code in ("DOC_NOT_FOUND", "INGEST_FAILED", "UNSUPPORTED_FORMAT", "VALIDATION_FAILED"):
+                target.unlink()
+                upload_dir.rmdir()
             raise
 
 

@@ -532,7 +532,8 @@ def expand_doc(
                 if direction in ("both", "out"):
                     out_rows = conn.execute(
                         f"""
-                        SELECT r.relation_type, r.target_doc_id, r.note, d.title, d.category, d.status, d.update_state
+                        SELECT r.relation_type, r.target_doc_id, r.note, r.status AS relation_status,
+                               d.title, d.category, d.status, d.update_state
                         FROM doc_relations r
                         JOIN docs_meta d ON r.target_doc_id = d.doc_id
                         WHERE r.source_doc_id = ? {nr_clause}
@@ -544,6 +545,7 @@ def expand_doc(
                             {
                                 "direction": "out",
                                 "relation_type": r["relation_type"],
+                                "relation_status": r["relation_status"],
                                 "target_doc_id": r["target_doc_id"],
                                 "title": r["title"],
                                 "category": r["category"],
@@ -559,7 +561,8 @@ def expand_doc(
                 if direction in ("both", "in"):
                     in_rows = conn.execute(
                         f"""
-                        SELECT r.relation_type, r.source_doc_id AS target_doc_id, r.note, d.title, d.category, d.status, d.update_state
+                        SELECT r.relation_type, r.source_doc_id AS target_doc_id, r.note,
+                               r.status AS relation_status, d.title, d.category, d.status, d.update_state
                         FROM doc_relations r
                         JOIN docs_meta d ON r.source_doc_id = d.doc_id
                         WHERE r.target_doc_id = ? {nr_clause}
@@ -571,6 +574,7 @@ def expand_doc(
                             {
                                 "direction": "in",
                                 "relation_type": r["relation_type"],
+                                "relation_status": r["relation_status"],
                                 "target_doc_id": r["target_doc_id"],
                                 "title": r["title"],
                                 "category": r["category"],

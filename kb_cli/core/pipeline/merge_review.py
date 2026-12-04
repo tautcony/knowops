@@ -140,6 +140,18 @@ def merge_doc(
     }
 
 
+def set_review_status(meta: dict[str, Any], status: str) -> None:
+    valid_statuses = ("draft", "reviewed", "published", "deprecated")
+    if status not in valid_statuses:
+        raise KBError(code="INVALID_STATUS", message=f"Invalid status '{status}'. Must be one of {valid_statuses}.")
+
+    gov = meta.setdefault("governance", {})
+    gov["status"] = status
+    if status in ("reviewed", "published"):
+        gov["update_state"] = "synced"
+        meta.setdefault("curated", {})["reviewed_at"] = utc_now_iso()
+
+
 def review_doc(
     root: Path,
     *,
@@ -152,14 +164,6 @@ def review_doc(
 ) -> dict[str, Any]:
     if lock and unlock:
         raise KBError(code="INVALID_ARGUMENTS", message="Cannot specify both --lock and --unlock.", exit_code=EXIT_ERROR)
-    valid_statuses = ("draft", "reviewed", "published", "deprecated")
-    if status is not None and status not in valid_statuses:
-        raise KBError(
-            code="INVALID_STATUS",
-            message=f"Invalid status '{status}'. Must be one of {valid_statuses}.",
-            exit_code=EXIT_ERROR,
-        )
-
     ddir = find_doc_dir(root, doc_id)
     if not ddir:
         raise KBError(code="DOC_NOT_FOUND", message=f"Document '{doc_id}' not found.", exit_code=EXIT_ERROR)
@@ -169,11 +173,7 @@ def review_doc(
     gov = meta.setdefault("governance", {})
 
     if status is not None:
-        gov["status"] = status
-        if status in ("reviewed", "published"):
-            gov["update_state"] = "synced"
-            curated = meta.setdefault("curated", {})
-            curated["reviewed_at"] = utc_now_iso()
+        set_review_status(meta, status)
 
     if owner is not None:
         gov["owner"] = owner

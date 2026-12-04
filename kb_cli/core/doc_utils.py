@@ -348,7 +348,14 @@ def read_source_code_for_meta(root: Path, meta: dict[str, Any]) -> tuple[str | N
         if not raw_p.is_absolute():
             raw_p = root / raw_p
         if raw_p.is_file():
-            return raw_p.read_text(encoding="utf-8", errors="replace"), str(raw_p)
+            data = raw_p.read_bytes()
+            decoded = data.decode("utf-8", errors="replace")
+            normalized = decoded.replace("\r\n", "\n").replace("\r", "\n")
+            expected_hash = src.get("content_hash")
+            if expected_hash and (meta.get("category") == "code" or commit_sha):
+                if expected_hash not in (sha256_bytes(data), sha256_text(normalized)):
+                    return None, raw_path_str
+            return normalized, str(raw_p)
 
     return None, raw_path_str or ""
 

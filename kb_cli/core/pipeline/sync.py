@@ -69,6 +69,21 @@ def _mark_doc_deprecated(root: Path, doc_id: str | None) -> bool:
     return False
 
 
+def mark_source_item_deleted(root: Path, item: dict[str, Any], *, defer_doc_writes: bool) -> bool:
+    item["status"] = "deleted"
+    item["updated_at"] = utc_now_iso()
+    if defer_doc_writes:
+        item["deprecation_pending"] = True
+        return True
+    return apply_pending_deprecation(root, item)
+
+
+def apply_pending_deprecation(root: Path, item: dict[str, Any]) -> bool:
+    changed = _mark_doc_deprecated(root, item.get("doc_id"))
+    item.pop("deprecation_pending", None)
+    return changed
+
+
 def _queue_file_item(
     *,
     src_state: dict[str, Any],
@@ -106,12 +121,20 @@ def _queue_file_item(
 
     # Recovery priority: never skip items that are still pending, committing, or failed
     if existing and existing.get("status") in ("pending", "committing", "failed"):
-        existing["raw_path"] = str(abs_path)
-        existing["rel_path"] = rel_path
-        existing["content_hash"] = content_hash
-        existing["commit_sha"] = commit_sha
-        existing["commit_time"] = commit_time
-        existing["updated_at"] = utc_now_iso()
+        existing.update(
+            raw_path=str(abs_path),
+            rel_path=rel_path,
+            content_hash=content_hash,
+            commit_sha=commit_sha,
+            commit_time=commit_time,
+            category=mapping["category"],
+            scenario=mapping["scenario"],
+            owner=mapping.get("owner"),
+            standard_source=mapping.get("standard_source"),
+            branch=branch,
+            repo_url=repo_url,
+            updated_at=utc_now_iso(),
+        )
         return "queued"
 
     # Check if user explicitly rejected this exact content via --keep-human
@@ -122,7 +145,7 @@ def _queue_file_item(
     if (
         not full
         and existing
-        and existing.get("status") == "done"
+        and existing.get("status") in ("done", "pending_merge")
         and existing.get("content_hash") == content_hash
         and existing.get("category") == mapping["category"]
         and existing.get("scenario") == mapping["scenario"]
@@ -244,6 +267,7 @@ def _sync_git_source(
     normalize_patterns: list[str],
     ref: str | None,
     full: bool,
+    defer_doc_writes: bool,
 ) -> dict[str, Any]:
     source_id = src_cfg["source_id"]
     local_repo_path = str(src_cfg.get("path") or "").strip()
@@ -433,7 +457,7 @@ def _sync_git_source(
     for old_rel, new_rel in renamed_files:
         old_skey = normalize_source_key(source_id, old_rel, "git", normalize_patterns)
         new_skey = normalize_source_key(source_id, new_rel, "git", normalize_patterns)
-        old_item = items.pop(old_skey, None)
+        old_item = items.get(old_skey)
         preserved_doc_id = (old_item or {}).get("doc_id") or _find_doc_id_by_source_key(root, old_skey)
 
         abs_path = (
@@ -452,29 +476,33 @@ def _sync_git_source(
             continue
         mapping = match_path_mapping(new_rel, path_mappings, taxonomy=taxonomy, exclude=exclude)
         if not mapping:
-            if preserved_doc_id and _mark_doc_deprecated(root, preserved_doc_id):
-                deprecated += 1
+            if preserved_doc_id:
+                item = items.setdefault(old_skey, {"doc_id": preserved_doc_id, "rel_path": old_rel})
+                if item.get("status") != "deleted":
+                    deprecated += mark_source_item_deleted(root, item, defer_doc_writes=defer_doc_writes)
             continue
 
         if preserved_doc_id:
-            _update_renamed_doc_meta(
-                root,
-                preserved_doc_id,
-                new_source_key=new_skey,
-                new_rel_path=new_rel,
-                new_raw_path=str(abs_path),
-                commit_sha=head_sha,
-                commit_time=commit_time,
-            )
+            if not defer_doc_writes:
+                _update_renamed_doc_meta(
+                    root,
+                    preserved_doc_id,
+                    new_source_key=new_skey,
+                    new_rel_path=new_rel,
+                    new_raw_path=str(abs_path),
+                    commit_sha=head_sha,
+                    commit_time=commit_time,
+                )
             # Seed items[new_skey] with preserved doc_id so _queue_file_item keeps it
-            items[new_skey] = {
+            items.setdefault(new_skey, {
                 **(old_item or {}),
                 "source_key": new_skey,
                 "doc_id": preserved_doc_id,
                 "rel_path": new_rel,
                 "raw_path": str(abs_path),
                 "status": "pending",
-            }
+            })
+            items.pop(old_skey, None)
             renamed_count += 1
 
         action = _queue_file_item(
@@ -546,17 +574,11 @@ def _sync_git_source(
     for del_rel in deleted_files:
         skey = normalize_source_key(source_id, del_rel, "git", normalize_patterns)
         item = items.get(skey)
-        if item:
-            item["status"] = "deleted"
-            item["updated_at"] = utc_now_iso()
-            if _mark_doc_deprecated(root, item.get("doc_id")):
-                deprecated += 1
+        if item and item.get("status") != "deleted":
+            deprecated += mark_source_item_deleted(root, item, defer_doc_writes=defer_doc_writes)
         for child_key, child_item in items.items():
             if child_item.get("parent_source_key") == skey and child_item.get("status") != "deleted":
-                child_item["status"] = "deleted"
-                child_item["updated_at"] = utc_now_iso()
-                if _mark_doc_deprecated(root, child_item.get("doc_id")):
-                    deprecated += 1
+                deprecated += mark_source_item_deleted(root, child_item, defer_doc_writes=defer_doc_writes)
 
     if not ref:
         src_state["mapping_signature"] = mapping_sig
@@ -589,6 +611,7 @@ def _sync_local_dir_source(
     normalize_patterns: list[str],
     conflict_policy: str,
     full: bool,
+    defer_doc_writes: bool,
 ) -> dict[str, Any]:
     source_id = src_cfg["source_id"]
     raw_dir = Path(src_cfg["path"])
@@ -691,10 +714,7 @@ def _sync_local_dir_source(
         if parent_skey and parent_skey in seen_keys:
             continue
         if item.get("status") != "deleted" and skey not in seen_keys:
-            item["status"] = "deleted"
-            item["updated_at"] = utc_now_iso()
-            if _mark_doc_deprecated(root, item.get("doc_id")):
-                deprecated += 1
+            deprecated += mark_source_item_deleted(root, item, defer_doc_writes=defer_doc_writes)
 
     src_state["unsupported_files"] = unsupported_list
     src_state["unsupported_count"] = len(unsupported_list)
@@ -718,6 +738,7 @@ def sync_sources(
     source_id: str | None = None,
     ref: str | None = None,
     full: bool = False,
+    defer_doc_writes: bool = False,
 ) -> dict[str, Any]:
     """Run sync for selected (or all) registered sources and write reports/sync-report.json."""
     registry = load_registry(root)
@@ -748,7 +769,7 @@ def sync_sources(
         src_state = ensure_source_state(state, sid, stype)
         try:
             if stype == "git":
-                rep = _sync_git_source(root, src_cfg, src_state, normalize_patterns, ref, full)
+                rep = _sync_git_source(root, src_cfg, src_state, normalize_patterns, ref, full, defer_doc_writes)
             else:
                 if stype == "upload":
                     upload_dir = Path(src_cfg.get("path") or f"kb/sources/files/{sid}")
@@ -763,6 +784,7 @@ def sync_sources(
                     normalize_patterns,
                     conflict_policy,
                     full,
+                    defer_doc_writes,
                 )
             source_reports.append(rep)
             all_unsupported.extend(rep["unsupported"])

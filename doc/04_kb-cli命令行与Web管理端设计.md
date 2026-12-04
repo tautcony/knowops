@@ -33,7 +33,7 @@ kb-cli [--root <workspace_path>] [--json]
 ├── meta [--changed | --doc <id>]                             # 抽取/刷新 doc.meta.json（保留 curated）
 ├── validate [--doc <id>] [--strict]                          # Schema / taxonomy 组合 / 断链 / 脱敏门禁校验
 ├── index [--doc <id> | --rebuild]                            # 在 SQLite 单事务内刷新元数据/标签/关系/CodeGraph 并导出 catalog.json
-├── pipeline run [--source <id> | --all] [--full]             # 一键串联 sync → ingest → normalize → meta → validate → index
+├── pipeline run [--source <id> | --all] [--full]             # 同步、解析并校验候选，通过后写入知识库、更新索引
 │                [--with-llm [--profile <id>]]                 # 入库后自动发起 Agent 知识提炼
 ├── enhance
 │   ├── submit <doc_id>... [--profile <id>] [--rerun]          # 指定单篇或多篇；已提炼文档可显式重跑
@@ -80,7 +80,6 @@ version: "1.1"
 web:
   port: 8765
 search:
-  default_status: "published"
   include_needs_review: true          # 默认可检索待审核知识；设为 false 则检索默认排除 needs_review
 llm:
   provider: "openai_compatible"
@@ -163,6 +162,8 @@ kb-cli enhance status <job_id> --json
 
 > **可见性口径统一**：`browse`、`search`、`fetch`、`expand`、`codegraph` 统一遵循 `kb-cli.yaml` 中的 `search.include_needs_review` 配置（默认 `true`，设为 `false` 时所有只读接口一致过滤待审核文档，除非显式传入 `--include-needs-review`）。
 
+`browse` 和 `search` 默认查找草稿、已审核和已发布文档。需要限定状态时显式指定 `--status`，例如 `--status published`。旧配置中的 `search.default_status` 不参与筛选。文档的审核状态和本次更新是否待复核分别通过 `status` 和 `update_state` 返回。
+
 ### 3.2 标准退出码
 
 | 退出码 | 含义 | 典型用途 |
@@ -176,7 +177,7 @@ kb-cli enhance status <job_id> --json
 
 ## 4. 本地 Web 管理端设计（`kb-cli web`）
 
-单命令启动：`kb-cli web --open`，采用 **Python FastAPI（单进程托管静态构建产物）+ Vite + Vue 3 + Naive UI + Monaco Editor**。页面从本地 SQLite 任务库与工作区文件读取状态，由独立 Worker 执行提炼。
+安装 wheel 后，运行 `kb-cli web --open` 启动管理端。FastAPI 同时提供 API 和前端页面。页面从本地 SQLite 任务库与工作区文件读取状态，由独立 Worker 执行提炼。
 
 > **单机安全与并发约束**：
 > - **仅监听回环地址（无登录鉴权）**：首版固定绑定 `127.0.0.1`，严格限定单机单用户本地使用，不设登录、Token 或角色权限体系，不对外网/局域网暴露。
@@ -186,7 +187,22 @@ kb-cli enhance status <job_id> --json
 
 ### 4.1 前端技术栈与工程结构
 
-前端源码置于仓库 `web/` 目录，构建产物（`dist/`）打包至 `kb_cli/web/static/` 由 FastAPI `StaticFiles` 托管（SPA fallback 到 `index.html`）：
+前端源码位于 `web/`。本地开发和打包需要 Node.js 20 或更高版本及 npm。
+
+**本地开发**。在仓库根目录执行以下命令。若工作区尚未初始化，先运行 `uv run kb-cli init`。
+
+```sh
+# 终端 1：启动工作区 API
+uv run kb-cli web --port 8765
+
+# 终端 2：从源码启动 Vite，修改 Vue 组件后页面会热更新
+npm --prefix web ci
+npm --prefix web run dev -- --open
+```
+
+浏览器访问 Vite 输出的地址，默认是 `http://127.0.0.1:5173`。Vite 将 `/api` 请求转发给 FastAPI。如果后端使用其他端口，在启动 Vite 时用 `KB_CLI_WEB_PORT` 指定该端口。
+
+**打包发布**。运行 `uv build`。源码包包含 `web/` 下的构建输入，wheel 构建按 `package-lock.json` 安装依赖并重新编译，将产物放入 wheel 的 `kb_cli/web/static/`。FastAPI 提供这些文件并将 SPA 页面路由回退到 `index.html`。安装 wheel 后运行管理端只需要 Python 环境。生成的静态资源和 TypeScript 构建缓存由 Git 忽略。
 
 - **构建与核心框架**：`Vite 5+` + `Vue 3`（`<script setup>` + TypeScript）+ `vue-router`（Hash 或 History 模式，配合 FastAPI fallback）+ `pinia`（全局工作区状态、当前 `config_revision`、Worker 心跳与轮询管理）。
 - **UI 组件库**：`Naive UI`（`NConfigProvider`、`NLayout`、`NLayoutSider`、`NMenu`、`NTree`、`NDataTable`、`NForm`、`NTabs`、`NSplit`、`NDrawer`、`NModal`、`NTag`、`NMessage`）。

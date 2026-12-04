@@ -29,37 +29,45 @@ def validate_docs(
     *,
     doc_id: str | None = None,
     strict: bool = False,
+    candidates: dict[str, tuple[dict[str, Any], str]] | None = None,
 ) -> dict[str, Any]:
     """Validate documents in strict read-only mode and write reports/validation-report.json."""
     schema = load_meta_schema(root)
     taxonomy = load_taxonomy(root)
     categories_map = taxonomy.get("categories") or {}
 
-    all_dirs = _collect_all_doc_dirs(root)
-    existing_doc_ids = {d.name for d in all_dirs}
-    target_dirs = _collect_all_doc_dirs(root, doc_id=doc_id)
+    candidates = candidates or {}
+    directories = {d.name: d for d in _collect_all_doc_dirs(root)}
+    if doc_id and (directory := find_doc_dir(root, doc_id)):
+        directories[doc_id] = directory
+    existing_doc_ids = directories.keys() | candidates.keys()
+    target_ids = sorted(existing_doc_ids & {doc_id} if doc_id else existing_doc_ids)
 
     violations: list[dict[str, Any]] = []
     checked_count = 0
 
-    for ddir in target_dirs:
+    for did in target_ids:
         checked_count += 1
-        did = ddir.name
-        meta_path = ddir / "doc.meta.json"
-        md_path = ddir / "doc.md"
+        if did in candidates:
+            meta, md_text = candidates[did]
+        else:
+            ddir = directories[did]
+            meta_path = ddir / "doc.meta.json"
+            md_path = ddir / "doc.md"
 
-        if not meta_path.is_file():
-            violations.append({"doc_id": did, "rule": "missing_meta", "message": "Missing doc.meta.json"})
-            continue
-        if not md_path.is_file():
-            violations.append({"doc_id": did, "rule": "missing_md", "message": "Missing doc.md"})
-            continue
+            if not meta_path.is_file():
+                violations.append({"doc_id": did, "rule": "missing_meta", "message": "Missing doc.meta.json"})
+                continue
+            if not md_path.is_file():
+                violations.append({"doc_id": did, "rule": "missing_md", "message": "Missing doc.md"})
+                continue
 
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except Exception as exc:
-            violations.append({"doc_id": did, "rule": "invalid_json", "message": f"Invalid JSON: {exc}"})
-            continue
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except (ValueError, OSError) as exc:
+                violations.append({"doc_id": did, "rule": "invalid_json", "message": f"Invalid JSON: {exc}"})
+                continue
+            md_text = md_path.read_text(encoding="utf-8")
 
         # 1. JSON Schema validation
         try:
@@ -98,7 +106,6 @@ def validate_docs(
             )
 
         # 4. Sections line range bounds
-        md_text = md_path.read_text(encoding="utf-8")
         total_lines = max(1, len(md_text.splitlines()))
         for sec in meta.get("sections") or []:
             s_line = sec.get("start_line", 0)

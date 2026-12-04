@@ -40,6 +40,8 @@ reports/
 
 # Node
 node_modules/
+/kb_cli/web/static/
+/web/*.tsbuildinfo
 kb/sources/staging/
 kb/docs/**/doc.meta.proposed.json
 .env*

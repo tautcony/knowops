@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -22,6 +21,7 @@ from kb_cli.core.doc_utils import (
 from kb_cli.core.envelope import EXIT_ERROR, KBError
 from kb_cli.core.redact import redact_text
 from kb_cli.core.pipeline.sources import load_sync_state, save_sync_state
+from kb_cli.core.pipeline.sync import mark_source_item_deleted
 from kb_cli.parsers import ensure_builtin_parsers_registered
 from kb_cli.parsers.base import clamp_summary, get_parser
 from kb_cli.parsers.code.java import parse_java
@@ -30,27 +30,6 @@ from kb_cli.parsers.code.shell import parse_shell
 from kb_cli.parsers.code.sql import parse_sql
 from kb_cli.parsers.models import ParsedUnit, ParserContext, ParseResult
 from kb_cli.parsers.docs.text import parse_plain_text
-
-
-def _mark_doc_deprecated_in_ingest(root: Path, doc_id: str | None) -> bool:
-    if not doc_id:
-        return False
-    ddir = find_doc_dir(root, doc_id)
-    if not ddir:
-        return False
-    meta_path = ddir / "doc.meta.json"
-    if not meta_path.is_file():
-        return False
-    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    gov = meta.setdefault("governance", {})
-    if gov.get("status") != "deprecated":
-        gov["status"] = "deprecated"
-        gov["revision"] = int(gov.get("revision", 1)) + 1
-        tmp = meta_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, meta_path)
-        return True
-    return False
 
 
 def _dispatch_units(
@@ -120,7 +99,7 @@ def _dispatch_units(
 
 
 def _write_staged_unit(
-    root: Path,
+    staging_root: Path,
     *,
     doc_id: str,
     source_id: str,
@@ -142,7 +121,7 @@ def _write_staged_unit(
     redacted_count: int,
     unit: ParsedUnit,
 ) -> None:
-    sdir = staging_dir(root, doc_id)
+    sdir = staging_root / doc_id
     sdir.mkdir(parents=True, exist_ok=True)
     if unit.assets:
         adir = sdir / "assets"
@@ -216,9 +195,13 @@ def ingest_items(
     doc_id: str | None = None,
     path: Path | None = None,
     doc_type: str | None = None,
+    source_id: str | None = None,
+    staging_root: Path | None = None,
+    defer_deprecation: bool = False,
 ) -> dict[str, Any]:
     """Ingest queued items (or a specific doc/file) into kb/sources/staging/ with redaction."""
     taxonomy = load_taxonomy(root)
+    staging_root = staging_root or staging_dir(root, "")
     if path is not None:
         raw_path = path if path.is_absolute() else (root / path)
         if not raw_path.is_file():
@@ -257,7 +240,7 @@ def ingest_items(
             u_skey = f"{base_skey}::{unit.sub_key}" if (is_multi and unit.sub_key) else base_skey
             u_did = did if not (is_multi and unit.sub_key) else make_doc_id(u_skey)
             _write_staged_unit(
-                root,
+                staging_root,
                 doc_id=u_did,
                 source_id="manual",
                 source_type="local_dir",
@@ -288,7 +271,9 @@ def ingest_items(
     skipped_units = 0
     deprecated_units = 0
 
-    for source_id, src_state in (state.get("sources") or {}).items():
+    for sid, src_state in (state.get("sources") or {}).items():
+        if source_id is not None and sid != source_id:
+            continue
         source_type = src_state.get("source_type", "local_dir")
         items = src_state.get("items") or {}
         for skey, item in list(items.items()):
@@ -319,7 +304,7 @@ def ingest_items(
                     category=item["category"],
                     scenario=item["scenario"],
                     doc_id=did,
-                    source_id=source_id,
+                    source_id=sid,
                     source_type=source_type,
                     source_key=item["source_key"],
                     commit_sha=commit_sha,
@@ -340,9 +325,9 @@ def ingest_items(
                 if not is_multi:
                     unit = units[0]
                     _write_staged_unit(
-                        root,
+                        staging_root,
                         doc_id=did,
-                        source_id=source_id,
+                        source_id=sid,
                         source_type=source_type,
                         source_key=item["source_key"],
                         raw_path=raw_path,
@@ -362,8 +347,12 @@ def ingest_items(
                         unit=unit,
                     )
                     processed_docs.append(did)
+                    if item.get("status") == "failed":
+                        item["status"] = "pending"
+                        item["error"] = None
                 else:
                     current_child_keys: set[str] = set()
+                    child_updates: dict[str, dict[str, Any]] = {}
                     for idx, unit in enumerate(units):
                         sub_key = unit.sub_key or f"part-{idx + 1}"
                         child_skey = f"{skey}::{sub_key}"
@@ -381,7 +370,7 @@ def ingest_items(
                             skipped_units += 1
                             continue
 
-                        items[child_skey] = {
+                        child_updates[child_skey] = {
                             "source_key": child_skey,
                             "parent_source_key": skey,
                             "doc_id": child_did,
@@ -399,9 +388,9 @@ def ingest_items(
                             "updated_at": utc_now_iso(),
                         }
                         _write_staged_unit(
-                            root,
+                            staging_root,
                             doc_id=child_did,
-                            source_id=source_id,
+                            source_id=sid,
                             source_type=source_type,
                             source_key=child_skey,
                             raw_path=raw_path,
@@ -420,26 +409,26 @@ def ingest_items(
                             redacted_count=int(unit.extra.get("redacted_count", 0)),
                             unit=unit,
                         )
-                        processed_docs.append(child_did)
+                    items.update(child_updates)
+                    processed_docs.extend(child["doc_id"] for child in child_updates.values())
 
                     # Soft-delete removed child sub-documents
                     for child_skey, child_item in list(items.items()):
                         if child_item.get("parent_source_key") == skey and child_skey not in current_child_keys:
                             if child_item.get("status") != "deleted":
-                                child_item["status"] = "deleted"
-                                child_item["updated_at"] = utc_now_iso()
-                                if _mark_doc_deprecated_in_ingest(root, child_item.get("doc_id")):
-                                    deprecated_units += 1
+                                deprecated_units += mark_source_item_deleted(
+                                    root, child_item, defer_doc_writes=defer_deprecation,
+                                )
 
                     item["is_split_parent"] = True
-                    item["status"] = "done"
+                    item["status"] = "pending" if defer_deprecation else "done"
                     item["error"] = None
                     item["updated_at"] = utc_now_iso()
             except Exception as exc:
                 item["status"] = "failed"
                 item["error"] = str(exc)
                 item["updated_at"] = utc_now_iso()
-                failed_docs.append({"doc_id": item.get("doc_id", ""), "error": str(exc)})
+                failed_docs.append({"doc_id": item.get("doc_id", ""), "source_id": sid, "path": item["rel_path"], "error": str(exc)})
 
     save_sync_state(root, state)
     return {

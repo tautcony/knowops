@@ -231,3 +231,57 @@ def test_meta_curated_preservation_human_lock_and_merge_keep_human(tmp_path: Pat
     # Re-syncing same unchanged file does NOT regenerate .proposed
     sync_again = runner.invoke(app, ["--root", str(ws), "sync", "--all", "--json"])
     assert json.loads(sync_again.output)["data"]["total_queued"] == 0
+
+
+def test_validation_failure_preserves_previous_corpus_and_can_retry(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / "guide.md").write_text("# Guide\n\nold_evidence\n", encoding="utf-8")
+    (raw / "obsolete.md").write_text("# Obsolete\n\nold_reference\n", encoding="utf-8")
+    assert runner.invoke(app, ["init", "--dir", str(ws)]).exit_code == 0
+    registry_path = ws / "kb" / "sources" / "registry.yaml"
+    registry_path.write_text(yaml.safe_dump({
+        "sources": [{
+            "source_id": "manuals",
+            "source_type": "local_dir",
+            "path": str(raw),
+            "path_mappings": [
+                {"glob": "invalid.md", "category": "product_doc", "scenario": "unknown"},
+                {"glob": "*.md", "category": "product_doc", "scenario": "tech_design"},
+            ],
+        }],
+    }), encoding="utf-8")
+
+    def call(*args: str, expected_exit: int = 0) -> dict:
+        response = runner.invoke(app, ["--root", str(ws), "--json", *args])
+        assert response.exit_code == expected_exit, response.output
+        return json.loads(response.output)
+
+    call("pipeline", "run", "--source", "manuals")
+    hit = call("search", "old_evidence")["data"]["hits"][0]
+    doc_id = hit["doc_id"]
+    call("review", doc_id, "--status", "published")
+    docs = ws / "kb" / "docs"
+    corpus_before = {path: path.read_bytes() for path in docs.rglob("*") if path.is_file()}
+    staged_before = (ws / "kb" / "sources" / "staging" / doc_id / "ingested.json").read_bytes()
+
+    (raw / "guide.md").write_text("# Guide\n\nnew_evidence\n", encoding="utf-8")
+    (raw / "obsolete.md").unlink()
+    (raw / "invalid.md").write_text("# Invalid taxonomy\n", encoding="utf-8")
+    failure = call("pipeline", "run", "--source", "manuals", expected_exit=2)
+    assert failure["errors"][0]["code"] == "VALIDATION_FAILED"
+    assert {path: path.read_bytes() for path in docs.rglob("*") if path.is_file()} == corpus_before
+    assert (ws / "kb" / "sources" / "staging" / doc_id / "ingested.json").read_bytes() == staged_before
+    assert not list((ws / ".kb-cli").glob("sync-stage-*"))
+    assert not call("search", "new_evidence")["data"]["hits"]
+    old_hit = call("search", "old_evidence")["data"]["hits"][0]
+    assert "old_evidence" in call("fetch", doc_id, "--revision", str(old_hit["revision"]))["data"]["content"]
+    assert call("search", "old_reference")["data"]["hits"]
+
+    (raw / "invalid.md").unlink()
+    call("pipeline", "run", "--source", "manuals")
+    new_hit = call("search", "new_evidence")["data"]["hits"][0]
+    assert new_hit["revision"] == old_hit["revision"] + 1
+    assert new_hit["update_state"] == "needs_review"
+    assert not call("search", "old_reference")["data"]["hits"]

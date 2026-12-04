@@ -33,7 +33,15 @@
               <span>阶段：<code>{{ activeJob.current_stage }}</code></span>
               <n-tag size="small" :bordered="false">{{ activeJob.full ? '全量重扫' : '增量同步' }}</n-tag>
             </n-space>
-            <n-button size="tiny" @click="loadJob()" :loading="jobDetailLoading">刷新日志</n-button>
+            <n-space>
+              <n-button
+                v-if="['failed', 'partial'].includes(activeJob.status)"
+                size="tiny"
+                :loading="retrying"
+                @click="retrySync(activeJob.source_id)"
+              >重试增量治理</n-button>
+              <n-button size="tiny" @click="loadJob()" :loading="jobDetailLoading">刷新日志</n-button>
+            </n-space>
           </n-space>
 
           <n-progress
@@ -44,7 +52,7 @@
             style="margin-bottom: 14px"
           />
 
-          <n-alert v-if="activeJob.error" type="error" style="margin-bottom: 12px">
+          <n-alert v-if="activeJob.error" :type="activeJob.status === 'partial' ? 'warning' : 'error'" style="margin-bottom: 12px">
             {{ activeJob.error }}
           </n-alert>
           <n-alert v-if="activeJob.warning" type="warning" style="margin-bottom: 12px">
@@ -65,11 +73,13 @@
           </n-timeline>
 
           <template v-if="activeJob.result">
-            <n-descriptions bordered :column="2" size="small" style="margin-bottom: 12px">
-              <n-descriptions-item label="新增/变更">{{ (activeJob.result.ingest?.ingested || []).length }}</n-descriptions-item>
-              <n-descriptions-item label="已发布">{{ (activeJob.result.meta?.updated || []).length }}</n-descriptions-item>
-              <n-descriptions-item label="待合并">{{ (activeJob.result.pending_merge || []).length }}</n-descriptions-item>
-              <n-descriptions-item label="不支持文件">{{ activeJob.result.sync?.unsupported_count || 0 }}</n-descriptions-item>
+            <n-descriptions v-if="activeJob.counts" bordered :column="2" size="small" style="margin-bottom: 12px">
+              <n-descriptions-item label="已入库">{{ activeJob.counts.succeeded_count }}</n-descriptions-item>
+              <n-descriptions-item label="待合并">{{ activeJob.counts.pending_merge_count }}</n-descriptions-item>
+              <n-descriptions-item label="解析失败文件">{{ activeJob.counts.failed_count }}</n-descriptions-item>
+              <n-descriptions-item label="不支持文件">{{ activeJob.counts.unsupported_count }}</n-descriptions-item>
+              <n-descriptions-item label="未变更文件">{{ activeJob.counts.skipped_file_count }}</n-descriptions-item>
+              <n-descriptions-item label="校验问题">{{ activeJob.counts.validation_error_count }}</n-descriptions-item>
             </n-descriptions>
             <n-h4>详细日志 (JSON)</n-h4>
             <n-code :code="JSON.stringify(activeJob.result, null, 2)" language="json" word-wrap />
@@ -110,6 +120,7 @@ const route = useRoute()
 const message = useMessage()
 const jobsLoading = ref(false)
 const jobDetailLoading = ref(false)
+const retrying = ref(false)
 const syncJobs = ref<any[]>([])
 const jobsTotal = ref(0)
 const jobsPage = ref(1)
@@ -124,6 +135,7 @@ let pollTimer: number | undefined
 function jobStatusTagType(status: string): 'default' | 'info' | 'success' | 'warning' | 'error' {
   if (status === 'succeeded') return 'success'
   if (status === 'failed') return 'error'
+  if (status === 'partial' || status === 'pending_merge') return 'warning'
   if (status === 'running') return 'info'
   return 'default'
 }
@@ -184,6 +196,22 @@ function closeJob(show: boolean) {
   if (!show) router.replace({ query: { ...route.query, job: undefined } })
 }
 
+async function retrySync(source: string) {
+  retrying.value = true
+  try {
+    const res = await apiFetch(`/api/sources/${encodeURIComponent(source)}/sync/jobs`, { method: 'POST' })
+    message.success(`已提交数据源 ${source} 的同步任务`)
+    if (route.name === 'jobs' && route.query.tab === 'sync') {
+      showJob(res.job.job_id)
+      await loadSyncJobs()
+    }
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : '重试同步任务失败')
+  } finally {
+    retrying.value = false
+  }
+}
+
 const jobColumns = [
   { title: 'Job ID', key: 'job_id', width: 160 },
   { title: '数据源', key: 'source_id', width: 150 },
@@ -213,11 +241,11 @@ const jobColumns = [
   },
   { title: '当前阶段', key: 'current_stage', width: 110 },
   {
-    title: '加工 / 成功',
+    title: '入库 / 待合并 / 解析失败',
     key: 'counts',
-    width: 110,
+    width: 174,
     render: (row: any) =>
-      row.counts ? `${row.counts.processed_count} / ${row.counts.succeeded_count}` : '-',
+      row.counts ? `${row.counts.succeeded_count} / ${row.counts.pending_merge_count} / ${row.counts.failed_count}` : '-',
   },
   { title: '创建时间', key: 'created_at' },
   {

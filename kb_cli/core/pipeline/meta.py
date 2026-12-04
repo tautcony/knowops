@@ -12,6 +12,7 @@ from typing import Any
 from kb_cli import __version__
 from kb_cli.core.doc_utils import doc_dir, find_doc_dir, sha256_text, staging_dir, utc_now_iso
 from kb_cli.core.pipeline.sources import load_sync_state, save_sync_state
+from kb_cli.core.pipeline.validate import validate_docs
 
 
 def _slugify_anchor(heading: str, fallback_line: int) -> str:
@@ -169,44 +170,56 @@ def apply_meta_items(
     doc_id: str | None = None,
     mark_committing: bool = False,
     force: bool = False,
+    doc_ids: set[str] | None = None,
+    staging_root: Path | None = None,
+    validate: bool = False,
 ) -> dict[str, Any]:
-    """Generate/refresh doc.meta.json and write doc.md (or .proposed* when locked)."""
-    staging_root = root / "kb" / "sources" / "staging"
+    """Prepare document pairs and optionally validate them before writing to the knowledge base."""
+    default_staging_root = staging_dir(root, "")
+    staging_root = staging_root or default_staging_root
     state = load_sync_state(root)
-
-    # Build lookup of source_cfg info if needed
     updated_docs: list[str] = []
     proposed_docs: list[str] = []
+    result: dict[str, Any] = {"updated": updated_docs, "proposed": proposed_docs}
 
-    # Case 1: Refreshing metadata on an existing doc_id directly when no staging exists
-    if doc_id and not (staging_dir(root, doc_id) / "ingested.json").is_file():
+    if doc_ids is None and staging_root == default_staging_root:
+        failed_ids = {
+            item.get("doc_id")
+            for src_state in state["sources"].values()
+            for item in (src_state.get("items") or {}).values()
+            if item.get("status") == "failed"
+        }
+    else:
+        failed_ids = set()
+
+    if doc_id and doc_id not in failed_ids and not (staging_root / doc_id / "ingested.json").is_file():
         ddir = find_doc_dir(root, doc_id)
         if ddir and (ddir / "doc.md").is_file() and (ddir / "doc.meta.json").is_file():
             md_text = (ddir / "doc.md").read_text(encoding="utf-8")
             meta = json.loads((ddir / "doc.meta.json").read_text(encoding="utf-8"))
             meta["sections"] = extract_sections(md_text)
-            # curated is untouched!
+            if validate:
+                result["validation"] = validate_docs(root, doc_id=doc_id, strict=True, candidates={doc_id: (meta, md_text)})
             _atomic_write_text(ddir / "doc.meta.json", json.dumps(meta, ensure_ascii=False, indent=2))
-            return {"updated": [doc_id], "proposed": []}
+            updated_docs.append(doc_id)
+            return result
 
-    if not staging_root.is_dir():
-        return {"updated": [], "proposed": []}
-
-    target_ids: set[str] | None = None
+    target_ids = doc_ids
     if doc_id:
         target_ids = {doc_id}
-    elif changed:
-        target_ids = set()
-        for src_state in (state.get("sources") or {}).values():
-            for item in (src_state.get("items") or {}).values():
-                if item.get("status") in ("pending", "committing", "failed"):
-                    target_ids.add(item["doc_id"])
+    elif changed and doc_ids is None:
+        target_ids = {
+            item["doc_id"]
+            for src_state in state["sources"].values()
+            for item in (src_state.get("items") or {}).values()
+            if item.get("status") in ("pending", "committing")
+        }
 
-    for sdir in sorted(staging_root.iterdir()):
-        if not sdir.is_dir():
-            continue
+    prepared: list[tuple[Path, Path, dict[str, Any], str, dict[str, Any] | None]] = []
+    staged_dirs = sorted(staging_root.iterdir()) if staging_root.is_dir() else []
+    for sdir in staged_dirs:
         did = sdir.name
-        if target_ids is not None and did not in target_ids:
+        if did in failed_ids or (target_ids is not None and did not in target_ids):
             continue
         ingested_file = sdir / "ingested.json"
         norm_file = sdir / "normalized.md"
@@ -216,52 +229,56 @@ def apply_meta_items(
         payload = json.loads(ingested_file.read_text(encoding="utf-8"))
         md_text = norm_file.read_text(encoding="utf-8")
         ddir = doc_dir(root, payload["category"], payload["scenario"], did)
-        ddir.mkdir(parents=True, exist_ok=True)
-
         meta_path = ddir / "doc.meta.json"
         md_path = ddir / "doc.md"
         existing_meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else None
-        existing_md = md_path.read_text(encoding="utf-8") if md_path.is_file() else None
-
         new_meta = _build_meta_dict(payload, md_text, existing_meta)
-        is_locked = bool(existing_meta and (existing_meta.get("governance") or {}).get("lock_human_edits"))
+        locked_meta = None
 
-        if is_locked and not force and existing_meta is not None:
-            # Check if substantive change
-            old_hash = (existing_meta.get("source") or {}).get("content_hash")
-            if old_hash != payload["content_hash"] or existing_md != md_text:
-                # Write .proposed* without overwriting doc.md or published metadata
-                new_rev = int((existing_meta.get("governance") or {}).get("revision", 1)) + 1
-                new_meta["governance"]["revision"] = new_rev
-                _atomic_write_text(ddir / "doc.md.proposed", md_text)
-                _atomic_write_text(
-                    ddir / "doc.meta.proposed.json",
-                    json.dumps(new_meta, ensure_ascii=False, indent=2),
-                )
-                existing_meta["governance"]["revision"] = new_rev
-                _atomic_write_text(meta_path, json.dumps(existing_meta, ensure_ascii=False, indent=2))
-                proposed_docs.append(did)
-                continue
-
-        # Unlocked path
         if existing_meta is not None:
-            old_hash = (existing_meta.get("source") or {}).get("content_hash")
-            old_pver = (existing_meta.get("source") or {}).get("pipeline_version")
-            content_changed = (old_hash != payload["content_hash"]) or (existing_md != md_text)
-            pver_changed = old_pver != new_meta["source"].get("pipeline_version")
-            if content_changed or pver_changed:
-                new_meta["governance"]["revision"] = int((existing_meta.get("governance") or {}).get("revision", 1)) + 1
-                if content_changed and (existing_meta.get("governance") or {}).get("status") == "published":
-                    new_meta["governance"]["update_state"] = "needs_review"
+            existing_md = md_path.read_text(encoding="utf-8") if md_path.is_file() else None
+            old_source = existing_meta.get("source") or {}
+            old_gov = existing_meta["governance"]
+            content_changed = old_source.get("content_hash") != payload["content_hash"] or existing_md != md_text
+            source_moved = old_source.get("source_key") != new_meta["source"].get("source_key")
+            pver_changed = old_source.get("pipeline_version") != new_meta["source"].get("pipeline_version")
+            if content_changed or source_moved or pver_changed:
+                new_meta["governance"]["revision"] = int(old_gov.get("revision", 1)) + 1
+            if content_changed and old_gov.get("status") in ("reviewed", "published"):
+                new_meta["governance"]["update_state"] = "needs_review"
+            if old_gov.get("lock_human_edits") and not force and (content_changed or source_moved):
+                locked_meta = existing_meta
 
-        # Atomic commit ordering: write .tmp -> mark committing -> os.replace(meta) -> os.replace(md)
+        prepared.append((sdir, ddir, new_meta, md_text, locked_meta))
+
+    if validate:
+        result["validation"] = validate_docs(
+            root,
+            doc_id=doc_id,
+            strict=True,
+            candidates={ddir.name: (meta, md) for _, ddir, meta, md, _ in prepared},
+        )
+
+    for sdir, ddir, new_meta, md_text, locked_meta in prepared:
+        did = ddir.name
+        ddir.mkdir(parents=True, exist_ok=True)
+        meta_path = ddir / "doc.meta.json"
+        md_path = ddir / "doc.md"
+        if locked_meta is not None:
+            _atomic_write_text(ddir / "doc.md.proposed", md_text)
+            _atomic_write_text(ddir / "doc.meta.proposed.json", json.dumps(new_meta, ensure_ascii=False, indent=2))
+            locked_meta["governance"]["revision"] = new_meta["governance"]["revision"]
+            _atomic_write_text(meta_path, json.dumps(locked_meta, ensure_ascii=False, indent=2))
+            proposed_docs.append(did)
+            continue
+
         meta_tmp = ddir / "doc.meta.json.tmp"
         md_tmp = ddir / "doc.md.tmp"
         meta_tmp.write_text(json.dumps(new_meta, ensure_ascii=False, indent=2), encoding="utf-8")
         md_tmp.write_text(md_text, encoding="utf-8")
 
         if mark_committing:
-            for src_state in (state.get("sources") or {}).values():
+            for src_state in state["sources"].values():
                 for item in (src_state.get("items") or {}).values():
                     if item.get("doc_id") == did:
                         item["status"] = "committing"
@@ -279,6 +296,8 @@ def apply_meta_items(
                 if af.is_file():
                     shutil.copy2(af, target_assets / af.name)
 
+        if staging_root != default_staging_root:
+            shutil.copytree(sdir, default_staging_root / did, dirs_exist_ok=True)
         updated_docs.append(did)
 
-    return {"updated": updated_docs, "proposed": proposed_docs}
+    return result

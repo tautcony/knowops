@@ -73,7 +73,15 @@
                 <n-form-item label="Curated Notes">
                   <n-input v-model:value="metaForm.curated_notes" type="textarea" :rows="3" />
                 </n-form-item>
-                <n-button type="primary" size="small" :loading="saving" @click="saveMeta">保存元数据</n-button>
+                <n-space>
+                  <n-button type="primary" size="small" :loading="saving" @click="saveMeta()">保存元数据</n-button>
+                  <n-button
+                    v-if="doc.meta?.governance?.update_state === 'needs_review' && ['reviewed', 'published'].includes(metaForm.status)"
+                    size="small"
+                    :loading="saving"
+                    @click="saveMeta(true)"
+                  >确认已复核</n-button>
+                </n-space>
               </n-form>
               <n-divider />
               <n-h4>上传新版本</n-h4>
@@ -679,7 +687,7 @@ async function saveDoc() {
   }
 }
 
-async function saveMeta() {
+async function saveMeta(confirmReview = false) {
   saving.value = true
   try {
     await apiFetch(`/api/docs/${encodeURIComponent(docId.value)}`, {
@@ -687,7 +695,7 @@ async function saveMeta() {
       body: JSON.stringify({
         expected_revision: doc.value.meta.governance.revision,
         title: metaForm.title,
-        status: metaForm.status,
+        status: confirmReview || metaForm.status !== doc.value.meta.governance.status ? metaForm.status : undefined,
         owner: metaForm.owner,
         lock_human_edits: metaForm.lock_human_edits,
         curated_notes: metaForm.curated_notes,

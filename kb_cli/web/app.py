@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,7 @@ from kb_cli.web.config_api import router as config_router
 from kb_cli.web.docs_api import router as docs_router
 from kb_cli.web.extraction_api import router as extraction_router
 from kb_cli.web.extraction_store import get_latest_worker_heartbeat, open_jobs_db
+from kb_cli.web.sync_jobs import resume_sync_jobs
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -34,7 +36,12 @@ def create_app(workspace_root: Path, static_dir: Path | None = None) -> FastAPI:
     root = workspace_root.resolve()
     spa_dir = (static_dir or STATIC_DIR).resolve()
 
-    app = FastAPI(title="kb-cli Web", version="0.1.0", docs_url="/api/docs-openapi", redoc_url=None)
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        resume_sync_jobs(root)
+        yield
+
+    app = FastAPI(title="kb-cli Web", version="0.1.0", docs_url="/api/docs-openapi", redoc_url=None, lifespan=lifespan)
     app.state.workspace_root = root
     app.state.static_dir = spa_dir
 
@@ -75,7 +82,7 @@ def create_app(workspace_root: Path, static_dir: Path | None = None) -> FastAPI:
 
         return JSONResponse(
             status_code=200,
-            content={"message": "kb-cli Web API is running. Build frontend assets to kb_cli/web/static/."},
+            content={"message": "kb-cli Web API is running. From a source checkout, start the UI with npm --prefix web run dev."},
         )
 
     return app

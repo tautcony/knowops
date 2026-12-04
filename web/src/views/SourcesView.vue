@@ -9,7 +9,7 @@
         <n-alert v-if="degradedSources.length > 0" type="warning" style="margin-bottom: 12px">
           存在降级数据源：{{ degradedSources.map((source) => source.source_id || source.id).join(', ') }}
         </n-alert>
-        <n-data-table :columns="columns" :data="sources" :loading="loading" :row-key="(row: any) => row.id" :scroll-x="1040" />
+        <n-data-table :columns="columns" :data="sources" :loading="loading" :row-key="(row: any) => row.id" :scroll-x="1120" />
       </n-tab-pane>
       <n-tab-pane name="registry" tab="来源配置" display-directive="show:lazy">
         <SourceRegistry />
@@ -24,10 +24,9 @@
               {{ uploadResult.warning }}
             </n-alert>
             <n-descriptions bordered :column="2" size="small" style="margin-bottom: 12px">
-              <n-descriptions-item label="新增/变更">{{ (uploadResult.ingest?.ingested || []).length }}</n-descriptions-item>
-              <n-descriptions-item label="已发布">{{ (uploadResult.meta?.updated || []).length }}</n-descriptions-item>
+              <n-descriptions-item label="已入库">{{ (uploadResult.meta?.updated || []).length }}</n-descriptions-item>
               <n-descriptions-item label="待合并">{{ (uploadResult.pending_merge || []).length }}</n-descriptions-item>
-              <n-descriptions-item label="不支持文件">{{ uploadResult.sync?.unsupported_count || 0 }}</n-descriptions-item>
+              <n-descriptions-item label="不支持文件">{{ (uploadResult.sync?.unsupported || []).length }}</n-descriptions-item>
             </n-descriptions>
             <n-h4>详细日志</n-h4>
             <n-code :code="JSON.stringify(uploadResult, null, 2)" language="json" word-wrap />
@@ -170,9 +169,9 @@ const columns = [
   {
     title: '操作',
     key: 'actions',
-    width: 330,
+    width: 390,
     render: (row: any) =>
-      h('div', { style: 'display: flex; gap: 8px; flex-wrap: wrap' }, [
+      h('div', { style: 'display: flex; align-items: center; gap: 8px; flex-wrap: wrap' }, [
         ...(row.type === 'upload'
           ? [
               h(
@@ -194,12 +193,12 @@ const columns = [
         ),
         h(
           NButton,
-          { size: 'small', text: true, onClick: () => router.push({ name: 'jobs', query: { tab: 'sync', source_id: row.id } }) },
+          { size: 'small', onClick: () => router.push({ name: 'jobs', query: { tab: 'sync', source_id: row.id } }) },
           { default: () => '查看同步记录' },
         ),
         h(
           NButton,
-          { size: 'small', text: true, onClick: () => router.push({ name: 'sources', query: { tab: 'registry', source_id: row.id } }) },
+          { size: 'small', onClick: () => router.push({ name: 'sources', query: { tab: 'registry', source_id: row.id } }) },
           { default: () => '编辑来源' },
         ),
       ]),

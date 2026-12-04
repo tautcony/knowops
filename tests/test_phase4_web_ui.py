@@ -74,7 +74,8 @@ extraction:
 
 def test_spa_serving_and_health_without_auth(tmp_path: Path) -> None:
     ws, _ = _setup_workspace(tmp_path)
-    app = create_app(ws)
+    static_dir = tmp_path / "static"
+    app = create_app(ws, static_dir=static_dir)
     client = TestClient(app)
 
     # Health endpoint works without any auth header
@@ -87,11 +88,21 @@ def test_spa_serving_and_health_without_auth(tmp_path: Path) -> None:
     resp_404 = client.get("/api/nonexistent")
     assert resp_404.status_code == 404
 
+    # A source checkout can serve the API before the frontend is built.
+    assert "npm --prefix web run dev" in client.get("/").json()["message"]
+    assets_dir = static_dir / "assets"
+    assets_dir.mkdir(parents=True)
+    index_html = '<div id="app"></div><script type="module" src="/assets/app.js"></script>'
+    (static_dir / "index.html").write_text(index_html, encoding="utf-8")
+    (assets_dir / "app.js").write_text("console.log('kb-cli')", encoding="utf-8")
+
     # SPA routes serve index.html
     for spa_route in ("/", "/sources", "/catalog", "/quality", "/jobs", "/config"):
         r = client.get(spa_route)
         assert r.status_code == 200
-        assert "<div id=\"app\">" in r.text
+        assert r.text == index_html
+
+    assert client.get("/assets/app.js").text == "console.log('kb-cli')"
 
 
 def test_cli_web_binds_loopback_and_reads_config_port(tmp_path: Path) -> None:
@@ -1232,3 +1243,103 @@ def test_extraction_skills_crud_and_inherited_readonly(tmp_path: Path) -> None:
     del_res = client.delete("/api/extraction/skills/product-custom-rule")
     assert del_res.status_code == 200
     assert not (ws / "skills" / "extraction" / "product-custom-rule").exists()
+
+
+def test_default_search_includes_draft_and_web_review_matches_cli(tmp_path: Path) -> None:
+    ws, doc_id = _setup_workspace(tmp_path)
+    client = TestClient(create_app(ws))
+    path = f"/api/docs/{doc_id}"
+    assert client.get("/api/search", params={"q": "VP"}).json()["hits"][0]["status"] == "draft"
+    assert client.get("/api/search", params={"q": "VP", "status": "published"}).json()["hits"] == []
+
+    runner = CliRunner()
+    cli = runner.invoke(cli_app, ["--root", str(ws), "review", doc_id, "--status", "published"])
+    assert cli.exit_code == 0, cli.output
+    (tmp_path / "local_docs" / "expense_spec.md").write_text("# Updated\n\nVP approval changed.\n", encoding="utf-8")
+    run_pipeline(ws, source_id="local-prod")
+
+    doc = client.get(path).json()
+    assert doc["meta"]["governance"]["update_state"] == "needs_review"
+    response = client.put(path, json={"expected_revision": doc["meta"]["governance"]["revision"], "status": "published"})
+    assert response.status_code == 200
+    reviewed = client.get(path).json()["meta"]
+    assert reviewed["governance"]["status"] == "published"
+    assert reviewed["governance"]["update_state"] == "synced"
+    assert reviewed["curated"]["reviewed_at"]
+    assert client.get("/api/reports/validation").json()["needs_review"] == []
+
+    response = client.put(path, json={
+        "expected_revision": reviewed["governance"]["revision"], "content": "# Edited\n\nVP approval required.\n",
+    })
+    assert response.status_code == 200
+    assert client.get(path).json()["meta"]["governance"]["update_state"] == "needs_review"
+
+
+def test_sync_job_recovers_after_restart_and_counts_source_scoped_partial_results(tmp_path: Path) -> None:
+    from time import monotonic, sleep
+
+    from kb_cli.core.pipeline.sync import sync_sources
+    from kb_cli.web.sync_jobs import create_sync_job
+
+    ws, _ = _setup_workspace(tmp_path)
+    other = tmp_path / "unrelated"
+    other.mkdir()
+    (other / "other.md").write_text("# Unrelated\n\nother_pending\n", encoding="utf-8")
+    add_source(ws, source_id="other", source_type="local_dir", path=str(other), category="product_doc", scenario="tech_design")
+    sync_sources(ws, source_id="other")
+
+    raw = tmp_path / "local_docs"
+    (raw / "next.md").write_text("# Next\n\nnew_success\n", encoding="utf-8")
+    (raw / "broken.docx").write_bytes(b"invalid office package")
+    (raw / "unsupported.bin").write_bytes(b"unsupported")
+    job = create_sync_job(ws, source_id="local-prod")
+    # Represent the state left on disk by a process that stopped mid-run.
+    state_path = ws / "kb" / "sources" / "sync-jobs.json"
+    jobs = json.loads(state_path.read_text(encoding="utf-8"))
+    jobs[0]["status"] = "running"
+    state_path.write_text(json.dumps(jobs), encoding="utf-8")
+
+    with TestClient(create_app(ws)) as client:
+        deadline = monotonic() + 5
+        while True:
+            stored = client.get(f"/api/sources/sync/jobs/{job['job_id']}").json()["job"]
+            if stored["status"] not in ("queued", "running"):
+                break
+            assert monotonic() < deadline
+            sleep(0.02)
+        assert stored["status"] == "partial"
+        assert any("恢复" in event["message"] for event in stored["events"])
+        assert stored["counts"]["processed_count"] == 2
+        assert stored["counts"]["succeeded_count"] == 1
+        assert stored["counts"]["failed_count"] == 1
+        assert stored["counts"]["unsupported_count"] == 1
+        assert stored["result"]["ingest"]["failed"][0]["path"] == "broken.docx"
+        assert client.get("/api/search", params={"q": "new_success"}).json()["hits"]
+        assert not client.get("/api/search", params={"q": "other_pending"}).json()["hits"]
+        assert not list((ws / ".kb-cli").glob("sync-stage-*"))
+
+        (raw / "broken.docx").unlink()
+        retry = client.post("/api/sources/local-prod/sync").json()
+        assert retry["ok"]
+        assert retry["meta"]["updated"] == []
+        assert retry["ingest"]["failed"] == []
+
+
+def test_rejected_replacement_preserves_the_accepted_version(tmp_path: Path) -> None:
+    ws, doc_id = _setup_workspace(tmp_path)
+    client = TestClient(create_app(ws))
+    path = f"/api/docs/{doc_id}"
+    before = client.get(path).json()
+    sync_state = ws / "kb" / "sources" / "sync-state.json"
+    original_watermark = sync_state.read_bytes()
+    response = client.post(
+        f"{path}/upload",
+        files={"file": ("replacement.docx", b"invalid office package", "application/octet-stream")},
+    )
+    assert response.status_code == 400
+    assert response.json()["detail"]["code"] == "INGEST_FAILED"
+    after = client.get(path).json()
+    assert (after["meta"], after["content"]) == (before["meta"], before["content"])
+    assert sync_state.read_bytes() == original_watermark
+    assert not list((ws / "kb" / "sources" / "staging" / "uploads").rglob("*"))
+    assert not (ws / "kb" / "sources" / "archive" / doc_id).exists()

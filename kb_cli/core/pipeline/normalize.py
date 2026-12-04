@@ -248,6 +248,8 @@ def normalize_items(
     doc_id: str | None = None,
     reprocess: bool = False,
     categories: list[str] | None = None,
+    doc_ids: set[str] | None = None,
+    staging_root: Path | None = None,
 ) -> dict[str, Any]:
     """Normalize staged documents (or reprocess existing docs) into kb/sources/staging/<doc_id>/normalized.md."""
     normalized_ids: list[str] = []
@@ -321,19 +323,19 @@ def normalize_items(
 
         return {"normalized": len(normalized_ids), "doc_ids": normalized_ids, "proposed": proposed_ids}
 
-    staging_root = root / "kb" / "sources" / "staging"
+    staging_root = staging_root or staging_dir(root, "")
     if not staging_root.is_dir():
         return {"normalized": 0, "doc_ids": [], "proposed": []}
 
-    target_ids: set[str] | None = None
+    target_ids = doc_ids
     if doc_id:
         target_ids = {doc_id}
-    elif changed:
+    elif changed and doc_ids is None:
         state = load_sync_state(root)
         target_ids = set()
         for src_state in (state.get("sources") or {}).values():
             for item in (src_state.get("items") or {}).values():
-                if item.get("status") in ("pending", "committing", "failed"):
+                if item.get("status") in ("pending", "committing"):
                     target_ids.add(item["doc_id"])
 
     for sdir in sorted(staging_root.iterdir()):

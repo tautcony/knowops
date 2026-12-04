@@ -372,7 +372,7 @@ def cmd_meta(
     def _exec() -> tuple[dict[str, Any], str]:
         ws = require_workspace(root)
         with workspace_lock(ws, exclusive=True):
-            res = apply_meta_items(ws, changed=changed, doc_id=doc_id)
+            res = apply_meta_items(ws, changed=changed, doc_id=doc_id, validate=True)
         return res, f"Meta updated={len(res['updated'])}, proposed={len(res['proposed'])}"
 
     _run_command(command_name="meta", json_mode=json_mode, fn=_exec)
@@ -502,7 +502,7 @@ def cmd_pipeline_run(
     root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
     json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
 ) -> None:
-    """Run sync -> ingest -> normalize -> meta -> validate -> index (and optional --with-llm enqueue)."""
+    """Run sync, ingest, candidate validation, and indexing, with optional extraction."""
     root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
     target_source = None if all_sources else source_id
 

@@ -13,7 +13,6 @@ from kb_cli.core.envelope import EXIT_ERROR, KBError
 
 DEFAULT_KB_CLI_YAML = """version: "1.1"
 search:
-  default_status: "published"
   include_needs_review: true
 extraction:
   max_concurrent_jobs: 1
@@ -29,6 +28,7 @@ DEFAULT_GITIGNORE_ENTRIES = [
     "kb/sources/files/",
     "kb/sources/archive/",
     "kb/sources/sync-state.json",
+    "kb/sources/sync-jobs.json",
     "kb/sources/staging/",
     "kb/index/",
     "kb/docs/**/*.proposed",
@@ -71,7 +71,9 @@ def load_config(root: Path) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise KBError(code="INVALID_CONFIG", message="kb-cli.yaml must be a YAML mapping.")
     search_cfg = data.setdefault("search", {})
-    search_cfg.setdefault("default_status", "published")
+    # Older workspaces can still contain this unused key. Search status is
+    # selected explicitly by the caller.
+    search_cfg.pop("default_status", None)
     search_cfg.setdefault("include_needs_review", True)
     web_cfg = data.setdefault("web", {})
     web_cfg.setdefault("port", 8765)

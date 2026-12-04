@@ -170,19 +170,23 @@ def _upsert_doc_in_tx(conn: sqlite3.Connection, ddir: Path) -> None:
 def _extract_code_from_doc_or_staging(root: Path, ddir: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
     """Load CodeGraph symbols/edges from staging or by re-parsing raw source / doc.md."""
     did = ddir.name
+    meta = json.loads((ddir / "doc.meta.json").read_text(encoding="utf-8"))
+    src = meta.get("source") or {}
+    git_info = src.get("git") or {}
     sfile = staging_dir(root, did) / "ingested.json"
     if sfile.is_file():
         payload = json.loads(sfile.read_text(encoding="utf-8"))
-        pr = payload.get("parse_result") or {}
-        return pr.get("symbols") or [], pr.get("edges") or [], payload["source_id"]
+        if (
+            all(payload.get(key) == src.get(key) for key in ("source_key", "content_hash", "pipeline_version"))
+            and payload.get("commit_sha") == git_info.get("commit_sha")
+        ):
+            pr = payload.get("parse_result") or {}
+            return pr.get("symbols") or [], pr.get("edges") or [], payload["source_id"]
 
-    meta = json.loads((ddir / "doc.meta.json").read_text(encoding="utf-8"))
-    src = meta.get("source") or {}
     repo_id = src.get("source_id", "unknown")
     if meta.get("category") != "code":
         return [], [], repo_id
 
-    git_info = src.get("git") or {}
     commit_sha = git_info.get("commit_sha") or "local"
     file_path = git_info.get("file_path") or Path(src.get("raw_path", did)).name
     code_text, _origin = read_source_code_for_meta(root, meta)
@@ -435,15 +439,13 @@ def run_index(
             _insert_edges_in_tx(conn, all_edges, by_qname, by_name)
             recomputed_edges = len(all_edges)
         else:
-            existing_hashes = {
-                r[0]: r[1] for r in conn.execute("SELECT doc_id, content_hash FROM docs_meta").fetchall()
-            }
-            existing_statuses = {
-                r[0]: r[1] for r in conn.execute("SELECT doc_id, status FROM docs_meta").fetchall()
+            existing_versions = {
+                row[0]: tuple(row[1:])
+                for row in conn.execute("SELECT doc_id, content_hash, status, source_key FROM docs_meta")
             }
             disk_doc_ids = {ddir.name for ddir in doc_dirs}
             deleted_doc_ids = (
-                [did for did in existing_hashes if did not in disk_doc_ids] if doc_id is None else []
+                [did for did in existing_versions if did not in disk_doc_ids] if doc_id is None else []
             )
 
             changed_code_dirs: list[Path] = []
@@ -457,14 +459,10 @@ def run_index(
                 meta = json.loads((ddir / "doc.meta.json").read_text(encoding="utf-8"))
                 _upsert_doc_in_tx(conn, ddir)
                 indexed_docs_count += 1
-                cur_hash = (meta.get("source") or {}).get("content_hash")
+                source = meta.get("source") or {}
                 cur_status = (meta.get("governance") or {}).get("status", "draft")
-                code_changed = (
-                    doc_id is not None
-                    or did not in existing_hashes
-                    or existing_hashes.get(did) != cur_hash
-                    or existing_statuses.get(did) != cur_status
-                )
+                version = (source.get("content_hash"), cur_status, source.get("source_key"))
+                code_changed = doc_id is not None or existing_versions.get(did) != version
                 if code_changed and meta.get("category") == "code":
                     if cur_status == "deprecated":
                         removed_code_doc_ids.add(did)

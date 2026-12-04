@@ -291,10 +291,6 @@
           </n-form-item>
           <n-h4>检索默认参数</n-h4>
           <n-form-item>
-            <template #label><FieldLabel label="默认状态" yaml-key="search.default_status" /></template>
-            <n-input v-model:value="runtimeDraft.search.default_status" />
-          </n-form-item>
-          <n-form-item>
             <template #label><FieldLabel label="包含待审核" yaml-key="search.include_needs_review" /></template>
             <n-switch v-model:value="runtimeDraft.search.include_needs_review" />
           </n-form-item>
@@ -497,7 +493,7 @@ const extractionDraft = reactive<{ max_concurrent_jobs: number; profiles: Record
 })
 const runtimeDraft = reactive<any>({
   web: { port: 8765 },
-  search: { default_status: 'published', include_needs_review: true },
+  search: { include_needs_review: true },
 })
 
 const profileSelectOptions = computed(() =>
@@ -679,7 +675,7 @@ async function loadAllConfigs() {
     }
 
     Object.assign(runtimeDraft.web, { port: 8765, ...(ws.data?.web || {}) })
-    Object.assign(runtimeDraft.search, { default_status: 'published', include_needs_review: true, ...(ws.data?.search || {}) })
+    runtimeDraft.search.include_needs_review = ws.data?.search?.include_needs_review ?? true
     configReady.value = true
     syncRouteQuery()
   } catch (e: any) {

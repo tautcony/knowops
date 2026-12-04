@@ -1,0 +1,3 @@
+include web/index.html web/package.json web/package-lock.json web/tsconfig.json web/vite.config.ts
+graft web/src
+prune kb_cli/web/static
