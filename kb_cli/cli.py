@@ -10,14 +10,14 @@ import typer
 
 from kb_cli.core.codegraph import query_codegraph
 from kb_cli.core.config import init_workspace, require_workspace
-from kb_cli.core.enhance.queue import (
+from kb_cli.core.extraction.queue import (
     cancel_job,
     get_job_status,
     list_jobs,
     retry_job,
     submit_job,
 )
-from kb_cli.core.enhance.worker import merge_enhancement_job, run_worker
+from kb_cli.core.extraction.worker import merge_extraction_job, run_worker
 from kb_cli.core.envelope import EXIT_ERROR, EXIT_OK, KBError, emit_response
 from kb_cli.core.index import get_generation_id, run_index
 from kb_cli.core.ingest import ingest_items
@@ -46,10 +46,10 @@ app = typer.Typer(
 )
 source_app = typer.Typer(help="Manage data sources in sources/registry.yaml.", no_args_is_help=True)
 pipeline_app = typer.Typer(help="Run full governance pipeline.", no_args_is_help=True)
-enhance_app = typer.Typer(help="Manage asynchronous Agent knowledge enhancement jobs.", no_args_is_help=True)
+extract_app = typer.Typer(help="Manage asynchronous Agent knowledge extraction jobs.", no_args_is_help=True)
 app.add_typer(source_app, name="source")
 app.add_typer(pipeline_app, name="pipeline")
-app.add_typer(enhance_app, name="enhance")
+app.add_typer(extract_app, name="extract")
 
 
 @app.callback()
@@ -351,24 +351,24 @@ def cmd_meta(
 @app.command("merge")
 def cmd_merge(
     ctx: typer.Context,
-    doc_id: str = typer.Argument(..., help="Target doc_id with .proposed changes or pending enhancement job."),
+    doc_id: str = typer.Argument(..., help="Target doc_id with .proposed changes or pending extraction job."),
     diff: bool = typer.Option(False, "--diff", help="Show unified diff between doc.md and doc.md.proposed."),
     accept_proposed: bool = typer.Option(False, "--accept-proposed", help="Accept .proposed changes."),
     keep_human: bool = typer.Option(False, "--keep-human", help="Reject .proposed and record ignored hash."),
-    job_id: str | None = typer.Option(None, "--job", help="Enhancement job_id to merge or reject."),
+    job_id: str | None = typer.Option(None, "--job", help="Extraction job_id to merge or reject."),
     expected_revision: int | None = typer.Option(None, "--expected-revision", help="Expected document revision for optimistic check."),
-    reject: bool = typer.Option(False, "--reject", help="Reject enhancement job candidate."),
+    reject: bool = typer.Option(False, "--reject", help="Reject extraction job candidate."),
     root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
     json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
 ) -> None:
-    """Resolve human-locked .proposed merge conflicts or merge a pending enhancement job."""
+    """Resolve human-locked .proposed merge conflicts or merge a pending extraction job."""
     root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
 
     def _exec() -> tuple[dict[str, Any], str]:
         ws = require_workspace(root)
         with workspace_lock(ws, exclusive=not diff):
             if job_id:
-                res = merge_enhancement_job(
+                res = merge_extraction_job(
                     ws,
                     doc_id=doc_id,
                     job_id=job_id,
@@ -467,8 +467,8 @@ def cmd_pipeline_run(
     source_id: str | None = typer.Option(None, "--source", help="Run pipeline for a specific source_id."),
     all_sources: bool = typer.Option(False, "--all", help="Run pipeline for all registered sources."),
     full: bool = typer.Option(False, "--full", help="Force full rescan."),
-    with_llm: bool = typer.Option(False, "--with-llm", help="Auto-enqueue enhancement jobs after deterministic ingestion."),
-    profile: str | None = typer.Option(None, "--profile", help="Explicit enhancement profile ID when --with-llm is set."),
+    with_llm: bool = typer.Option(False, "--with-llm", help="Auto-enqueue extraction jobs after deterministic ingestion."),
+    profile: str | None = typer.Option(None, "--profile", help="Explicit extraction profile ID when --with-llm is set."),
     root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
     json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
 ) -> None:
@@ -486,18 +486,18 @@ def cmd_pipeline_run(
     _run_command(command_name="pipeline run", json_mode=json_mode, fn=_exec)
 
 
-@enhance_app.command("submit")
-def cmd_enhance_submit(
+@extract_app.command("submit")
+def cmd_extract_submit(
     ctx: typer.Context,
-    doc_id: str = typer.Argument(..., help="Target doc_id to enhance."),
-    profile: str | None = typer.Option(None, "--profile", help="Enhancement profile ID (overrides taxonomy binding)."),
+    doc_id: str = typer.Argument(..., help="Target doc_id to extract."),
+    profile: str | None = typer.Option(None, "--profile", help="Extraction profile ID (overrides taxonomy binding)."),
     ref: list[str] = typer.Option([], "--ref", help="Reference doc_id to include in snapshot (repeatable)."),
     rerun: bool = typer.Option(False, "--rerun", help="Force re-submission even if already current."),
     idempotency_key: str | None = typer.Option(None, "--idempotency-key", help="Optional idempotency key."),
     root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
     json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
 ) -> None:
-    """Submit an asynchronous knowledge enhancement job for a document."""
+    """Submit an asynchronous knowledge extraction job for a document."""
     root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
 
     def _exec() -> tuple[dict[str, Any], str]:
@@ -512,14 +512,14 @@ def cmd_enhance_submit(
                 idempotency_key=idempotency_key,
             )
         if not res.get("accepted"):
-            return res, f"Skipped enhancement for {doc_id}: {res.get('reason')}"
+            return res, f"Skipped extraction for {doc_id}: {res.get('reason')}"
         return res, f"Submitted job {res['job_id']} for {doc_id} (status={res['status']}, profile={res['profile_id']})."
 
-    _run_command(command_name="enhance submit", json_mode=json_mode, fn=_exec)
+    _run_command(command_name="extract submit", json_mode=json_mode, fn=_exec)
 
 
-@enhance_app.command("list")
-def cmd_enhance_list(
+@extract_app.command("list")
+def cmd_extract_list(
     ctx: typer.Context,
     doc_id: str | None = typer.Option(None, "--doc", help="Filter by doc_id."),
     status: str | None = typer.Option(None, "--status", help="Filter by job status."),
@@ -527,27 +527,27 @@ def cmd_enhance_list(
     root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
     json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
 ) -> None:
-    """List enhancement jobs and worker heartbeats."""
+    """List extraction jobs and worker heartbeats."""
     root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
 
     def _exec() -> tuple[dict[str, Any], str]:
         ws = require_workspace(root)
         res = list_jobs(ws, doc_id=doc_id, status=status, limit=limit)
         lines = [f"- {j['job_id']} doc={j['doc_id']} status={j['status']} profile={j['profile_id']}" for j in res["jobs"]]
-        return res, "\n".join(lines) if lines else "No enhancement jobs found."
+        return res, "\n".join(lines) if lines else "No extraction jobs found."
 
-    _run_command(command_name="enhance list", json_mode=json_mode, fn=_exec)
+    _run_command(command_name="extract list", json_mode=json_mode, fn=_exec)
 
 
-@enhance_app.command("status")
-def cmd_enhance_status(
+@extract_app.command("status")
+def cmd_extract_status(
     ctx: typer.Context,
     job_id: str = typer.Argument(..., help="Job ID to inspect."),
     after_event: int = typer.Option(0, "--after-event", help="Only return events after this event_id."),
     root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
     json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
 ) -> None:
-    """Show enhancement job status and stage events."""
+    """Show extraction job status and stage events."""
     root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
 
     def _exec() -> tuple[dict[str, Any], str]:
@@ -555,17 +555,17 @@ def cmd_enhance_status(
         res = get_job_status(ws, job_id, after_event=after_event)
         return res, f"Job {res['job_id']}: status={res['status']} phase={res['phase']} attempt={res['attempt']}/{res['max_attempts']}"
 
-    _run_command(command_name="enhance status", json_mode=json_mode, fn=_exec)
+    _run_command(command_name="extract status", json_mode=json_mode, fn=_exec)
 
 
-@enhance_app.command("retry")
-def cmd_enhance_retry(
+@extract_app.command("retry")
+def cmd_extract_retry(
     ctx: typer.Context,
     job_id: str = typer.Argument(..., help="Failed or cancelled job_id to retry."),
     root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
     json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
 ) -> None:
-    """Retry a failed or cancelled enhancement job using its original snapshot."""
+    """Retry a failed or cancelled extraction job using its original snapshot."""
     root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
 
     def _exec() -> tuple[dict[str, Any], str]:
@@ -573,17 +573,17 @@ def cmd_enhance_retry(
         res = retry_job(ws, job_id)
         return res, f"Retried {job_id} -> new job {res['job_id']} (status={res['status']})."
 
-    _run_command(command_name="enhance retry", json_mode=json_mode, fn=_exec)
+    _run_command(command_name="extract retry", json_mode=json_mode, fn=_exec)
 
 
-@enhance_app.command("cancel")
-def cmd_enhance_cancel(
+@extract_app.command("cancel")
+def cmd_extract_cancel(
     ctx: typer.Context,
     job_id: str = typer.Argument(..., help="Job ID to cancel."),
     root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
     json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
 ) -> None:
-    """Cancel a queued, running, or pending_merge enhancement job."""
+    """Cancel a queued, running, or pending_merge extraction job."""
     root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
 
     def _exec() -> tuple[dict[str, Any], str]:
@@ -591,11 +591,11 @@ def cmd_enhance_cancel(
         res = cancel_job(ws, job_id)
         return res, f"Job {res['job_id']} status={res['status']}."
 
-    _run_command(command_name="enhance cancel", json_mode=json_mode, fn=_exec)
+    _run_command(command_name="extract cancel", json_mode=json_mode, fn=_exec)
 
 
-@enhance_app.command("worker")
-def cmd_enhance_worker(
+@extract_app.command("worker")
+def cmd_extract_worker(
     ctx: typer.Context,
     once: bool = typer.Option(False, "--once", help="Process available queued jobs and exit."),
     max_jobs: int | None = typer.Option(None, "--max-jobs", help="Maximum jobs to process before exiting."),
@@ -605,7 +605,7 @@ def cmd_enhance_worker(
     root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
     json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
 ) -> None:
-    """Run enhancement job worker."""
+    """Run extraction job worker."""
     root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
 
     def _exec() -> tuple[dict[str, Any], str]:
@@ -620,7 +620,7 @@ def cmd_enhance_worker(
         )
         return res, f"Worker {res['worker_id']} processed {res['processed_count']} job(s)."
 
-    _run_command(command_name="enhance worker", json_mode=json_mode, fn=_exec)
+    _run_command(command_name="extract worker", json_mode=json_mode, fn=_exec)
 
 
 def _split_csv(val: str | None) -> list[str] | None:

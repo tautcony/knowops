@@ -1,4 +1,4 @@
-"""Persistent enhancement job queue in .kb-cli/jobs.sqlite (SQLite WAL)."""
+"""Persistent extraction job queue in .kb-cli/jobs.sqlite (SQLite WAL)."""
 
 from __future__ import annotations
 
@@ -11,11 +11,11 @@ from pathlib import Path
 from typing import Any
 
 from kb_cli.core.doc_utils import find_doc_dir, sha256_text, utc_now_iso
-from kb_cli.core.enhance.profiles import resolve_profile, snapshot_profile_to_dir
-from kb_cli.core.enhance.state import (
+from kb_cli.core.extraction.profiles import resolve_profile, snapshot_profile_to_dir
+from kb_cli.core.extraction.state import (
     compute_base_fingerprint,
     compute_llm_processing_state,
-    strip_enhancement_section,
+    strip_extraction_section,
 )
 from kb_cli.core.envelope import EXIT_ERROR, KBError
 from kb_cli.core.redact import redact_text
@@ -25,7 +25,7 @@ PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA busy_timeout = 5000;
 
-CREATE TABLE IF NOT EXISTS enhancement_jobs (
+CREATE TABLE IF NOT EXISTS extraction_jobs (
     job_id          TEXT PRIMARY KEY,
     doc_id          TEXT NOT NULL,
     base_revision   INTEGER NOT NULL,
@@ -52,11 +52,11 @@ CREATE TABLE IF NOT EXISTS enhancement_jobs (
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_active_doc_job
-    ON enhancement_jobs(doc_id)
+    ON extraction_jobs(doc_id)
     WHERE status IN ('queued', 'running', 'pending_merge');
 
 CREATE INDEX IF NOT EXISTS idx_jobs_status_avail
-    ON enhancement_jobs(status, available_at, submitted_at);
+    ON extraction_jobs(status, available_at, submitted_at);
 
 CREATE TABLE IF NOT EXISTS job_events (
     event_id        INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -82,8 +82,8 @@ def jobs_db_path(root: Path) -> Path:
     return root / ".kb-cli" / "jobs.sqlite"
 
 
-def enhance_snapshots_root(root: Path) -> Path:
-    return root / ".kb-cli" / "enhance"
+def extraction_snapshots_root(root: Path) -> Path:
+    return root / ".kb-cli" / "extract"
 
 
 _INIT_LOCK = threading.Lock()
@@ -97,7 +97,7 @@ def _connect(root: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA busy_timeout = 30000;")
     with _INIT_LOCK:
         row = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='enhancement_jobs'"
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='extraction_jobs'"
         ).fetchone()
         if row is None:
             conn.executescript(_JOBS_DDL)
@@ -160,7 +160,7 @@ def _create_job_snapshot(
     ref_doc_ids: list[str],
     profile: Any,
 ) -> Path:
-    sdir = enhance_snapshots_root(root) / job_id
+    sdir = extraction_snapshots_root(root) / job_id
     inputs_dir = sdir / "inputs"
     inputs_dir.mkdir(parents=True, exist_ok=True)
 
@@ -182,7 +182,7 @@ def _create_job_snapshot(
         if not r_dir or not (r_dir / "doc.md").is_file() or not (r_dir / "doc.meta.json").is_file():
             raise KBError(code="REF_DOC_NOT_FOUND", message=f"Reference doc '{r_did}' not found.", exit_code=EXIT_ERROR)
         r_meta = json.loads((r_dir / "doc.meta.json").read_text(encoding="utf-8"))
-        r_base, _ = strip_enhancement_section((r_dir / "doc.md").read_text(encoding="utf-8"))
+        r_base, _ = strip_extraction_section((r_dir / "doc.md").read_text(encoding="utf-8"))
         r_redacted, _ = redact_text(r_base)
         input_id = f"ref_{r_did}"
         (inputs_dir / f"{input_id}.md").write_text(r_redacted, encoding="utf-8")
@@ -215,14 +215,14 @@ def submit_job(
     idempotency_key: str | None = None,
     skip_if_current: bool = False,
 ) -> dict[str, Any]:
-    """Submit a document enhancement job, enforcing single active job per doc_id."""
+    """Submit a document extraction job, enforcing single active job per doc_id."""
     ddir = find_doc_dir(root, doc_id)
     if not ddir or not (ddir / "doc.meta.json").is_file() or not (ddir / "doc.md").is_file():
         raise KBError(code="DOC_NOT_FOUND", message=f"Document '{doc_id}' not found.", exit_code=EXIT_ERROR)
 
     meta = json.loads((ddir / "doc.meta.json").read_text(encoding="utf-8"))
     md_text = (ddir / "doc.md").read_text(encoding="utf-8")
-    base_md, _ = strip_enhancement_section(md_text)
+    base_md, _ = strip_extraction_section(md_text)
 
     if skip_if_current and not rerun:
         if compute_llm_processing_state(meta, md_text) == "current":
@@ -249,7 +249,7 @@ def submit_job(
     try:
         if idempotency_key:
             existing_idem = conn.execute(
-                "SELECT * FROM enhancement_jobs WHERE idempotency_key = ? LIMIT 1",
+                "SELECT * FROM extraction_jobs WHERE idempotency_key = ? LIMIT 1",
                 (idempotency_key,),
             ).fetchone()
             if existing_idem:
@@ -259,7 +259,7 @@ def submit_job(
                 return d
 
         existing_active = conn.execute(
-            "SELECT * FROM enhancement_jobs WHERE doc_id = ? AND status IN ('queued', 'running', 'pending_merge') LIMIT 1",
+            "SELECT * FROM extraction_jobs WHERE doc_id = ? AND status IN ('queued', 'running', 'pending_merge') LIMIT 1",
             (doc_id,),
         ).fetchone()
         if existing_active:
@@ -283,7 +283,7 @@ def submit_job(
             conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 """
-                INSERT INTO enhancement_jobs (
+                INSERT INTO extraction_jobs (
                     job_id, doc_id, base_revision, base_fingerprint,
                     profile_id, profile_version, status, phase,
                     attempt, max_attempts, available_at, submitted_at,
@@ -313,7 +313,7 @@ def submit_job(
         except sqlite3.IntegrityError:
             conn.execute("ROLLBACK")
             existing_active = conn.execute(
-                "SELECT * FROM enhancement_jobs WHERE doc_id = ? AND status IN ('queued', 'running', 'pending_merge') LIMIT 1",
+                "SELECT * FROM extraction_jobs WHERE doc_id = ? AND status IN ('queued', 'running', 'pending_merge') LIMIT 1",
                 (doc_id,),
             ).fetchone()
             if existing_active:
@@ -323,7 +323,7 @@ def submit_job(
                 return d
             raise
 
-        row = conn.execute("SELECT * FROM enhancement_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        row = conn.execute("SELECT * FROM extraction_jobs WHERE job_id = ?", (job_id,)).fetchone()
         d = _row_to_dict(row)
         d["accepted"] = True
         d["already_active"] = False
@@ -346,7 +346,7 @@ def claim_next_job(
 
         # Reclaim expired leases
         expired = conn.execute(
-            "SELECT job_id, attempt, max_attempts FROM enhancement_jobs WHERE status = 'running' AND lease_expires_at < ?",
+            "SELECT job_id, attempt, max_attempts FROM extraction_jobs WHERE status = 'running' AND lease_expires_at < ?",
             (now,),
         ).fetchall()
         for erow in expired:
@@ -354,7 +354,7 @@ def claim_next_job(
             if int(erow["attempt"]) >= int(erow["max_attempts"]):
                 conn.execute(
                     """
-                    UPDATE enhancement_jobs
+                    UPDATE extraction_jobs
                     SET status = 'failed', phase = 'done', finished_at = ?,
                         lease_token = NULL, lease_expires_at = NULL,
                         error_code = 'LEASE_EXPIRED', error_message = 'Worker lease expired after max_attempts'
@@ -365,7 +365,7 @@ def claim_next_job(
             else:
                 conn.execute(
                     """
-                    UPDATE enhancement_jobs
+                    UPDATE extraction_jobs
                     SET status = 'queued', phase = 'queued', available_at = ?,
                         lease_token = NULL, lease_expires_at = NULL,
                         error_code = 'LEASE_EXPIRED', error_message = 'Lease expired; requeued'
@@ -376,7 +376,7 @@ def claim_next_job(
 
         row = conn.execute(
             """
-            SELECT * FROM enhancement_jobs
+            SELECT * FROM extraction_jobs
             WHERE status = 'queued' AND available_at <= ?
             ORDER BY available_at ASC, submitted_at ASC
             LIMIT 1
@@ -393,7 +393,7 @@ def claim_next_job(
         started = row["started_at"] or now
         conn.execute(
             """
-            UPDATE enhancement_jobs
+            UPDATE extraction_jobs
             SET status = 'running', phase = 'prepare',
                 attempt = attempt + 1,
                 lease_token = ?, lease_expires_at = ?, heartbeat_at = ?,
@@ -407,7 +407,7 @@ def claim_next_job(
             (job_id, f"Claimed by worker {worker_id}", now),
         )
         conn.execute("COMMIT")
-        claimed = conn.execute("SELECT * FROM enhancement_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        claimed = conn.execute("SELECT * FROM extraction_jobs WHERE job_id = ?", (job_id,)).fetchone()
         return _row_to_dict(claimed)
     except Exception:
         try:
@@ -426,7 +426,7 @@ def renew_lease(root: Path, *, job_id: str, lease_token: str, lease_sec: int = 1
         exp = _iso_after(lease_sec)
         cur = conn.execute(
             """
-            UPDATE enhancement_jobs
+            UPDATE extraction_jobs
             SET lease_expires_at = ?, heartbeat_at = ?
             WHERE job_id = ? AND lease_token = ? AND status = 'running'
             """,
@@ -441,7 +441,7 @@ def update_job_phase(root: Path, *, job_id: str, lease_token: str, phase: str) -
     conn = _connect(root)
     try:
         conn.execute(
-            "UPDATE enhancement_jobs SET phase = ?, heartbeat_at = ? WHERE job_id = ? AND lease_token = ?",
+            "UPDATE extraction_jobs SET phase = ?, heartbeat_at = ? WHERE job_id = ? AND lease_token = ?",
             (phase, utc_now_iso(), job_id, lease_token),
         )
     finally:
@@ -465,7 +465,7 @@ def requeue_or_fail_job(
         now = utc_now_iso()
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
-            "SELECT attempt, max_attempts FROM enhancement_jobs WHERE job_id = ? AND lease_token = ?",
+            "SELECT attempt, max_attempts FROM extraction_jobs WHERE job_id = ? AND lease_token = ?",
             (job_id, lease_token),
         ).fetchone()
         if not row:
@@ -477,7 +477,7 @@ def requeue_or_fail_job(
             avail = _iso_after(backoff_sec * attempt)
             conn.execute(
                 """
-                UPDATE enhancement_jobs
+                UPDATE extraction_jobs
                 SET status = 'queued', phase = 'queued', available_at = ?,
                     lease_token = NULL, lease_expires_at = NULL,
                     error_code = ?, error_message = ?
@@ -489,7 +489,7 @@ def requeue_or_fail_job(
         else:
             conn.execute(
                 """
-                UPDATE enhancement_jobs
+                UPDATE extraction_jobs
                 SET status = 'failed', phase = 'done', finished_at = ?,
                     lease_token = NULL, lease_expires_at = NULL,
                     error_code = ?, error_message = ?
@@ -522,7 +522,7 @@ def finish_job_status(
         now = utc_now_iso()
         conn.execute(
             """
-            UPDATE enhancement_jobs
+            UPDATE extraction_jobs
             SET status = ?, phase = ?, finished_at = ?,
                 lease_token = NULL, lease_expires_at = NULL,
                 error_code = ?, error_message = ?
@@ -553,7 +553,7 @@ def list_jobs(
             params.append(status)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         rows = conn.execute(
-            f"SELECT * FROM enhancement_jobs {where} ORDER BY submitted_at DESC LIMIT ?",
+            f"SELECT * FROM extraction_jobs {where} ORDER BY submitted_at DESC LIMIT ?",
             (*params, limit),
         ).fetchall()
         workers = [
@@ -568,9 +568,9 @@ def list_jobs(
 def get_job_status(root: Path, job_id: str, *, after_event: int = 0) -> dict[str, Any]:
     conn = _connect(root)
     try:
-        row = conn.execute("SELECT * FROM enhancement_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        row = conn.execute("SELECT * FROM extraction_jobs WHERE job_id = ?", (job_id,)).fetchone()
         if not row:
-            raise KBError(code="JOB_NOT_FOUND", message=f"Enhancement job '{job_id}' not found.", exit_code=EXIT_ERROR)
+            raise KBError(code="JOB_NOT_FOUND", message=f"Extraction job '{job_id}' not found.", exit_code=EXIT_ERROR)
         events = conn.execute(
             "SELECT event_id, phase, event_type, message, created_at FROM job_events WHERE job_id = ? AND event_id > ? ORDER BY event_id ASC",
             (job_id, after_event),
@@ -586,9 +586,9 @@ def retry_job(root: Path, job_id: str) -> dict[str, Any]:
     """Retry a failed/cancelled job by creating a new job reusing its snapshot if base_fingerprint matches."""
     conn = _connect(root)
     try:
-        old = conn.execute("SELECT * FROM enhancement_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        old = conn.execute("SELECT * FROM extraction_jobs WHERE job_id = ?", (job_id,)).fetchone()
         if not old:
-            raise KBError(code="JOB_NOT_FOUND", message=f"Enhancement job '{job_id}' not found.", exit_code=EXIT_ERROR)
+            raise KBError(code="JOB_NOT_FOUND", message=f"Extraction job '{job_id}' not found.", exit_code=EXIT_ERROR)
         if old["status"] not in ("failed", "cancelled"):
             raise KBError(
                 code="INVALID_JOB_STATE",
@@ -600,7 +600,7 @@ def retry_job(root: Path, job_id: str) -> dict[str, Any]:
         if not ddir or not (ddir / "doc.meta.json").is_file() or not (ddir / "doc.md").is_file():
             raise KBError(code="DOC_NOT_FOUND", message=f"Document '{doc_id}' not found.", exit_code=EXIT_ERROR)
         meta = json.loads((ddir / "doc.meta.json").read_text(encoding="utf-8"))
-        base_md, _ = strip_enhancement_section((ddir / "doc.md").read_text(encoding="utf-8"))
+        base_md, _ = strip_extraction_section((ddir / "doc.md").read_text(encoding="utf-8"))
         cur_fp = compute_base_fingerprint(
             category=str(meta.get("category") or ""),
             scenario=str(meta.get("scenario") or ""),
@@ -610,12 +610,12 @@ def retry_job(root: Path, job_id: str) -> dict[str, Any]:
         if cur_fp != old["base_fingerprint"]:
             raise KBError(
                 code="VERSION_CONFLICT",
-                message=f"Document '{doc_id}' has changed since job '{job_id}' was submitted; use 'enhance submit' instead.",
+                message=f"Document '{doc_id}' has changed since job '{job_id}' was submitted; use 'extract submit' instead.",
                 exit_code=EXIT_ERROR,
             )
 
         new_job_id = f"enh-{uuid.uuid4().hex[:12]}"
-        new_sdir = enhance_snapshots_root(root) / new_job_id
+        new_sdir = extraction_snapshots_root(root) / new_job_id
         old_sdir = Path(old["snapshot_dir"])
         import shutil
 
@@ -628,7 +628,7 @@ def retry_job(root: Path, job_id: str) -> dict[str, Any]:
         conn.execute("BEGIN IMMEDIATE")
         conn.execute(
             """
-            INSERT INTO enhancement_jobs (
+            INSERT INTO extraction_jobs (
                 job_id, doc_id, base_revision, base_fingerprint,
                 profile_id, profile_version, status, phase,
                 attempt, max_attempts, available_at, submitted_at,
@@ -655,7 +655,7 @@ def retry_job(root: Path, job_id: str) -> dict[str, Any]:
             (new_job_id, f"Retried from {job_id}", now),
         )
         conn.execute("COMMIT")
-        row = conn.execute("SELECT * FROM enhancement_jobs WHERE job_id = ?", (new_job_id,)).fetchone()
+        row = conn.execute("SELECT * FROM extraction_jobs WHERE job_id = ?", (new_job_id,)).fetchone()
         return _row_to_dict(row)
     finally:
         conn.close()
@@ -664,15 +664,15 @@ def retry_job(root: Path, job_id: str) -> dict[str, Any]:
 def cancel_job(root: Path, job_id: str) -> dict[str, Any]:
     conn = _connect(root)
     try:
-        row = conn.execute("SELECT * FROM enhancement_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        row = conn.execute("SELECT * FROM extraction_jobs WHERE job_id = ?", (job_id,)).fetchone()
         if not row:
-            raise KBError(code="JOB_NOT_FOUND", message=f"Enhancement job '{job_id}' not found.", exit_code=EXIT_ERROR)
+            raise KBError(code="JOB_NOT_FOUND", message=f"Extraction job '{job_id}' not found.", exit_code=EXIT_ERROR)
         if row["status"] in ("succeeded", "failed", "cancelled", "superseded"):
             return _row_to_dict(row)
         now = utc_now_iso()
         conn.execute(
             """
-            UPDATE enhancement_jobs
+            UPDATE extraction_jobs
             SET status = 'cancelled', phase = 'done', finished_at = ?,
                 lease_token = NULL, lease_expires_at = NULL
             WHERE job_id = ?
@@ -683,7 +683,7 @@ def cancel_job(root: Path, job_id: str) -> dict[str, Any]:
             "INSERT INTO job_events (job_id, phase, event_type, message, created_at) VALUES (?, 'done', 'cancelled', 'Job cancelled', ?)",
             (job_id, now),
         )
-        updated = conn.execute("SELECT * FROM enhancement_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        updated = conn.execute("SELECT * FROM extraction_jobs WHERE job_id = ?", (job_id,)).fetchone()
         return _row_to_dict(updated)
     finally:
         conn.close()

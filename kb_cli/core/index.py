@@ -13,7 +13,7 @@ from dataclasses import asdict
 
 from kb_cli.core.config import load_index_schema_sql, load_taxonomy
 from kb_cli.core.doc_utils import find_doc_dir, resolve_parser_name, staging_dir, utc_now_iso
-from kb_cli.core.enhance.state import compute_llm_processing_state
+from kb_cli.core.extraction.state import compute_llm_processing_state
 from kb_cli.core.envelope import EXIT_ERROR, KBError
 from kb_cli.parsers.code_java import parse_java
 from kb_cli.parsers.code_pkg_prc import parse_pkg_prc

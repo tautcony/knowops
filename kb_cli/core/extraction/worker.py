@@ -1,4 +1,4 @@
-"""Enhancement worker and controlled publish/merge execution."""
+"""Extraction worker and controlled publish/merge execution."""
 
 from __future__ import annotations
 
@@ -10,8 +10,8 @@ from pathlib import Path
 from typing import Any
 
 from kb_cli.core.doc_utils import find_doc_dir, utc_now_iso
-from kb_cli.core.enhance.pi_adapter import PiExecutionError, run_pi_agent
-from kb_cli.core.enhance.queue import (
+from kb_cli.core.extraction.pi_adapter import PiExecutionError, run_pi_agent
+from kb_cli.core.extraction.queue import (
     claim_next_job,
     finish_job_status,
     get_job_status,
@@ -21,15 +21,15 @@ from kb_cli.core.enhance.queue import (
     update_job_phase,
     upsert_worker_heartbeat,
 )
-from kb_cli.core.enhance.state import (
+from kb_cli.core.extraction.state import (
     compute_base_fingerprint,
-    compute_enhancement_output_hash,
-    strip_enhancement_section,
+    compute_extraction_output_hash,
+    strip_extraction_section,
 )
-from kb_cli.core.enhance.validator import (
+from kb_cli.core.extraction.validator import (
     assert_valid_candidate,
     load_snapshot_inputs,
-    render_enhancement_section,
+    render_extraction_section,
 )
 from kb_cli.core.envelope import EXIT_ERROR, EXIT_MERGE_CONFLICT, KBError
 from kb_cli.core.index import run_index
@@ -68,7 +68,7 @@ def apply_validated_candidate(
     md_path = ddir / "doc.md"
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     cur_md = md_path.read_text(encoding="utf-8")
-    base_md, _ = strip_enhancement_section(cur_md)
+    base_md, _ = strip_extraction_section(cur_md)
 
     cur_rev = int((meta.get("governance") or {}).get("revision", 1))
     if expected_revision is not None and cur_rev != expected_revision:
@@ -91,7 +91,7 @@ def apply_validated_candidate(
             job_id=job["job_id"],
             status="superseded",
             error_code="VERSION_CONFLICT",
-            error_message="Base document changed while enhancement job was in flight.",
+            error_message="Base document changed while extraction job was in flight.",
         )
         record_job_event(
             root,
@@ -124,11 +124,11 @@ def apply_validated_candidate(
     if has_upstream_proposed:
         raise KBError(
             code="UPSTREAM_PROPOSED_PENDING",
-            message=f"Document '{doc_id}' has unresolved .proposed changes; resolve them before merging enhancement job.",
+            message=f"Document '{doc_id}' has unresolved .proposed changes; resolve them before merging extraction job.",
             exit_code=EXIT_MERGE_CONFLICT,
         )
 
-    enh_block = render_enhancement_section(
+    enh_block = render_extraction_section(
         candidate,
         job_id=job["job_id"],
         profile_id=job["profile_id"],
@@ -137,7 +137,7 @@ def apply_validated_candidate(
         base_fingerprint=cur_fp,
     )
     new_md = f"{base_md.rstrip()}\n\n{enh_block}\n"
-    out_hash = compute_enhancement_output_hash(new_md)
+    out_hash = compute_extraction_output_hash(new_md)
 
     profile_json_path = Path(job["snapshot_dir"]) / "profile.json"
     agent_name = "pi"
@@ -149,7 +149,7 @@ def apply_validated_candidate(
     if meta["governance"].get("status") == "published":
         meta["governance"]["update_state"] = "needs_review"
 
-    meta.setdefault("enhancement", {})["last_applied"] = {
+    meta.setdefault("extraction", {})["last_applied"] = {
         "job_id": job["job_id"],
         "profile_id": job["profile_id"],
         "profile": job["profile_id"],
@@ -172,7 +172,7 @@ def apply_validated_candidate(
         job["job_id"],
         phase="done",
         event_type="succeeded",
-        message=f"Applied enhancement to {doc_id} (revision={cur_rev + 1}).",
+        message=f"Applied extraction to {doc_id} (revision={cur_rev + 1}).",
     )
     return {"status": "succeeded", "doc_id": doc_id, "job_id": job["job_id"], "revision": cur_rev + 1}
 
@@ -184,7 +184,7 @@ def process_one_job(
     lease_sec: int = 120,
     pi_bin: str | None = None,
 ) -> dict[str, Any] | None:
-    """Claim and execute a single queued enhancement job."""
+    """Claim and execute a single queued extraction job."""
     upsert_worker_heartbeat(root, worker_id, status="active")
     job = claim_next_job(root, worker_id=worker_id, lease_sec=lease_sec)
     if job is None:
@@ -289,7 +289,7 @@ def run_worker(
     lease_sec: int = 120,
     pi_bin: str | None = None,
 ) -> dict[str, Any]:
-    """Run enhancement worker loop (or single pass when once=True)."""
+    """Run extraction worker loop (or single pass when once=True)."""
     wid = worker_id or f"worker-{uuid.uuid4().hex[:8]}"
     processed: list[dict[str, Any]] = []
 
@@ -310,7 +310,7 @@ def run_worker(
     return {"worker_id": wid, "processed_count": len(processed), "results": processed}
 
 
-def merge_enhancement_job(
+def merge_extraction_job(
     root: Path,
     *,
     doc_id: str,
@@ -318,7 +318,7 @@ def merge_enhancement_job(
     expected_revision: int | None = None,
     reject: bool = False,
 ) -> dict[str, Any]:
-    """Apply or reject a pending_merge enhancement job via kb-cli merge <doc_id> --job <job_id>."""
+    """Apply or reject a pending_merge extraction job via kb-cli merge <doc_id> --job <job_id>."""
     job = get_job_status(root, job_id)
     if job["doc_id"] != doc_id:
         raise KBError(
@@ -335,8 +335,8 @@ def merge_enhancement_job(
 
     if reject:
         finish_job_status(root, job_id=job_id, status="cancelled", phase="done")
-        record_job_event(root, job_id, phase="done", event_type="rejected", message="Enhancement candidate rejected.")
-        return {"doc_id": doc_id, "job_id": job_id, "action": "reject_enhancement", "revision": expected_revision}
+        record_job_event(root, job_id, phase="done", event_type="rejected", message="Extraction candidate rejected.")
+        return {"doc_id": doc_id, "job_id": job_id, "action": "reject_extraction", "revision": expected_revision}
 
     cand_path = Path(job["snapshot_dir"]) / "candidate.validated.json"
     if not cand_path.is_file():
@@ -357,8 +357,8 @@ def merge_enhancement_job(
     if res.get("status") == "superseded":
         raise KBError(
             code="VERSION_CONFLICT",
-            message=f"Enhancement job '{job_id}' is superseded because base document '{doc_id}' changed.",
+            message=f"Extraction job '{job_id}' is superseded because base document '{doc_id}' changed.",
             exit_code=EXIT_MERGE_CONFLICT,
             details=res,
         )
-    return {"doc_id": doc_id, "job_id": job_id, "action": "merge_enhancement", **res}
+    return {"doc_id": doc_id, "job_id": job_id, "action": "merge_extraction", **res}

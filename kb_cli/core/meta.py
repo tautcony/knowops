@@ -153,11 +153,11 @@ def _build_meta_dict(
         },
     }
 
-    # Preserve curated and enhancement blocks intact
+    # Preserve curated and extraction blocks intact
     if existing_meta and "curated" in existing_meta:
         meta["curated"] = existing_meta["curated"]
-    if existing_meta and "enhancement" in existing_meta:
-        meta["enhancement"] = existing_meta["enhancement"]
+    if existing_meta and "extraction" in existing_meta:
+        meta["extraction"] = existing_meta["extraction"]
 
     return meta
 

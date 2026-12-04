@@ -57,7 +57,7 @@
               </n-upload>
             </n-tab-pane>
 
-            <n-tab-pane name="enhance" tab="Agent 萃取">
+            <n-tab-pane name="extract" tab="Agent 萃取">
               <n-descriptions bordered :column="1" size="small" style="margin-bottom: 12px">
                 <n-descriptions-item label="萃取状态">{{ doc.llm_processing_state }}</n-descriptions-item>
                 <n-descriptions-item label="上次采用 Profile">{{ doc.last_applied?.profile_id || '-' }}</n-descriptions-item>
@@ -66,9 +66,9 @@
               <n-space vertical>
                 <n-select v-model:value="selectedProfile" placeholder="选择萃取 Profile (可选)" clearable :options="profileOptions" />
                 <n-space>
-                  <n-button size="small" type="primary" @click="submitEnhance('submit')">发起萃取</n-button>
-                  <n-button size="small" @click="submitEnhance('rerun')">重跑萃取</n-button>
-                  <n-button v-if="doc.pending_enhancement_job" size="small" type="warning" @click="router.push('/quality')">
+                  <n-button size="small" type="primary" @click="submitExtract('submit')">发起萃取</n-button>
+                  <n-button size="small" @click="submitExtract('rerun')">重跑萃取</n-button>
+                  <n-button v-if="doc.pending_extraction_job" size="small" type="warning" @click="router.push('/quality')">
                     前往 Diff 合并
                   </n-button>
                 </n-space>
@@ -197,7 +197,7 @@ async function loadDoc() {
 
 async function loadProfiles() {
   try {
-    const res = await apiFetch('/api/enhancement/profiles')
+    const res = await apiFetch('/api/extraction/profiles')
     profileOptions.value = Object.keys(res.profiles || {}).map((k) => ({ label: k, value: k }))
   } catch {
     profileOptions.value = []
@@ -274,9 +274,9 @@ async function handleUpload({ file }: UploadCustomRequestOptions) {
   }
 }
 
-async function submitEnhance(mode: 'submit' | 'rerun') {
+async function submitExtract(mode: 'submit' | 'rerun') {
   try {
-    const res = await apiFetch('/api/enhancement/jobs', {
+    const res = await apiFetch('/api/extraction/jobs', {
       method: 'POST',
       headers: { 'Idempotency-Key': `doc-${docId.value}-${mode}-${Date.now()}` },
       body: JSON.stringify({

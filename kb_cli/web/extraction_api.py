@@ -1,4 +1,4 @@
-"""Agent knowledge enhancement queue HTTP APIs."""
+"""Agent knowledge extraction queue HTTP APIs."""
 
 from __future__ import annotations
 
@@ -13,31 +13,31 @@ from pydantic import BaseModel, Field
 
 from kb_cli.core.config import load_config, load_taxonomy
 from kb_cli.core.doc_utils import find_doc_dir, sha256_text, utc_now_iso
-from kb_cli.core.enhance.profiles import resolve_profile
-from kb_cli.core.enhance.queue import _create_job_snapshot
-from kb_cli.core.enhance.state import compute_base_fingerprint, strip_enhancement_section
+from kb_cli.core.extraction.profiles import resolve_profile
+from kb_cli.core.extraction.queue import _create_job_snapshot
+from kb_cli.core.extraction.state import compute_base_fingerprint, strip_extraction_section
 from kb_cli.core.index import _compute_llm_processing_state
-from kb_cli.web.enhance_store import (
+from kb_cli.web.extraction_store import (
     ACTIVE_JOB_STATUSES,
     append_job_event,
     compute_profile_version,
-    enhance_job_dir,
+    extraction_job_dir,
     get_latest_worker_heartbeat,
     new_job_id,
     open_jobs_db,
     row_to_job,
 )
 
-router = APIRouter(prefix="/api/enhancement", tags=["enhancement"])
+router = APIRouter(prefix="/api/extraction", tags=["extraction"])
 
 
-class EnhancementDocRef(BaseModel):
+class ExtractionDocRef(BaseModel):
     doc_id: str
     expected_revision: int
 
 
-class EnhancementSubmitRequest(BaseModel):
-    docs: list[EnhancementDocRef] = Field(min_length=1)
+class ExtractionSubmitRequest(BaseModel):
+    docs: list[ExtractionDocRef] = Field(min_length=1)
     profile_id: str | None = None
     reference_doc_ids: list[str] = Field(default_factory=list)
     mode: str = Field(default="submit")  # submit | rerun
@@ -48,7 +48,7 @@ def _root(request: Request) -> Path:
 
 
 def _list_available_skills(root: Path) -> list[dict[str, Any]]:
-    skills_dir = root / "skills" / "enhancement"
+    skills_dir = root / "skills" / "extraction"
     if not skills_dir.is_dir():
         return []
     items: list[dict[str, Any]] = []
@@ -58,7 +58,7 @@ def _list_available_skills(root: Path) -> list[dict[str, Any]]:
             items.append(
                 {
                     "skill_id": child.name,
-                    "path": f"skills/enhancement/{child.name}/SKILL.md",
+                    "path": f"skills/extraction/{child.name}/SKILL.md",
                     "content": skill_md.read_text(encoding="utf-8"),
                 }
             )
@@ -75,7 +75,7 @@ def _resolve_profile_id(
     cat = doc_meta.get("category")
     scn = doc_meta.get("scenario")
     scn_cfg = ((taxonomy.get("categories") or {}).get(cat) or {}).get("scenarios", {}).get(scn) or {}
-    return scn_cfg.get("enhancement_profile")
+    return scn_cfg.get("extraction_profile")
 
 
 def _snapshot_job_inputs(
@@ -89,7 +89,7 @@ def _snapshot_job_inputs(
     skills_contents: dict[str, str],
     reference_doc_ids: list[str],
 ) -> Path:
-    jdir = enhance_job_dir(root, job_id)
+    jdir = extraction_job_dir(root, job_id)
     jdir.mkdir(parents=True, exist_ok=True)
     md_text = (ddir / "doc.md").read_text(encoding="utf-8") if (ddir / "doc.md").is_file() else ""
     (jdir / "input.md").write_text(md_text, encoding="utf-8")
@@ -117,7 +117,7 @@ def _snapshot_job_inputs(
 def api_get_profiles(request: Request) -> dict[str, Any]:
     root = _root(request)
     cfg = load_config(root)
-    enh = cfg.get("enhancement") or {}
+    enh = cfg.get("extraction") or {}
     profiles = enh.get("profiles") or {}
     skills = _list_available_skills(root)
     return {
@@ -148,9 +148,9 @@ def api_list_jobs(
             where.append("status = ?")
             params.append(status)
         where_sql = (" WHERE " + " AND ".join(where)) if where else ""
-        total = conn.execute(f"SELECT COUNT(*) FROM enhancement_jobs{where_sql}", params).fetchone()[0]
+        total = conn.execute(f"SELECT COUNT(*) FROM extraction_jobs{where_sql}", params).fetchone()[0]
         rows = conn.execute(
-            f"SELECT * FROM enhancement_jobs{where_sql} ORDER BY submitted_at DESC LIMIT ? OFFSET ?",
+            f"SELECT * FROM extraction_jobs{where_sql} ORDER BY submitted_at DESC LIMIT ? OFFSET ?",
             [*params, limit, offset],
         ).fetchall()
         heartbeat = get_latest_worker_heartbeat(conn)
@@ -166,7 +166,7 @@ def api_list_jobs(
 @router.post("/jobs", status_code=202)
 def api_submit_jobs(
     request: Request,
-    body: EnhancementSubmitRequest,
+    body: ExtractionSubmitRequest,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> JSONResponse:
     root = _root(request)
@@ -194,7 +194,7 @@ def api_submit_jobs(
 
         cfg = load_config(root)
         taxonomy = load_taxonomy(root)
-        profiles = (cfg.get("enhancement") or {}).get("profiles") or {}
+        profiles = (cfg.get("extraction") or {}).get("profiles") or {}
         all_skills = {s["skill_id"]: s["content"] for s in _list_available_skills(root)}
 
         results: list[dict[str, Any]] = []
@@ -233,7 +233,7 @@ def api_submit_jobs(
             # Check active job
             ph = ",".join("?" for _ in ACTIVE_JOB_STATUSES)
             active_row = conn.execute(
-                f"SELECT * FROM enhancement_jobs WHERE doc_id = ? AND status IN ({ph}) LIMIT 1",
+                f"SELECT * FROM extraction_jobs WHERE doc_id = ? AND status IN ({ph}) LIMIT 1",
                 [ref.doc_id, *ACTIVE_JOB_STATUSES],
             ).fetchone()
             if active_row:
@@ -256,11 +256,11 @@ def api_submit_jobs(
 
             pid = _resolve_profile_id(meta, body.profile_id, taxonomy)
             if not pid:
-                results.append({"doc_id": ref.doc_id, "outcome": "no_profile", "message": "No enhancement profile configured for this document."})
+                results.append({"doc_id": ref.doc_id, "outcome": "no_profile", "message": "No extraction profile configured for this document."})
                 continue
             if pid not in profiles:
                 if single_doc_mode:
-                    raise HTTPException(status_code=400, detail={"code": "PROFILE_NOT_FOUND", "message": f"Enhancement profile '{pid}' not found."})
+                    raise HTTPException(status_code=400, detail={"code": "PROFILE_NOT_FOUND", "message": f"Extraction profile '{pid}' not found."})
                 results.append({"doc_id": ref.doc_id, "outcome": "profile_not_found", "profile_id": pid})
                 continue
 
@@ -275,7 +275,7 @@ def api_submit_jobs(
             )
             prof_ver = prof_obj.profile_version if prof_obj is not None else compute_profile_version(profile, skills_contents)
             raw_md = (ddir / "doc.md").read_text(encoding="utf-8") if (ddir / "doc.md").is_file() else ""
-            base_md, _ = strip_enhancement_section(raw_md)
+            base_md, _ = strip_extraction_section(raw_md)
             base_fp = compute_base_fingerprint(
                 category=str(meta.get("category") or ""),
                 scenario=str(meta.get("scenario") or ""),
@@ -309,7 +309,7 @@ def api_submit_jobs(
             max_attempts = int(profile.get("max_attempts", 3))
             conn.execute(
                 """
-                INSERT INTO enhancement_jobs (
+                INSERT INTO extraction_jobs (
                     job_id, doc_id, base_revision, base_fingerprint, profile_id, profile_version,
                     mode, status, phase, attempt, max_attempts, available_at, ref_doc_ids_json,
                     snapshot_dir, submitted_at
@@ -335,7 +335,7 @@ def api_submit_jobs(
                 job_id,
                 phase="queued",
                 event_type="submitted",
-                message=f"Queued enhancement job ({pid}, mode={body.mode}).",
+                message=f"Queued extraction job ({pid}, mode={body.mode}).",
                 payload={"profile_id": pid, "profile_version": prof_ver, "base_revision": current_rev},
             )
             results.append(
@@ -368,7 +368,7 @@ def api_get_job(request: Request, job_id: str, after_event: int = 0) -> dict[str
     root = _root(request)
     conn = open_jobs_db(root)
     try:
-        row = conn.execute("SELECT * FROM enhancement_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        row = conn.execute("SELECT * FROM extraction_jobs WHERE job_id = ?", (job_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail={"code": "JOB_NOT_FOUND", "message": f"Job '{job_id}' not found."})
         job = row_to_job(row)
@@ -409,7 +409,7 @@ def api_retry_job(request: Request, job_id: str) -> dict[str, Any]:
     root = _root(request)
     conn = open_jobs_db(root)
     try:
-        row = conn.execute("SELECT * FROM enhancement_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        row = conn.execute("SELECT * FROM extraction_jobs WHERE job_id = ?", (job_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail={"code": "JOB_NOT_FOUND", "message": f"Job '{job_id}' not found."})
         if row["status"] not in ("failed", "cancelled", "superseded"):
@@ -419,7 +419,7 @@ def api_retry_job(request: Request, job_id: str) -> dict[str, Any]:
             )
         ph = ",".join("?" for _ in ACTIVE_JOB_STATUSES)
         active = conn.execute(
-            f"SELECT job_id FROM enhancement_jobs WHERE doc_id = ? AND status IN ({ph}) LIMIT 1",
+            f"SELECT job_id FROM extraction_jobs WHERE doc_id = ? AND status IN ({ph}) LIMIT 1",
             [row["doc_id"], *ACTIVE_JOB_STATUSES],
         ).fetchone()
         if active:
@@ -432,7 +432,7 @@ def api_retry_job(request: Request, job_id: str) -> dict[str, Any]:
         now = utc_now_iso()
         conn.execute(
             """
-            INSERT INTO enhancement_jobs (
+            INSERT INTO extraction_jobs (
                 job_id, doc_id, base_revision, base_fingerprint, profile_id, profile_version,
                 mode, status, phase, attempt, max_attempts, available_at, ref_doc_ids_json,
                 snapshot_dir, parent_job_id, submitted_at
@@ -473,7 +473,7 @@ def api_cancel_job(request: Request, job_id: str) -> dict[str, Any]:
     root = _root(request)
     conn = open_jobs_db(root)
     try:
-        row = conn.execute("SELECT * FROM enhancement_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        row = conn.execute("SELECT * FROM extraction_jobs WHERE job_id = ?", (job_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail={"code": "JOB_NOT_FOUND", "message": f"Job '{job_id}' not found."})
         if row["status"] in ("succeeded", "cancelled", "failed", "superseded"):
@@ -482,7 +482,7 @@ def api_cancel_job(request: Request, job_id: str) -> dict[str, Any]:
                 detail={"code": "JOB_ALREADY_TERMINAL", "message": f"Job '{job_id}' is already '{row['status']}'."},
             )
         conn.execute(
-            "UPDATE enhancement_jobs SET status = 'cancelled', phase = 'cancelled', finished_at = ? WHERE job_id = ?",
+            "UPDATE extraction_jobs SET status = 'cancelled', phase = 'cancelled', finished_at = ? WHERE job_id = ?",
             (utc_now_iso(), job_id),
         )
         append_job_event(conn, job_id, phase="cancelled", event_type="cancelled", message="Job cancelled via Web UI.")

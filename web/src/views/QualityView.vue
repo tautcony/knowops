@@ -99,8 +99,8 @@ async function openMergeModal(row: any) {
     mergeTarget.value = row
     originalMd.value = doc.content || ''
     currentRevision.value = doc.meta?.governance?.revision || 1
-    if (row.job_id && doc.pending_enhancement_job?.candidate_content) {
-      candidateMd.value = doc.pending_enhancement_job.candidate_content
+    if (row.job_id && doc.pending_extraction_job?.candidate_content) {
+      candidateMd.value = doc.pending_extraction_job.candidate_content
     } else {
       candidateMd.value = doc.proposed_md || doc.content || ''
     }

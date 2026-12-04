@@ -1,4 +1,4 @@
-"""Comprehensive tests for Phase 2: rich parsers, multi-unit splitting, enhancement queue, Pi adapter, validator, and lifecycle."""
+"""Comprehensive tests for Phase 2: rich parsers, multi-unit splitting, extraction queue, Pi adapter, validator, and lifecycle."""
 
 from __future__ import annotations
 
@@ -17,22 +17,22 @@ import yaml
 from typer.testing import CliRunner
 
 from kb_cli.cli import app
-from kb_cli.core.enhance.pi_adapter import PiExecutionError, run_pi_agent
-from kb_cli.core.enhance.profiles import resolve_profile
-from kb_cli.core.enhance.queue import (
+from kb_cli.core.extraction.pi_adapter import PiExecutionError, run_pi_agent
+from kb_cli.core.extraction.profiles import resolve_profile
+from kb_cli.core.extraction.queue import (
     claim_next_job,
     get_job_status,
     jobs_db_path,
     renew_lease,
     submit_job,
 )
-from kb_cli.core.enhance.state import (
+from kb_cli.core.extraction.state import (
     ENH_END,
     ENH_START,
     compute_llm_processing_state,
 )
-from kb_cli.core.enhance.validator import validate_candidate
-from kb_cli.core.enhance.worker import run_worker
+from kb_cli.core.extraction.validator import validate_candidate
+from kb_cli.core.extraction.worker import run_worker
 from kb_cli.parsers.base import BaseParser
 from kb_cli.parsers.config_kv import ConfigKvParser
 from kb_cli.parsers.doc_api import DocApiParser
@@ -158,7 +158,7 @@ print(json.dumps({"type": "result", "candidate": {"schema_version": "1.0", "item
 def _setup_workspace_with_profile(ws: Path, *, bind_scenario: str | None = None) -> None:
     _invoke_json(ws, ["init"])
     cfg = yaml.safe_load((ws / "kb-cli.yaml").read_text(encoding="utf-8"))
-    cfg["enhancement"] = {
+    cfg["extraction"] = {
         "max_concurrent_jobs": 1,
         "profiles": {
             "project-knowledge": {
@@ -182,7 +182,7 @@ def _setup_workspace_with_profile(ws: Path, *, bind_scenario: str | None = None)
     (ws / "kb-cli.yaml").write_text(yaml.safe_dump(cfg, allow_unicode=True), encoding="utf-8")
     if bind_scenario:
         tax = yaml.safe_load((ws / "rules" / "taxonomy.yaml").read_text(encoding="utf-8"))
-        tax["categories"]["product_doc"]["scenarios"][bind_scenario]["enhancement_profile"] = "project-knowledge"
+        tax["categories"]["product_doc"]["scenarios"][bind_scenario]["extraction_profile"] = "project-knowledge"
         (ws / "rules" / "taxonomy.yaml").write_text(yaml.safe_dump(tax, allow_unicode=True), encoding="utf-8")
 
 
@@ -424,7 +424,7 @@ def test_task_1_4_domain_parsers_and_normalize_reprocess(tmp_path: Path) -> None
     _invoke_json(ws, ["pipeline", "run", "--all"])
     doc_dir_p = next((ws / "kb" / "docs" / "product_doc" / "requirement_spec").iterdir())
     did = doc_dir_p.name
-    # Lock human edits and inject an enhancement section + unnormalized heading
+    # Lock human edits and inject an extraction section + unnormalized heading
     _invoke_json(ws, ["review", did, "--lock"])
     (doc_dir_p / "doc.md").write_text(
         f"# Req\n\n#### Deep\n\n{ENH_START}\n## Agent 知识提炼\n{ENH_END}\n",
@@ -461,7 +461,7 @@ def test_task_2_1_profiles_taxonomy_binding_and_skills(tmp_path: Path) -> None:
     assert p_none is None
 
     # Modifying workspace skill file changes profile_version
-    ws_skill = ws / "skills" / "enhancement" / "extract-project-knowledge"
+    ws_skill = ws / "skills" / "extraction" / "extract-project-knowledge"
     ws_skill.mkdir(parents=True)
     (ws_skill / "SKILL.md").write_text("---\nname: extract-project-knowledge\ndescription: custom\n---\n# Custom\n", encoding="utf-8")
     p_changed = resolve_profile(ws, category="product_doc", scenario="requirement_spec")
@@ -506,7 +506,7 @@ def test_task_2_2_queue_uniqueness_lease_retry_cancel(tmp_path: Path) -> None:
 
     # Simulate crashed worker by backdating lease_expires_at
     conn = sqlite3.connect(str(jobs_db_path(ws)))
-    conn.execute("UPDATE enhancement_jobs SET lease_expires_at = '2020-01-01T00:00:00Z' WHERE job_id = ?", (jid,))
+    conn.execute("UPDATE extraction_jobs SET lease_expires_at = '2020-01-01T00:00:00Z' WHERE job_id = ?", (jid,))
     conn.commit()
     conn.close()
 
@@ -515,11 +515,11 @@ def test_task_2_2_queue_uniqueness_lease_retry_cancel(tmp_path: Path) -> None:
     assert reclaimed["attempt"] == 2
 
     # Cancel and verify list/status CLI
-    canc = _invoke_json(ws, ["enhance", "cancel", jid])
+    canc = _invoke_json(ws, ["extract", "cancel", jid])
     assert canc["data"]["status"] == "cancelled"
-    listed = _invoke_json(ws, ["enhance", "list", "--doc", "doc-expense-001"])
+    listed = _invoke_json(ws, ["extract", "list", "--doc", "doc-expense-001"])
     assert len(listed["data"]["jobs"]) == 1
-    st = _invoke_json(ws, ["enhance", "status", jid])
+    st = _invoke_json(ws, ["extract", "status", jid])
     assert st["data"]["status"] == "cancelled"
 
 
@@ -616,9 +616,9 @@ def test_task_3_2_pipeline_with_llm_merge_job_stale_and_superseded(tmp_path: Pat
 
     # 1. pipeline run --with-llm auto-enqueues job
     p1 = _invoke_json(ws, ["pipeline", "run", "--all", "--with-llm"])
-    assert p1["data"]["enhancement"]["submitted"] == 1
-    jid1 = p1["data"]["enhancement"]["results"][0]["job_id"]
-    did = p1["data"]["enhancement"]["results"][0]["doc_id"]
+    assert p1["data"]["extraction"]["submitted"] == 1
+    jid1 = p1["data"]["extraction"]["results"][0]["job_id"]
+    did = p1["data"]["extraction"]["results"][0]["doc_id"]
 
     # 2. Worker executes with transient failure then succeeds on retry
     mock_pi_retry = _write_mock_pi_script(tmp_path / "mock_pi_retry.py", mode="transient_then_ok")
@@ -628,7 +628,7 @@ def test_task_3_2_pipeline_with_llm_merge_job_stale_and_superseded(tmp_path: Pat
 
     # Make available_at immediate and run worker again
     conn = sqlite3.connect(str(jobs_db_path(ws)))
-    conn.execute("UPDATE enhancement_jobs SET available_at = '2020-01-01T00:00:00Z' WHERE job_id = ?", (jid1,))
+    conn.execute("UPDATE extraction_jobs SET available_at = '2020-01-01T00:00:00Z' WHERE job_id = ?", (jid1,))
     conn.commit()
     conn.close()
 
@@ -642,18 +642,18 @@ def test_task_3_2_pipeline_with_llm_merge_job_stale_and_superseded(tmp_path: Pat
     assert ENH_START in md_after and ENH_END in md_after
     assert compute_llm_processing_state(meta_after, md_after) == "current"
 
-    # 3. Upstream base doc update clears old enhancement section and sets state to stale
+    # 3. Upstream base doc update clears old extraction section and sets state to stale
     req_file.write_text("# Reimbursement\n\nApproval threshold is now 1000 RMB.\n", encoding="utf-8")
     _invoke_json(ws, ["pipeline", "run", "--all"])
     md_updated = (doc_dir / "doc.md").read_text(encoding="utf-8")
     meta_updated = json.loads((doc_dir / "doc.meta.json").read_text(encoding="utf-8"))
     assert ENH_START not in md_updated
-    assert (meta_updated.get("enhancement") or {}).get("last_applied") is not None
+    assert (meta_updated.get("extraction") or {}).get("last_applied") is not None
     assert compute_llm_processing_state(meta_updated, md_updated) == "stale"
 
     # 4. Human-locked doc produces pending_merge -> merge --job applies it
     _invoke_json(ws, ["review", did, "--lock"])
-    sub_lock = _invoke_json(ws, ["enhance", "submit", did])
+    sub_lock = _invoke_json(ws, ["extract", "submit", did])
     jid_lock = sub_lock["data"]["job_id"]
     mock_pi_ok = _write_mock_pi_script(tmp_path / "mock_pi_ok.py", mode="success")
     run_worker(ws, once=True, pi_bin=str(mock_pi_ok))
@@ -666,7 +666,7 @@ def test_task_3_2_pipeline_with_llm_merge_job_stale_and_superseded(tmp_path: Pat
 
     # 5. Superseded concurrency conflict: modify base doc while job is queued
     _invoke_json(ws, ["review", did, "--unlock"])
-    sub_sup = _invoke_json(ws, ["enhance", "submit", did, "--rerun"])
+    sub_sup = _invoke_json(ws, ["extract", "submit", did, "--rerun"])
     jid_sup = sub_sup["data"]["job_id"]
     req_file.write_text("# Reimbursement\n\nApproval threshold changed to 2000 RMB.\n", encoding="utf-8")
     _invoke_json(ws, ["pipeline", "run", "--all"])

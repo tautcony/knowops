@@ -112,7 +112,7 @@ async function loadJobs() {
     const params = new URLSearchParams()
     if (filterDocId.value.trim()) params.set('doc_id', filterDocId.value.trim())
     if (filterStatus.value) params.set('status', filterStatus.value)
-    const res = await apiFetch(`/api/enhancement/jobs?${params.toString()}`)
+    const res = await apiFetch(`/api/extraction/jobs?${params.toString()}`)
     jobs.value = res.jobs || []
   } catch (e: any) {
     message.error(e.message || '加载任务失败')
@@ -134,7 +134,7 @@ async function openJobDrawer(job: any) {
 async function pollJobEvents() {
   if (!activeJob.value) return
   try {
-    const res = await apiFetch(`/api/enhancement/jobs/${encodeURIComponent(activeJob.value.job_id)}?after_event=${lastEventId.value}`)
+    const res = await apiFetch(`/api/extraction/jobs/${encodeURIComponent(activeJob.value.job_id)}?after_event=${lastEventId.value}`)
     activeJob.value = res.job
     if (res.events?.length) {
       jobEvents.value.push(...res.events)
@@ -154,7 +154,7 @@ function stopEventPolling() {
 
 async function retryJob(jobId: string) {
   try {
-    const res = await apiFetch(`/api/enhancement/jobs/${encodeURIComponent(jobId)}/retry`, { method: 'POST' })
+    const res = await apiFetch(`/api/extraction/jobs/${encodeURIComponent(jobId)}/retry`, { method: 'POST' })
     message.success(`已创建重试任务：${res.job_id}`)
     await loadJobs()
   } catch (e: any) {
@@ -164,7 +164,7 @@ async function retryJob(jobId: string) {
 
 async function cancelJob(jobId: string) {
   try {
-    await apiFetch(`/api/enhancement/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' })
+    await apiFetch(`/api/extraction/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' })
     message.success('任务已取消')
     await pollJobEvents()
     await loadJobs()

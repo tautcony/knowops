@@ -100,11 +100,11 @@ def test_governance_skills_requirements() -> None:
         assert kw in ingest_body
 
     norm_body = (gov_dir / "gov-normalize" / "SKILL.md").read_text(encoding="utf-8")
-    assert "enhance submit" in norm_body
+    assert "extract submit" in norm_body
     assert "--with-llm" in norm_body
 
     meta_body = (gov_dir / "gov-meta" / "SKILL.md").read_text(encoding="utf-8")
-    for kw in ("curated", "lock_human_edits", ".proposed", "needs_review", "enhance submit", "--with-llm", "3"):
+    for kw in ("curated", "lock_human_edits", ".proposed", "needs_review", "extract submit", "--with-llm", "3"):
         assert kw in meta_body
 
     val_body = (gov_dir / "gov-validate" / "SKILL.md").read_text(encoding="utf-8")

@@ -23,7 +23,7 @@ kb-cli normalize --reprocess --category code,product_doc --json
 ## 关键规则
 
 1. **纯确定性**：`kb-cli normalize` 不调用外部 LLM，保证相同输入产出完全一致的 `doc.md`。
-2. **知识提炼入口分离**：若需对文档执行 LLM 知识提炼，不得在 `gov-normalize` 中自行改写正文，应引导至独立增强入口 `kb-cli enhance submit` 或 `kb-cli pipeline run --with-llm`（当增强层启用时）。
+2. **知识提炼入口分离**：若需对文档执行 LLM 知识提炼，不得在 `gov-normalize` 中自行改写正文，应引导至独立增强入口 `kb-cli extract submit` 或 `kb-cli pipeline run --with-llm`（当增强层启用时）。
 3. **人类锁隔离**：当目标文档 `governance.lock_human_edits` 为 `true` 时，规范化与后续 `gov-meta` 不会覆盖已发布的 `doc.md`，而是写入 `doc.md.proposed` 等待人工合并。
 
 ## 退出码与修复指引

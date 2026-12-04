@@ -60,9 +60,9 @@ def run_pipeline(
 
     save_sync_state(root, state)
 
-    enhancement_rep: dict[str, Any] | None = None
+    extraction_rep: dict[str, Any] | None = None
     if with_llm and not proposed_set:
-        from kb_cli.core.enhance.queue import submit_job
+        from kb_cli.core.extraction.queue import submit_job
 
         candidate_doc_ids: list[str] = []
         for sid, src_state in (state.get("sources") or {}).items():
@@ -84,7 +84,7 @@ def run_pipeline(
                 enh_results.append(res)
             except Exception as exc:
                 enh_results.append({"doc_id": did, "accepted": False, "reason": "error", "error": str(exc)})
-        enhancement_rep = {"submitted": submitted_count, "results": enh_results}
+        extraction_rep = {"submitted": submitted_count, "results": enh_results}
 
     result: dict[str, Any] = {
         "sync": sync_rep,
@@ -94,8 +94,8 @@ def run_pipeline(
         "validate": validate_rep,
         "index": index_rep,
     }
-    if enhancement_rep is not None:
-        result["enhancement"] = enhancement_rep
+    if extraction_rep is not None:
+        result["extraction"] = extraction_rep
 
     if proposed_set:
         raise KBError(

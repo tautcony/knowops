@@ -1,4 +1,4 @@
-"""Comprehensive tests for Phase 4 local Web UI, Enhancement Queue API, and YAML Config Center."""
+"""Comprehensive tests for Phase 4 local Web UI, Extraction Queue API, and YAML Config Center."""
 
 from __future__ import annotations
 
@@ -15,14 +15,14 @@ from kb_cli.core.doc_utils import utc_now_iso
 from kb_cli.core.pipeline import run_pipeline
 from kb_cli.core.sources import add_source
 from kb_cli.web.app import create_app
-from kb_cli.web.enhance_store import append_job_event, enhance_job_dir, open_jobs_db
+from kb_cli.web.extraction_store import append_job_event, extraction_job_dir, open_jobs_db
 
 
 def _setup_workspace(tmp_path: Path) -> tuple[Path, str]:
     ws = tmp_path / "ws"
     init_workspace(ws)
 
-    # Add enhancement profiles to kb-cli.yaml while keeping comments
+    # Add extraction profiles to kb-cli.yaml while keeping comments
     kb_yaml = ws / "kb-cli.yaml"
     kb_yaml.write_text(
         """# Workspace config comment
@@ -38,7 +38,7 @@ llm:
   model: "gpt-4o-mini"
   api_key_env: "KB_LLM_API_KEY"
   timeout_sec: 60
-enhancement:
+extraction:
   max_concurrent_jobs: 1
   profiles:
     project-knowledge:
@@ -153,7 +153,7 @@ def test_docs_api_optimistic_lock_redaction_and_upload_security(tmp_path: Path) 
     assert leak_put.status_code == 400
     assert leak_put.json()["detail"]["code"] == "REDACTION_LEAK"
 
-    # Valid PUT increments revision & preserves enhancement block
+    # Valid PUT increments revision & preserves extraction block
     valid_put = client.put(
         f"/api/docs/{doc_id}",
         json={"expected_revision": rev, "content": "# Expense Spec\n\nUpdated body.\n", "owner": "alice"},
@@ -178,7 +178,7 @@ def test_docs_api_optimistic_lock_redaction_and_upload_security(tmp_path: Path) 
     assert good_upload.json()["ok"] is True
 
 
-def test_enhancement_queue_idempotency_events_and_job_scoped_merge(tmp_path: Path) -> None:
+def test_extraction_queue_idempotency_events_and_job_scoped_merge(tmp_path: Path) -> None:
     ws, doc_id = _setup_workspace(tmp_path)
     client = TestClient(create_app(ws))
 
@@ -186,13 +186,13 @@ def test_enhancement_queue_idempotency_events_and_job_scoped_merge(tmp_path: Pat
     rev = doc["meta"]["governance"]["revision"]
 
     # Profiles
-    prof_res = client.get("/api/enhancement/profiles")
+    prof_res = client.get("/api/extraction/profiles")
     assert prof_res.status_code == 200
     assert "project-knowledge" in prof_res.json()["profiles"]
 
     # Single doc with stale revision -> 409
     stale_sub = client.post(
-        "/api/enhancement/jobs",
+        "/api/extraction/jobs",
         json={"docs": [{"doc_id": doc_id, "expected_revision": rev + 5}], "profile_id": "project-knowledge"},
     )
     assert stale_sub.status_code == 409
@@ -200,19 +200,19 @@ def test_enhancement_queue_idempotency_events_and_job_scoped_merge(tmp_path: Pat
     # Idempotent submission
     idem_key = "test-idem-001"
     body = {"docs": [{"doc_id": doc_id, "expected_revision": rev}], "profile_id": "project-knowledge", "mode": "submit"}
-    sub1 = client.post("/api/enhancement/jobs", headers={"Idempotency-Key": idem_key}, json=body)
+    sub1 = client.post("/api/extraction/jobs", headers={"Idempotency-Key": idem_key}, json=body)
     assert sub1.status_code == 202
     job_id = sub1.json()["results"][0]["job_id"]
     assert sub1.json()["results"][0]["outcome"] == "queued"
 
     # Replay with same Idempotency-Key returns identical response
-    sub2 = client.post("/api/enhancement/jobs", headers={"Idempotency-Key": idem_key}, json=body)
+    sub2 = client.post("/api/extraction/jobs", headers={"Idempotency-Key": idem_key}, json=body)
     assert sub2.status_code == 202
     assert sub2.json() == sub1.json()
 
     # Batch submission without idem key shows already_active + revision_conflict
     batch = client.post(
-        "/api/enhancement/jobs",
+        "/api/extraction/jobs",
         json={
             "docs": [
                 {"doc_id": doc_id, "expected_revision": rev},
@@ -227,21 +227,21 @@ def test_enhancement_queue_idempotency_events_and_job_scoped_merge(tmp_path: Pat
     assert outcomes["missing-doc"] == "not_found"
 
     # Incremental after_event cursor
-    detail1 = client.get(f"/api/enhancement/jobs/{job_id}?after_event=0").json()
+    detail1 = client.get(f"/api/extraction/jobs/{job_id}?after_event=0").json()
     assert len(detail1["events"]) == 1
     cursor = detail1["last_event_id"]
 
     # Simulate worker producing a pending_merge candidate + second event
-    jdir = enhance_job_dir(ws, job_id)
+    jdir = extraction_job_dir(ws, job_id)
     cand_path = jdir / "candidate.md"
     cand_path.write_text(
-        doc["content"].rstrip() + "\n\n<!-- kb-cli:enhancement:start -->\n## Agent 知识提炼\n- Rule 1\n<!-- kb-cli:enhancement:end -->\n",
+        doc["content"].rstrip() + "\n\n<!-- kb-cli:extraction:start -->\n## Agent 知识提炼\n- Rule 1\n<!-- kb-cli:extraction:end -->\n",
         encoding="utf-8",
     )
     conn = open_jobs_db(ws)
     try:
         conn.execute(
-            "UPDATE enhancement_jobs SET status = 'pending_merge', phase = 'pending_merge', candidate_path = ?, heartbeat_at = ? WHERE job_id = ?",
+            "UPDATE extraction_jobs SET status = 'pending_merge', phase = 'pending_merge', candidate_path = ?, heartbeat_at = ? WHERE job_id = ?",
             (str(cand_path), utc_now_iso(), job_id),
         )
         append_job_event(conn, job_id, phase="pending_merge", event_type="candidate_ready", message="Candidate ready for merge.")
@@ -249,7 +249,7 @@ def test_enhancement_queue_idempotency_events_and_job_scoped_merge(tmp_path: Pat
     finally:
         conn.close()
 
-    detail2 = client.get(f"/api/enhancement/jobs/{job_id}?after_event={cursor}").json()
+    detail2 = client.get(f"/api/extraction/jobs/{job_id}?after_event={cursor}").json()
     assert len(detail2["events"]) == 1
     assert detail2["events"][0]["event_type"] == "candidate_ready"
 
@@ -261,11 +261,11 @@ def test_enhancement_queue_idempotency_events_and_job_scoped_merge(tmp_path: Pat
     assert merge_res.status_code == 200
     assert merge_res.json()["revision"] == rev + 1
 
-    # Verify job is succeeded and doc has enhancement block
-    after_job = client.get(f"/api/enhancement/jobs/{job_id}").json()
+    # Verify job is succeeded and doc has extraction block
+    after_job = client.get(f"/api/extraction/jobs/{job_id}").json()
     assert after_job["job"]["status"] == "succeeded"
     after_doc = client.get(f"/api/docs/{doc_id}").json()
-    assert "<!-- kb-cli:enhancement:start -->" in after_doc["content"]
+    assert "<!-- kb-cli:extraction:start -->" in after_doc["content"]
     assert after_doc["llm_processing_state"] == "current"
 
 
@@ -277,7 +277,7 @@ def test_config_center_optimistic_lock_cross_validation_and_comment_preservation
     tax_get = client.get("/api/config/taxonomy").json()
     tax_rev = tax_get["config_revision"]
     bad_cats = json.loads(json.dumps(tax_get["data"]["categories"]))
-    bad_cats["product_doc"]["scenarios"]["requirement_spec"]["enhancement_profile"] = "nonexistent-profile"
+    bad_cats["product_doc"]["scenarios"]["requirement_spec"]["extraction_profile"] = "nonexistent-profile"
     val_bad = client.post(
         "/api/config/taxonomy/validate",
         json={"expected_config_revision": tax_rev, "patch": {"categories": bad_cats}},
@@ -290,7 +290,7 @@ def test_config_center_optimistic_lock_cross_validation_and_comment_preservation
     original_tax_text = tax_path.read_text(encoding="utf-8")
     assert "# " in original_tax_text  # taxonomy.yaml has top-level comment
     good_cats = json.loads(json.dumps(tax_get["data"]["categories"]))
-    good_cats["product_doc"]["scenarios"]["requirement_spec"]["enhancement_profile"] = "project-knowledge"
+    good_cats["product_doc"]["scenarios"]["requirement_spec"]["extraction_profile"] = "project-knowledge"
     patch_tax = client.patch(
         "/api/config/taxonomy",
         json={"expected_config_revision": tax_rev, "patch": {"categories": good_cats}},
@@ -355,7 +355,7 @@ def test_sources_list_and_sync_endpoint(tmp_path: Path) -> None:
 
 
 def test_web_submitted_job_claimed_by_worker_and_heartbeat_visible(tmp_path: Path) -> None:
-    from kb_cli.core.enhance.queue import claim_next_job, upsert_worker_heartbeat
+    from kb_cli.core.extraction.queue import claim_next_job, upsert_worker_heartbeat
 
     ws, doc_id = _setup_workspace(tmp_path)
     client = TestClient(create_app(ws))
@@ -363,7 +363,7 @@ def test_web_submitted_job_claimed_by_worker_and_heartbeat_visible(tmp_path: Pat
     rev = doc["meta"]["governance"]["revision"]
 
     sub = client.post(
-        "/api/enhancement/jobs",
+        "/api/extraction/jobs",
         json={"docs": [{"doc_id": doc_id, "expected_revision": rev}], "profile_id": "project-knowledge"},
     )
     assert sub.status_code == 202
@@ -381,7 +381,7 @@ def test_web_submitted_job_claimed_by_worker_and_heartbeat_visible(tmp_path: Pat
 
 
 def test_web_enqueue_worker_mock_pi_validate_and_web_merge_e2e(tmp_path: Path) -> None:
-    from kb_cli.core.enhance.worker import process_one_job
+    from kb_cli.core.extraction.worker import process_one_job
 
     ws, doc_id = _setup_workspace(tmp_path)
     client = TestClient(create_app(ws))
@@ -427,7 +427,7 @@ print(json.dumps({"type": "result", "candidate": payload}), flush=True)
     mock_pi.chmod(0o755)
 
     sub = client.post(
-        "/api/enhancement/jobs",
+        "/api/extraction/jobs",
         json={"docs": [{"doc_id": doc_id, "expected_revision": rev}], "profile_id": "project-knowledge"},
     )
     assert sub.status_code == 202
@@ -439,8 +439,8 @@ print(json.dumps({"type": "result", "candidate": payload}), flush=True)
 
     # Web GET /api/docs/{doc_id} must render candidate.validated.json into candidate_content
     doc_pending = client.get(f"/api/docs/{doc_id}").json()
-    assert doc_pending["pending_enhancement_job"]["job_id"] == job_id
-    assert "Extracted Rule" in doc_pending["pending_enhancement_job"]["candidate_content"]
+    assert doc_pending["pending_extraction_job"]["job_id"] == job_id
+    assert "Extracted Rule" in doc_pending["pending_extraction_job"]["candidate_content"]
 
     # Web GET /api/reports/validation must include pending_merge without KeyError
     rep = client.get("/api/reports/validation")
@@ -455,13 +455,13 @@ print(json.dumps({"type": "result", "candidate": payload}), flush=True)
     assert merge_res.status_code == 200
     doc_after = client.get(f"/api/docs/{doc_id}").json()
     assert doc_after["llm_processing_state"] == "current"
-    assert "<!-- kb-cli:enhancement:start -->" in doc_after["content"]
+    assert "<!-- kb-cli:extraction:start -->" in doc_after["content"]
 
 
 def test_legacy_jobs_db_upgrade_allows_worker_heartbeat(tmp_path: Path) -> None:
     import sqlite3
-    from kb_cli.core.enhance.queue import upsert_worker_heartbeat
-    from kb_cli.web.enhance_store import jobs_db_path, open_jobs_db
+    from kb_cli.core.extraction.queue import upsert_worker_heartbeat
+    from kb_cli.web.extraction_store import jobs_db_path, open_jobs_db
 
     ws, _ = _setup_workspace(tmp_path)
     dbp = jobs_db_path(ws)
@@ -505,13 +505,13 @@ def test_config_center_profile_deletion_and_source_id_validation(tmp_path: Path)
     # Delete profile via PATCH /api/config/workspace
     ws_get = client.get("/api/config/workspace").json()
     rev = ws_get["config_revision"]
-    assert "project-knowledge" in ws_get["data"]["enhancement"]["profiles"]
+    assert "project-knowledge" in ws_get["data"]["extraction"]["profiles"]
     patch_res = client.patch(
         "/api/config/workspace",
-        json={"expected_config_revision": rev, "patch": {"enhancement": {"max_concurrent_jobs": 1, "profiles": {}}}},
+        json={"expected_config_revision": rev, "patch": {"extraction": {"max_concurrent_jobs": 1, "profiles": {}}}},
     )
     assert patch_res.status_code == 200
-    assert patch_res.json()["data"]["enhancement"]["profiles"] == {}
+    assert patch_res.json()["data"]["extraction"]["profiles"] == {}
 
     # Validate sources using canonical source_id / source_type
     src_get = client.get("/api/config/sources").json()

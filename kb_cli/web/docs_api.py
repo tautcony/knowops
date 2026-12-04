@@ -17,11 +17,11 @@ from pydantic import BaseModel, Field
 from kb_cli.core.codegraph import query_codegraph
 from kb_cli.core.config import load_config, load_taxonomy
 from kb_cli.core.doc_utils import find_doc_dir, sha256_text, utc_now_iso
-from kb_cli.core.enhance.state import (
-    compute_enhancement_output_hash,
-    strip_enhancement_section,
+from kb_cli.core.extraction.state import (
+    compute_extraction_output_hash,
+    strip_extraction_section,
 )
-from kb_cli.core.enhance.validator import render_enhancement_section
+from kb_cli.core.extraction.validator import render_extraction_section
 from kb_cli.core.envelope import KBError
 from kb_cli.core.index import _compute_llm_processing_state, index_db_path, run_index
 from kb_cli.core.lock import workspace_lock
@@ -32,10 +32,10 @@ from kb_cli.core.redact import detect_unredacted_secrets
 from kb_cli.core.sources import compute_degraded_sources, get_source_status, list_sources, load_sync_state
 from kb_cli.core.update import update_document
 from kb_cli.core.validate import validate_docs
-from kb_cli.web.enhance_store import append_job_event, enhance_job_dir, open_jobs_db, row_to_job
+from kb_cli.web.extraction_store import append_job_event, extraction_job_dir, open_jobs_db, row_to_job
 
-ENHANCEMENT_START = "<!-- kb-cli:enhancement:start -->"
-ENHANCEMENT_END = "<!-- kb-cli:enhancement:end -->"
+EXTRACTMENT_START = "<!-- kb-cli:extraction:start -->"
+EXTRACTMENT_END = "<!-- kb-cli:extraction:end -->"
 DEFAULT_MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # 20 MB
 
 router = APIRouter(prefix="/api", tags=["docs"])
@@ -98,18 +98,18 @@ def _sanitize_upload_filename(raw_name: str | None) -> str:
     return name
 
 
-def _extract_enhancement_block(md_text: str) -> str | None:
+def _extract_extraction_block(md_text: str) -> str | None:
     pattern = re.compile(
-        rf"{re.escape(ENHANCEMENT_START)}[\s\S]*?{re.escape(ENHANCEMENT_END)}",
+        rf"{re.escape(EXTRACTMENT_START)}[\s\S]*?{re.escape(EXTRACTMENT_END)}",
         re.MULTILINE,
     )
     m = pattern.search(md_text)
     return m.group(0) if m else None
 
 
-def _strip_enhancement_block(md_text: str) -> str:
+def _strip_extraction_block(md_text: str) -> str:
     pattern = re.compile(
-        rf"\n*{re.escape(ENHANCEMENT_START)}[\s\S]*?{re.escape(ENHANCEMENT_END)}\n*",
+        rf"\n*{re.escape(EXTRACTMENT_START)}[\s\S]*?{re.escape(EXTRACTMENT_END)}\n*",
         re.MULTILINE,
     )
     return pattern.sub("", md_text).rstrip()
@@ -361,15 +361,15 @@ def _resolve_job_candidate_markdown(
         cpath = Path(cpath_val)
         if cpath.is_file():
             return cpath.read_text(encoding="utf-8")
-    sdir = Path(job["snapshot_dir"]) if job.get("snapshot_dir") else enhance_job_dir(root, job["job_id"])
+    sdir = Path(job["snapshot_dir"]) if job.get("snapshot_dir") else extraction_job_dir(root, job["job_id"])
     md_cand = sdir / "candidate.md"
     if md_cand.is_file():
         return md_cand.read_text(encoding="utf-8")
     json_cand = sdir / "candidate.validated.json"
     if json_cand.is_file():
         candidate = json.loads(json_cand.read_text(encoding="utf-8"))
-        clean_base, _ = strip_enhancement_section(base_md)
-        enh_block = render_enhancement_section(
+        clean_base, _ = strip_extraction_section(base_md)
+        enh_block = render_extraction_section(
             candidate,
             job_id=job["job_id"],
             profile_id=job["profile_id"],
@@ -422,7 +422,7 @@ def api_get_doc(request: Request, doc_id: str) -> dict[str, Any]:
     jobs_conn = open_jobs_db(root)
     try:
         job_rows = jobs_conn.execute(
-            "SELECT * FROM enhancement_jobs WHERE doc_id = ? ORDER BY submitted_at DESC LIMIT 10",
+            "SELECT * FROM extraction_jobs WHERE doc_id = ? ORDER BY submitted_at DESC LIMIT 10",
             (doc_id,),
         ).fetchall()
         recent_jobs = [row_to_job(r) for r in job_rows]
@@ -440,10 +440,10 @@ def api_get_doc(request: Request, doc_id: str) -> dict[str, Any]:
         "meta": meta,
         "proposed_md": proposed_md,
         "proposed_meta": proposed_meta,
-        "pending_enhancement_job": pending_job,
+        "pending_extraction_job": pending_job,
         "relations": {"outgoing": outgoing, "incoming": incoming},
         "llm_processing_state": _compute_llm_processing_state(meta),
-        "last_applied": (meta.get("enhancement") or {}).get("last_applied"),
+        "last_applied": (meta.get("extraction") or {}).get("last_applied"),
         "recent_jobs": recent_jobs,
     }
 
@@ -488,8 +488,8 @@ def api_update_doc(request: Request, doc_id: str, body: DocUpdateRequest) -> dic
         new_md = body.content if body.content is not None else current_md
         if body.content is not None:
             _assert_no_secrets(new_md)
-            existing_enh = _extract_enhancement_block(current_md)
-            if existing_enh and ENHANCEMENT_START not in new_md:
+            existing_enh = _extract_extraction_block(current_md)
+            if existing_enh and EXTRACTMENT_START not in new_md:
                 new_md = new_md.rstrip() + "\n\n" + existing_enh + "\n"
 
         if body.title is not None:
@@ -521,8 +521,8 @@ def api_update_doc(request: Request, doc_id: str, body: DocUpdateRequest) -> dic
         gov["updated_at"] = utc_now_iso()
         meta["sections"] = _recompute_sections(new_md)
 
-        if body.content is not None and _strip_enhancement_block(new_md) != _strip_enhancement_block(current_md):
-            base_hash = sha256_text(_strip_enhancement_block(new_md))
+        if body.content is not None and _strip_extraction_block(new_md) != _strip_extraction_block(current_md):
+            base_hash = sha256_text(_strip_extraction_block(new_md))
             meta.setdefault("source", {})["content_hash"] = base_hash
 
         _atomic_write_text(md_path, new_md)
@@ -601,19 +601,19 @@ def api_merge_doc(request: Request, doc_id: str, body: DocMergeRequest) -> dict[
         prop_md_path = ddir / "doc.md.proposed"
         prop_meta_path = ddir / "doc.meta.proposed.json"
 
-        # Job-scoped enhancement merge
+        # Job-scoped extraction merge
         if body.job_id:
             if prop_md_path.is_file() or prop_meta_path.is_file():
                 raise HTTPException(
                     status_code=409,
                     detail={
                         "code": "UPSTREAM_PROPOSED_PENDING",
-                        "message": "Resolve upstream .proposed changes before merging an Agent enhancement candidate.",
+                        "message": "Resolve upstream .proposed changes before merging an Agent extraction candidate.",
                     },
                 )
             conn = open_jobs_db(root)
             try:
-                row = conn.execute("SELECT * FROM enhancement_jobs WHERE job_id = ? AND doc_id = ?", (body.job_id, doc_id)).fetchone()
+                row = conn.execute("SELECT * FROM extraction_jobs WHERE job_id = ? AND doc_id = ?", (body.job_id, doc_id)).fetchone()
                 if not row:
                     raise HTTPException(status_code=404, detail={"code": "JOB_NOT_FOUND", "message": f"Job '{body.job_id}' not found for '{doc_id}'."})
                 if row["status"] != "pending_merge":
@@ -621,7 +621,7 @@ def api_merge_doc(request: Request, doc_id: str, body: DocMergeRequest) -> dict[
 
                 if body.action in ("keep_human", "reject_candidate"):
                     conn.execute(
-                        "UPDATE enhancement_jobs SET status = 'cancelled', phase = 'rejected', finished_at = ? WHERE job_id = ?",
+                        "UPDATE extraction_jobs SET status = 'cancelled', phase = 'rejected', finished_at = ? WHERE job_id = ?",
                         (utc_now_iso(), body.job_id),
                     )
                     append_job_event(conn, body.job_id, phase="rejected", event_type="cancelled", message="Candidate rejected by user.")
@@ -638,7 +638,7 @@ def api_merge_doc(request: Request, doc_id: str, body: DocMergeRequest) -> dict[
                         base_md=md_path.read_text(encoding="utf-8") if md_path.is_file() else "",
                     )
                     if resolved is None:
-                        raise HTTPException(status_code=404, detail={"code": "CANDIDATE_NOT_FOUND", "message": "Enhancement candidate file not found."})
+                        raise HTTPException(status_code=404, detail={"code": "CANDIDATE_NOT_FOUND", "message": "Extraction candidate file not found."})
                     merged_md = resolved
 
                 _assert_no_secrets(merged_md)
@@ -647,7 +647,7 @@ def api_merge_doc(request: Request, doc_id: str, body: DocMergeRequest) -> dict[
                 meta["governance"]["update_state"] = "needs_review" if meta["governance"].get("status") == "published" else meta["governance"].get("update_state", "synced")
                 meta["governance"]["updated_at"] = utc_now_iso()
                 meta["sections"] = _recompute_sections(merged_md)
-                enh = meta.setdefault("enhancement", {})
+                enh = meta.setdefault("extraction", {})
                 enh["last_applied"] = {
                     "job_id": body.job_id,
                     "profile_id": row["profile_id"],
@@ -655,13 +655,13 @@ def api_merge_doc(request: Request, doc_id: str, body: DocMergeRequest) -> dict[
                     "base_fingerprint": row["base_fingerprint"],
                     "base_revision": new_rev,
                     "base_content_hash": (meta.get("source") or {}).get("content_hash"),
-                    "output_hash": compute_enhancement_output_hash(merged_md),
+                    "output_hash": compute_extraction_output_hash(merged_md),
                     "applied_at": utc_now_iso(),
                 }
                 _atomic_write_text(md_path, merged_md)
                 _atomic_write_json(meta_path, meta)
                 conn.execute(
-                    "UPDATE enhancement_jobs SET status = 'succeeded', phase = 'published', finished_at = ? WHERE job_id = ?",
+                    "UPDATE extraction_jobs SET status = 'succeeded', phase = 'published', finished_at = ? WHERE job_id = ?",
                     (utc_now_iso(), body.job_id),
                 )
                 append_job_event(conn, body.job_id, phase="published", event_type="succeeded", message="Candidate merged via Web UI.")
@@ -769,14 +769,14 @@ def api_validation_report(request: Request, refresh: bool = False) -> dict[str, 
 
     jobs_conn = open_jobs_db(root)
     try:
-        rows = jobs_conn.execute("SELECT * FROM enhancement_jobs WHERE status = 'pending_merge' ORDER BY submitted_at DESC").fetchall()
+        rows = jobs_conn.execute("SELECT * FROM extraction_jobs WHERE status = 'pending_merge' ORDER BY submitted_at DESC").fetchall()
         for r in rows:
             pending_merge.append(
                 {
                     "doc_id": r["doc_id"],
                     "title": r["doc_id"],
                     "revision": r["base_revision"],
-                    "merge_kind": "enhancement_candidate",
+                    "merge_kind": "extraction_candidate",
                     "job_id": r["job_id"],
                     "profile_id": r["profile_id"],
                     "updated_at": row_to_job(r)["created_at"],

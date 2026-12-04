@@ -1,12 +1,12 @@
-"""Document enhancement state machine, base_fingerprint, and section boundary helpers."""
+"""Document extraction state machine, base_fingerprint, and section boundary helpers."""
 
 from __future__ import annotations
 
 import hashlib
 from typing import Any
 
-ENH_START = "<!-- kb-cli:enhancement:start -->"
-ENH_END = "<!-- kb-cli:enhancement:end -->"
+ENH_START = "<!-- kb-cli:extraction:start -->"
+ENH_END = "<!-- kb-cli:extraction:end -->"
 
 
 def _norm_lf(text: str) -> str:
@@ -17,8 +17,8 @@ def _sha256_lf(text: str) -> str:
     return "sha256:" + hashlib.sha256(_norm_lf(text).encode("utf-8")).hexdigest()
 
 
-def strip_enhancement_section(md_text: str) -> tuple[str, str | None]:
-    """Return (base_md_without_enhancement, enhancement_block_with_markers_or_None)."""
+def strip_extraction_section(md_text: str) -> tuple[str, str | None]:
+    """Return (base_md_without_extraction, extraction_block_with_markers_or_None)."""
     s_idx = md_text.find(ENH_START)
     e_idx = md_text.find(ENH_END)
     if s_idx != -1 and e_idx != -1 and e_idx > s_idx:
@@ -44,9 +44,9 @@ def compute_base_fingerprint(
     return "sha256:" + hashlib.sha256(joined.encode("utf-8")).hexdigest()
 
 
-def compute_enhancement_output_hash(md_text: str) -> str | None:
-    """Compute SHA-256 of the controlled enhancement section between markers (or None if absent)."""
-    _, enh_block = strip_enhancement_section(md_text)
+def compute_extraction_output_hash(md_text: str) -> str | None:
+    """Compute SHA-256 of the controlled extraction section between markers (or None if absent)."""
+    _, enh_block = strip_extraction_section(md_text)
     if enh_block is None:
         return None
     return _sha256_lf(enh_block)
@@ -54,7 +54,7 @@ def compute_enhancement_output_hash(md_text: str) -> str | None:
 
 def compute_llm_processing_state(meta: dict[str, Any], md_text: str | None = None) -> str:
     """Derive not_processed | current | stale from doc.meta.json and doc.md."""
-    enh = meta.get("enhancement")
+    enh = meta.get("extraction")
     if not isinstance(enh, dict):
         return "not_processed"
     last = enh.get("last_applied")
@@ -62,14 +62,14 @@ def compute_llm_processing_state(meta: dict[str, Any], md_text: str | None = Non
         return "not_processed"
 
     if md_text is not None and last.get("base_fingerprint") and last.get("output_hash"):
-        base_md, _ = strip_enhancement_section(md_text)
+        base_md, _ = strip_extraction_section(md_text)
         cur_fp = compute_base_fingerprint(
             category=str(meta.get("category") or ""),
             scenario=str(meta.get("scenario") or ""),
             source_content_hash=str((meta.get("source") or {}).get("content_hash") or ""),
             base_md=base_md,
         )
-        cur_out = compute_enhancement_output_hash(md_text)
+        cur_out = compute_extraction_output_hash(md_text)
         if cur_out is not None and cur_fp == last.get("base_fingerprint") and cur_out == last.get("output_hash"):
             return "current"
         return "stale"

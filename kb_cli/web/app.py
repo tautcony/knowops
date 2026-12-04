@@ -12,8 +12,8 @@ from fastapi.responses import FileResponse, JSONResponse
 from kb_cli.core.envelope import KBError
 from kb_cli.web.config_api import router as config_router
 from kb_cli.web.docs_api import router as docs_router
-from kb_cli.web.enhance_api import router as enhance_router
-from kb_cli.web.enhance_store import get_latest_worker_heartbeat, open_jobs_db
+from kb_cli.web.extraction_api import router as extraction_router
+from kb_cli.web.extraction_store import get_latest_worker_heartbeat, open_jobs_db
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -56,7 +56,7 @@ def create_app(workspace_root: Path, static_dir: Path | None = None) -> FastAPI:
         return {"ok": True, "workspace_root": str(ws), "worker_heartbeat": hb}
 
     app.include_router(docs_router)
-    app.include_router(enhance_router)
+    app.include_router(extraction_router)
     app.include_router(config_router)
 
     @app.get("/{full_path:path}", include_in_schema=False)

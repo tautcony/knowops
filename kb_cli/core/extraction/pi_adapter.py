@@ -90,7 +90,7 @@ def run_pi_agent(
     cmd.append(full_prompt)
 
     env = os.environ.copy()
-    env["KB_ENHANCE_SNAPSHOT_DIR"] = str(snapshot_dir)
+    env["KB_EXTRACT_SNAPSHOT_DIR"] = str(snapshot_dir)
     env["PI_NO_PROJECT_CONFIG"] = "1"
 
     proc = subprocess.Popen(

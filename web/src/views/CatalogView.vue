@@ -6,7 +6,7 @@
         <n-button
           type="primary"
           :disabled="checkedRowKeys.length === 0"
-          @click="openBatchEnhanceModal"
+          @click="openBatchExtractModal"
         >
           批量萃取 ({{ checkedRowKeys.length }})
         </n-button>
@@ -117,7 +117,7 @@
       <template #footer>
         <n-space justify="end">
           <n-button @click="batchModalOpen = false">取消</n-button>
-          <n-button type="primary" :loading="submittingBatch" @click="submitBatchEnhance">提交队列</n-button>
+          <n-button type="primary" :loading="submittingBatch" @click="submitBatchExtract">提交队列</n-button>
         </n-space>
       </template>
     </n-modal>
@@ -258,9 +258,9 @@ function clearSearch() {
   searchHits.value = null
 }
 
-async function openBatchEnhanceModal() {
+async function openBatchExtractModal() {
   try {
-    const res = await apiFetch('/api/enhancement/profiles')
+    const res = await apiFetch('/api/extraction/profiles')
     profileOptions.value = Object.keys(res.profiles || {}).map((k) => ({ label: k, value: k }))
   } catch {
     profileOptions.value = []
@@ -268,7 +268,7 @@ async function openBatchEnhanceModal() {
   batchModalOpen.value = true
 }
 
-async function submitBatchEnhance() {
+async function submitBatchExtract() {
   submittingBatch.value = true
   try {
     const docMap = new Map(docs.value.map((d) => [d.doc_id, d.revision]))
@@ -277,7 +277,7 @@ async function submitBatchEnhance() {
       profile_id: batchProfileId.value,
       mode: batchMode.value,
     }
-    const res = await apiFetch('/api/enhancement/jobs', {
+    const res = await apiFetch('/api/extraction/jobs', {
       method: 'POST',
       headers: { 'Idempotency-Key': `web-batch-${Date.now()}` },
       body: JSON.stringify(payload),

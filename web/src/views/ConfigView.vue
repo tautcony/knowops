@@ -46,7 +46,7 @@
         </n-space>
         <n-alert v-if="profileSelectOptions.length === 0" type="info" style="margin-bottom: 10px">
           尚未配置知识萃取 Profile，绑定下拉列表为空。
-          <n-button text type="primary" @click="activeTab = 'enhancement'">前往「Agent 知识萃取」新增 Profile</n-button>
+          <n-button text type="primary" @click="activeTab = 'extraction'">前往「Agent 知识萃取」新增 Profile</n-button>
         </n-alert>
         <n-card v-for="(catVal, catKey) in taxonomyDraft" :key="catKey" :title="`${catVal.label || catKey} (${catKey})`" size="small" style="margin-bottom: 10px">
           <div v-for="(scnVal, scnKey) in catVal.scenarios" :key="scnKey" style="border-bottom: 1px solid #f0f0f0; padding: 8px 0">
@@ -55,7 +55,7 @@
               <n-space align="center">
                 <span>Parser: <code>{{ scnVal.parser || '-' }}</code></span>
                 <n-select
-                  v-model:value="scnVal.enhancement_profile"
+                  v-model:value="scnVal.extraction_profile"
                   clearable
                   placeholder="绑定萃取 Profile"
                   style="width: 200px"
@@ -68,25 +68,25 @@
         </n-card>
       </n-tab-pane>
 
-      <!-- Tab 3: Enhancement Profiles -->
-      <n-tab-pane name="enhancement" tab="Agent 知识萃取 (kb-cli.yaml)">
+      <!-- Tab 3: Extraction Profiles -->
+      <n-tab-pane name="extraction" tab="Agent 知识萃取 (kb-cli.yaml)">
         <n-space justify="space-between" align="center" style="margin-bottom: 10px">
           <span>文件：<code>{{ states.workspace?.file_path }}</code> | Revision: <code>{{ states.workspace?.config_revision?.slice(0, 12) }}</code></span>
           <n-space>
             <n-input v-model:value="newProfileId" size="small" placeholder="新 Profile ID (如 project-knowledge)" style="width: 230px" />
             <n-button size="small" @click="addProfile">新增 Profile</n-button>
-            <n-button size="small" type="primary" @click="validateAndPreview('workspace', { enhancement: enhancementDraft })">校验并预览 YAML Diff</n-button>
+            <n-button size="small" type="primary" @click="validateAndPreview('workspace', { extraction: extractionDraft })">校验并预览 YAML Diff</n-button>
           </n-space>
         </n-space>
         <n-form label-placement="left" label-width="140" size="small" style="margin-bottom: 12px">
           <n-form-item label="最大并发任务数">
-            <n-input-number v-model:value="enhancementDraft.max_concurrent_jobs" :min="1" />
+            <n-input-number v-model:value="extractionDraft.max_concurrent_jobs" :min="1" />
           </n-form-item>
         </n-form>
-        <n-alert v-if="Object.keys(enhancementDraft.profiles).length === 0" type="info" style="margin-bottom: 12px">
+        <n-alert v-if="Object.keys(extractionDraft.profiles).length === 0" type="info" style="margin-bottom: 12px">
           当前尚未定义任何知识萃取 Profile。请在上方输入 Profile ID 并点击「新增 Profile」。
         </n-alert>
-        <n-card v-for="(prof, pid) in enhancementDraft.profiles" :key="pid" size="small" style="margin-bottom: 12px">
+        <n-card v-for="(prof, pid) in extractionDraft.profiles" :key="pid" size="small" style="margin-bottom: 12px">
           <template #header>
             <n-space align="center" justify="space-between">
               <span>Profile: <code>{{ pid }}</code></span>
@@ -202,7 +202,7 @@ const conflictState = ref<any>(null)
 
 const sourcesDraft = ref<any[]>([])
 const taxonomyDraft = ref<Record<string, any>>({})
-const enhancementDraft = reactive<{ max_concurrent_jobs: number; profiles: Record<string, any> }>({
+const extractionDraft = reactive<{ max_concurrent_jobs: number; profiles: Record<string, any> }>({
   max_concurrent_jobs: 1,
   profiles: {},
 })
@@ -218,7 +218,7 @@ const previewPatch = ref<any>(null)
 const previewResult = ref<any>(null)
 
 const profileSelectOptions = computed(() =>
-  Object.keys(enhancementDraft.profiles || {}).map((p) => ({ label: p, value: p })),
+  Object.keys(extractionDraft.profiles || {}).map((p) => ({ label: p, value: p })),
 )
 const skillSelectOptions = computed(() =>
   (states.workspace?.options?.skills || []).map((s: string) => ({ label: s, value: s })),
@@ -251,8 +251,8 @@ async function loadAllConfigs() {
     })
     taxonomyDraft.value = JSON.parse(JSON.stringify(tax.data?.categories || {}))
 
-    const enh = ws.data?.enhancement || {}
-    enhancementDraft.max_concurrent_jobs = enh.max_concurrent_jobs || 1
+    const enh = ws.data?.extraction || {}
+    extractionDraft.max_concurrent_jobs = enh.max_concurrent_jobs || 1
     const rawProfiles = JSON.parse(JSON.stringify(enh.profiles || {}))
     for (const pid of Object.keys(rawProfiles)) {
       const p = rawProfiles[pid] || {}
@@ -260,7 +260,7 @@ async function loadAllConfigs() {
       delete p.startup_prompt
       rawProfiles[pid] = p
     }
-    enhancementDraft.profiles = rawProfiles
+    extractionDraft.profiles = rawProfiles
 
     Object.assign(runtimeDraft.web, { port: 8765, ...(ws.data?.web || {}) })
     Object.assign(runtimeDraft.search, { default_status: 'published', include_needs_review: true, ...(ws.data?.search || {}) })
@@ -279,12 +279,12 @@ function addSourceEntry() {
 const newProfileId = ref('')
 
 function addProfile() {
-  const candidate = newProfileId.value.trim() || `profile-${Object.keys(enhancementDraft.profiles).length + 1}`
-  if (enhancementDraft.profiles[candidate]) {
+  const candidate = newProfileId.value.trim() || `profile-${Object.keys(extractionDraft.profiles).length + 1}`
+  if (extractionDraft.profiles[candidate]) {
     message.warning(`Profile "${candidate}" 已存在`)
     return
   }
-  enhancementDraft.profiles[candidate] = {
+  extractionDraft.profiles[candidate] = {
     agent: 'pi',
     model: 'openai/gpt-4o-mini',
     prompt: '',
@@ -296,7 +296,7 @@ function addProfile() {
 }
 
 function deleteProfile(pid: string) {
-  delete enhancementDraft.profiles[pid]
+  delete extractionDraft.profiles[pid]
 }
 
 async function validateAndPreview(configId: 'workspace' | 'sources' | 'taxonomy', patch: any) {

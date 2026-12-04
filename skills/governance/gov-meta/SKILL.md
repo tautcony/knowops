@@ -27,7 +27,7 @@ kb-cli review <doc_id> [--status draft|reviewed|published|deprecated] [--note "<
 
 ## 关键规则
 
-1. **纯确定性提取**：`kb-cli meta` 不调用 LLM；若需知识提炼，引导至 `kb-cli enhance submit` 或 `kb-cli pipeline run --with-llm`（当增强层启用时）。
+1. **纯确定性提取**：`kb-cli meta` 不调用 LLM；若需知识提炼，引导至 `kb-cli extract submit` 或 `kb-cli pipeline run --with-llm`（当增强层启用时）。
 2. **`curated` 永不覆盖**：刷新机器生成的 `sections`、`summary`、`tags`、`entities` 时，必须完整保留既有的 `curated`（如 `curated.notes`、`curated.extra_tags`）。
 3. **人类锁隔离（`lock_human_edits: true`）**：上游变更不会覆盖 `doc.md`/`doc.meta.json`，而是生成 `doc.md.proposed` 与 `doc.meta.proposed.json` 并递增 `governance.revision`。
 4. **未加锁已发布文档变更**：当 `lock_human_edits: false` 且 `status == "published"` 的文档发生实质内容更新时，`governance.update_state` 自动置为 `needs_review`。

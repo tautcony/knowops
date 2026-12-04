@@ -1,4 +1,4 @@
-"""Enhancement profile resolution, skill snapshotting, and profile_version fingerprinting."""
+"""Extraction profile resolution, skill snapshotting, and profile_version fingerprinting."""
 
 from __future__ import annotations
 
@@ -28,12 +28,12 @@ class ResolvedProfile:
 
 
 def _builtin_skills_root() -> Path:
-    return Path(__file__).resolve().parent.parent.parent.parent / "skills" / "enhancement"
+    return Path(__file__).resolve().parent.parent.parent.parent / "skills" / "extraction"
 
 
 def resolve_skill_dir(root: Path, skill_id: str) -> Path:
-    """Resolve skills/enhancement/<skill_id>/ from workspace first, then repo built-in skills."""
-    ws_dir = root / "skills" / "enhancement" / skill_id
+    """Resolve skills/extraction/<skill_id>/ from workspace first, then repo built-in skills."""
+    ws_dir = root / "skills" / "extraction" / skill_id
     if (ws_dir / "SKILL.md").is_file():
         return ws_dir
     builtin_dir = _builtin_skills_root() / skill_id
@@ -41,14 +41,14 @@ def resolve_skill_dir(root: Path, skill_id: str) -> Path:
         return builtin_dir
     raise KBError(
         code="SKILL_NOT_FOUND",
-        message=f"Enhancement skill '{skill_id}' not found in skills/enhancement/{skill_id}/SKILL.md.",
+        message=f"Extraction skill '{skill_id}' not found in skills/extraction/{skill_id}/SKILL.md.",
         exit_code=EXIT_ERROR,
     )
 
 
-def get_enhancement_config(root: Path) -> dict[str, Any]:
+def get_extraction_config(root: Path) -> dict[str, Any]:
     cfg = load_config(root)
-    enh = cfg.get("enhancement") or {}
+    enh = cfg.get("extraction") or {}
     if not isinstance(enh, dict):
         return {"max_concurrent_jobs": 1, "profiles": {}}
     enh.setdefault("max_concurrent_jobs", 1)
@@ -63,7 +63,7 @@ def resolve_profile_id_for_doc(
     scenario: str,
     explicit_profile: str | None = None,
 ) -> str | None:
-    """Resolve profile_id: explicit --profile overrides taxonomy enhancement_profile."""
+    """Resolve profile_id: explicit --profile overrides taxonomy extraction_profile."""
     if explicit_profile:
         return explicit_profile
     taxonomy = load_taxonomy(root)
@@ -73,7 +73,7 @@ def resolve_profile_id_for_doc(
         .get("scenarios", {})
         .get(scenario, {})
     )
-    bound = scn_cfg.get("enhancement_profile")
+    bound = scn_cfg.get("extraction_profile")
     return str(bound).strip() if bound else None
 
 
@@ -84,20 +84,20 @@ def resolve_profile(
     scenario: str,
     explicit_profile: str | None = None,
 ) -> ResolvedProfile | None:
-    """Resolve full enhancement profile & compute deterministic profile_version SHA-256."""
+    """Resolve full extraction profile & compute deterministic profile_version SHA-256."""
     profile_id = resolve_profile_id_for_doc(
         root, category=category, scenario=scenario, explicit_profile=explicit_profile
     )
     if not profile_id:
         return None
 
-    enh = get_enhancement_config(root)
+    enh = get_extraction_config(root)
     profiles = enh.get("profiles") or {}
     raw = profiles.get(profile_id)
     if not isinstance(raw, dict):
         raise KBError(
             code="PROFILE_NOT_FOUND",
-            message=f"Enhancement profile '{profile_id}' is not defined in kb-cli.yaml.",
+            message=f"Extraction profile '{profile_id}' is not defined in kb-cli.yaml.",
             exit_code=EXIT_ERROR,
         )
 

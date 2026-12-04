@@ -21,7 +21,7 @@ llm:
   model: "gpt-4o-mini"
   api_key_env: "KB_LLM_API_KEY"
   timeout_sec: 60
-enhancement:
+extraction:
   max_concurrent_jobs: 1
   profiles: {}
 """

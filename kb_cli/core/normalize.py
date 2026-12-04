@@ -182,12 +182,12 @@ def normalize_doc_payload(payload: dict[str, Any]) -> str:
     return _render_structured_plain_doc(payload)
 
 
-_ENH_START = "<!-- kb-cli:enhancement:start -->"
-_ENH_END = "<!-- kb-cli:enhancement:end -->"
+_ENH_START = "<!-- kb-cli:extraction:start -->"
+_ENH_END = "<!-- kb-cli:extraction:end -->"
 
 
-def split_enhancement_section(md_text: str) -> tuple[str, str | None]:
-    """Split a doc.md into (base_md, enhancement_block_with_markers | None)."""
+def split_extraction_section(md_text: str) -> tuple[str, str | None]:
+    """Split a doc.md into (base_md, extraction_block_with_markers | None)."""
     s_idx = md_text.find(_ENH_START)
     e_idx = md_text.find(_ENH_END)
     if s_idx != -1 and e_idx != -1 and e_idx > s_idx:
@@ -235,7 +235,7 @@ def normalize_items(
                 continue
 
             existing_md = md_path.read_text(encoding="utf-8")
-            base_existing, enh_block = split_enhancement_section(existing_md)
+            base_existing, enh_block = split_extraction_section(existing_md)
             sdir = staging_dir(root, did)
             ingested_file = sdir / "ingested.json"
             if ingested_file.is_file():

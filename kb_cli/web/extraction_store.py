@@ -1,4 +1,4 @@
-"""SQLite WAL persistence for Agent knowledge enhancement jobs (.kb-cli/jobs.sqlite)."""
+"""SQLite WAL persistence for Agent knowledge extraction jobs (.kb-cli/jobs.sqlite)."""
 
 from __future__ import annotations
 
@@ -10,11 +10,11 @@ from typing import Any
 
 from kb_cli.core.doc_utils import sha256_text, utc_now_iso
 
-ENHANCE_JOBS_DDL = """
+EXTRACTION_JOBS_DDL = """
 PRAGMA journal_mode=WAL;
 PRAGMA busy_timeout=30000;
 
-CREATE TABLE IF NOT EXISTS enhancement_jobs (
+CREATE TABLE IF NOT EXISTS extraction_jobs (
     job_id          TEXT PRIMARY KEY,
     doc_id          TEXT NOT NULL,
     base_revision   INTEGER NOT NULL,
@@ -43,11 +43,11 @@ CREATE TABLE IF NOT EXISTS enhancement_jobs (
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_active_doc_job
-    ON enhancement_jobs(doc_id)
+    ON extraction_jobs(doc_id)
     WHERE status IN ('queued', 'running', 'pending_merge');
 
 CREATE INDEX IF NOT EXISTS idx_jobs_status_avail
-    ON enhancement_jobs(status, available_at, submitted_at);
+    ON extraction_jobs(status, available_at, submitted_at);
 
 CREATE TABLE IF NOT EXISTS job_events (
     event_id        INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -86,8 +86,8 @@ def jobs_db_path(root: Path) -> Path:
     return root / ".kb-cli" / "jobs.sqlite"
 
 
-def enhance_job_dir(root: Path, job_id: str) -> Path:
-    return root / ".kb-cli" / "enhance" / job_id
+def extraction_job_dir(root: Path, job_id: str) -> Path:
+    return root / ".kb-cli" / "extract" / job_id
 
 
 def _ensure_column(conn: sqlite3.Connection, table: str, column: str, definition: str) -> None:
@@ -102,9 +102,9 @@ def open_jobs_db(root: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(str(db_path), timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout = 30000;")
-    conn.executescript(ENHANCE_JOBS_DDL)
-    _ensure_column(conn, "enhancement_jobs", "mode", "TEXT NOT NULL DEFAULT 'submit'")
-    _ensure_column(conn, "enhancement_jobs", "candidate_path", "TEXT")
+    conn.executescript(EXTRACTION_JOBS_DDL)
+    _ensure_column(conn, "extraction_jobs", "mode", "TEXT NOT NULL DEFAULT 'submit'")
+    _ensure_column(conn, "extraction_jobs", "candidate_path", "TEXT")
     _ensure_column(conn, "job_events", "payload_json", "TEXT NOT NULL DEFAULT '{}'")
 
     hb_cols = {r[1] for r in conn.execute("PRAGMA table_info(worker_heartbeats)").fetchall()}
@@ -136,14 +136,14 @@ def open_jobs_db(root: Path) -> sqlite3.Connection:
         _ensure_column(conn, "worker_heartbeats", "active_job_id", "TEXT")
         _ensure_column(conn, "worker_heartbeats", "meta_json", "TEXT NOT NULL DEFAULT '{}'")
 
-    # Migrate any legacy `jobs` table rows into `enhancement_jobs`
+    # Migrate any legacy `jobs` table rows into `extraction_jobs`
     legacy = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'"
     ).fetchone()
     if legacy:
         conn.execute(
             """
-            INSERT OR IGNORE INTO enhancement_jobs (
+            INSERT OR IGNORE INTO extraction_jobs (
                 job_id, doc_id, base_revision, base_fingerprint, profile_id, profile_version,
                 mode, status, phase, attempt, max_attempts, available_at, heartbeat_at,
                 submitted_at, started_at, finished_at, error_code, error_message,

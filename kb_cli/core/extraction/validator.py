@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from kb_cli.core.enhance.state import ENH_END, ENH_START
+from kb_cli.core.extraction.state import ENH_END, ENH_START
 from kb_cli.core.envelope import EXIT_VALIDATION_FAILED, KBError
 from kb_cli.core.redact import detect_unredacted_secrets
 
@@ -106,14 +106,14 @@ def assert_valid_candidate(candidate: dict[str, Any], inputs_map: dict[str, list
     errs = validate_candidate(candidate, inputs_map)
     if errs:
         raise KBError(
-            code="ENHANCEMENT_VALIDATION_FAILED",
+            code="EXTRACTMENT_VALIDATION_FAILED",
             message="; ".join(errs[:5]),
             exit_code=EXIT_VALIDATION_FAILED,
             details={"errors": errs},
         )
 
 
-def render_enhancement_section(
+def render_extraction_section(
     candidate: dict[str, Any],
     *,
     job_id: str,
@@ -122,7 +122,7 @@ def render_enhancement_section(
     doc_id: str,
     base_fingerprint: str,
 ) -> str:
-    """Render deterministic <!-- kb-cli:enhancement:start/end --> Markdown block."""
+    """Render deterministic <!-- kb-cli:extraction:start/end --> Markdown block."""
     lines: list[str] = [
         ENH_START,
         "## Agent 知识提炼",

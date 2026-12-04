@@ -27,14 +27,14 @@ EFFECTIVE_SCOPES = {
     "workspace": {
         "search": "Applies to the next search/browse query.",
         "llm": "Applies to the next Q&A / analyze call.",
-        "enhancement": "Applies to newly submitted enhancement jobs; queued/running jobs keep their snapshot.",
+        "extraction": "Applies to newly submitted extraction jobs; queued/running jobs keep their snapshot.",
         "web.port": "Applies on the next 'kb-cli web' startup.",
     },
     "sources": {
         "sources": "Applies on the next sync or pipeline run.",
     },
     "taxonomy": {
-        "categories": "UI tree updates immediately after save; parser routing & enhancement_profile bindings apply to the next ingest or enhancement submit.",
+        "categories": "UI tree updates immediately after save; parser routing & extraction_profile bindings apply to the next ingest or extraction submit.",
     },
 }
 
@@ -76,7 +76,7 @@ def _merge_commented_map(
     for k, v in patch.items():
         next_path = (*_path, str(k))
         if isinstance(v, dict) and isinstance(target.get(k), CommentedMap):
-            if next_path == ("enhancement", "profiles"):
+            if next_path == ("extraction", "profiles"):
                 _replace_commented_map(target[k], v)
             else:
                 _merge_commented_map(target[k], v, _path=next_path)
@@ -105,7 +105,7 @@ def _dump_yaml_str(y: YAML, doc: Any) -> str:
 
 
 def _list_available_skills(root: Path) -> list[str]:
-    skills_dir = root / "skills" / "enhancement"
+    skills_dir = root / "skills" / "extraction"
     if not skills_dir.is_dir():
         return []
     return sorted(
@@ -132,7 +132,7 @@ def get_config_state(root: Path, config_id: str) -> dict[str, Any]:
     except Exception:
         tax_cfg = {}
 
-    profiles = list(((ws_cfg.get("enhancement") or {}).get("profiles") or {}).keys())
+    profiles = list(((ws_cfg.get("extraction") or {}).get("profiles") or {}).keys())
     doc_types: list[str] = []
     for cat_key, cat_val in (tax_cfg.get("categories") or {}).items():
         for scn_key in (cat_val.get("scenarios") or {}).keys():
@@ -142,7 +142,7 @@ def get_config_state(root: Path, config_id: str) -> dict[str, Any]:
     profile_refs: dict[str, list[str]] = {p: [] for p in profiles}
     for cat_key, cat_val in (tax_cfg.get("categories") or {}).items():
         for scn_key, scn_val in (cat_val.get("scenarios") or {}).items():
-            ep = (scn_val or {}).get("enhancement_profile")
+            ep = (scn_val or {}).get("extraction_profile")
             if ep:
                 profile_refs.setdefault(ep, []).append(f"{cat_key}/{scn_key}")
 
@@ -198,18 +198,18 @@ def validate_config_draft(
         llm = proposed_plain.get("llm") or {}
         if "api_key" in llm and llm["api_key"]:
             errors.append({"field": "llm.api_key", "message": "Plaintext llm.api_key is forbidden; use llm.api_key_env."})
-        enh = proposed_plain.get("enhancement") or {}
+        enh = proposed_plain.get("extraction") or {}
         mcj = enh.get("max_concurrent_jobs")
         if mcj is not None and (not isinstance(mcj, int) or mcj < 1):
-            errors.append({"field": "enhancement.max_concurrent_jobs", "message": "max_concurrent_jobs must be >= 1."})
+            errors.append({"field": "extraction.max_concurrent_jobs", "message": "max_concurrent_jobs must be >= 1."})
         available_skills = set(_list_available_skills(root))
         for pid, pval in (enh.get("profiles") or {}).items():
             if not isinstance(pval, dict):
-                errors.append({"field": f"enhancement.profiles.{pid}", "message": "Profile must be a mapping."})
+                errors.append({"field": f"extraction.profiles.{pid}", "message": "Profile must be a mapping."})
                 continue
             for sid in pval.get("skills") or []:
                 if available_skills and sid not in available_skills:
-                    warnings.append(f"Profile '{pid}' references skill '{sid}' not found in skills/enhancement/.")
+                    warnings.append(f"Profile '{pid}' references skill '{sid}' not found in skills/extraction/.")
 
     elif config_id == "sources":
         try:
@@ -255,7 +255,7 @@ def validate_config_draft(
             ws_cfg = load_config(root)
         except Exception:
             ws_cfg = {}
-        valid_profiles = set(((ws_cfg.get("enhancement") or {}).get("profiles") or {}).keys())
+        valid_profiles = set(((ws_cfg.get("extraction") or {}).get("profiles") or {}).keys())
         cats = proposed_plain.get("categories")
         if not isinstance(cats, dict):
             errors.append({"field": "categories", "message": "taxonomy.yaml must define 'categories' mapping."})
@@ -268,12 +268,12 @@ def validate_config_draft(
                     if not isinstance(sv, dict):
                         errors.append({"field": f"categories.{ck}.scenarios.{sk}", "message": "Scenario must be a mapping."})
                         continue
-                    ep = sv.get("enhancement_profile")
+                    ep = sv.get("extraction_profile")
                     if ep and ep not in valid_profiles:
                         errors.append(
                             {
-                                "field": f"categories.{ck}.scenarios.{sk}.enhancement_profile",
-                                "message": f"Referenced enhancement_profile '{ep}' does not exist in kb-cli.yaml.",
+                                "field": f"categories.{ck}.scenarios.{sk}.extraction_profile",
+                                "message": f"Referenced extraction_profile '{ep}' does not exist in kb-cli.yaml.",
                             }
                         )
 

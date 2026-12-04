@@ -204,7 +204,7 @@
         "reviewed_at": { "type": ["string", "null"], "format": "date-time" }
       }
     },
-    "enhancement": {
+    "extraction": {
       "type": ["object", "null"],
       "description": "可选 Agent 知识提炼元数据（last_applied 记录基线哈希与修订号）",
       "additionalProperties": true,
