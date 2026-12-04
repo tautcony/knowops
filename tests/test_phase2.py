@@ -736,10 +736,15 @@ print(json.dumps({
     assert len(msg_updates) == 1
     assert "[Turn 1]" in msg_updates[0]["message"]
     assert "Signature Rule" in msg_updates[0]["message"]
+    assert msg_updates[0]["payload"]["turn"] == 1
+    assert msg_updates[0]["payload"]["text_chars"] > 0
     tool_calls = [ev for ev in st["events"] if ev["event_type"] == "tool_call"]
     assert len(tool_calls) == 1
     assert "Tool `read`" in tool_calls[0]["message"]
     assert "`done`" in tool_calls[0]["message"]
+    assert tool_calls[0]["payload"]["tool_name"] == "read"
+    assert tool_calls[0]["payload"]["status"] == "done"
+    assert tool_calls[0]["payload"]["args"]["path"] == "inputs/primary.md"
 
     # 2. Mock ACP JSON-RPC 2.0 agent (initialize -> session/new -> session/update -> session/prompt)
     cfg_path = ws / "kb-cli.yaml"

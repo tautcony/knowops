@@ -64,6 +64,7 @@ CREATE TABLE IF NOT EXISTS job_events (
     phase           TEXT NOT NULL,
     event_type      TEXT NOT NULL,
     message         TEXT NOT NULL,
+    payload_json    TEXT NOT NULL DEFAULT '{}',
     created_at      TEXT NOT NULL
 );
 
@@ -101,6 +102,9 @@ def _connect(root: Path) -> sqlite3.Connection:
         ).fetchone()
         if row is None:
             conn.executescript(_JOBS_DDL)
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(job_events)").fetchall()}
+        if "payload_json" not in cols:
+            conn.execute("ALTER TABLE job_events ADD COLUMN payload_json TEXT NOT NULL DEFAULT '{}'")
     return conn
 
 
@@ -121,6 +125,7 @@ def record_job_event(
     phase: str,
     event_type: str,
     message: str,
+    payload: dict[str, Any] | None = None,
 ) -> int:
     return upsert_job_event(
         root,
@@ -128,6 +133,7 @@ def record_job_event(
         phase=phase,
         event_type=event_type,
         message=message,
+        payload=payload,
         event_id=None,
     )
 
@@ -139,20 +145,22 @@ def upsert_job_event(
     phase: str,
     event_type: str,
     message: str,
+    payload: dict[str, Any] | None = None,
     event_id: int | None = None,
 ) -> int:
     redacted_msg, _ = redact_text(message)
+    payload_str = json.dumps(payload or {}, ensure_ascii=False)
     conn = _connect(root)
     try:
         if event_id is not None:
             conn.execute(
-                "UPDATE job_events SET phase = ?, event_type = ?, message = ?, created_at = ? WHERE event_id = ?",
-                (phase, event_type, redacted_msg[:100000], utc_now_iso(), event_id),
+                "UPDATE job_events SET phase = ?, event_type = ?, message = ?, payload_json = ?, created_at = ? WHERE event_id = ?",
+                (phase, event_type, redacted_msg[:4000], payload_str, utc_now_iso(), event_id),
             )
             return event_id
         cur = conn.execute(
-            "INSERT INTO job_events (job_id, phase, event_type, message, created_at) VALUES (?, ?, ?, ?, ?)",
-            (job_id, phase, event_type, redacted_msg[:100000], utc_now_iso()),
+            "INSERT INTO job_events (job_id, phase, event_type, message, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (job_id, phase, event_type, redacted_msg[:4000], payload_str, utc_now_iso()),
         )
         return int(cur.lastrowid)
     finally:
@@ -598,11 +606,21 @@ def get_job_status(root: Path, job_id: str, *, after_event: int = 0) -> dict[str
         if not row:
             raise KBError(code="JOB_NOT_FOUND", message=f"Extraction job '{job_id}' not found.", exit_code=EXIT_ERROR)
         events = conn.execute(
-            "SELECT event_id, phase, event_type, message, created_at FROM job_events WHERE job_id = ? AND event_id > ? ORDER BY event_id ASC",
+            "SELECT event_id, phase, event_type, message, payload_json, created_at FROM job_events WHERE job_id = ? AND event_id > ? ORDER BY event_id ASC",
             (job_id, after_event),
         ).fetchall()
         d = _row_to_dict(row)
-        d["events"] = [dict(e) for e in events]
+        d["events"] = [
+            {
+                "event_id": e["event_id"],
+                "phase": e["phase"],
+                "event_type": e["event_type"],
+                "message": e["message"],
+                "payload": json.loads(e["payload_json"] or "{}"),
+                "created_at": e["created_at"],
+            }
+            for e in events
+        ]
         return d
     finally:
         conn.close()

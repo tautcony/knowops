@@ -89,6 +89,8 @@
                   <template #header>
                     <n-space align="center" size="small" :wrap="false" style="max-width: 440px">
                       <n-tag size="tiny" type="primary">{{ parseMessageEvent(ev).turnLabel }}</n-tag>
+                      <n-tag v-if="ev.payload?.text_chars" size="tiny" type="default">{{ ev.payload.text_chars }} chars</n-tag>
+                      <n-tag v-if="ev.payload?.usage?.totalTokens" size="tiny" type="info">{{ ev.payload.usage.totalTokens }} tok</n-tag>
                       <span class="ev-preview-text">{{ parseMessageEvent(ev).preview }}</span>
                     </n-space>
                   </template>
@@ -184,6 +186,16 @@ function toolStatusTagType(st: string): 'success' | 'error' | 'warning' | 'info'
 
 function parseToolEvent(ev: any): { toolName: string; status: string; summary: string; argsText: string; resultText: string } {
   if (ev?._toolParsed) return ev._toolParsed
+  const p = ev?.payload
+  if (p && typeof p === 'object' && p.tool_name) {
+    const toolName = String(p.tool_name)
+    const status = String(p.status || 'info')
+    const argsObj = p.args
+    const argsText = argsObj ? JSON.stringify(argsObj, null, 2) : ''
+    const resultText = String(p.result_preview || '')
+    const summary = String(argsObj?.path || argsObj?.command || argsObj?.query || resultText || '').replace(/\s+/g, ' ').slice(0, 80)
+    return { toolName, status, summary, argsText, resultText }
+  }
   const msg = String(ev?.message || '')
   // 1. Structured Markdown emitted by worker.py
   const headMatch = msg.match(/^\*\*Tool `([^`]+)`\*\* \(`([^`]+)`\)/)

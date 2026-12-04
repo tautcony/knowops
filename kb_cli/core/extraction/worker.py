@@ -212,6 +212,7 @@ def process_one_job(
             "event_id": None,
             "text_chunks": [],
             "thinking_chars": 0,
+            "usage": None,
             "last_flush": 0.0,
             "tool_calls": {},
         }
@@ -221,18 +222,27 @@ def process_one_job(
             if not force and (now_t - float(turn_state["last_flush"])) < 0.25:
                 return
             text_body = "".join(turn_state["text_chunks"]).strip()
-            if not text_body and int(turn_state["thinking_chars"]) > 0:
-                msg = f"**[Turn {turn_state['turn']}]** _Thinking ({turn_state['thinking_chars']} chars)..._"
+            thinking_chars = int(turn_state["thinking_chars"])
+            if not text_body and thinking_chars > 0:
+                msg = f"**[Turn {turn_state['turn']}]** _Thinking ({thinking_chars} chars)..._"
             elif text_body:
-                msg = f"**[Turn {turn_state['turn']}]**\n\n{text_body}"
+                msg = f"**[Turn {turn_state['turn']}]**\n\n{text_body[:2000]}"
             else:
                 return
+            meta_payload: dict[str, Any] = {
+                "turn": turn_state["turn"],
+                "thinking_chars": thinking_chars,
+                "text_chars": len(text_body),
+            }
+            if turn_state.get("usage"):
+                meta_payload["usage"] = turn_state["usage"]
             turn_state["event_id"] = upsert_job_event(
                 root,
                 job_id,
                 phase="agent_exec",
                 event_type="message_update",
                 message=msg,
+                payload=meta_payload,
                 event_id=turn_state["event_id"],
             )
             turn_state["last_flush"] = now_t
@@ -251,6 +261,8 @@ def process_one_job(
                 return
 
             if ev_type == "message_update":
+                if isinstance(ev.get("usage"), dict):
+                    turn_state["usage"] = ev["usage"]
                 ame = ev.get("assistantMessageEvent") or {}
                 ame_type = str(ame.get("type") or "")
                 if ame_type == "text_delta":
@@ -276,6 +288,7 @@ def process_one_job(
                 turn_state["event_id"] = None
                 turn_state["text_chunks"] = []
                 turn_state["thinking_chars"] = 0
+                turn_state["usage"] = None
                 return
 
             if ev_type == "turn_end":
@@ -283,6 +296,7 @@ def process_one_job(
                 turn_state["event_id"] = None
                 turn_state["text_chunks"] = []
                 turn_state["thinking_chars"] = 0
+                turn_state["usage"] = None
                 return
 
             if ev_type == "agent_end":
@@ -329,6 +343,14 @@ def process_one_job(
                     phase="agent_exec",
                     event_type="tool_call",
                     message="\n".join(lines_md),
+                    payload={
+                        "tool_call_id": tc_id,
+                        "tool_name": entry["tool"] or "unknown",
+                        "status": entry["status"],
+                        "args": entry["args"],
+                        "result_preview": entry["result"][:1000] if entry["result"] else "",
+                        "result_chars": len(entry["result"]),
+                    },
                     event_id=entry["event_id"],
                 )
                 return
@@ -362,6 +384,14 @@ def process_one_job(
         (sdir / "candidate.validated.json").write_text(
             json.dumps(pi_res.candidate, ensure_ascii=False, indent=2),
             encoding="utf-8",
+        )
+        record_job_event(
+            root,
+            job_id,
+            phase="validate",
+            event_type="validated",
+            message=f"Validated {len(pi_res.candidate.get('items') or [])} extracted item(s).",
+            payload={"items_count": len(pi_res.candidate.get("items") or [])},
         )
 
         update_job_phase(root, job_id=job_id, lease_token=lease_token, phase="publish")
