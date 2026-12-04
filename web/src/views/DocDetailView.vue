@@ -60,21 +60,26 @@
           <n-card size="small" style="height: 100%; overflow: auto">
             <n-tabs type="line" size="small">
               <n-tab-pane name="meta" tab="元数据">
-              <n-form label-placement="top" size="small">
-                <n-form-item label="标题">
+              <n-form label-placement="left" label-width="100" size="small">
+                <n-form-item>
+                  <template #label><FieldLabel label="标题" yaml-key="title" /></template>
                   <n-input v-model:value="metaForm.title" />
                 </n-form-item>
-                <n-form-item label="状态">
+                <n-form-item>
+                  <template #label><FieldLabel label="状态" yaml-key="governance.status" /></template>
                   <n-select v-model:value="metaForm.status" :options="statusOptions" />
                 </n-form-item>
-                <n-form-item label="Owner">
-                  <n-input v-model:value="metaForm.owner" />
+                <n-form-item>
+                  <template #label><FieldLabel label="负责人" yaml-key="governance.owner" /></template>
+                  <n-input v-model:value="metaForm.owner" placeholder="请输入负责人" />
                 </n-form-item>
-                <n-form-item label="人工锁 (lock_human_edits)">
+                <n-form-item>
+                  <template #label><FieldLabel label="人工锁" yaml-key="governance.lock_human_edits" /></template>
                   <n-switch v-model:value="metaForm.lock_human_edits" />
                 </n-form-item>
-                <n-form-item label="Curated Notes">
-                  <n-input v-model:value="metaForm.curated_notes" type="textarea" :rows="3" />
+                <n-form-item>
+                  <template #label><FieldLabel label="人工备注" yaml-key="curated.notes" /></template>
+                  <n-input v-model:value="metaForm.curated_notes" type="textarea" :rows="3" placeholder="请输入备注" />
                 </n-form-item>
                 <n-space>
                   <n-button type="primary" size="small" :loading="saving" @click="saveMeta()">保存元数据</n-button>
@@ -127,22 +132,25 @@
                 :column="1"
                 size="small"
                 label-placement="left"
-                :label-style="{ width: '108px', whiteSpace: 'nowrap' }"
+                :label-style="{ width: '122px', whiteSpace: 'nowrap' }"
                 style="margin-bottom: 12px"
               >
-                <n-descriptions-item label="规则 (rule)">
+                <n-descriptions-item>
+                  <template #label><FieldLabel label="规则标签" yaml-key="rule_tags" /></template>
                   <n-space size="small">
                     <n-tag v-for="t in tagDetails.rule_tags" :key="t" size="tiny" :bordered="false">{{ t }}</n-tag>
                     <span v-if="tagDetails.rule_tags.length === 0" style="font-size: 12px; color: #9ca3af">-</span>
                   </n-space>
                 </n-descriptions-item>
-                <n-descriptions-item label="代码符号 (ast)">
+                <n-descriptions-item>
+                  <template #label><FieldLabel label="代码符号" yaml-key="ast_tags" /></template>
                   <n-space size="small">
                     <n-tag v-for="t in tagDetails.ast_tags" :key="t" size="tiny" type="info" :bordered="false">{{ t }}</n-tag>
                     <span v-if="tagDetails.ast_tags.length === 0" style="font-size: 12px; color: #9ca3af">-</span>
                   </n-space>
                 </n-descriptions-item>
-                <n-descriptions-item label="LLM 提炼">
+                <n-descriptions-item>
+                  <template #label><FieldLabel label="LLM 提炼" yaml-key="llm_tags" /></template>
                   <n-space size="small" align="center">
                     <n-tag v-for="t in tagDetails.llm_tags" :key="t" size="tiny" type="warning" :bordered="false">{{ t }}</n-tag>
                     <span v-if="tagDetails.llm_tags.length === 0" style="font-size: 12px; color: #9ca3af">-</span>
@@ -155,7 +163,8 @@
                     >全部采纳</n-button>
                   </n-space>
                 </n-descriptions-item>
-                <n-descriptions-item label="符号级标签">
+                <n-descriptions-item>
+                  <template #label><FieldLabel label="符号级标签" yaml-key="symbol_tags" /></template>
                   <n-space size="small" align="center">
                     <n-tag v-for="t in visibleSymbolTags" :key="t" size="tiny" :bordered="false">{{ t }}</n-tag>
                     <n-button
@@ -173,8 +182,9 @@
               </n-descriptions>
 
               <n-divider style="margin: 12px 0" />
-              <n-form label-placement="top" size="small">
-                <n-form-item label="人工补充标签 (curated.extra_tags)">
+              <n-form label-placement="left" label-width="120" size="small">
+                <n-form-item>
+                  <template #label><FieldLabel label="人工补充标签" yaml-key="curated.extra_tags" /></template>
                   <n-select
                     v-model:value="tagEdit.extra_tags"
                     multiple
@@ -185,7 +195,8 @@
                     :options="knownTagOptions"
                   />
                 </n-form-item>
-                <n-form-item label="人工排除标签 (curated.excluded_tags)">
+                <n-form-item>
+                  <template #label><FieldLabel label="人工排除标签" yaml-key="curated.excluded_tags" /></template>
                   <n-select
                     v-model:value="tagEdit.excluded_tags"
                     multiple
@@ -197,7 +208,8 @@
                   />
                 </n-form-item>
                 <n-collapse style="margin-bottom: 12px">
-                  <n-collapse-item title="高级：编辑 LLM 标签 (llm_tags)" name="llm_edit">
+                  <n-collapse-item name="llm_edit">
+                    <template #header><FieldLabel label="高级：编辑 LLM 标签" yaml-key="llm_tags" /></template>
                     <n-select
                       v-model:value="tagEdit.llm_tags"
                       multiple
@@ -590,6 +602,7 @@ import {
   useMessage,
 } from 'naive-ui'
 import { ApiError, apiFetch } from '../api/client'
+import FieldLabel from '../components/FieldLabel.vue'
 import MarkdownPreview from '../components/MarkdownPreview.vue'
 import MonacoEditor from '../components/MonacoEditor.vue'
 

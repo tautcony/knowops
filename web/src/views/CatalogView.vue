@@ -84,7 +84,7 @@
           />
           <n-input
             v-model:value="filters.owner"
-            placeholder="Owner"
+            placeholder="负责人"
             size="small"
             clearable
             style="width: 90px"
