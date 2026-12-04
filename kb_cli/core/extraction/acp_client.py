@@ -523,6 +523,27 @@ def probe_acp_capabilities(
         transport.kill_tree()
 
 
+def _build_repair_prompt(error_msg: str, attempt: int, max_repairs: int) -> str:
+    return (
+        f"Validation failed (repair attempt {attempt}/{max_repairs}):\n"
+        f"{error_msg}\n\n"
+        "Please inspect the exact line numbers in the input files (e.g. `inputs/primary.md`), "
+        "fix the failing items/evidences so every `quote` matches `start_line..end_line` verbatim, "
+        "and output the complete corrected JSON (and update `candidate.json` if used)."
+    )
+
+
+def _snapshot_candidate_mtime(snapshot_dir: Path) -> int | None:
+    for fname in ("candidate.json", "out.json", "output.json"):
+        p = snapshot_dir / fname
+        if p.is_file():
+            try:
+                return p.stat().st_mtime_ns
+            except OSError:
+                pass
+    return None
+
+
 def run_acp_session(
     *,
     snapshot_dir: Path,
@@ -534,6 +555,8 @@ def run_acp_session(
     provider: str = "",
     thinking: str = "",
     system_prompt: str = "",
+    validate_fn: Callable[[dict[str, Any]], None] | None = None,
+    max_repair_turns: int = 2,
     on_event: Callable[[dict[str, Any]], None] | None = None,
     on_heartbeat: Callable[[], None] | None = None,
     heartbeat_interval_sec: float = 15.0,
@@ -609,6 +632,21 @@ def run_acp_session(
         skill_block = f"\n\n{skill_section}" if skill_section else ""
         sys_prefix = f"[System Prompt]\n{system_prompt.strip()}\n\n" if system_prompt.strip() else ""
         full_prompt = sys_prefix + build_extraction_prompt(snapshot_dir, prompt) + f"\nModel hint: {model}{skill_block}"
+
+        def _extract_turn_candidate(prompt_res_obj: Any, prev_mtime: int | None) -> dict[str, Any] | None:
+            full_text = "".join(transport.chunks)
+            cand = extract_json_from_text(full_text) if full_text else None
+            if cand is None and isinstance(prompt_res_obj, dict):
+                cand = extract_candidate_from_event({"type": "result", **prompt_res_obj})
+            if cand is None:
+                cur_mtime = _snapshot_candidate_mtime(snapshot_dir)
+                if cur_mtime is not None and cur_mtime != prev_mtime:
+                    cand = load_candidate_from_snapshot(snapshot_dir)
+                elif prev_mtime is None:
+                    cand = load_candidate_from_snapshot(snapshot_dir)
+            return cand
+
+        prev_mtime = _snapshot_candidate_mtime(snapshot_dir)
         prompt_res = transport.call(
             "session/prompt",
             {"sessionId": caps.session_id, "prompt": [{"type": "text", "text": full_prompt}]},
@@ -616,6 +654,43 @@ def run_acp_session(
         )
         if on_event is not None:
             on_event({"type": "message_end", "message": {"role": "assistant", "content": "".join(transport.chunks)}})
+
+        candidate = _extract_turn_candidate(prompt_res, prev_mtime)
+        repairs_left = max(0, int(max_repair_turns))
+        repair_attempt = 0
+        while repairs_left > 0:
+            if candidate is None:
+                err_msg = "Agent finished without producing valid candidate JSON with keys 'schema_version' and 'items'."
+            elif validate_fn is not None:
+                try:
+                    validate_fn(candidate)
+                    break
+                except Exception as exc:
+                    err_msg = str(getattr(exc, "message", None) or exc)
+            else:
+                break
+
+            repair_attempt += 1
+            repairs_left -= 1
+            if on_event is not None:
+                on_event({
+                    "type": "repair_requested",
+                    "attempt": repair_attempt,
+                    "max_attempts": repair_attempt + repairs_left,
+                    "message": f"Validation failed ({err_msg[:220]}); requesting in-session repair ({repair_attempt}/{repair_attempt + repairs_left}).",
+                })
+            transport.chunks.clear()
+            prev_mtime = _snapshot_candidate_mtime(snapshot_dir)
+            repair_prompt = _build_repair_prompt(err_msg, repair_attempt, repair_attempt + repairs_left)
+            prompt_res = transport.call(
+                "session/prompt",
+                {"sessionId": caps.session_id, "prompt": [{"type": "text", "text": repair_prompt}]},
+                float(timeout_sec),
+            )
+            if on_event is not None:
+                on_event({"type": "message_end", "message": {"role": "assistant", "content": "".join(transport.chunks)}})
+            candidate = _extract_turn_candidate(prompt_res, prev_mtime)
+
         transport.close()
     except subprocess.TimeoutExpired:
         transport.kill_tree()
@@ -625,16 +700,12 @@ def run_acp_session(
             transient=True,
         )
 
-    full_text = "".join(transport.chunks)
-    candidate = extract_json_from_text(full_text) if full_text else None
-    if candidate is None and isinstance(prompt_res, dict):
-        candidate = extract_candidate_from_event({"type": "result", **prompt_res})
-    if candidate is None:
-        candidate = load_candidate_from_snapshot(snapshot_dir)
     if candidate is None:
         raise AgentExecutionError(
             "INVALID_AGENT_OUTPUT",
             "ACP agent finished without producing valid candidate JSON.",
             transient=False,
         )
+    if validate_fn is not None:
+        validate_fn(candidate)
     return AgentRunResult(candidate=candidate, events=transport.events, raw_stdout="".join(transport.stdout_lines))

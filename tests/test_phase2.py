@@ -957,3 +957,89 @@ for raw in sys.stdin:
     assert "primary.md" in tool_events[1]["payload"]["result_preview"]
     assert tool_events[2]["payload"]["args"]["command"] == "pwd"
     assert "/tmp/snap" in tool_events[2]["payload"]["result_preview"]
+
+
+def test_acp_in_session_validation_repair(tmp_path: Path) -> None:
+    import yaml
+    from kb_cli.core.extraction.queue import get_job_status, submit_job
+    from kb_cli.core.extraction.worker import process_one_job
+
+    ws = tmp_path / "ws"
+    _setup_workspace_with_profile(ws, bind_scenario="requirement_spec")
+    kb_yaml = ws / "kb-cli.yaml"
+    cfg_data = yaml.safe_load(kb_yaml.read_text(encoding="utf-8"))
+    cfg_data["extraction"]["profiles"]["acp-profile"] = {
+        "agent": "acp",
+        "model": "openai/gpt-4o-mini",
+        "prompt": "Extract",
+        "skills": ["extract-project-knowledge"],
+    }
+    kb_yaml.write_text(yaml.safe_dump(cfg_data, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    f = tmp_path / "doc.md"
+    f.write_text("# Spec\n\nRule: Always verify inputs.\n", encoding="utf-8")
+    doc_id = "doc-acp-repair"
+    _invoke_json(ws, ["ingest", "--path", str(f), "--type", "product_doc/requirement_spec", "--doc", doc_id])
+    _invoke_json(ws, ["normalize", "--doc", doc_id])
+    _invoke_json(ws, ["meta", "--doc", doc_id])
+
+    mock_acp_repair = tmp_path / "mock_acp_repair.py"
+    mock_acp_repair.write_text(
+        """#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+prompt_count = 0
+for raw in sys.stdin:
+    req = json.loads(raw)
+    mid = req["id"]
+    method = req["method"]
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "sess-repair"}}), flush=True)
+    elif method == "session/prompt":
+        prompt_count += 1
+        lines = (Path.cwd() / "inputs" / "primary.md").read_text(encoding="utf-8").splitlines()
+        quote = next(ln for ln in lines if "Always verify" in ln)
+        line_no = lines.index(quote) + 1
+        if prompt_count == 1:
+            # First turn intentionally has wrong quote/line so validation fails
+            cand = {
+                "schema_version": "1.0",
+                "items": [{
+                    "kind": "fact",
+                    "title": "Rule",
+                    "content": "Verify inputs.",
+                    "evidences": [{"input_id": "primary", "start_line": 1, "end_line": 1, "quote": "WRONG QUOTE"}],
+                }],
+            }
+        else:
+            # Second turn in same session receives validation error and repairs it
+            assert "does not match" in req["params"]["prompt"][0]["text"]
+            cand = {
+                "schema_version": "1.0",
+                "items": [{
+                    "kind": "fact",
+                    "title": "Rule",
+                    "content": "Verify inputs.",
+                    "evidences": [{"input_id": "primary", "start_line": line_no, "end_line": line_no, "quote": quote}],
+                }],
+            }
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": "sess-repair", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": json.dumps(cand)}}},
+        }), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    mock_acp_repair.chmod(0o755)
+
+    job = submit_job(ws, doc_id=doc_id, profile_id="acp-profile")
+    res = process_one_job(ws, worker_id="w-repair", pi_bin=str(mock_acp_repair))
+    assert res is not None and res["status"] == "succeeded", res
+    st = get_job_status(ws, job["job_id"])
+    repair_evs = [ev for ev in st["events"] if ev["event_type"] == "repair_requested"]
+    assert len(repair_evs) == 1
+    assert "repair (1/2)" in repair_evs[0]["message"]

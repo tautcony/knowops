@@ -382,6 +382,7 @@ def process_one_job(
             renew_lease(root, job_id=job_id, lease_token=lease_token, lease_sec=lease_sec)
             upsert_worker_heartbeat(root, worker_id, status="active")
 
+        inputs_map = load_snapshot_inputs(sdir)
         resolved_bin_override = pi_bin or (str(profile_meta.get("agent_bin") or "").strip() or None)
         agent_res = run_agent(
             snapshot_dir=sdir,
@@ -395,13 +396,14 @@ def process_one_job(
             thinking=str(profile_meta.get("thinking") or ""),
             system_prompt=str(profile_meta.get("system_prompt") or ""),
             tools=str(profile_meta.get("tools") or ""),
+            validate_fn=lambda cand: assert_valid_candidate(cand, inputs_map),
+            max_repair_turns=2,
             on_event=_on_ev,
             on_heartbeat=_on_hb,
             heartbeat_interval_sec=max(1.0, min(15.0, lease_sec / 3.0)),
         )
 
         update_job_phase(root, job_id=job_id, lease_token=lease_token, phase="validate")
-        inputs_map = load_snapshot_inputs(sdir)
         assert_valid_candidate(agent_res.candidate, inputs_map)
         (sdir / "candidate.validated.json").write_text(
             json.dumps(agent_res.candidate, ensure_ascii=False, indent=2),

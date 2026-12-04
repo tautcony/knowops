@@ -217,11 +217,92 @@ def run_pi_cli_agent(
     thinking: str = "",
     system_prompt: str = "",
     tools: str = "",
+    validate_fn: Callable[[dict[str, Any]], None] | None = None,
+    max_repair_turns: int = 2,
     on_event: Callable[[dict[str, Any]], None] | None = None,
     on_heartbeat: Callable[[], None] | None = None,
     heartbeat_interval_sec: float = 15.0,
 ) -> AgentRunResult:
-    """Invoke Pi CLI in isolated snapshot cwd."""
+    """Invoke Pi CLI in isolated snapshot cwd (with optional validation repair turns)."""
+    res = _run_pi_cli_once(
+        snapshot_dir=snapshot_dir,
+        model=model,
+        full_prompt=build_extraction_prompt(snapshot_dir, prompt),
+        skill_files=skill_files,
+        timeout_sec=timeout_sec,
+        agent_bin=agent_bin,
+        provider=provider,
+        thinking=thinking,
+        system_prompt=system_prompt,
+        tools=tools,
+        on_event=on_event,
+        on_heartbeat=on_heartbeat,
+        heartbeat_interval_sec=heartbeat_interval_sec,
+    )
+    if validate_fn is None:
+        return res
+
+    repairs_left = max(0, int(max_repair_turns))
+    repair_attempt = 0
+    while True:
+        try:
+            validate_fn(res.candidate)
+            return res
+        except Exception as exc:
+            if repairs_left <= 0:
+                raise
+            repair_attempt += 1
+            repairs_left -= 1
+            err_msg = str(getattr(exc, "message", None) or exc)
+            if on_event is not None:
+                on_event({
+                    "type": "repair_requested",
+                    "attempt": repair_attempt,
+                    "max_attempts": repair_attempt + repairs_left,
+                    "message": f"Validation failed ({err_msg[:220]}); requesting repair ({repair_attempt}/{repair_attempt + repairs_left}).",
+                })
+            repair_prompt = (
+                f"Validation failed (repair attempt {repair_attempt}/{repair_attempt + repairs_left}):\n"
+                f"{err_msg}\n\n"
+                f"Previous candidate JSON:\n```json\n{json.dumps(res.candidate, ensure_ascii=False, indent=2)[:12000]}\n```\n\n"
+                "Please inspect the exact line numbers in the input files (e.g. `inputs/primary.md`), "
+                "fix the failing items/evidences so every `quote` matches `start_line..end_line` verbatim, "
+                "and output the complete corrected JSON (and update `candidate.json` if used)."
+            )
+            res = _run_pi_cli_once(
+                snapshot_dir=snapshot_dir,
+                model=model,
+                full_prompt=repair_prompt,
+                skill_files=skill_files,
+                timeout_sec=timeout_sec,
+                agent_bin=agent_bin,
+                provider=provider,
+                thinking=thinking,
+                system_prompt=system_prompt,
+                tools=tools,
+                on_event=on_event,
+                on_heartbeat=on_heartbeat,
+                heartbeat_interval_sec=heartbeat_interval_sec,
+            )
+
+
+def _run_pi_cli_once(
+    *,
+    snapshot_dir: Path,
+    model: str,
+    full_prompt: str,
+    skill_files: list[Path],
+    timeout_sec: int = 1800,
+    agent_bin: str | None = None,
+    provider: str = "",
+    thinking: str = "",
+    system_prompt: str = "",
+    tools: str = "",
+    on_event: Callable[[dict[str, Any]], None] | None = None,
+    on_heartbeat: Callable[[], None] | None = None,
+    heartbeat_interval_sec: float = 15.0,
+) -> AgentRunResult:
+    """Invoke Pi CLI once in isolated snapshot cwd."""
     raw_bin = agent_bin or os.environ.get("KB_PI_BIN") or "pi"
     resolved = resolve_agent_command(raw_bin)
     if resolved is None:
@@ -232,7 +313,6 @@ def run_pi_cli_agent(
         )
     pi_cmd, _, pi_env_overrides = resolved
 
-    full_prompt = build_extraction_prompt(snapshot_dir, prompt)
     cmd = build_pi_cli_command(
         resolved_bin=pi_cmd,
         model=model,
@@ -379,6 +459,8 @@ def run_agent(
     thinking: str = "",
     system_prompt: str = "",
     tools: str = "",
+    validate_fn: Callable[[dict[str, Any]], None] | None = None,
+    max_repair_turns: int = 2,
     on_event: Callable[[dict[str, Any]], None] | None = None,
     on_heartbeat: Callable[[], None] | None = None,
     heartbeat_interval_sec: float = 15.0,
@@ -398,6 +480,8 @@ def run_agent(
             provider=provider,
             thinking=thinking,
             system_prompt=system_prompt,
+            validate_fn=validate_fn,
+            max_repair_turns=max_repair_turns,
             on_event=on_event,
             on_heartbeat=on_heartbeat,
             heartbeat_interval_sec=heartbeat_interval_sec,
@@ -414,6 +498,8 @@ def run_agent(
             thinking=thinking,
             system_prompt=system_prompt,
             tools=tools,
+            validate_fn=validate_fn,
+            max_repair_turns=max_repair_turns,
             on_event=on_event,
             on_heartbeat=on_heartbeat,
             heartbeat_interval_sec=heartbeat_interval_sec,
