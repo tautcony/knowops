@@ -647,6 +647,7 @@ def cmd_extract_worker(
             poll_interval=poll_interval,
             lease_sec=lease_sec,
             pi_bin=pi_bin,
+            log_fn=(None if json_mode else typer.echo),
         )
         return res, f"Worker {res['worker_id']} processed {res['processed_count']} job(s)."
 

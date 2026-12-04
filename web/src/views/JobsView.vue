@@ -43,15 +43,20 @@
               取消任务
             </n-button>
           </n-space>
-          <n-h4>阶段事件流 (after_event={{ lastEventId }})</n-h4>
+          <n-h4>阶段事件流 (latest_event={{ lastEventId }})</n-h4>
           <n-timeline>
             <n-timeline-item
               v-for="ev in jobEvents"
               :key="ev.event_id"
               :title="`#${ev.event_id} [${ev.phase}] ${ev.event_type}`"
-              :content="ev.message"
               :time="ev.created_at"
-            />
+            >
+              <MarkdownPreview
+                v-if="ev.event_type === 'message_update' || ev.event_type === 'tool_call'"
+                :content="ev.message || ''"
+              />
+              <div v-else style="white-space: pre-wrap; word-break: break-word">{{ ev.message }}</div>
+            </n-timeline-item>
           </n-timeline>
         </template>
       </n-drawer-content>
@@ -81,6 +86,7 @@ import {
   useMessage,
 } from 'naive-ui'
 import { apiFetch } from '../api/client'
+import MarkdownPreview from '../components/MarkdownPreview.vue'
 
 const router = useRouter()
 const message = useMessage()
@@ -128,17 +134,20 @@ async function openJobDrawer(job: any) {
   drawerOpen.value = true
   await pollJobEvents()
   stopEventPolling()
-  eventTimer = window.setInterval(pollJobEvents, 3000)
+  eventTimer = window.setInterval(pollJobEvents, 1000)
 }
 
 async function pollJobEvents() {
   if (!activeJob.value) return
   try {
-    const res = await apiFetch(`/api/extraction/jobs/${encodeURIComponent(activeJob.value.job_id)}?after_event=${lastEventId.value}`)
+    const res = await apiFetch(`/api/extraction/jobs/${encodeURIComponent(activeJob.value.job_id)}?after_event=0`)
     activeJob.value = res.job
-    if (res.events?.length) {
-      jobEvents.value.push(...res.events)
-      lastEventId.value = res.last_event_id
+    if (res.events) {
+      jobEvents.value = res.events
+      lastEventId.value = res.last_event_id || 0
+    }
+    if (res.job && ['succeeded', 'failed', 'cancelled', 'superseded'].includes(res.job.status)) {
+      stopEventPolling()
     }
   } catch {
     // ignore transient poll errors

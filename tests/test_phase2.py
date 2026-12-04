@@ -709,6 +709,8 @@ cand = {
     ],
 }
 cand_str = json.dumps(cand, ensure_ascii=False)
+print(json.dumps({"type": "tool_execution_start", "toolCallId": "tc-1", "toolName": "read", "args": {"path": "inputs/primary.md"}}), flush=True)
+print(json.dumps({"type": "tool_execution_end", "toolCallId": "tc-1", "toolName": "read", "isError": False, "result": {"content": [{"type": "text", "text": quote}]}}), flush=True)
 for ch in [cand_str[i:i+5] for i in range(0, 50, 5)]:
     print(json.dumps({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": ch}}), flush=True)
 print(json.dumps({
@@ -734,6 +736,10 @@ print(json.dumps({
     assert len(msg_updates) == 1
     assert "[Turn 1]" in msg_updates[0]["message"]
     assert "Signature Rule" in msg_updates[0]["message"]
+    tool_calls = [ev for ev in st["events"] if ev["event_type"] == "tool_call"]
+    assert len(tool_calls) == 1
+    assert "Tool `read`" in tool_calls[0]["message"]
+    assert "`done`" in tool_calls[0]["message"]
 
     # 2. Mock ACP JSON-RPC 2.0 agent (initialize -> session/new -> session/update -> session/prompt)
     cfg_path = ws / "kb-cli.yaml"

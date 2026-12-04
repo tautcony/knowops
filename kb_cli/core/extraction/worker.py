@@ -7,7 +7,7 @@ import os
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from kb_cli.core.doc_utils import find_doc_dir, utc_now_iso
 from kb_cli.core.extraction.pi_adapter import PiExecutionError, _extract_text_from_content, run_pi_agent
@@ -184,6 +184,7 @@ def process_one_job(
     worker_id: str,
     lease_sec: int = 120,
     pi_bin: str | None = None,
+    log_fn: Callable[[str], None] | None = None,
 ) -> dict[str, Any] | None:
     """Claim and execute a single queued extraction job."""
     upsert_worker_heartbeat(root, worker_id, status="active")
@@ -193,6 +194,8 @@ def process_one_job(
         return None
 
     job_id = job["job_id"]
+    if log_fn is not None:
+        log_fn(f"[{worker_id}] Claimed job {job_id} (doc={job['doc_id']}, profile={job['profile_id']}, attempt={job['attempt']}/{job['max_attempts']})")
     lease_token = job["lease_token"]
     sdir = Path(job["snapshot_dir"])
 
@@ -210,6 +213,7 @@ def process_one_job(
             "text_chunks": [],
             "thinking_chars": 0,
             "last_flush": 0.0,
+            "tool_calls": {},
         }
 
         def _flush_turn(force: bool = False) -> None:
@@ -218,9 +222,9 @@ def process_one_job(
                 return
             text_body = "".join(turn_state["text_chunks"]).strip()
             if not text_body and int(turn_state["thinking_chars"]) > 0:
-                msg = f"[Turn {turn_state['turn']}] Thinking ({turn_state['thinking_chars']} chars)..."
+                msg = f"**[Turn {turn_state['turn']}]** _Thinking ({turn_state['thinking_chars']} chars)..._"
             elif text_body:
-                msg = f"[Turn {turn_state['turn']}] {text_body}"
+                msg = f"**[Turn {turn_state['turn']}]**\n\n{text_body}"
             else:
                 return
             turn_state["event_id"] = upsert_job_event(
@@ -285,6 +289,40 @@ def process_one_job(
                 _flush_turn(force=True)
                 n_msgs = len(ev.get("messages") or [])
                 record_job_event(root, job_id, phase="agent_exec", event_type="agent_end", message=f"Agent finished ({n_msgs} messages).")
+                return
+
+            if ev_type in ("tool_execution_start", "tool_execution_update", "tool_execution_end", "tool_call", "tool_call_update"):
+                _flush_turn(force=True)
+                tc_id = str(ev.get("toolCallId") or ev.get("tool_call_id") or "")
+                t_calls: dict[str, dict[str, Any]] = turn_state["tool_calls"]
+                entry = t_calls.setdefault(tc_id, {"event_id": None, "tool": "", "args": None, "status": "running", "result": ""})
+                if ev.get("toolName") or ev.get("title"):
+                    entry["tool"] = str(ev.get("toolName") or ev.get("title"))
+                if ev.get("args") is not None:
+                    entry["args"] = ev.get("args")
+                if ev_type in ("tool_execution_end",):
+                    entry["status"] = "error" if ev.get("isError") else "done"
+                    res_obj = ev.get("result")
+                    if isinstance(res_obj, dict):
+                        entry["result"] = _extract_text_from_content(res_obj.get("content")).strip()
+                    elif isinstance(res_obj, str):
+                        entry["result"] = res_obj.strip()
+                elif ev_type == "tool_call_update":
+                    if ev.get("status"):
+                        entry["status"] = str(ev.get("status"))
+                args_str = json.dumps(entry["args"], ensure_ascii=False) if entry["args"] is not None else "{}"
+                lines_md = [f"**Tool `{entry['tool'] or 'unknown'}`** (`{entry['status']}`)", f"- Args: `{args_str[:300]}`"]
+                if entry["result"]:
+                    preview = entry["result"][:500].replace("```", "'''")
+                    lines_md.append(f"- Result:\n```text\n{preview}\n```")
+                entry["event_id"] = upsert_job_event(
+                    root,
+                    job_id,
+                    phase="agent_exec",
+                    event_type="tool_call",
+                    message="\n".join(lines_md),
+                    event_id=entry["event_id"],
+                )
                 return
 
             if ev_type in ("message_start", "agent_start", "agent_settled"):
@@ -374,25 +412,40 @@ def run_worker(
     poll_interval: float = 1.0,
     lease_sec: int = 120,
     pi_bin: str | None = None,
+    log_fn: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Run extraction worker loop (or single pass when once=True)."""
     wid = worker_id or f"worker-{uuid.uuid4().hex[:8]}"
     processed: list[dict[str, Any]] = []
+    if log_fn is not None:
+        log_fn(f"[{wid}] Started (workspace={root}, poll_interval={poll_interval}s, lease_sec={lease_sec}s)")
 
-    while True:
-        res = process_one_job(root, worker_id=wid, lease_sec=lease_sec, pi_bin=pi_bin)
-        if res is not None:
-            processed.append(res)
-            if max_jobs is not None and len(processed) >= max_jobs:
-                break
-            if once:
-                continue
-        else:
-            if once:
-                break
-            time.sleep(poll_interval)
+    try:
+        while True:
+            res = process_one_job(root, worker_id=wid, lease_sec=lease_sec, pi_bin=pi_bin, log_fn=log_fn)
+            if res is not None:
+                processed.append(res)
+                if log_fn is not None:
+                    if res.get("error_code"):
+                        log_fn(f"[{wid}] Finished job {res['job_id']}: status={res['status']} ({res['error_code']}: {res.get('error')})")
+                    else:
+                        log_fn(f"[{wid}] Finished job {res['job_id']}: status={res['status']}")
+                if max_jobs is not None and len(processed) >= max_jobs:
+                    break
+                if once:
+                    continue
+            else:
+                if once:
+                    break
+                time.sleep(poll_interval)
+    except KeyboardInterrupt:
+        if log_fn is not None:
+            log_fn(f"[{wid}] Interrupted, shutting down...")
+    finally:
+        upsert_worker_heartbeat(root, wid, status="stopped")
+        if log_fn is not None:
+            log_fn(f"[{wid}] Stopped (processed {len(processed)} job(s))")
 
-    upsert_worker_heartbeat(root, wid, status="stopped")
     return {"worker_id": wid, "processed_count": len(processed), "results": processed}
 
 
