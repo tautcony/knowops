@@ -1,32 +1,32 @@
 ---
 name: verify-source-evidence
-description: Review a kb-cli extraction candidate against redacted document and code snapshots. Verify that citations resolve and support the claims, then repair unsupported conclusions or evidence.
+description: 对照脱敏后的文档与代码快照审查 kb-cli 提炼候选结果。核验引用是否可定位并能支撑断言，随后修复缺乏依据的结论或证据。
 ---
 
-# Verify Source Evidence
+# 核验来源证据
 
-Review the candidate before returning it to the Worker. A verbatim citation establishes where text occurs. The review also establishes what that text supports.
+在将候选结果返回给 Worker 之前先进行审查。原样引用只能证明文本出现在何处，审查还必须确认该文本究竟能支撑什么结论。
 
-## Verify the citation
+## 核验引用
 
-1. Resolve every `input_id` through `inputs/manifest.json`. Open the listed file in the snapshot, including the original-format code snapshot when cited.
-2. Check that `start_line` and `end_line` are 1-based inclusive integers within that file. Count physical snapshot lines, including blank lines and fences. Verify that `quote` is a non-blank verbatim substring of the cited span. Preserve indentation, punctuation, and redaction markers. Split disjoint spans into separate citations.
-3. Check that `items` is non-empty, each item has a valid `kind` and meaningful `title` and `content`, and tags follow `tag_taxonomy.json` when supplied. Verify all provided citations, including context attached to an `open_question`.
+1. 通过 `inputs/manifest.json` 解析每一个 `input_id`。打开快照中列出的对应文件，当引用原始格式的代码快照时也应一并打开。
+2. 检查 `start_line` 和 `end_line` 是否为该文件范围内从 1 开始的闭区间整数（1-based inclusive）。按快照文件的物理行计数，包括空行与代码围栏。核验 `quote` 是否为所引行范围内的非空原样文本子串，保留缩进、标点符号与脱敏标记。将不连续的片段拆分为独立的引用条目。
+3. 检查 `items` 是否非空，每个条目是否具备合法的 `kind` 以及有意义的 `title` 和 `content`；当提供了 `tag_taxonomy.json` 时，检查标签是否符合其规范。核验所有已提供的引用，包括附着在 `open_question` 上的上下文引用。
 
-## Verify what the citation supports
+## 核验引用支撑的结论
 
-- For a `fact`, walk from the evidence to the claim. Check that the evidence covers the material scope, threshold, exception, or outcome. For code, read the controlling guard and follow the cited path. A nearby return statement may belong to a different branch. Check default values, effective overrides, and the distinction between a call and its eventual outcome. For documents, verify the relevant heading, table context, and footnote. Preserve the source's status and scope.
-- For a `conflict`, verify each side separately and check that they disagree about the same case. If a version, environment, input, or exception explains the difference, describe the scoped rules. If one source is silent about the disputed case or the relationship is unclear, cite the available context in an `open_question`.
-- For an `open_question`, state the missing evidence and what it would resolve. Assertions about missing implementation require evidence of the relevant scope. Phrase snapshot gaps as questions about behavior outside the available evidence.
+- 对于 `fact`：从证据出发反向推演到断言。检查证据是否覆盖了关键的适用范围、阈值、例外情况或结果。对于代码，需阅读起控制作用的守卫条件并追踪所引用的执行路径——邻近的 `return` 语句可能属于不同的分支；同时核对默认值、实际生效的覆盖配置，以及“发起调用”与“最终结果”之间的区别。对于文档，需核实相关的章节标题、表格上下文及脚注，并保留原始来源的状态与适用范围。
+- 对于 `conflict`：分别核验冲突双方，确认它们针对的是同一情况且存在分歧。如果版本、环境、输入或例外条件能够解释这种差异，则应改写为带限定范围的规则。如果某一方来源对争议情况未作说明，或两者关系尚不明确，则将可用上下文引用并入 `open_question`。
+- 对于 `open_question`：说明缺失的证据以及它能够解决什么问题。关于“缺失实现”的断定需要提供对应范围的证据；若属于快照之外的缺口，应表述为针对可用证据范围之外行为的疑问。
 
-Repair an incorrect location by locating the passage that actually supports the claim. When the passage supports a narrower claim, narrow the wording. Turn material unresolved points into concrete questions, or remove redundant or unsupported items. Retain at least one valid item, preserve redaction markers, and omit any exposed secrets.
+通过定位真正支撑断言的段落来修复错误的引用位置。当原文仅能支撑更窄范围的结论时，收窄断言措辞。将关键的未决点转化为具体问题，或删除冗余、缺乏依据的条目。至少保留一个有效条目，保留脱敏标记，并略去任何暴露的敏感凭据。
 
-## Run the bundled check
+## 运行内置校验脚本
 
-When file writing and shell execution are available, run the helper from the snapshot root after the review:
+当具备文件写入与 Shell 执行权限时，审查完成后在快照根目录运行辅助脚本：
 
 ```bash
 python3 .agents/skills/verify-source-evidence/scripts/verify_candidate.py candidate.json
 ```
 
-Read reported item and evidence indices, repair the candidate, and rerun until it passes. The helper checks structure, tag syntax, and citation locations, and permits whitespace-normalized quotes. Verify exact quote text and claim support by reading the cited spans. Use `--fix-quotes` only when each cited range has already been checked for relevance and can be quoted in full, because it replaces quotes with the full lines of their existing ranges. If the helper cannot run, complete the checks by reading the snapshot and return the verified JSON through the available output path.
+阅读脚本报错的条目索引与证据索引，修复候选结果并重新运行直至通过。该脚本会检查结构、标签语法与引用位置，并允许经空白字符规范化后的摘录匹配。仍需通过阅读所引用的文本片段来人工核验精确的摘录文本与断言支撑度。仅当每个引用行范围都已核实相关性且适合整行摘录时，才可使用 `--fix-quotes`，因为它会将 `quote` 替换为现有行范围的完整行内容。如果无法运行该脚本，则通过阅读快照完成上述核验，并通过可用的输出路径返回已验证的 JSON。

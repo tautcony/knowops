@@ -121,6 +121,7 @@ kb-cli [--root <workspace>] [--json] <command>
   merge <doc_id> [--diff | --accept-proposed | --keep-human | --job <job_id>]
   review <doc_id> [--status ...] [--owner ...] [--lock | --unlock]
   pipeline run [...]
+  tags retag [--doc <id>] [--force]             基于规则重算 kb/docs/ 标签
 
 知识提炼（异步队列 + CLI Agent）
   extract submit <doc_id> [--profile <id>] [--ref <doc_id>] [--rerun]
@@ -131,8 +132,9 @@ kb-cli [--root <workspace>] [--json] <command>
   extract worker [--once] [--max-jobs <n>] [--lease-sec <n>]
 
 只读查询（Agent 与人都用这一组）
-  browse   按分类/场景/标签/负责人/状态筛选
-  search   缩圈后定向 rg；支持 --regex、--entity、--related-to、--top-k
+  browse   按分类/场景/标签/预设视角（--preset）/负责人/状态筛选；支持 --tag-mode、--exclude-tags、--include-symbols
+  search   缩圈后定向 rg；支持 --regex、--entity、--related-to、--preset、--tags、--exclude-tags、--top-k
+  tags list / tags facets                        查看标签体系、视角预设与命名空间分面统计
   codegraph <symbol> --mode symbol|callers|callees|refs|tables|config
   fetch <doc_id> [--section <anchor> | --lines A-B] [--revision <n>] [--with-meta]
   expand <doc_id> [--depth 1] [--direction both|out|in] [--include-entity-candidates]
@@ -218,17 +220,17 @@ CodeGraph 依赖源码，需要先 `kb-cli sync`。
 按字段分层授权，**`curated` 区只能人工改，任何自动流程都不会覆盖**：
 
 - 标识与分类：`doc_id`、`title`、`category`、`scenario`
-- 机生语义：`summary`、`tag_type`、`tags`、`entities`、`relations`、`sections`
+- 机生语义：`summary`、`tag_type`、`rule_tags`、`ast_tags`、`llm_tags`、生效 `tags`、`entities`、`relations`、`sections`
 - 来源溯源：`source.git.commit_sha`、`content_hash`、`raw_path` 等
 - 治理状态：`governance.status / revision / update_state / lock_human_edits`
-- 人工区：`curated.notes / extra_tags / reviewer / reviewed_at`
+- 人工区：`curated.notes / extra_tags / excluded_tags / reviewer / reviewed_at`
 
 `doc_id` 由 `^[a-z0-9][a-z0-9-]{2,96}$` 约束，一旦分配即作为稳定主键，不随源文件改名变化。
 
 ### `index.sqlite`
 
 派生数据，**不要手改**。包含 `index_meta`（`generation_id` / `rebuild_state`）、`docs_meta`、
-`doc_tags`、`doc_entities`、`doc_relations`、`code_symbols`、`code_edges` 七张表。
+`doc_tags`、`symbol_tags`、`doc_entities`、`doc_relations`、`code_symbols`、`code_edges` 八张表。
 索引中**不保存正文**，这是「缩圈 + 定向 rg」能始终读到最新原文的前提。
 
 ---
@@ -243,8 +245,8 @@ kb-cli web --open            # 默认 http://127.0.0.1:8765，端口读 kb-cli.y
 
 | 页面 | 路径 | 用途 |
 |---|---|---|
-| 文档 | `/catalog` | 分类树 + 组合筛选 + rg 检索，多选后批量发起提炼 |
-| 文档详情 | `/docs/:docId` | Markdown 预览 / Monaco 编辑、元数据与人工锁、提炼状态、关联与 CodeGraph |
+| 文档 | `/catalog` | 分类树 + 视角预设 + 标签分面筛选 + rg 检索，多选后批量发起提炼 |
+| 文档详情 | `/docs/:docId` | Markdown 预览 / Monaco 编辑、元数据与人工锁、多来源标签编辑、提炼状态、关联与 CodeGraph |
 | 审核与质量 | `/quality` | 校验报错、待复核、待合并（内置 Diff 合并） |
 | 数据源 | `/sources` | 数据源列表、同步进度与日志、上传新版本 |
 | 处理任务 | `/jobs` | 提炼任务队列、阶段事件、重试/取消 |

@@ -53,6 +53,7 @@ uv build
 | `kb_cli/core/db.py` | `index.sqlite` 打开、快速迁移、`ensure_column` | 加列必须写成可重入迁移（`migrate_index_db_in_tx`） |
 | `kb_cli/core/lock.py` | `.kb-cli.lock` 的 `LOCK_SH` / `LOCK_EX` | 任何写盘都要进独占锁；查询进共享锁 |
 | `kb_cli/core/doc_utils.py` | `doc_id`、路径解析、哈希、解析器名解析、`utc_now_iso` | 时间统一 UTC ISO，别用 `datetime.now()` |
+| `kb_cli/core/tags.py` | 命名空间标签校验/归一化、视角预设、分面统计、`retag_docs` | 标签修改需同步 `taxonomy.yaml` 契约 |
 | `kb_cli/core/redact.py` | 确定性脱敏 | 脱敏必须在落盘/送模型之前 |
 | `kb_cli/core/pipeline/` | 治理各阶段：`sync` `ingest` `normalize` `meta` `validate` `update` `merge_review` `sources` | `runner.py` 是唯一编排入口 |
 | `kb_cli/core/search/` | `index.py`（建索引）、`query.py`（browse/search/fetch/expand）、`codegraph.py` | 索引不存正文，检索落盘读原文 |
@@ -192,8 +193,8 @@ npm --prefix web run build                # 仅在改了 web/ 时
 - 任何进入 `kb/docs/`、模型或 CLI Agent 的内容都必须先经 `redact_text`。
 - `kb/sources/archive/` 是未脱敏原件，**不索引、不入 Git、不给只读技能读**。
 - Web 固定 `127.0.0.1`、无鉴权；不要加 `0.0.0.0` 监听、CORS 通配或多用户权限，除非先改安全设计。
-- 只读技能只允许 `browse` / `search` / `codegraph` / `fetch` / `expand` / `source status`。
-  不要在技能里教 Agent 调写命令或读归档目录。
+- 只读技能只允许 `browse` / `search` / `codegraph` / `fetch` / `expand` / `tags list` / `tags facets` / `source status`。
+  不要在技能里教 Agent 调写命令（如 `tags retag`）或读归档目录。
 
 ---
 
