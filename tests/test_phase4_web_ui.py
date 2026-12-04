@@ -952,8 +952,6 @@ print('{"ok": true}')
     assert snapped_meta["system_prompt"] == "Strict mode"
     assert snapped_meta["agent_bin"] == str(mock_pi)
     assert (snap_dir / ".agents" / "skills" / "extract-project-knowledge" / "SKILL.md").is_file()
-    assert (snap_dir / ".pi" / "skills" / "extract-project-knowledge" / "SKILL.md").is_file()
-    assert (snap_dir / "skills" / "extract-project-knowledge" / "SKILL.md").is_file()
 
     # 4. Verify ACP mode inlines skill contents and lists set_config_option in command preview
     acp_verify = client.post(

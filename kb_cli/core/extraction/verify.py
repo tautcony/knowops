@@ -221,7 +221,7 @@ def verify_extraction_profile(
             "(stdio JSON-RPC: initialize -> session/new -> session/set_config_option[model/thought_level] -> session/prompt)",
         ]
         rendered_full = sys_prefix + rendered_prompt + f"\nModel hint: {model}{skill_block}"
-        injection_mode = "ACP session/prompt 内联注入（快照同步写入 .agents/skills 与 .pi/skills）"
+        injection_mode = "ACP session/prompt 内联注入（快照写入 .agents/skills）"
     else:
         preview_cmd = build_pi_command(
             resolved_bin=resolved_bin or "pi",
