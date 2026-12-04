@@ -1065,3 +1065,86 @@ for line in sys.stdin:
     assert acp_models_body["available_models"][1]["model"] == "deepseek-v4-pro"
     assert acp_models_body["available_models"][2]["provider"] == ""
     assert acp_models_body["available_models"][2]["model"] == "gpt-6.2-sol[medium]"
+
+
+def test_local_git_repo_source_sync_and_config_validation(tmp_path: Path) -> None:
+    import subprocess
+    from kb_cli.core.sources import add_source, list_sources
+    from kb_cli.core.sync import sync_sources
+
+    ws, _ = _setup_workspace(tmp_path)
+    local_repo = tmp_path / "local_git_repo"
+    local_repo.mkdir()
+    subprocess.run(["git", "init"], cwd=str(local_repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(local_repo), check=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=str(local_repo), check=True)
+    (local_repo / "docs").mkdir()
+    (local_repo / "docs" / "arch.md").write_text("# Local Git Arch\n\nContent here.\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(local_repo), check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(local_repo), check=True, capture_output=True)
+    head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(local_repo), text=True).strip()
+
+    added = add_source(
+        ws,
+        source_id="local-code-repo",
+        source_type="git",
+        path=str(local_repo),
+        branch="",
+        category="product_doc",
+        scenario="requirement_spec",
+        glob="**/*.md",
+    )
+    assert added["path"] == str(local_repo)
+    assert "url" not in added
+
+    rep = sync_sources(ws, source_id="local-code-repo")
+    assert rep["total_queued"] == 1
+    assert rep["sources"][0]["fetched_commit_sha"] == head_sha
+    assert not (ws / "kb" / "sources" / "git" / "local-code-repo").exists()
+
+    listed = list_sources(ws)
+    entry = next(s for s in listed if s["source_id"] == "local-code-repo")
+    assert entry["path"] == str(local_repo)
+
+    client = TestClient(create_app(ws))
+    val_ok = client.post(
+        "/api/config/sources/validate",
+        json={
+            "patch": {
+                "sources": [
+                    {
+                        "source_id": "local-git",
+                        "source_type": "git",
+                        "path": str(local_repo),
+                        "path_mappings": [],
+                    },
+                    {
+                        "source_id": "uploads",
+                        "source_type": "upload",
+                        "path": "kb/sources/files/uploads",
+                        "path_mappings": [],
+                    },
+                ]
+            }
+        },
+    )
+    assert val_ok.status_code == 200
+    assert val_ok.json()["valid"] is True
+
+    val_bad = client.post(
+        "/api/config/sources/validate",
+        json={
+            "patch": {
+                "sources": [
+                    {
+                        "source_id": "missing-git-loc",
+                        "source_type": "git",
+                        "path_mappings": [],
+                    }
+                ]
+            }
+        },
+    )
+    assert val_bad.status_code == 200
+    assert val_bad.json()["valid"] is False
+    assert any("url" in e["field"] for e in val_bad.json()["errors"])

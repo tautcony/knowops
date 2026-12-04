@@ -145,6 +145,12 @@ def get_config_state(root: Path, config_id: str) -> dict[str, Any]:
             if ep:
                 profile_refs.setdefault(ep, []).append(f"{cat_key}/{scn_key}")
 
+    from kb_cli.parsers import ensure_builtin_parsers_registered
+    from kb_cli.parsers.base import list_registered_parsers
+
+    ensure_builtin_parsers_registered()
+    parsers = sorted(list_registered_parsers().keys())
+
     return {
         "config_id": config_id,
         "file_path": rel_path,
@@ -156,7 +162,8 @@ def get_config_state(root: Path, config_id: str) -> dict[str, Any]:
             "profiles": profiles,
             "doc_types": sorted(doc_types),
             "skills": _list_available_skills(root),
-            "agents": ["pi"],
+            "agents": ["acp", "pi"],
+            "parsers": parsers,
             "profile_references": profile_refs,
         },
     }
@@ -302,17 +309,34 @@ def validate_config_draft(
             else:
                 seen_ids.add(sid)
             stype = src.get("source_type")
-            if not stype or stype not in ("git", "local_dir"):
+            if not stype or stype not in ("git", "local_dir", "upload"):
                 errors.append(
                     {
                         "field": f"sources[{idx}].source_type",
-                        "message": "Source 'source_type' is required and must be 'git' or 'local_dir'.",
+                        "message": "Source 'source_type' is required and must be 'git', 'local_dir', or 'upload'.",
                     }
                 )
             for k, v in src.items():
                 if str(k).lower() in FORBIDDEN_SECRET_KEYS and v:
                     errors.append({"field": f"sources[{idx}].{k}", "message": f"Plaintext credential '{k}' is forbidden; use auth_env."})
             url = src.get("url")
+            path = src.get("path")
+            if stype == "git":
+                if not (isinstance(url, str) and url.strip()) and not (isinstance(path, str) and path.strip()):
+                    errors.append(
+                        {
+                            "field": f"sources[{idx}].url",
+                            "message": "Git source requires either 'url' (remote repo) or 'path' (local git repo).",
+                        }
+                    )
+            elif stype == "local_dir":
+                if not (isinstance(path, str) and path.strip()):
+                    errors.append(
+                        {
+                            "field": f"sources[{idx}].path",
+                            "message": "local_dir source requires 'path'.",
+                        }
+                    )
             if isinstance(url, str) and URL_CREDENTIAL_RE.match(url):
                 errors.append({"field": f"sources[{idx}].url", "message": "Git URL must not embed plaintext credentials."})
             for m_idx, pm in enumerate(src.get("path_mappings") or []):

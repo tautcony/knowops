@@ -139,6 +139,12 @@ const columns = [
     render: (row: any) => h(NTag, { size: 'small', type: 'info' }, { default: () => row.type }),
   },
   {
+    title: '地址 / 路径',
+    key: 'location',
+    ellipsis: { tooltip: true },
+    render: (row: any) => row.path || row.url || '-',
+  },
+  {
     title: 'Commit SHA',
     key: 'processed_commit_sha',
     render: (row: any) => row.processed_commit_sha ? String(row.processed_commit_sha).slice(0, 10) : '-',

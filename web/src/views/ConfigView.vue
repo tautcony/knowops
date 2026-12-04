@@ -17,81 +17,233 @@
           <span>文件：<code>{{ states.sources?.file_path }}</code> | Revision: <code>{{ states.sources?.config_revision?.slice(0, 12) }}</code></span>
           <n-space>
             <n-button size="small" @click="addSourceEntry">新增数据源</n-button>
-            <n-button size="small" type="primary" @click="validateAndPreview('sources', { sources: sourcesDraft })">校验并预览 YAML Diff</n-button>
+            <n-button size="small" type="primary" @click="validateAndPreview('sources', { sources: buildCleanSources() })">校验并预览 YAML Diff</n-button>
           </n-space>
         </n-space>
-        <n-card v-for="(src, idx) in sourcesDraft" :key="idx" size="small" style="margin-bottom: 10px">
-          <n-space justify="space-between" align="center" style="margin-bottom: 8px">
-            <strong>#{{ idx + 1 }} {{ src.source_id || '(未命名)' }}</strong>
-            <n-button size="tiny" type="error" @click="sourcesDraft.splice(idx, 1)">删除</n-button>
-          </n-space>
-          <n-form label-placement="left" label-width="140" size="small">
-            <n-form-item label="ID (source_id)"><n-input v-model:value="src.source_id" /></n-form-item>
-            <n-form-item label="类型 (source_type)">
-              <n-select v-model:value="src.source_type" :options="['git', 'local_dir', 'upload'].map((v) => ({ label: v, value: v }))" />
-            </n-form-item>
-            <n-form-item v-if="src.source_type === 'git'" label="Git URL"><n-input v-model:value="src.url" /></n-form-item>
-            <n-form-item v-if="src.source_type === 'git'" label="Branch"><n-input v-model:value="src.branch" /></n-form-item>
-            <n-form-item v-if="src.source_type !== 'git'" :label="src.source_type === 'upload' ? '上传目录' : '本地路径'">
-              <n-input
-                v-model:value="src.path"
-                :placeholder="src.source_type === 'upload' ? `默认 kb/sources/files/${src.source_id || '<source_id>'}` : ''"
-              />
-            </n-form-item>
-            <n-form-item label="凭据引用 (auth_env)"><n-input v-model:value="src.auth_env" placeholder="如 KB_GIT_TOKEN" /></n-form-item>
-            <n-form-item label="路径映射">
-              <div style="width: 100%">
-                <div
-                  v-for="(pm, pIdx) in (src.path_mappings || [])"
-                  :key="pIdx"
-                  style="display: flex; gap: 8px; align-items: center; margin-bottom: 6px"
-                >
-                  <n-input v-model:value="pm.glob" placeholder="Glob 模式，如 **/*.md" style="flex: 1; min-width: 160px" />
+        <n-alert v-if="sourcesDraft.length === 0" type="info" style="margin-bottom: 12px">
+          当前尚未配置任何数据源。请点击上方「新增数据源」开始配置。
+        </n-alert>
+        <n-tabs v-else v-model:value="activeSourceTab" type="card" animated>
+          <n-tab-pane
+            v-for="(src, idx) in sourcesDraft"
+            :key="idx"
+            :name="String(idx)"
+            :tab="`${src.source_id || '(未命名)'} (${src.source_type || 'git'})`"
+          >
+            <n-card size="small">
+              <template #header>
+                <n-space justify="space-between" align="center">
+                  <strong>#{{ idx + 1 }} {{ src.source_id || '(未命名)' }}</strong>
+                  <n-button size="tiny" type="error" @click="deleteSourceEntry(idx)">删除</n-button>
+                </n-space>
+              </template>
+              <n-form label-placement="left" label-width="150" size="small">
+                <n-form-item label="ID (source_id)"><n-input v-model:value="src.source_id" /></n-form-item>
+                <n-form-item label="类型 (source_type)">
                   <n-select
-                    v-model:value="pm.doc_type"
-                    filterable
-                    :consistent-menu-width="false"
-                    placeholder="选择知识类型"
-                    :options="docTypeSelectOptions"
-                    style="flex: 1.4; min-width: 280px"
+                    v-model:value="src.source_type"
+                    :options="[
+                      { label: 'git (Git 仓库)', value: 'git' },
+                      { label: 'local_dir (本地目录)', value: 'local_dir' },
+                      { label: 'upload (上传文件)', value: 'upload' },
+                    ]"
                   />
-                  <n-button size="tiny" type="error" @click="src.path_mappings.splice(pIdx, 1)">删除</n-button>
-                </div>
-                <n-button size="tiny" @click="addPathMapping(src)">+ 新增路径映射</n-button>
-              </div>
-            </n-form-item>
-          </n-form>
-        </n-card>
+                </n-form-item>
+                <template v-if="src.source_type === 'git'">
+                  <n-form-item label="Git 仓库来源">
+                    <n-radio-group
+                      v-model:value="src._git_mode"
+                      size="small"
+                      @update:value="(val: 'remote' | 'local') => onGitModeChange(src, val)"
+                    >
+                      <n-radio-button value="remote">远程 Git URL</n-radio-button>
+                      <n-radio-button value="local">本地 Git 仓库路径</n-radio-button>
+                    </n-radio-group>
+                  </n-form-item>
+                  <template v-if="src._git_mode === 'local'">
+                    <n-form-item label="本地 Git 路径 (path)">
+                      <n-input v-model:value="src.path" placeholder="如 /Users/you/repos/my-project（需包含 .git 目录）" />
+                    </n-form-item>
+                    <n-form-item label="Branch / Ref (可选)">
+                      <n-input v-model:value="src.branch" placeholder="留空默认使用当前 HEAD" />
+                    </n-form-item>
+                  </template>
+                  <template v-else>
+                    <n-form-item label="Git URL">
+                      <n-input v-model:value="src.url" placeholder="如 https://github.com/org/repo.git 或 git@..." />
+                    </n-form-item>
+                    <n-form-item label="Branch">
+                      <n-input v-model:value="src.branch" placeholder="默认 main" />
+                    </n-form-item>
+                    <n-form-item label="凭据引用 (auth_env)">
+                      <n-input v-model:value="src.auth_env" placeholder="如 KB_GIT_TOKEN" />
+                    </n-form-item>
+                  </template>
+                </template>
+                <n-form-item v-else :label="src.source_type === 'upload' ? '上传目录' : '本地路径'">
+                  <n-input
+                    v-model:value="src.path"
+                    :placeholder="src.source_type === 'upload' ? `默认 kb/sources/files/${src.source_id || '<source_id>'}` : '如 /Users/you/docs'"
+                  />
+                </n-form-item>
+                <n-form-item label="路径映射">
+                  <div style="width: 100%">
+                    <div
+                      v-for="(pm, pIdx) in (src.path_mappings || [])"
+                      :key="pIdx"
+                      style="display: flex; gap: 8px; align-items: center; margin-bottom: 6px"
+                    >
+                      <n-input v-model:value="pm.glob" placeholder="Glob 模式，如 **/*.md" style="flex: 1; min-width: 160px" />
+                      <n-select
+                        v-model:value="pm.doc_type"
+                        filterable
+                        :consistent-menu-width="false"
+                        placeholder="选择知识类型"
+                        :options="docTypeSelectOptions"
+                        style="flex: 1.4; min-width: 280px"
+                      />
+                      <n-button size="tiny" type="error" @click="src.path_mappings.splice(pIdx, 1)">删除</n-button>
+                    </div>
+                    <n-button size="tiny" @click="addPathMapping(src)">+ 新增路径映射</n-button>
+                  </div>
+                </n-form-item>
+              </n-form>
+            </n-card>
+          </n-tab-pane>
+        </n-tabs>
       </n-tab-pane>
 
       <!-- Tab 2: Taxonomy -->
       <n-tab-pane name="taxonomy" tab="知识类型与解析 (rules/taxonomy.yaml)">
         <n-space justify="space-between" align="center" style="margin-bottom: 10px">
           <span>文件：<code>{{ states.taxonomy?.file_path }}</code> | Revision: <code>{{ states.taxonomy?.config_revision?.slice(0, 12) }}</code></span>
-          <n-button size="small" type="primary" @click="validateAndPreview('taxonomy', { categories: taxonomyDraft })">校验并预览 YAML Diff</n-button>
+          <n-space>
+            <n-input v-model:value="newCategoryKey" size="small" placeholder="新一级分类 Key (如 domain_doc)" style="width: 220px" />
+            <n-button size="small" @click="addCategory">新增一级分类</n-button>
+            <n-button size="small" type="primary" @click="validateAndPreview('taxonomy', { categories: buildCleanTaxonomy() })">校验并预览 YAML Diff</n-button>
+          </n-space>
         </n-space>
         <n-alert v-if="profileSelectOptions.length === 0" type="info" style="margin-bottom: 10px">
           尚未配置知识萃取 Profile，绑定下拉列表为空。
           <n-button text type="primary" @click="activeTab = 'extraction'">前往「Agent 知识萃取」新增 Profile</n-button>
         </n-alert>
-        <n-card v-for="(catVal, catKey) in taxonomyDraft" :key="catKey" :title="`${catVal.label || catKey} (${catKey})`" size="small" style="margin-bottom: 10px">
-          <div v-for="(scnVal, scnKey) in catVal.scenarios" :key="scnKey" style="border-bottom: 1px solid #f0f0f0; padding: 8px 0">
-            <n-space align="center" justify="space-between">
-              <span><strong>{{ scnVal.label || scnKey }}</strong> (<code>{{ catKey }}/{{ scnKey }}</code>)</span>
-              <n-space align="center">
-                <span>Parser: <code>{{ scnVal.parser || '-' }}</code></span>
-                <n-select
-                  v-model:value="scnVal.extraction_profile"
-                  clearable
-                  placeholder="绑定萃取 Profile"
-                  style="width: 200px"
-                  size="small"
-                  :options="profileSelectOptions"
-                />
-              </n-space>
-            </n-space>
-          </div>
-        </n-card>
+        <n-alert v-if="Object.keys(taxonomyDraft).length === 0" type="info" style="margin-bottom: 12px">
+          当前尚未定义任何一级分类。请在上方输入分类 Key 并点击「新增一级分类」。
+        </n-alert>
+        <n-tabs v-else v-model:value="activeCategoryTab" type="card" animated>
+          <n-tab-pane
+            v-for="(catVal, catKey) in taxonomyDraft"
+            :key="catKey"
+            :name="String(catKey)"
+            :tab="`${catVal.label || catKey} (${catKey})`"
+          >
+            <n-card size="small" style="margin-bottom: 12px">
+              <template #header>
+                <n-space justify="space-between" align="center">
+                  <span>一级分类：<code>{{ catKey }}</code></span>
+                  <n-space size="small">
+                    <n-input
+                      v-model:value="newScenarioKey"
+                      size="tiny"
+                      placeholder="新场景 Key (如 api_spec)"
+                      style="width: 180px"
+                    />
+                    <n-button size="tiny" @click="addScenario(String(catKey))">+ 新增场景</n-button>
+                    <n-button size="tiny" type="error" @click="deleteCategory(String(catKey))">删除分类</n-button>
+                  </n-space>
+                </n-space>
+              </template>
+              <n-form label-placement="left" label-width="140" size="small" style="margin-bottom: 8px">
+                <n-form-item label="分类显示名称 (label)">
+                  <n-input v-model:value="catVal.label" placeholder="如 代码类 / 产品类文档" style="max-width: 360px" />
+                </n-form-item>
+              </n-form>
+
+              <n-alert v-if="Object.keys(catVal.scenarios || {}).length === 0" type="info" style="margin-bottom: 8px">
+                该分类下暂无二级场景，可在右上角输入场景 Key 新增。
+              </n-alert>
+
+              <n-card
+                v-for="(scnVal, scnKey) in (catVal.scenarios || {})"
+                :key="scnKey"
+                size="small"
+                embedded
+                style="margin-bottom: 10px"
+              >
+                <template #header>
+                  <n-space align="center" justify="space-between">
+                    <span><strong>{{ scnVal.label || scnKey }}</strong> (<code>{{ catKey }}/{{ scnKey }}</code>)</span>
+                    <n-button size="tiny" type="error" @click="deleteScenario(String(catKey), String(scnKey))">删除场景</n-button>
+                  </n-space>
+                </template>
+                <n-form label-placement="left" label-width="160" size="small">
+                  <n-form-item label="场景名称 (label)">
+                    <n-input v-model:value="scnVal.label" placeholder="如 JAVA / 总体架构图" />
+                  </n-form-item>
+                  <n-form-item label="默认解析器 (parser)">
+                    <n-select
+                      v-model:value="scnVal.parser"
+                      filterable
+                      tag
+                      clearable
+                      placeholder="选择或输入解析器"
+                      :options="parserSelectOptions"
+                    />
+                  </n-form-item>
+                  <n-form-item label="萃取 Profile">
+                    <n-select
+                      v-model:value="scnVal.extraction_profile"
+                      clearable
+                      placeholder="绑定萃取 Profile（可选）"
+                      :options="profileSelectOptions"
+                    />
+                  </n-form-item>
+                  <n-form-item label="CodeGraph 启用">
+                    <n-switch v-model:value="scnVal.codegraph_enabled" />
+                  </n-form-item>
+                  <n-form-item label="模板路径 (template)">
+                    <n-input v-model:value="scnVal.template" placeholder="如 templates/doc_code.md" />
+                  </n-form-item>
+                  <n-form-item label="默认数据源类型">
+                    <n-select
+                      v-model:value="scnVal.default_source_types"
+                      multiple
+                      clearable
+                      placeholder="可选：git / local_dir / upload"
+                      :options="sourceTypeSelectOptions"
+                    />
+                  </n-form-item>
+                  <n-form-item label="格式解析规则 (parsers)">
+                    <div style="width: 100%">
+                      <div
+                        v-for="(rule, rIdx) in (scnVal.parsers || [])"
+                        :key="rIdx"
+                        style="display: flex; gap: 8px; align-items: center; margin-bottom: 6px"
+                      >
+                        <n-input
+                          :value="Array.isArray(rule.formats) ? rule.formats.join(', ') : ''"
+                          @update:value="(val: string) => updateScenarioRuleFormats(rule, val)"
+                          placeholder="扩展名，逗号分隔如 .md, .txt"
+                          style="flex: 1.3; min-width: 180px"
+                        />
+                        <n-select
+                          v-model:value="rule.parser"
+                          filterable
+                          tag
+                          placeholder="解析器"
+                          :options="parserSelectOptions"
+                          style="flex: 1; min-width: 160px"
+                        />
+                        <n-button size="tiny" type="error" @click="scnVal.parsers.splice(rIdx, 1)">删除</n-button>
+                      </div>
+                      <n-button size="tiny" @click="addScenarioParserRule(scnVal)">+ 新增格式规则</n-button>
+                    </div>
+                  </n-form-item>
+                </n-form>
+              </n-card>
+            </n-card>
+          </n-tab-pane>
+        </n-tabs>
       </n-tab-pane>
 
       <!-- Tab 3: Extraction Profiles -->
@@ -316,8 +468,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
-import { useRoute } from 'vue-router'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import {
   NAlert,
   NButton,
@@ -329,6 +481,8 @@ import {
   NInput,
   NInputNumber,
   NModal,
+  NRadioButton,
+  NRadioGroup,
   NSelect,
   NSpace,
   NSwitch,
@@ -342,14 +496,17 @@ import MonacoDiffEditor from '../components/MonacoDiffEditor.vue'
 import MonacoEditor from '../components/MonacoEditor.vue'
 
 const route = useRoute()
+const router = useRouter()
 const message = useMessage()
 const loading = ref(false)
 const saving = ref(false)
+const configReady = ref(false)
 const activeTab = ref(String(route.query.tab || 'sources'))
 const states = reactive<Record<string, any>>({})
 const conflictState = ref<any>(null)
 
 const sourcesDraft = ref<any[]>([])
+const activeSourceTab = ref(route.query.source !== undefined ? String(route.query.source) : '0')
 const taxonomyDraft = ref<Record<string, any>>({})
 const extractionDraft = reactive<{ max_concurrent_jobs: number; profiles: Record<string, any> }>({
   max_concurrent_jobs: 1,
@@ -387,6 +544,25 @@ const docTypeSelectOptions = computed(() => {
 const skillSelectOptions = computed(() =>
   (states.workspace?.options?.skills || []).map((s: string) => ({ label: s, value: s })),
 )
+const parserSelectOptions = computed(() => {
+  const fromApi: string[] = states.taxonomy?.options?.parsers || states.workspace?.options?.parsers || []
+  const defaults = [
+    'text', 'code_java', 'code_sql', 'code_shell', 'code_pkg_prc',
+    'doc_office', 'doc_table', 'doc_api', 'doc_diagram',
+    'log_pattern', 'config_kv', 'test_excel', 'test_issue',
+    'release_log', 'release_artifact', 'release_scan',
+  ]
+  const merged = Array.from(new Set([...fromApi, ...defaults])).sort()
+  return merged.map((p) => ({ label: p, value: p }))
+})
+const sourceTypeSelectOptions = [
+  { label: 'git', value: 'git' },
+  { label: 'local_dir', value: 'local_dir' },
+  { label: 'upload', value: 'upload' },
+]
+const activeCategoryTab = ref(route.query.category !== undefined ? String(route.query.category) : '')
+const newCategoryKey = ref('')
+const newScenarioKey = ref('')
 
 async function loadAllConfigs() {
   loading.value = true
@@ -414,9 +590,41 @@ async function loadAllConfigs() {
       if (!Array.isArray(normalized.path_mappings)) {
         normalized.path_mappings = []
       }
+      normalized._git_mode = normalized.source_type === 'git' && normalized.path && !normalized.url ? 'local' : 'remote'
       return normalized
     })
-    taxonomyDraft.value = JSON.parse(JSON.stringify(tax.data?.categories || {}))
+    if (sourcesDraft.value.length === 0) {
+      activeSourceTab.value = ''
+    } else {
+      const idx = Number(activeSourceTab.value)
+      if (Number.isNaN(idx) || idx < 0 || idx >= sourcesDraft.value.length) {
+        activeSourceTab.value = '0'
+      }
+    }
+    const rawTax = JSON.parse(JSON.stringify(tax.data?.categories || {}))
+    for (const ck of Object.keys(rawTax)) {
+      const cv = rawTax[ck] || {}
+      if (!cv.scenarios || typeof cv.scenarios !== 'object') {
+        cv.scenarios = {}
+      }
+      for (const sk of Object.keys(cv.scenarios)) {
+        const sv = cv.scenarios[sk] || {}
+        sv.codegraph_enabled = Boolean(sv.codegraph_enabled)
+        if (!Array.isArray(sv.parsers)) {
+          sv.parsers = []
+        }
+        if (!Array.isArray(sv.default_source_types)) {
+          sv.default_source_types = []
+        }
+        cv.scenarios[sk] = sv
+      }
+      rawTax[ck] = cv
+    }
+    taxonomyDraft.value = rawTax
+    const catKeys = Object.keys(rawTax)
+    if (!activeCategoryTab.value || !rawTax[activeCategoryTab.value]) {
+      activeCategoryTab.value = catKeys[0] || ''
+    }
 
     const enh = ws.data?.extraction || {}
     extractionDraft.max_concurrent_jobs = enh.max_concurrent_jobs || 1
@@ -442,6 +650,8 @@ async function loadAllConfigs() {
 
     Object.assign(runtimeDraft.web, { port: 8765, ...(ws.data?.web || {}) })
     Object.assign(runtimeDraft.search, { default_status: 'published', include_needs_review: true, ...(ws.data?.search || {}) })
+    configReady.value = true
+    syncRouteQuery()
   } catch (e: any) {
     message.error(e.message || '加载配置失败')
   } finally {
@@ -456,9 +666,61 @@ function firstDefaultDocType(): string {
 function addSourceEntry() {
   sourcesDraft.value.push({
     source_id: `source-${sourcesDraft.value.length + 1}`,
-    source_type: 'local_dir',
+    source_type: 'git',
+    _git_mode: 'local',
     path: '',
-    path_mappings: [{ glob: '**/*.md', doc_type: firstDefaultDocType() }],
+    url: '',
+    branch: '',
+    path_mappings: [{ glob: '**/*', doc_type: firstDefaultDocType() }],
+  })
+  activeSourceTab.value = String(sourcesDraft.value.length - 1)
+}
+
+function deleteSourceEntry(idx: number) {
+  sourcesDraft.value.splice(idx, 1)
+  if (sourcesDraft.value.length === 0) {
+    activeSourceTab.value = ''
+    return
+  }
+  const current = Number(activeSourceTab.value)
+  if (Number.isNaN(current) || current >= sourcesDraft.value.length) {
+    activeSourceTab.value = String(sourcesDraft.value.length - 1)
+  } else if (current > idx) {
+    activeSourceTab.value = String(current - 1)
+  }
+}
+
+function onGitModeChange(src: any, mode: 'remote' | 'local') {
+  if (mode === 'local') {
+    src.url = ''
+    src.auth_env = ''
+  } else {
+    src.path = ''
+  }
+}
+
+function buildCleanSources() {
+  return sourcesDraft.value.map((raw: any) => {
+    const clean = { ...raw }
+    const gitMode = clean._git_mode
+    delete clean._git_mode
+    if (clean.source_type === 'git') {
+      if (gitMode === 'local') {
+        if (!clean.url) delete clean.url
+        if (!clean.auth_env) delete clean.auth_env
+        if (!clean.branch) delete clean.branch
+      } else {
+        if (!clean.path) delete clean.path
+      }
+    } else {
+      delete clean.url
+      delete clean.branch
+      delete clean.auth_env
+      if (clean.source_type === 'upload' && !clean.path && clean.source_id) {
+        clean.path = `kb/sources/files/${clean.source_id}`
+      }
+    }
+    return clean
   })
 }
 
@@ -469,8 +731,151 @@ function addPathMapping(src: any) {
   src.path_mappings.push({ glob: '**/*.md', doc_type: firstDefaultDocType() })
 }
 
+function addCategory() {
+  const key = newCategoryKey.value.trim()
+  if (!key) {
+    message.warning('请输入一级分类 Key')
+    return
+  }
+  if (taxonomyDraft.value[key]) {
+    message.warning(`分类 "${key}" 已存在`)
+    return
+  }
+  taxonomyDraft.value[key] = {
+    label: key,
+    scenarios: {},
+  }
+  activeCategoryTab.value = key
+  newCategoryKey.value = ''
+}
+
+function deleteCategory(catKey: string) {
+  delete taxonomyDraft.value[catKey]
+  if (activeCategoryTab.value === catKey) {
+    activeCategoryTab.value = Object.keys(taxonomyDraft.value)[0] || ''
+  }
+}
+
+function addScenario(catKey: string) {
+  const cat = taxonomyDraft.value[catKey]
+  if (!cat) return
+  const key = newScenarioKey.value.trim()
+  if (!key) {
+    message.warning('请输入二级场景 Key')
+    return
+  }
+  if (!cat.scenarios) cat.scenarios = {}
+  if (cat.scenarios[key]) {
+    message.warning(`场景 "${catKey}/${key}" 已存在`)
+    return
+  }
+  cat.scenarios[key] = {
+    label: key,
+    parser: 'text',
+    parsers: [],
+    codegraph_enabled: false,
+    template: '',
+    default_source_types: [],
+    extraction_profile: null,
+  }
+  newScenarioKey.value = ''
+}
+
+function deleteScenario(catKey: string, scnKey: string) {
+  const cat = taxonomyDraft.value[catKey]
+  if (!cat?.scenarios) return
+  delete cat.scenarios[scnKey]
+}
+
+function addScenarioParserRule(scnVal: any) {
+  if (!Array.isArray(scnVal.parsers)) {
+    scnVal.parsers = []
+  }
+  scnVal.parsers.push({ formats: ['.md'], parser: scnVal.parser || 'text' })
+}
+
+function updateScenarioRuleFormats(rule: any, val: string) {
+  rule.formats = val
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+
+function buildCleanTaxonomy() {
+  const out: Record<string, any> = {}
+  for (const [ck, cv] of Object.entries(taxonomyDraft.value || {})) {
+    const cleanScenarios: Record<string, any> = {}
+    for (const [sk, rawSv] of Object.entries((cv as any)?.scenarios || {})) {
+      const sv: any = { ...(rawSv as any) }
+      if (!sv.extraction_profile) delete sv.extraction_profile
+      if (!sv.template) delete sv.template
+      if (!sv.codegraph_enabled) delete sv.codegraph_enabled
+      if (!Array.isArray(sv.parsers) || sv.parsers.length === 0) {
+        delete sv.parsers
+      } else {
+        sv.parsers = sv.parsers
+          .filter((r: any) => (r.formats && r.formats.length > 0) || r.parser)
+          .map((r: any) => ({ formats: r.formats || [], parser: r.parser || 'text' }))
+        if (sv.parsers.length === 0) delete sv.parsers
+      }
+      if (!Array.isArray(sv.default_source_types) || sv.default_source_types.length === 0) {
+        delete sv.default_source_types
+      }
+      cleanScenarios[sk] = sv
+    }
+    out[ck] = {
+      label: (cv as any)?.label || ck,
+      scenarios: cleanScenarios,
+    }
+  }
+  return out
+}
+
 const newProfileId = ref('')
-const activeProfileTab = ref('')
+const activeProfileTab = ref(route.query.profile !== undefined ? String(route.query.profile) : '')
+
+function syncRouteQuery() {
+  if (!configReady.value) return
+  const query: Record<string, string> = { tab: activeTab.value || 'sources' }
+  if (query.tab === 'sources' && activeSourceTab.value !== '') {
+    query.source = activeSourceTab.value
+  } else if (query.tab === 'taxonomy' && activeCategoryTab.value) {
+    query.category = activeCategoryTab.value
+  } else if (query.tab === 'extraction' && activeProfileTab.value) {
+    query.profile = activeProfileTab.value
+  }
+  const cur = route.query
+  const same =
+    String(cur.tab || '') === (query.tab || '') &&
+    String(cur.source || '') === (query.source || '') &&
+    String(cur.category || '') === (query.category || '') &&
+    String(cur.profile || '') === (query.profile || '')
+  if (!same) {
+    router.replace({ query })
+  }
+}
+
+watch([activeTab, activeSourceTab, activeCategoryTab, activeProfileTab], () => {
+  syncRouteQuery()
+})
+
+watch(
+  () => route.query,
+  (q) => {
+    if (q.tab && String(q.tab) !== activeTab.value) {
+      activeTab.value = String(q.tab)
+    }
+    if (q.source !== undefined && String(q.source) !== activeSourceTab.value) {
+      activeSourceTab.value = String(q.source)
+    }
+    if (q.category !== undefined && String(q.category) !== activeCategoryTab.value) {
+      activeCategoryTab.value = String(q.category)
+    }
+    if (q.profile !== undefined && String(q.profile) !== activeProfileTab.value) {
+      activeProfileTab.value = String(q.profile)
+    }
+  },
+)
 const verifyResults = reactive<Record<string, any>>({})
 const verifyingPid = reactive<Record<string, boolean>>({})
 const verifyModalOpen = ref(false)

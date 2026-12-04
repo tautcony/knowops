@@ -209,6 +209,17 @@ def _update_renamed_doc_meta(
     return True
 
 
+def _matches_sparse_paths(rel_path: str, sparse_paths: list[str]) -> bool:
+    if not sparse_paths:
+        return True
+    norm = rel_path.strip("/")
+    for sp in sparse_paths:
+        prefix = str(sp).strip("/")
+        if not prefix or norm == prefix or norm.startswith(prefix + "/"):
+            return True
+    return False
+
+
 def _sync_git_source(
     root: Path,
     src_cfg: dict[str, Any],
@@ -218,38 +229,71 @@ def _sync_git_source(
     full: bool,
 ) -> dict[str, Any]:
     source_id = src_cfg["source_id"]
-    repo_dir = root / "kb" / "sources" / "git" / source_id
-    url = src_cfg["url"]
-    branch = src_cfg.get("branch", "main")
+    local_repo_path = str(src_cfg.get("path") or "").strip()
+    url = str(src_cfg.get("url") or "").strip()
+    branch = str(src_cfg.get("branch") or "").strip()
     sparse_paths = src_cfg.get("sparse_paths") or []
     path_mappings = src_cfg.get("path_mappings") or []
     taxonomy = load_taxonomy(root)
 
-    if not (repo_dir / ".git").is_dir():
-        repo_dir.parent.mkdir(parents=True, exist_ok=True)
-        if sparse_paths:
-            _run_git(["clone", "--filter=blob:none", "--no-checkout", "--branch", branch, url, str(repo_dir)])
-            _run_git(["sparse-checkout", "init", "--cone"], cwd=repo_dir)
-            _run_git(["sparse-checkout", "set", *sparse_paths], cwd=repo_dir)
-            _run_git(["checkout", branch], cwd=repo_dir)
-        else:
-            _run_git(["clone", "--branch", branch, url, str(repo_dir)])
-    else:
-        _run_git(["fetch", "--all", "--tags", "--prune"], cwd=repo_dir)
-        if not ref:
-            # Fast-forward local tracking branch if possible, or reset to origin/<branch>
-            origin_ref = f"origin/{branch}"
-            check = subprocess.run(
-                ["git", "rev-parse", "--verify", origin_ref],
-                cwd=str(repo_dir),
-                capture_output=True,
-                text=True,
-                check=False,
+    if local_repo_path:
+        repo_dir = Path(os.path.expanduser(local_repo_path))
+        if not repo_dir.is_absolute():
+            repo_dir = (root / repo_dir).resolve()
+        if not repo_dir.is_dir():
+            raise KBError(
+                code="SOURCE_NOT_FOUND",
+                message=f"Local git repository directory does not exist: {repo_dir}",
+                exit_code=EXIT_ERROR,
             )
-            if check.returncode == 0:
-                _run_git(["checkout", "-B", branch, origin_ref], cwd=repo_dir)
+        check_git = subprocess.run(
+            ["git", "rev-parse", "--git-dir"],
+            cwd=str(repo_dir),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if check_git.returncode != 0:
+            raise KBError(
+                code="INVALID_GIT_REPO",
+                message=f"Directory is not a valid git repository: {repo_dir}",
+                exit_code=EXIT_ERROR,
+            )
+        target_ref = ref or branch or "HEAD"
+    else:
+        if not url:
+            raise KBError(
+                code="MISSING_ARGUMENT",
+                message=f"Git source '{source_id}' requires 'url' or 'path'.",
+                exit_code=EXIT_ERROR,
+            )
+        branch = branch or "main"
+        repo_dir = root / "kb" / "sources" / "git" / source_id
+        if not (repo_dir / ".git").is_dir():
+            repo_dir.parent.mkdir(parents=True, exist_ok=True)
+            if sparse_paths:
+                _run_git(["clone", "--filter=blob:none", "--no-checkout", "--branch", branch, url, str(repo_dir)])
+                _run_git(["sparse-checkout", "init", "--cone"], cwd=repo_dir)
+                _run_git(["sparse-checkout", "set", *sparse_paths], cwd=repo_dir)
+                _run_git(["checkout", branch], cwd=repo_dir)
+            else:
+                _run_git(["clone", "--branch", branch, url, str(repo_dir)])
+        else:
+            _run_git(["fetch", "--all", "--tags", "--prune"], cwd=repo_dir)
+            if not ref:
+                # Fast-forward local tracking branch if possible, or reset to origin/<branch>
+                origin_ref = f"origin/{branch}"
+                check = subprocess.run(
+                    ["git", "rev-parse", "--verify", origin_ref],
+                    cwd=str(repo_dir),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if check.returncode == 0:
+                    _run_git(["checkout", "-B", branch, origin_ref], cwd=repo_dir)
+        target_ref = ref or "HEAD"
 
-    target_ref = ref or "HEAD"
     head_sha = _run_git(["rev-parse", target_ref], cwd=repo_dir)
     commit_time = _run_git(["show", "-s", "--format=%cI", head_sha], cwd=repo_dir)
 
@@ -270,17 +314,22 @@ def _sync_git_source(
             parts = line.split("\t")
             status_code = parts[0]
             if status_code.startswith("R") and len(parts) >= 3:
-                renamed_files.append((parts[1], parts[2]))
+                if _matches_sparse_paths(parts[2], sparse_paths):
+                    renamed_files.append((parts[1], parts[2]))
+                elif _matches_sparse_paths(parts[1], sparse_paths):
+                    deleted_files.append(parts[1])
             elif status_code in ("A", "M") and len(parts) >= 2:
-                changed_files.append((status_code, parts[1]))
+                if _matches_sparse_paths(parts[1], sparse_paths):
+                    changed_files.append((status_code, parts[1]))
             elif status_code == "D" and len(parts) >= 2:
-                deleted_files.append(parts[1])
+                if _matches_sparse_paths(parts[1], sparse_paths):
+                    deleted_files.append(parts[1])
     elif not prev_sha:
         ls_out = _run_git(["ls-tree", "-r", "--name-only", head_sha], cwd=repo_dir)
         seen_skeys: set[str] = set()
         for rel in ls_out.splitlines():
             rel_s = rel.strip()
-            if rel_s:
+            if rel_s and _matches_sparse_paths(rel_s, sparse_paths):
                 changed_files.append(("A", rel_s))
                 seen_skeys.add(normalize_source_key(source_id, rel_s, "git", normalize_patterns))
         if full and not ref:
@@ -297,7 +346,11 @@ def _sync_git_source(
     deprecated = 0
     renamed_count = 0
     unsupported_list: list[dict[str, Any]] = []
-    snapshot_root = (root / "kb" / "sources" / "staging" / "_snapshots" / source_id / head_sha) if ref else None
+    snapshot_root = (
+        (root / "kb" / "sources" / "staging" / "_snapshots" / source_id / head_sha)
+        if (ref or (local_repo_path and branch))
+        else None
+    )
 
     target_state = (
         src_state.setdefault("ref_snapshots", {}).setdefault(ref, {"items": {}})

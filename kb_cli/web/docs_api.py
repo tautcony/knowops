@@ -641,7 +641,6 @@ def api_update_doc(request: Request, doc_id: str, body: DocUpdateRequest) -> dic
 
         new_rev = current_rev + 1
         gov["revision"] = new_rev
-        gov["updated_at"] = utc_now_iso()
         meta["sections"] = extract_sections(new_md)
 
         if body.content is not None and _strip_extraction_block(new_md) != _strip_extraction_block(current_md):
@@ -807,7 +806,6 @@ def api_merge_doc(request: Request, doc_id: str, body: DocMergeRequest) -> dict[
                 new_rev = current_rev + 1
                 meta.setdefault("governance", {})["revision"] = new_rev
                 meta["governance"]["update_state"] = "needs_review" if meta["governance"].get("status") == "published" else meta["governance"].get("update_state", "synced")
-                meta["governance"]["updated_at"] = utc_now_iso()
                 meta["sections"] = extract_sections(clean_base)
                 applied_at = utc_now_iso()
                 enh = meta.setdefault("extraction", {})

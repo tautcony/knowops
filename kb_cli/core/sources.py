@@ -177,7 +177,8 @@ def list_sources(root: Path) -> list[dict[str, Any]]:
         summary = summarize_source_state(src, state_sources.get(src["source_id"]))
         if src["source_type"] == "git":
             summary["url"] = src.get("url")
-            summary["branch"] = src.get("branch", "main")
+            summary["path"] = src.get("path")
+            summary["branch"] = src.get("branch", "main" if src.get("url") else "")
         else:
             summary["path"] = src.get("path")
         result.append(summary)
@@ -217,10 +218,16 @@ def add_source(
         "source_type": source_type,
     }
     if source_type == "git":
-        if not url:
-            raise KBError(code="MISSING_ARGUMENT", message="--url is required for git source.")
-        entry["url"] = url
-        entry["branch"] = branch
+        if not url and not path:
+            raise KBError(code="MISSING_ARGUMENT", message="--url or --path is required for git source.")
+        if path:
+            entry["path"] = path
+        if url:
+            entry["url"] = url
+        if branch:
+            entry["branch"] = branch
+        elif url:
+            entry["branch"] = "main"
         if auth_env:
             entry["auth_env"] = auth_env
         entry["sync_mode"] = "incremental"

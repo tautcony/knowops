@@ -202,12 +202,12 @@ def cmd_source_list(
 def cmd_source_add(
     ctx: typer.Context,
     source_id: str = typer.Option(..., "--id", help="Unique source identifier."),
-    source_type: str = typer.Option(..., "--type", help="Source type: git or local_dir."),
+    source_type: str = typer.Option(..., "--type", help="Source type: git, local_dir, or upload."),
     url: str | None = typer.Option(None, "--url", help="Git repository URL."),
     branch: str = typer.Option("main", "--branch", help="Git branch."),
     auth_env: str | None = typer.Option(None, "--auth-env", help="Environment variable for Git credentials."),
     sparse_path: list[str] = typer.Option([], "--sparse-path", help="Sparse checkout path (repeatable)."),
-    path: str | None = typer.Option(None, "--path", help="Local directory path."),
+    path: str | None = typer.Option(None, "--path", help="Local directory, local git repo, or upload directory path."),
     category: str | None = typer.Option(None, "--category", help="Default category for path mapping."),
     scenario: str | None = typer.Option(None, "--scenario", help="Default scenario for path mapping."),
     owner: str | None = typer.Option(None, "--owner", help="Default owner for path mapping."),
@@ -215,7 +215,7 @@ def cmd_source_add(
     root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
     json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
 ) -> None:
-    """Register a git or local_dir source in kb/sources/registry.yaml."""
+    """Register a git, local_dir, or upload source in kb/sources/registry.yaml."""
     root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
 
     def _exec() -> tuple[dict[str, Any], str]:
