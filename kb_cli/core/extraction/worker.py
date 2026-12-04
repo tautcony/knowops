@@ -400,31 +400,6 @@ def process_one_job(
             heartbeat_interval_sec=max(1.0, min(15.0, lease_sec / 3.0)),
         )
 
-        # Ensure no tool_call remains marked 'running' after agent finishes
-        for tc_id, entry in turn_state["tool_calls"].items():
-            if entry.get("status") == "running":
-                entry["status"] = "done"
-                args_str = json.dumps(entry["args"], ensure_ascii=False) if entry["args"] is not None else "{}"
-                lines_md = [f"**Tool `{entry['tool'] or 'unknown'}`** (`done`)", f"- Args: `{args_str[:300]}`"]
-                if entry["result"]:
-                    preview = entry["result"][:500].replace("```", "'''")
-                    lines_md.append(f"- Result:\n```text\n{preview}\n```")
-                entry["event_id"] = upsert_job_event(
-                    root,
-                    job_id,
-                    phase="agent_exec",
-                    event_type="tool_call",
-                    message="\n".join(lines_md),
-                    payload={
-                        "tool_call_id": tc_id,
-                        "tool_name": entry["tool"] or "unknown",
-                        "status": "done",
-                        "args": entry["args"],
-                        "result_preview": entry["result"][:500] if entry["result"] else "",
-                    },
-                    event_id=entry["event_id"],
-                )
-
         update_job_phase(root, job_id=job_id, lease_token=lease_token, phase="validate")
         inputs_map = load_snapshot_inputs(sdir)
         assert_valid_candidate(agent_res.candidate, inputs_map)

@@ -827,6 +827,7 @@ for raw in sys.stdin:
             ],
         }
         txt = json.dumps(cand, ensure_ascii=False)
+        # 1. codex-acp format: kind=execute, name=exec_command, _meta.terminal_output_delta
         print(json.dumps({
             "jsonrpc": "2.0",
             "method": "session/update",
@@ -834,10 +835,11 @@ for raw in sys.stdin:
                 "sessionId": "sess-1",
                 "update": {
                     "sessionUpdate": "tool_call",
-                    "toolCallId": "exec-123",
+                    "toolCallId": "exec-codex",
+                    "name": "exec_command",
                     "kind": "execute",
-                    "title": "exec-123",
-                    "rawInput": {"command": ["bash", "-lc", "cat inputs/primary.md"]},
+                    "title": "cat inputs/primary.md",
+                    "rawInput": {"command": "cat inputs/primary.md", "cwd": "/tmp"},
                     "status": "in_progress",
                 },
             },
@@ -849,9 +851,25 @@ for raw in sys.stdin:
                 "sessionId": "sess-1",
                 "update": {
                     "sessionUpdate": "tool_call_update",
-                    "toolCallId": "exec-123",
+                    "toolCallId": "exec-codex",
                     "status": "completed",
-                    "rawOutput": {"output": "Rule: Always verify inputs."},
+                    "_meta": {"terminal_output_delta": {"data": "Rule: Always verify inputs.\\n"}, "terminal_exit": {"exit_code": 0}},
+                },
+            },
+        }), flush=True)
+        # 2. dsh format: kind=other, title=bash, content[].content.text
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call_dsh",
+                    "kind": "other",
+                    "title": "bash",
+                    "rawInput": {"command": "ls -la"},
+                    "status": "in_progress",
                 },
             },
         }), flush=True)
@@ -861,11 +879,51 @@ for raw in sys.stdin:
             "params": {
                 "sessionId": "sess-1",
                 "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call_dsh",
+                    "status": "completed",
+                    "content": [{"type": "content", "content": {"type": "text", "text": "primary.md\\n"}}],
+                },
+            },
+        }), flush=True)
+        # 3. pi-acp format: kind=execute, title=command, _meta.terminal_output before completed
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess-1",
+                "update": {
                     "sessionUpdate": "tool_call",
-                    "toolCallId": "exec-unclosed",
+                    "toolCallId": "call_pi",
                     "kind": "execute",
-                    "rawInput": {"command": "ls -la"},
+                    "title": "pwd",
+                    "status": "pending",
+                },
+            },
+        }), flush=True)
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call_pi",
                     "status": "in_progress",
+                    "_meta": {"terminal_output": {"data": "/tmp/snap\\n"}},
+                },
+            },
+        }), flush=True)
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call_pi",
+                    "status": "completed",
+                    "_meta": {"terminal_exit": {"exit_code": 0}},
                 },
             },
         }), flush=True)
@@ -889,10 +947,13 @@ for raw in sys.stdin:
     assert len(acp_updates) == 1
     assert "ACP Extracted Rule" in acp_updates[0]["message"]
     tool_events = [ev for ev in st_acp["events"] if ev["event_type"] == "tool_call"]
-    assert len(tool_events) == 2
+    assert len(tool_events) == 3
     for tev in tool_events:
         assert tev["payload"]["status"] == "done"
         assert tev["payload"]["tool_name"] == "bash"
     assert tool_events[0]["payload"]["args"]["command"] == "cat inputs/primary.md"
     assert "Always verify" in tool_events[0]["payload"]["result_preview"]
     assert tool_events[1]["payload"]["args"]["command"] == "ls -la"
+    assert "primary.md" in tool_events[1]["payload"]["result_preview"]
+    assert tool_events[2]["payload"]["args"]["command"] == "pwd"
+    assert "/tmp/snap" in tool_events[2]["payload"]["result_preview"]

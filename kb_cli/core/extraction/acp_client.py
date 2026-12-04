@@ -241,44 +241,48 @@ class _AcpJsonRpcTransport:
             self._t_hb.start()
 
     def _read_stdout(self) -> None:
-        if self.proc.stdout is None:
-            return
-        for line in self.proc.stdout:
-            self.stdout_lines.append(line)
-            s = line.strip()
-            if not s:
-                continue
-            try:
-                msg = json.loads(s)
-            except Exception:
-                continue
-            if not isinstance(msg, dict):
-                continue
-            if "id" in msg and ("result" in msg or "error" in msg):
-                with self._cond:
-                    self._responses[int(msg["id"])] = msg
-                    self._cond.notify_all()
-            elif msg.get("method") == "session/update":
-                params = msg.get("params") or {}
-                upd = params.get("update") or {}
-                s_upd = upd.get("sessionUpdate")
-                if s_upd == "agent_message_chunk":
-                    content = upd.get("content") or {}
-                    text_part = content.get("text") if isinstance(content, dict) else ""
-                    if text_part:
-                        self.chunks.append(text_part)
-                        norm_ev = {
-                            "type": "message_update",
-                            "assistantMessageEvent": {"type": "text_delta", "delta": text_part},
-                        }
+        try:
+            if self.proc.stdout is None:
+                return
+            for line in self.proc.stdout:
+                self.stdout_lines.append(line)
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    msg = json.loads(s)
+                except Exception:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                if "id" in msg and ("result" in msg or "error" in msg):
+                    with self._cond:
+                        self._responses[int(msg["id"])] = msg
+                        self._cond.notify_all()
+                elif msg.get("method") == "session/update":
+                    params = msg.get("params") or {}
+                    upd = params.get("update") or {}
+                    s_upd = upd.get("sessionUpdate")
+                    if s_upd == "agent_message_chunk":
+                        content = upd.get("content") or {}
+                        text_part = content.get("text") if isinstance(content, dict) else ""
+                        if text_part:
+                            self.chunks.append(text_part)
+                            norm_ev = {
+                                "type": "message_update",
+                                "assistantMessageEvent": {"type": "text_delta", "delta": text_part},
+                            }
+                            self.events.append(norm_ev)
+                            if self._on_event is not None:
+                                self._on_event(norm_ev)
+                    elif s_upd in ("tool_call", "tool_call_update"):
+                        norm_ev = self._normalize_acp_tool_event(s_upd, upd)
                         self.events.append(norm_ev)
                         if self._on_event is not None:
                             self._on_event(norm_ev)
-                elif s_upd in ("tool_call", "tool_call_update"):
-                    norm_ev = self._normalize_acp_tool_event(s_upd, upd)
-                    self.events.append(norm_ev)
-                    if self._on_event is not None:
-                        self._on_event(norm_ev)
+        finally:
+            with self._cond:
+                self._cond.notify_all()
 
     @staticmethod
     def _normalize_acp_args(raw_input: Any, raw_title: str, tc_id: str, kind: str) -> dict[str, Any] | None:
@@ -305,56 +309,79 @@ class _AcpJsonRpcTransport:
 
     @staticmethod
     def _normalize_acp_output(upd: dict[str, Any]) -> str:
+        parts: list[str] = []
         raw_out = upd.get("rawOutput")
-        if isinstance(raw_out, str) and raw_out.strip():
-            return raw_out.strip()
-        if isinstance(raw_out, dict):
+        if isinstance(raw_out, str) and raw_out:
+            parts.append(raw_out)
+        elif isinstance(raw_out, dict):
             for k in ("output", "stdout", "text", "stderr"):
                 val = raw_out.get(k)
-                if isinstance(val, str) and val.strip():
-                    return val.strip()
+                if isinstance(val, str) and val:
+                    parts.append(val)
+
+        meta = upd.get("_meta")
+        if isinstance(meta, dict):
+            # pi-acp sends _meta.terminal_output.data; codex-acp sends _meta.terminal_output_delta.data
+            for key in ("terminal_output", "terminal_output_delta"):
+                term = meta.get(key)
+                if isinstance(term, dict) and isinstance(term.get("data"), str) and term["data"]:
+                    parts.append(term["data"])
+
         content = upd.get("content")
         if isinstance(content, list):
-            parts: list[str] = []
             for block in content:
                 if isinstance(block, dict):
                     inner = block.get("content") if block.get("type") == "content" else block
-                    if isinstance(inner, dict) and isinstance(inner.get("text"), str):
+                    if isinstance(inner, dict) and isinstance(inner.get("text"), str) and inner["text"]:
                         parts.append(inner["text"])
-                    elif isinstance(block.get("text"), str):
+                    elif isinstance(block.get("text"), str) and block["text"]:
                         parts.append(block["text"])
-            if parts:
-                return "\n".join(parts).strip()
-        return ""
+        return "".join(parts)
 
     def _normalize_acp_tool_event(self, s_upd: str, upd: dict[str, Any]) -> dict[str, Any]:
         tc_id = str(upd.get("toolCallId") or upd.get("tool_call_id") or "")
-        state = self._tool_calls.setdefault(tc_id, {"toolName": "", "kind": "", "title": "", "args": None, "done": False})
+        state = self._tool_calls.setdefault(
+            tc_id,
+            {"toolName": "", "kind": "", "name": "", "title": "", "args": None, "output_chunks": []},
+        )
         if upd.get("kind"):
             state["kind"] = str(upd["kind"])
+        if upd.get("name"):
+            state["name"] = str(upd["name"])
         if upd.get("title"):
             state["title"] = str(upd["title"])
 
         kind = state["kind"]
+        name = state["name"]
         title = state["title"]
         if kind == "execute":
             tool_name = "bash"
-        elif kind:
+        elif kind and kind != "other":
             tool_name = kind
+        elif name:
+            tool_name = name
         elif title and title != tc_id and not title.startswith("exec-"):
             tool_name = title
         else:
             tool_name = "tool"
         state["toolName"] = tool_name
 
-        parsed_args = self._normalize_acp_args(upd.get("rawInput"), title, tc_id, kind)
+        parsed_args = self._normalize_acp_args(
+            upd.get("rawInput"),
+            title if state["args"] is None else "",
+            tc_id,
+            kind,
+        )
         if parsed_args is not None:
             state["args"] = parsed_args
 
+        out_chunk = self._normalize_acp_output(upd)
+        if out_chunk:
+            state["output_chunks"].append(out_chunk)
+        full_output = "".join(state["output_chunks"]).strip()
+
         raw_status = str(upd.get("status") or "").strip().lower()
-        out_text = self._normalize_acp_output(upd)
         if raw_status in ("completed", "done", "success", "succeeded"):
-            state["done"] = True
             ev: dict[str, Any] = {
                 "type": "tool_execution_end",
                 "toolCallId": tc_id,
@@ -363,11 +390,10 @@ class _AcpJsonRpcTransport:
             }
             if state["args"] is not None:
                 ev["args"] = state["args"]
-            if out_text:
-                ev["result"] = out_text
+            if full_output:
+                ev["result"] = full_output
             return ev
         if raw_status in ("failed", "error", "cancelled", "rejected"):
-            state["done"] = True
             ev = {
                 "type": "tool_execution_end",
                 "toolCallId": tc_id,
@@ -376,8 +402,8 @@ class _AcpJsonRpcTransport:
             }
             if state["args"] is not None:
                 ev["args"] = state["args"]
-            if out_text:
-                ev["result"] = out_text
+            if full_output:
+                ev["result"] = full_output
             return ev
 
         ev_type = "tool_execution_start" if s_upd == "tool_call" else "tool_execution_update"
@@ -388,26 +414,9 @@ class _AcpJsonRpcTransport:
         }
         if state["args"] is not None:
             ev["args"] = state["args"]
-        if out_text:
-            ev["partialResult"] = out_text
+        if full_output:
+            ev["partialResult"] = full_output
         return ev
-
-    def flush_open_tool_calls(self) -> None:
-        for tc_id, state in self._tool_calls.items():
-            if state.get("done"):
-                continue
-            state["done"] = True
-            ev: dict[str, Any] = {
-                "type": "tool_execution_end",
-                "toolCallId": tc_id,
-                "toolName": state.get("toolName") or "tool",
-                "isError": False,
-            }
-            if state.get("args") is not None:
-                ev["args"] = state["args"]
-            self.events.append(ev)
-            if self._on_event is not None:
-                self._on_event(ev)
 
     def _read_stderr(self) -> None:
         if self.proc.stderr is None:
@@ -605,7 +614,6 @@ def run_acp_session(
             {"sessionId": caps.session_id, "prompt": [{"type": "text", "text": full_prompt}]},
             float(timeout_sec),
         )
-        transport.flush_open_tool_calls()
         if on_event is not None:
             on_event({"type": "message_end", "message": {"role": "assistant", "content": "".join(transport.chunks)}})
         transport.close()
