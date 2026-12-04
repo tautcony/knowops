@@ -159,3 +159,69 @@ def test_source_add_list_status_and_secret_rejection(tmp_path: Path) -> None:
     )
     assert res_bad.exit_code == 1
     assert json.loads(res_bad.output)["errors"][0]["code"] == "PLAINTEXT_SECRET_FORBIDDEN"
+
+
+def test_init_releases_only_agent_skills_and_updates_agents_md(tmp_path: Path) -> None:
+    ws = tmp_path / "ws-skills"
+    ws.mkdir()
+    # Pre-existing user AGENTS.md and unrelated skill must be preserved
+    (ws / "AGENTS.md").write_text("# My Repo Rules\n\nKeep code clean.\n", encoding="utf-8")
+    unrelated = ws / ".agents" / "skills" / "openspec-explore"
+    unrelated.mkdir(parents=True)
+    (unrelated / "SKILL.md").write_text("# Custom OpenSpec Skill\n", encoding="utf-8")
+
+    res = runner.invoke(app, ["init", "--dir", str(ws), "--json"])
+    assert res.exit_code == 0, res.output
+    data = json.loads(res.output)["data"]
+    assert data["agents_md"] == "appended"
+
+    released_dirs = {p.name for p in (ws / ".agents" / "skills").iterdir() if p.is_dir()}
+    assert released_dirs == {
+        "openspec-explore",
+        "kb-analyze",
+        "kb-browse",
+        "kb-codegraph",
+        "kb-expand",
+        "kb-fetch",
+        "kb-search",
+    }
+    # Internal governance and extraction skills must NEVER be released
+    for forbidden in ("gov-sync", "gov-ingest", "extract-project-knowledge", "verify-source-evidence"):
+        assert not (ws / ".agents" / "skills" / forbidden).exists()
+
+    agents_text = (ws / "AGENTS.md").read_text(encoding="utf-8")
+    assert "# My Repo Rules" in agents_text
+    assert "Keep code clean." in agents_text
+    assert "<!-- KB-CLI:START -->" in agents_text
+    assert "<!-- KB-CLI:END -->" in agents_text
+
+    # Simulate stale skill & stale managed block, then run `kb-cli skills update`
+    (ws / ".agents" / "skills" / "kb-search" / "SKILL.md").write_text("stale content", encoding="utf-8")
+    (ws / "AGENTS.md").write_text(
+        "# My Repo Rules\n\n<!-- KB-CLI:START -->\nOLD\n<!-- KB-CLI:END -->\n\nTail note.\n",
+        encoding="utf-8",
+    )
+
+    upd = runner.invoke(app, ["--root", str(ws), "skills", "update", "--json"])
+    assert upd.exit_code == 0, upd.output
+    upd_data = json.loads(upd.output)["data"]
+    assert ".agents/skills/kb-search/SKILL.md" in upd_data["updated"]
+    assert upd_data["agents_md"] == "updated"
+    assert (ws / ".agents" / "skills" / "kb-search" / "SKILL.md").read_text(encoding="utf-8") != "stale content"
+    updated_agents = (ws / "AGENTS.md").read_text(encoding="utf-8")
+    assert "# My Repo Rules" in updated_agents
+    assert "Tail note." in updated_agents
+    assert "OLD" not in updated_agents
+    assert "kb-analyze" in updated_agents
+    assert (unrelated / "SKILL.md").read_text(encoding="utf-8") == "# Custom OpenSpec Skill\n"
+
+
+def test_init_no_skills_flag(tmp_path: Path) -> None:
+    ws = tmp_path / "ws-noskills"
+    res = runner.invoke(app, ["init", "--dir", str(ws), "--no-skills", "--json"])
+    assert res.exit_code == 0, res.output
+    data = json.loads(res.output)["data"]
+    assert data["skills"] is None
+    assert data["agents_md"] is None
+    assert not (ws / ".agents").exists()
+    assert not (ws / "AGENTS.md").exists()

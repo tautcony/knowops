@@ -108,8 +108,14 @@ def load_index_schema_sql(root: Path) -> str:
     return sql_path.read_text(encoding="utf-8")
 
 
-def init_workspace(target_dir: Path) -> dict[str, Any]:
-    """Initialize workspace directories, config, .gitignore, and rules/ idempotently."""
+def init_workspace(
+    target_dir: Path,
+    *,
+    release_skills: bool = True,
+    skills_dir: str = ".agents/skills",
+) -> dict[str, Any]:
+    """Initialize workspace directories, config, .gitignore, rules/, Agent query skills, and AGENTS.md idempotently."""
+    from kb_cli.core.skills_release import release_agent_skills, sync_agents_md
     root = target_dir.resolve()
     root.mkdir(parents=True, exist_ok=True)
 
@@ -188,8 +194,22 @@ def init_workspace(target_dir: Path) -> dict[str, Any]:
                 else:
                     preserved.append(f"rules/templates/{src_file.name}")
 
+    skills_result: dict[str, Any] | None = None
+    agents_md_status: str | None = None
+    if release_skills:
+        skills_result = release_agent_skills(root, skills_dir=skills_dir, overwrite=False)
+        created.extend(skills_result["released"])
+        preserved.extend(skills_result["preserved"])
+        agents_md_status = sync_agents_md(root, skills_dir=skills_dir)
+        if agents_md_status == "created":
+            created.append("AGENTS.md")
+        else:
+            preserved.append("AGENTS.md")
+
     return {
         "root": str(root),
         "created": created,
         "preserved": preserved,
+        "skills": skills_result,
+        "agents_md": agents_md_status,
     }

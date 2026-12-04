@@ -27,6 +27,7 @@ from kb_cli.core.meta import apply_meta_items
 from kb_cli.core.normalize import normalize_items
 from kb_cli.core.pipeline import run_pipeline
 from kb_cli.core.query import browse_docs, expand_doc, fetch_doc, search_docs
+from kb_cli.core.skills_release import DEFAULT_SKILLS_DIR, release_agent_skills, sync_agents_md
 from kb_cli.core.sources import add_source, compute_degraded_sources, get_source_status, list_sources
 from kb_cli.core.sync import sync_sources
 from kb_cli.core.update import update_document
@@ -47,7 +48,9 @@ app = typer.Typer(
 source_app = typer.Typer(help="Manage data sources in kb/sources/registry.yaml.", no_args_is_help=True)
 pipeline_app = typer.Typer(help="Run full governance pipeline.", no_args_is_help=True)
 extract_app = typer.Typer(help="Manage asynchronous Agent knowledge extraction jobs.", no_args_is_help=True)
+skills_app = typer.Typer(help="Manage read-only Agent query skills and AGENTS.md instructions.", no_args_is_help=True)
 app.add_typer(source_app, name="source")
+app.add_typer(skills_app, name="skills")
 app.add_typer(pipeline_app, name="pipeline")
 app.add_typer(extract_app, name="extract")
 
@@ -134,6 +137,8 @@ def _run_command(
 def cmd_init(
     ctx: typer.Context,
     dir_path: Path | None = typer.Option(None, "--dir", help="Target directory to initialize."),
+    skills_dir: str = typer.Option(DEFAULT_SKILLS_DIR, "--skills-dir", help="Relative directory for read-only Agent query skills."),
+    no_skills: bool = typer.Option(False, "--no-skills", help="Skip releasing read-only Agent query skills and updating AGENTS.md."),
     root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
     json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
 ) -> None:
@@ -142,11 +147,36 @@ def cmd_init(
     target = dir_path if dir_path is not None else root
 
     def _exec() -> tuple[dict[str, Any], str]:
-        data = init_workspace(target)
+        data = init_workspace(target, release_skills=not no_skills, skills_dir=skills_dir)
         text = f"Initialized workspace at {data['root']} (created: {len(data['created'])}, preserved: {len(data['preserved'])})"
         return data, text
 
     _run_command(command_name="init", json_mode=json_mode, fn=_exec)
+
+
+@skills_app.command("update")
+def cmd_skills_update(
+    ctx: typer.Context,
+    skills_dir: str = typer.Option(DEFAULT_SKILLS_DIR, "--skills-dir", help="Relative directory for read-only Agent query skills."),
+    root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
+    json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
+) -> None:
+    """Update released read-only Agent query skills and refresh the AGENTS.md managed block."""
+    root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
+
+    def _exec() -> tuple[dict[str, Any], str]:
+        ws = require_workspace(root)
+        skills_res = release_agent_skills(ws, skills_dir=skills_dir, overwrite=True)
+        agents_status = sync_agents_md(ws, skills_dir=skills_dir)
+        data = {**skills_res, "agents_md": agents_status}
+        text = (
+            f"Skills updated in {skills_dir}: "
+            f"released={len(skills_res['released'])}, updated={len(skills_res['updated'])}, "
+            f"preserved={len(skills_res['preserved'])}, AGENTS.md={agents_status}"
+        )
+        return data, text
+
+    _run_command(command_name="skills update", json_mode=json_mode, fn=_exec)
 
 
 @source_app.command("list")

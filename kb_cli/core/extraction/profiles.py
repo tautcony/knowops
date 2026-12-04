@@ -28,6 +28,9 @@ class ResolvedProfile:
 
 
 def _builtin_skills_root() -> Path:
+    packaged = Path(__file__).resolve().parent.parent.parent / "resources" / "skills" / "extraction"
+    if packaged.is_dir():
+        return packaged
     return Path(__file__).resolve().parent.parent.parent.parent / "skills" / "extraction"
 
 
