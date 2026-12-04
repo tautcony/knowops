@@ -23,6 +23,7 @@ from kb_cli.core.doc_utils import (
 )
 from kb_cli.core.extraction.state import compute_llm_processing_state
 from kb_cli.core.envelope import EXIT_ERROR, KBError
+from kb_cli.core.tags import dedupe, effective_tags, normalize_tag, tag_namespace
 from kb_cli.parsers import ensure_builtin_parsers_registered
 from kb_cli.parsers.base import get_parser
 
@@ -63,15 +64,20 @@ def _compute_llm_processing_state(meta: dict[str, Any], md_text: str | None = No
     return compute_llm_processing_state(meta, md_text, doc_dir=doc_dir)
 
 
-def _upsert_doc_in_tx(conn: sqlite3.Connection, ddir: Path) -> None:
+def _upsert_doc_in_tx(
+    conn: sqlite3.Connection,
+    ddir: Path,
+    *,
+    taxonomy: dict[str, Any] | None = None,
+    ast_tags: list[str] | None = None,
+) -> None:
     meta = json.loads((ddir / "doc.meta.json").read_text(encoding="utf-8"))
     did = meta["doc_id"]
     rel_doc_path = ddir.relative_to(ddir.parents[4]).as_posix()  # kb/docs/<cat>/<scn>/<doc_id>
 
-    tags = list(meta.get("tags") or [])
+    effective = effective_tags(meta, taxonomy, ast_tags=ast_tags)
+    merged_tags = [item["tag"] for item in effective]
     curated = meta.get("curated") or {}
-    extra_tags = list(curated.get("extra_tags") or [])
-    merged_tags = list(dict.fromkeys(tags + extra_tags))
     entities = list(meta.get("entities") or [])
     gov = meta.get("governance") or {}
     src = meta.get("source") or {}
@@ -133,23 +139,22 @@ def _upsert_doc_in_tx(conn: sqlite3.Connection, ddir: Path) -> None:
     )
 
     conn.execute("DELETE FROM doc_tags WHERE doc_id = ?", (did,))
-    seen_tags_lower: set[str] = set()
-    for t in tags:
-        tl = t.lower()
-        if tl not in seen_tags_lower:
-            seen_tags_lower.add(tl)
-            conn.execute(
-                "INSERT INTO doc_tags (doc_id, tag, tag_lower, is_curated) VALUES (?, ?, ?, 0)",
-                (did, t, tl),
-            )
-    for t in extra_tags:
-        tl = t.lower()
-        if tl not in seen_tags_lower:
-            seen_tags_lower.add(tl)
-            conn.execute(
-                "INSERT INTO doc_tags (doc_id, tag, tag_lower, is_curated) VALUES (?, ?, ?, 1)",
-                (did, t, tl),
-            )
+    for item in effective:
+        conn.execute(
+            """
+            INSERT INTO doc_tags (doc_id, tag, tag_lower, is_curated, namespace, origin, confidence)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                did,
+                item["tag"],
+                item["tag"].lower(),
+                1 if item["origin"] == "curated" else 0,
+                item["namespace"],
+                item["origin"],
+                item["confidence"],
+            ),
+        )
 
     conn.execute("DELETE FROM doc_entities WHERE doc_id = ?", (did,))
     for ent in entities:
@@ -331,7 +336,88 @@ def _delete_doc_from_meta_in_tx(conn: sqlite3.Connection, did: str) -> None:
     conn.execute("DELETE FROM doc_relations WHERE source_doc_id = ?", (did,))
     conn.execute("DELETE FROM doc_entities WHERE doc_id = ?", (did,))
     conn.execute("DELETE FROM doc_tags WHERE doc_id = ?", (did,))
+    conn.execute(
+        "DELETE FROM symbol_tags WHERE symbol_id IN (SELECT symbol_id FROM code_symbols WHERE doc_id = ?)",
+        (did,),
+    )
     conn.execute("DELETE FROM docs_meta WHERE doc_id = ?", (did,))
+
+
+_EDGE_SYMBOL_TAGS: dict[str, tuple[str, ...]] = {
+    "uses_config": ("role:ops", "ops:config"),
+    "reads_table": ("req:data_model",),
+    "writes_table": ("req:data_model",),
+}
+
+
+def _derive_symbol_tags(
+    symbols: list[dict[str, Any]],
+    edges: list[dict[str, Any]],
+    taxonomy: dict[str, Any] | None,
+) -> dict[str, list[str]]:
+    """Derive symbol-level tags from symbol kind, parser hints, and CodeGraph edges."""
+    per_symbol: dict[str, list[str]] = {}
+
+    def _add(symbol_id: str, tags: Any) -> None:
+        bucket = per_symbol.setdefault(symbol_id, [])
+        for tag in tags or []:
+            norm = normalize_tag(str(tag), taxonomy)
+            if norm and norm not in bucket:
+                bucket.append(norm)
+
+    for sym in symbols:
+        sid = sym["symbol_id"]
+        if sym.get("kind") == "table":
+            _add(sid, ["req:data_model"])
+        hints = sym.get("hints") or {}
+        if isinstance(hints, dict):
+            _add(sid, hints.get("tags") or [])
+
+    for edge in edges:
+        mapped = _EDGE_SYMBOL_TAGS.get(str(edge.get("edge_type")))
+        if mapped:
+            _add(edge["source_symbol_id"], mapped)
+
+    return per_symbol
+
+
+def _replace_symbol_tags_in_tx(
+    conn: sqlite3.Connection,
+    symbols: list[dict[str, Any]],
+    edges: list[dict[str, Any]],
+    taxonomy: dict[str, Any] | None,
+) -> dict[str, list[str]]:
+    """Rewrite symbol_tags for the given symbols and return aggregated doc-level ast tags."""
+    per_symbol = _derive_symbol_tags(symbols, edges, taxonomy)
+    doc_tags: dict[str, list[str]] = {}
+    for sym in symbols:
+        sid = sym["symbol_id"]
+        conn.execute("DELETE FROM symbol_tags WHERE symbol_id = ?", (sid,))
+        for tag in per_symbol.get(sid, []):
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO symbol_tags (symbol_id, tag, tag_lower, namespace, origin)
+                VALUES (?, ?, ?, ?, 'ast')
+                """,
+                (sid, tag, tag.lower(), tag_namespace(tag)),
+            )
+            doc_id = sym.get("doc_id")
+            if doc_id:
+                doc_tags.setdefault(doc_id, []).append(tag)
+    return {did: dedupe(tags) for did, tags in doc_tags.items()}
+
+
+def _symbol_tags_for_doc(conn: sqlite3.Connection, doc_id: str) -> list[str]:
+    rows = conn.execute(
+        """
+        SELECT DISTINCT st.tag
+        FROM symbol_tags st
+        JOIN code_symbols s ON s.symbol_id = st.symbol_id
+        WHERE s.doc_id = ?
+        """,
+        (doc_id,),
+    ).fetchall()
+    return [r[0] for r in rows]
 
 
 def _export_catalog(conn: sqlite3.Connection, root: Path, generation_id: int) -> None:
@@ -411,6 +497,8 @@ def run_index(
 
         recomputed_edges = 0
         indexed_docs_count = 0
+        taxonomy = load_taxonomy(root)
+        ast_tags_by_doc: dict[str, list[str]] = {}
 
         if rebuild:
             conn.execute(
@@ -420,14 +508,13 @@ def run_index(
             conn.execute("DELETE FROM doc_entities")
             conn.execute("DELETE FROM doc_tags")
             conn.execute("DELETE FROM docs_meta")
+            conn.execute("DELETE FROM symbol_tags")
             conn.execute("DELETE FROM code_edges")
             conn.execute("DELETE FROM code_symbols")
 
             all_syms: list[dict[str, Any]] = []
             all_edges: list[dict[str, Any]] = []
             for ddir in doc_dirs:
-                _upsert_doc_in_tx(conn, ddir)
-                indexed_docs_count += 1
                 meta = json.loads((ddir / "doc.meta.json").read_text(encoding="utf-8"))
                 if meta.get("category") == "code" and (meta.get("governance") or {}).get("status") != "deprecated":
                     syms, edgs, _ = _extract_code_from_doc_or_staging(root, ddir)
@@ -438,6 +525,17 @@ def run_index(
             by_qname, by_name = _build_symbol_lookup(conn)
             _insert_edges_in_tx(conn, all_edges, by_qname, by_name)
             recomputed_edges = len(all_edges)
+            # Symbol tags must be written before doc tags so `origin='ast'` is accurate.
+            ast_tags_by_doc = _replace_symbol_tags_in_tx(conn, all_syms, all_edges, taxonomy)
+
+            for ddir in doc_dirs:
+                _upsert_doc_in_tx(
+                    conn,
+                    ddir,
+                    taxonomy=taxonomy,
+                    ast_tags=ast_tags_by_doc.get(ddir.name),
+                )
+                indexed_docs_count += 1
         else:
             existing_versions = {
                 row[0]: tuple(row[1:])
@@ -450,6 +548,7 @@ def run_index(
 
             changed_code_dirs: list[Path] = []
             removed_code_doc_ids: set[str] = set(deleted_doc_ids)
+            doc_metas: dict[str, dict[str, Any]] = {}
 
             for did in deleted_doc_ids:
                 _delete_doc_from_meta_in_tx(conn, did)
@@ -457,8 +556,7 @@ def run_index(
             for ddir in doc_dirs:
                 did = ddir.name
                 meta = json.loads((ddir / "doc.meta.json").read_text(encoding="utf-8"))
-                _upsert_doc_in_tx(conn, ddir)
-                indexed_docs_count += 1
+                doc_metas[did] = meta
                 source = meta.get("source") or {}
                 cur_status = (meta.get("governance") or {}).get("status", "draft")
                 version = (source.get("content_hash"), cur_status, source.get("source_key"))
@@ -482,6 +580,7 @@ def run_index(
                 ]
                 if old_sym_ids:
                     sph = ",".join("?" for _ in old_sym_ids)
+                    conn.execute(f"DELETE FROM symbol_tags WHERE symbol_id IN ({sph})", old_sym_ids)
                     conn.execute(f"DELETE FROM code_edges WHERE source_symbol_id IN ({sph})", old_sym_ids)
                 conn.execute(f"DELETE FROM code_symbols WHERE doc_id IN ({ph})", list(invalidated_doc_ids))
 
@@ -496,6 +595,7 @@ def run_index(
                 by_qname, by_name = _build_symbol_lookup(conn)
                 _insert_edges_in_tx(conn, new_edges, by_qname, by_name)
                 recomputed_edges += len(new_edges)
+                ast_tags_by_doc.update(_replace_symbol_tags_in_tx(conn, new_syms, new_edges, taxonomy))
 
                 # Re-evaluate ONLY incoming edges that pointed to old_sym_ids or were unresolved
                 edge_conds = ["resolution_status = 'unresolved'"]
@@ -526,6 +626,15 @@ def run_index(
                             (new_tid, new_status, src_id, etype, tname, lno, cno),
                         )
                         recomputed_edges += 1
+
+            # Doc tags are finalized only after symbol_tags are settled for this run.
+            for ddir in doc_dirs:
+                did = ddir.name
+                ast_tags = ast_tags_by_doc.get(did)
+                if ast_tags is None and (doc_metas.get(did) or {}).get("category") == "code":
+                    ast_tags = _symbol_tags_for_doc(conn, did)
+                _upsert_doc_in_tx(conn, ddir, taxonomy=taxonomy, ast_tags=ast_tags)
+                indexed_docs_count += 1
 
         now = utc_now_iso()
         conn.execute("INSERT OR REPLACE INTO index_meta (key, value) VALUES ('generation_id', ?)", (str(new_gen),))

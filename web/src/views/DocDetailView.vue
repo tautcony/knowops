@@ -21,9 +21,10 @@
       <n-button text type="primary" style="margin-left: 8px" @click="loadDoc">刷新最新版本</n-button>
     </n-alert>
 
-    <n-split v-if="doc" direction="horizontal" :default-size="0.62" :min="0.4" :max="0.8" style="min-height: 580px">
+    <n-split v-if="doc" direction="horizontal" :default-size="0.60" :min="0.4" :max="0.78" style="min-height: 580px">
       <template #1>
-        <n-card size="small" style="height: 100%; overflow: auto">
+        <div style="height: 100%; padding-right: 8px">
+          <n-card size="small" style="height: 100%; overflow: auto">
           <n-space v-if="!editMode && (doc.extraction_md || doc.meta?.category === 'code')" justify="space-between" align="center" style="margin-bottom: 10px">
             <n-radio-group v-model:value="viewTarget" size="small" @update:value="onViewTargetChange">
               <n-radio-button value="doc">基础正文 (doc.md)</n-radio-button>
@@ -50,13 +51,15 @@
               height="540px"
             />
           </div>
-          <MarkdownPreview v-else :content="doc.content" :doc-id="docId" />
-        </n-card>
+            <MarkdownPreview v-else :content="doc.content" :doc-id="docId" />
+          </n-card>
+        </div>
       </template>
       <template #2>
-        <n-card size="small" style="height: 100%; overflow: auto">
-          <n-tabs type="line">
-            <n-tab-pane name="meta" tab="元数据与版本">
+        <div style="height: 100%; padding-left: 8px">
+          <n-card size="small" style="height: 100%; overflow: auto">
+            <n-tabs type="line" size="small">
+              <n-tab-pane name="meta" tab="元数据">
               <n-form label-placement="top" size="small">
                 <n-form-item label="标题">
                   <n-input v-model:value="metaForm.title" />
@@ -88,6 +91,129 @@
               <n-upload :custom-request="handleUpload" :show-file-list="false">
                 <n-button size="small">选择文件上传并更新</n-button>
               </n-upload>
+            </n-tab-pane>
+
+            <n-tab-pane name="tags" :tab="`标签 (${tagDetails.effective_tags.length})`">
+              <n-space justify="space-between" align="center" style="margin-bottom: 8px">
+                <n-space align="center" size="small">
+                  <n-h4 style="margin: 0">生效标签 ({{ tagDetails.effective_tags.length }})</n-h4>
+                  <n-tag v-if="hasTagChanges" size="tiny" type="warning">未保存</n-tag>
+                </n-space>
+                <n-button size="tiny" :loading="saving" @click="loadDoc">刷新</n-button>
+              </n-space>
+              <n-space size="small" style="margin-bottom: 8px">
+                <n-tag
+                  v-for="t in tagDetails.effective_tags"
+                  :key="t"
+                  size="small"
+                  closable
+                  :type="tagOriginType(t)"
+                  :style="tagEdit.excluded_tags.includes(t) ? 'opacity: 0.45; text-decoration: line-through' : ''"
+                  @close="excludeEffectiveTag(t)"
+                >{{ t }}</n-tag>
+                <span v-if="tagDetails.effective_tags.length === 0" style="font-size: 12px; color: #9ca3af">暂无标签</span>
+              </n-space>
+              <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px; font-size: 11px; color: #6b7280; margin-bottom: 12px">
+                <span>来源图例：</span>
+                <span><n-tag size="tiny" type="success" :bordered="false">人工</n-tag></span>
+                <span><n-tag size="tiny" type="warning" :bordered="false">LLM</n-tag></span>
+                <span><n-tag size="tiny" type="info" :bordered="false">AST</n-tag></span>
+                <span><n-tag size="tiny" :bordered="false">规则</n-tag></span>
+                <span style="color: #9ca3af">· 点 × 可快速排除</span>
+              </div>
+
+              <n-descriptions
+                bordered
+                :column="1"
+                size="small"
+                label-placement="left"
+                :label-style="{ width: '108px', whiteSpace: 'nowrap' }"
+                style="margin-bottom: 12px"
+              >
+                <n-descriptions-item label="规则 (rule)">
+                  <n-space size="small">
+                    <n-tag v-for="t in tagDetails.rule_tags" :key="t" size="tiny" :bordered="false">{{ t }}</n-tag>
+                    <span v-if="tagDetails.rule_tags.length === 0" style="font-size: 12px; color: #9ca3af">-</span>
+                  </n-space>
+                </n-descriptions-item>
+                <n-descriptions-item label="代码符号 (ast)">
+                  <n-space size="small">
+                    <n-tag v-for="t in tagDetails.ast_tags" :key="t" size="tiny" type="info" :bordered="false">{{ t }}</n-tag>
+                    <span v-if="tagDetails.ast_tags.length === 0" style="font-size: 12px; color: #9ca3af">-</span>
+                  </n-space>
+                </n-descriptions-item>
+                <n-descriptions-item label="LLM 提炼">
+                  <n-space size="small" align="center">
+                    <n-tag v-for="t in tagDetails.llm_tags" :key="t" size="tiny" type="warning" :bordered="false">{{ t }}</n-tag>
+                    <span v-if="tagDetails.llm_tags.length === 0" style="font-size: 12px; color: #9ca3af">-</span>
+                    <n-button
+                      v-if="tagDetails.llm_tags.length > 0"
+                      size="tiny"
+                      text
+                      type="primary"
+                      @click="adoptLlmTags"
+                    >全部采纳</n-button>
+                  </n-space>
+                </n-descriptions-item>
+                <n-descriptions-item label="符号级标签">
+                  <n-space size="small" align="center">
+                    <n-tag v-for="t in visibleSymbolTags" :key="t" size="tiny" :bordered="false">{{ t }}</n-tag>
+                    <n-button
+                      v-if="tagDetails.symbol_tags.length > 8"
+                      size="tiny"
+                      text
+                      type="primary"
+                      @click="showAllSymbolTags = !showAllSymbolTags"
+                    >
+                      {{ showAllSymbolTags ? '收起' : `展开全部 (${tagDetails.symbol_tags.length})` }}
+                    </n-button>
+                    <span v-if="tagDetails.symbol_tags.length === 0" style="font-size: 12px; color: #9ca3af">-</span>
+                  </n-space>
+                </n-descriptions-item>
+              </n-descriptions>
+
+              <n-divider style="margin: 12px 0" />
+              <n-form label-placement="top" size="small">
+                <n-form-item label="人工补充标签 (curated.extra_tags)">
+                  <n-select
+                    v-model:value="tagEdit.extra_tags"
+                    multiple
+                    filterable
+                    tag
+                    clearable
+                    placeholder="选择已有标签或输入 <namespace>:<value> 回车"
+                    :options="knownTagOptions"
+                  />
+                </n-form-item>
+                <n-form-item label="人工排除标签 (curated.excluded_tags)">
+                  <n-select
+                    v-model:value="tagEdit.excluded_tags"
+                    multiple
+                    filterable
+                    tag
+                    clearable
+                    placeholder="选择或输入要排除的标签"
+                    :options="excludeCandidateOptions"
+                  />
+                </n-form-item>
+                <n-collapse style="margin-bottom: 12px">
+                  <n-collapse-item title="高级：编辑 LLM 标签 (llm_tags)" name="llm_edit">
+                    <n-select
+                      v-model:value="tagEdit.llm_tags"
+                      multiple
+                      filterable
+                      tag
+                      clearable
+                      placeholder="选择或输入 <namespace>:<value> 回车"
+                      :options="knownTagOptions"
+                    />
+                  </n-collapse-item>
+                </n-collapse>
+                <n-space>
+                  <n-button type="primary" size="small" :loading="saving" @click="saveTags">保存标签</n-button>
+                  <n-button size="small" :disabled="!hasTagChanges" @click="resetTagEdit">重置</n-button>
+                </n-space>
+              </n-form>
             </n-tab-pane>
 
             <n-tab-pane name="extract" tab="知识提炼">
@@ -161,7 +287,7 @@
               </n-list>
             </n-tab-pane>
 
-            <n-tab-pane name="relations" tab="关联 & CodeGraph">
+            <n-tab-pane name="relations" tab="关联与图谱">
               <n-h4>Outgoing 关联 ({{ (doc.relations?.outgoing || []).length }})</n-h4>
               <n-collapse
                 v-if="(doc.relations?.outgoing || []).length > 10"
@@ -423,7 +549,8 @@
               </template>
             </n-tab-pane>
           </n-tabs>
-        </n-card>
+          </n-card>
+        </div>
       </template>
     </n-split>
   </div>
@@ -591,6 +718,169 @@ const metaForm = reactive({
   curated_notes: '',
 })
 
+type TagDetails = {
+  rule_tags: string[]
+  ast_tags: string[]
+  llm_tags: string[]
+  extra_tags: string[]
+  excluded_tags: string[]
+  effective_tags: string[]
+  symbol_tags: string[]
+}
+
+function emptyTagDetails(): TagDetails {
+  return {
+    rule_tags: [],
+    ast_tags: [],
+    llm_tags: [],
+    extra_tags: [],
+    excluded_tags: [],
+    effective_tags: [],
+    symbol_tags: [],
+  }
+}
+
+const tagDetails = ref<TagDetails>(emptyTagDetails())
+const tagEdit = reactive<{ extra_tags: string[]; excluded_tags: string[]; llm_tags: string[] }>({
+  extra_tags: [],
+  excluded_tags: [],
+  llm_tags: [],
+})
+
+const ORIGIN_PRECEDENCE: Record<string, number> = { curated: 4, llm: 3, ast: 2, rule: 1 }
+
+const tagOriginMap = computed<Record<string, string>>(() => {
+  const map: Record<string, string> = {}
+  const sources: Array<[string, string[]]> = [
+    ['rule', tagDetails.value.rule_tags],
+    ['ast', tagDetails.value.ast_tags],
+    ['llm', tagDetails.value.llm_tags],
+    ['curated', tagDetails.value.extra_tags],
+  ]
+  for (const [origin, tags] of sources) {
+    for (const tag of tags || []) {
+      const current = map[tag]
+      if (!current || ORIGIN_PRECEDENCE[origin] > ORIGIN_PRECEDENCE[current]) map[tag] = origin
+    }
+  }
+  return map
+})
+
+function tagOriginType(tag: string): 'default' | 'info' | 'warning' | 'success' {
+  const origin = tagOriginMap.value[tag]
+  if (origin === 'curated') return 'success'
+  if (origin === 'llm') return 'warning'
+  if (origin === 'ast') return 'info'
+  return 'default'
+}
+
+function resetTagEdit() {
+  tagEdit.extra_tags = [...tagDetails.value.extra_tags]
+  tagEdit.excluded_tags = [...tagDetails.value.excluded_tags]
+  tagEdit.llm_tags = [...tagDetails.value.llm_tags]
+}
+
+function adoptLlmTags() {
+  const merged = new Set([...tagEdit.extra_tags, ...tagEdit.llm_tags])
+  tagEdit.extra_tags = Array.from(merged)
+  message.info('已复制到人工补充标签，记得保存')
+}
+
+const showAllSymbolTags = ref(false)
+const workspaceKnownTags = ref<Array<{ label: string; value: string }>>([])
+
+const visibleSymbolTags = computed(() =>
+  showAllSymbolTags.value ? tagDetails.value.symbol_tags : tagDetails.value.symbol_tags.slice(0, 8),
+)
+
+const knownTagOptions = computed(() => {
+  const seen = new Set<string>()
+  const opts: Array<{ label: string; value: string }> = []
+  for (const item of workspaceKnownTags.value) {
+    if (seen.has(item.value)) continue
+    seen.add(item.value)
+    opts.push(item)
+  }
+  const localTags = [
+    ...tagDetails.value.effective_tags,
+    ...tagDetails.value.rule_tags,
+    ...tagDetails.value.ast_tags,
+    ...tagDetails.value.llm_tags,
+    ...tagEdit.extra_tags,
+    ...tagEdit.excluded_tags,
+    ...tagEdit.llm_tags,
+  ]
+  for (const tag of localTags) {
+    if (!seen.has(tag)) {
+      seen.add(tag)
+      opts.push({ label: tag, value: tag })
+    }
+  }
+  return opts
+})
+
+const excludeCandidateOptions = computed(() => {
+  const seen = new Set<string>()
+  const opts: Array<{ label: string; value: string }> = []
+  for (const tag of [...tagDetails.value.effective_tags, ...tagDetails.value.rule_tags, ...tagDetails.value.ast_tags, ...tagDetails.value.llm_tags]) {
+    if (seen.has(tag)) continue
+    seen.add(tag)
+    opts.push({ label: tag, value: tag })
+  }
+  for (const item of knownTagOptions.value) {
+    if (!seen.has(item.value)) {
+      seen.add(item.value)
+      opts.push(item)
+    }
+  }
+  return opts
+})
+
+const hasTagChanges = computed(() => {
+  const same = (a: string[], b: string[]) => a.length === b.length && a.every((v, i) => v === b[i])
+  return (
+    !same(tagEdit.extra_tags, tagDetails.value.extra_tags) ||
+    !same(tagEdit.excluded_tags, tagDetails.value.excluded_tags) ||
+    !same(tagEdit.llm_tags, tagDetails.value.llm_tags)
+  )
+})
+
+function excludeEffectiveTag(tag: string) {
+  if (!tagEdit.excluded_tags.includes(tag)) {
+    tagEdit.excluded_tags = [...tagEdit.excluded_tags, tag]
+    message.info(`已将 ${tag} 加入排除列表，请点击“保存标签”生效`)
+  }
+}
+
+async function loadKnownTags() {
+  try {
+    const res = await apiFetch('/api/tags/facets')
+    const opts: Array<{ label: string; value: string }> = []
+    for (const items of Object.values(res.namespaces || {}) as Array<Array<{ tag: string; label?: string }>>) {
+      for (const item of items) {
+        opts.push({
+          label: item.label && item.label !== item.tag ? `${item.tag} (${item.label})` : item.tag,
+          value: item.tag,
+        })
+      }
+    }
+    workspaceKnownTags.value = opts
+  } catch {
+    workspaceKnownTags.value = []
+  }
+}
+
+function applyConflict(e: any, action: string): boolean {
+  if (e instanceof ApiError && e.status === 409) {
+    const rev = e.detail?.current_revision
+    conflictBanner.value = rev
+      ? `版本冲突：磁盘已是 Rev ${rev}，当前${action}未提交，草稿已保留。`
+      : `版本冲突：文档已被其他会话修改，当前${action}未提交。`
+    return true
+  }
+  return false
+}
+
 const statusOptions = [
   { label: 'draft', value: 'draft' },
   { label: 'reviewed', value: 'reviewed' },
@@ -612,6 +902,8 @@ async function loadDoc() {
     metaForm.owner = res.meta?.governance?.owner || ''
     metaForm.lock_human_edits = Boolean(res.meta?.governance?.lock_human_edits)
     metaForm.curated_notes = res.meta?.curated?.notes || ''
+    tagDetails.value = { ...emptyTagDetails(), ...(res.tag_details || {}) }
+    resetTagEdit()
     loadRelationSuggestions()
     loadDocTargetOptions()
     if (res.meta?.category === 'code') {
@@ -677,11 +969,8 @@ async function saveDoc() {
     editMode.value = false
     await loadDoc()
   } catch (e: any) {
-    if (e instanceof ApiError && e.status === 409) {
-      conflictBanner.value = `版本冲突：磁盘已是 Rev ${e.detail?.current_revision}，当前草稿已保留。`
-    } else {
-      message.error(e.message || '保存失败')
-    }
+    if (applyConflict(e, '正文草稿')) return
+    message.error(e.message || '保存失败')
   } finally {
     saving.value = false
   }
@@ -689,6 +978,7 @@ async function saveDoc() {
 
 async function saveMeta(confirmReview = false) {
   saving.value = true
+  conflictBanner.value = ''
   try {
     await apiFetch(`/api/docs/${encodeURIComponent(docId.value)}`, {
       method: 'PUT',
@@ -704,7 +994,33 @@ async function saveMeta(confirmReview = false) {
     message.success('元数据已更新')
     await loadDoc()
   } catch (e: any) {
+    if (applyConflict(e, '元数据')) return
     message.error(e.message || '更新元数据失败')
+  } finally {
+    saving.value = false
+  }
+}
+
+async function saveTags() {
+  saving.value = true
+  conflictBanner.value = ''
+  try {
+    const res = await apiFetch(`/api/docs/${encodeURIComponent(docId.value)}`, {
+      method: 'PUT',
+      body: JSON.stringify({
+        expected_revision: doc.value.meta.governance.revision,
+        extra_tags: tagEdit.extra_tags,
+        excluded_tags: tagEdit.excluded_tags,
+        llm_tags: tagEdit.llm_tags,
+      }),
+    })
+    tagDetails.value = { ...emptyTagDetails(), ...(res.tag_details || {}) }
+    resetTagEdit()
+    if (res.revision) doc.value.meta.governance.revision = res.revision
+    message.success('标签已保存')
+  } catch (e: any) {
+    if (applyConflict(e, '标签修改')) return
+    message.error(e.message || '保存标签失败')
   } finally {
     saving.value = false
   }
@@ -841,5 +1157,6 @@ watch(docId, loadDoc)
 onMounted(() => {
   loadDoc()
   loadProfiles()
+  loadKnownTags()
 })
 </script>

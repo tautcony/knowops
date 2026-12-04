@@ -10,8 +10,8 @@ allowed-tools: Bash(kb-cli:*)
 
 ## 只读权限边界
 
-- **仅允许只读命令**：`browse`、`search`、`codegraph`、`fetch`、`expand`、`source status`。
-- **严禁**：读取 `kb/sources/archive/`，或调用任何写入命令（`sync`、`ingest`、`normalize`、`meta`、`index`、`merge`、`review`、`update`、`init`、`source add`、`pipeline run`）。
+- **仅允许只读命令**：`browse`、`search`、`codegraph`、`fetch`、`expand`、`tags list`、`tags facets`、`source status`。
+- **严禁**：读取 `kb/sources/archive/`，或调用任何写入命令（`sync`、`ingest`、`normalize`、`meta`、`index`、`merge`、`review`、`update`、`init`、`source add`、`tags retag`、`pipeline run`）。
 
 ## 命令示例
 
@@ -19,6 +19,14 @@ allowed-tools: Bash(kb-cli:*)
 # 关键词 / 错误码精确检索（支持中英文词、错误码、配置键）
 kb-cli search "ORA-01555" --json
 kb-cli search "鉴权" --category code --top-k 10 --json
+
+# 视角驱动的标签缩圈：preset 与显式 tags 取交集
+# 可用预设固定为 需求分析 req / 编码 dev / 测试 test / 运维 ops（顺序即研发链路）
+kb-cli search "timeout" --preset ops --tags ops:config --tag-mode all --json
+kb-cli search "验收" --preset req --tags req:acceptance --json
+kb-cli search "PaymentService" --preset dev --include-symbols --json
+kb-cli search "回归" --preset test --json
+kb-cli search "部署" --tags 运维 --exclude-tags stage:deprecated --json
 
 # 按实体、关联文档或正则检索
 kb-cli search "batch.settle" --scenario config_files --json
@@ -29,8 +37,9 @@ kb-cli search "timeout" --entity T_SETTLE_DETAIL --related-to <doc_id> --json
 ## 关键规则
 
 1. **`--revision` 透传准备**：每次检索命中均返回 `doc_id`、`revision`、`start_line`、`end_line`、`matched_lines`，后续调用 `kb-fetch` 时必须透传 `--revision <revision>`。
-2. **零命中放宽护栏**：
-   - 若因 Agent 自行推断的过滤条件（如 `--category`、`--scenario`、`--tags`）导致零命中，可逐步放宽这些推断条件重查。
+2. **标签组合语义**：`--tags` 默认 `all`（交集），`--tag-mode any` 为并集；标签输入会先做别名归一（如 `运维` → `role:ops`）与去重，再参与过滤；`--exclude-tags` 排除优先级最高。响应中的 `applied_tags` 是归一后的实际过滤集，可用于向用户解释命中范围。
+3. **零命中放宽护栏**：
+   - 若因 Agent 自行推断的过滤条件（如 `--category`、`--scenario`、`--tags`、`--preset`）导致零命中，可逐步放宽这些推断条件重查。
    - 若过滤条件是**用户显式指定**的，**严禁丢弃**，应如实报告零命中。
-3. **缺口披露**：无论是否命中，均需检查响应顶层的 `degraded_sources`（`failed_count`、`unsupported_count`、`last_error`）。
-4. **不可用时处理**：如遇 `INDEX_NOT_READY`、`INDEX_REBUILDING` 或 `RG_NOT_FOUND`，如实报告错误，禁止自行写入或修改工作区。
+4. **缺口披露**：无论是否命中，均需检查响应顶层的 `degraded_sources`（`failed_count`、`unsupported_count`、`last_error`）。
+5. **不可用时处理**：如遇 `INDEX_NOT_READY`、`INDEX_REBUILDING` 或 `RG_NOT_FOUND`，如实报告错误，禁止自行写入或修改工作区。

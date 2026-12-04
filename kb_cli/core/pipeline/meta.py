@@ -10,9 +10,17 @@ from pathlib import Path
 from typing import Any
 
 from kb_cli import __version__
+from kb_cli.core.config import load_taxonomy
 from kb_cli.core.doc_utils import doc_dir, find_doc_dir, sha256_text, staging_dir, utc_now_iso
 from kb_cli.core.pipeline.sources import load_sync_state, save_sync_state
 from kb_cli.core.pipeline.validate import validate_docs
+from kb_cli.core.tags import (
+    derive_rule_tags,
+    excluded_tag_set,
+    normalize_tags,
+    scenario_defaults,
+    tag_value,
+)
 
 
 def _slugify_anchor(heading: str, fallback_line: int) -> str:
@@ -90,10 +98,36 @@ def _build_meta_dict(
     payload: dict[str, Any],
     md_text: str,
     existing_meta: dict[str, Any] | None,
+    taxonomy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     pr = payload["parse_result"]
     sections = extract_sections(md_text)
     source_type = payload["source_type"]
+    taxonomy = taxonomy or {}
+    default_tags, default_tag_type = scenario_defaults(
+        taxonomy, payload.get("category", ""), payload.get("scenario", "")
+    )
+    rule_tags = derive_rule_tags(
+        title=pr.get("title") or "",
+        summary=pr.get("summary") or "",
+        text=md_text,
+        entities=pr.get("entities") or [],
+        taxonomy=taxonomy,
+    )
+    excluded = excluded_tag_set(existing_meta, taxonomy)
+    # Parser-emitted plain tags such as "code"/"python" duplicate the scenario defaults
+    # (domain:code / tech:python), so drop them instead of polluting topic:.
+    default_values = {tag_value(t) for t in default_tags}
+    parsed_tags = [
+        t for t in normalize_tags(pr.get("tags") or [], taxonomy) if tag_value(t) not in default_values
+    ]
+    tags = [
+        t
+        for t in normalize_tags([*default_tags, *parsed_tags, *rule_tags], taxonomy)
+        if t.lower() not in excluded
+    ]
+    old_tag_type = (existing_meta or {}).get("tag_type")
+    tag_type = old_tag_type if old_tag_type else default_tag_type
 
     git_obj: dict[str, Any] | None = None
     if source_type == "git":
@@ -137,8 +171,8 @@ def _build_meta_dict(
         "category": payload["category"],
         "scenario": payload["scenario"],
         "summary": pr["summary"],
-        "tag_type": (existing_meta or {}).get("tag_type"),
-        "tags": pr.get("tags") or [],
+        "tag_type": tag_type,
+        "tags": tags,
         "entities": pr.get("entities") or [],
         "relations": (existing_meta or {}).get("relations") or [],
         "sections": sections,
@@ -159,6 +193,11 @@ def _build_meta_dict(
         meta["curated"] = existing_meta["curated"]
     if existing_meta and "extraction" in existing_meta:
         meta["extraction"] = existing_meta["extraction"]
+    # LLM tags belong to the extraction pipeline; meta refreshes never drop them.
+    if existing_meta and existing_meta.get("llm_tags"):
+        meta["llm_tags"] = list(existing_meta["llm_tags"])
+    if existing_meta and existing_meta.get("llm_tag_details"):
+        meta["llm_tag_details"] = list(existing_meta["llm_tag_details"])
 
     return meta
 
@@ -178,6 +217,7 @@ def apply_meta_items(
     default_staging_root = staging_dir(root, "")
     staging_root = staging_root or default_staging_root
     state = load_sync_state(root)
+    taxonomy = load_taxonomy(root)
     updated_docs: list[str] = []
     proposed_docs: list[str] = []
     result: dict[str, Any] = {"updated": updated_docs, "proposed": proposed_docs}
@@ -232,7 +272,7 @@ def apply_meta_items(
         meta_path = ddir / "doc.meta.json"
         md_path = ddir / "doc.md"
         existing_meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else None
-        new_meta = _build_meta_dict(payload, md_text, existing_meta)
+        new_meta = _build_meta_dict(payload, md_text, existing_meta, taxonomy)
         locked_meta = None
 
         if existing_meta is not None:

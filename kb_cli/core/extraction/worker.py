@@ -28,6 +28,7 @@ from kb_cli.core.extraction.state import (
     compute_extraction_output_hash,
     strip_extraction_section,
 )
+from kb_cli.core.extraction.tagging import apply_suggested_tags
 from kb_cli.core.extraction.validator import (
     assert_valid_candidate,
     load_snapshot_inputs,
@@ -35,6 +36,7 @@ from kb_cli.core.extraction.validator import (
 )
 from kb_cli.core.envelope import EXIT_ERROR, EXIT_MERGE_CONFLICT, KBError
 from kb_cli.core.search.index import run_index
+from kb_cli.core.config import load_taxonomy
 from kb_cli.core.lock import workspace_lock
 from kb_cli.core.pipeline.meta import extract_sections
 
@@ -164,6 +166,8 @@ def apply_validated_candidate(
     meta["governance"]["revision"] = cur_rev + 1
     if meta["governance"].get("status") == "published":
         meta["governance"]["update_state"] = "needs_review"
+
+    apply_suggested_tags(meta, candidate, load_taxonomy(root))
 
     meta.setdefault("extraction", {})["last_applied"] = {
         "job_id": job["job_id"],
@@ -502,6 +506,7 @@ def process_one_job(
             upsert_worker_heartbeat(root, worker_id, status="active")
 
         inputs_map = load_snapshot_inputs(sdir)
+        taxonomy = load_taxonomy(root)
         resolved_bin_override = pi_bin or (str(profile_meta.get("agent_bin") or "").strip() or None)
         configured_model = str(profile_meta.get("model") or "openai/gpt-4o-mini")
         configured_provider = str(profile_meta.get("provider") or "")
@@ -517,7 +522,7 @@ def process_one_job(
             thinking=str(profile_meta.get("thinking") or ""),
             system_prompt=str(profile_meta.get("system_prompt") or ""),
             tools=str(profile_meta.get("tools") or ""),
-            validate_fn=lambda cand: assert_valid_candidate(cand, inputs_map),
+            validate_fn=lambda cand: assert_valid_candidate(cand, inputs_map, taxonomy),
             max_repair_turns=2,
             on_event=_on_ev,
             on_heartbeat=_on_hb,
@@ -537,7 +542,7 @@ def process_one_job(
         update_job_usage(root, job_id=job_id, model=final_model, usage=final_usage)
 
         update_job_phase(root, job_id=job_id, lease_token=lease_token, phase="validate")
-        assert_valid_candidate(agent_res.candidate, inputs_map)
+        assert_valid_candidate(agent_res.candidate, inputs_map, taxonomy)
         (sdir / "candidate.validated.json").write_text(
             json.dumps(agent_res.candidate, ensure_ascii=False, indent=2),
             encoding="utf-8",

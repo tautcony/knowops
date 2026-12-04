@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from kb_cli.parsers.code.hints import annotate_hints
 from kb_cli.parsers.models import CodeEdge, CodeSymbol, ParseResult
 
 _IGNORED_CALLS = frozenset(
@@ -294,6 +295,7 @@ def parse_python(
 
     _visit_body(tree.body, mod_name, mod_sym_id, in_class=False)
 
+    annotate_hints(symbols, text, "python")
     cls_count = sum(1 for s in symbols if s.kind == "class")
     fn_count = sum(1 for s in symbols if s.kind in ("function", "method"))
     summary = f"Python module {mod_name}: {cls_count} class(es), {fn_count} function(s)/method(s), {len(edges)} edge(s)."

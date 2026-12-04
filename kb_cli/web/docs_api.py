@@ -23,6 +23,7 @@ from kb_cli.core.extraction.state import (
     compute_extraction_output_hash,
     strip_extraction_section,
 )
+from kb_cli.core.extraction.tagging import apply_suggested_tags
 from kb_cli.core.extraction.validator import render_extraction_section
 from kb_cli.core.envelope import KBError
 from kb_cli.core.db import index_db_file, open_index_db
@@ -31,8 +32,15 @@ from kb_cli.core.lock import workspace_lock
 from kb_cli.core.pipeline.merge_review import merge_doc, set_review_status
 from kb_cli.core.pipeline.meta import extract_sections
 from kb_cli.core.pipeline.runner import run_pipeline
-from kb_cli.core.search.query import fetch_doc, resolve_include_needs_review, search_docs
+from kb_cli.core.search.query import (
+    _matching_symbols,
+    fetch_doc,
+    resolve_include_needs_review,
+    resolve_tag_params,
+    search_docs,
+)
 from kb_cli.core.redact import detect_unredacted_secrets
+from kb_cli.core.tags import list_tag_catalog, tag_facets, validate_tag
 from kb_cli.core.pipeline.sources import compute_degraded_sources, get_source_status, list_sources, load_sync_state
 from kb_cli.core.pipeline.update import update_document
 from kb_cli.web.sync_jobs import (
@@ -64,6 +72,8 @@ class DocUpdateRequest(BaseModel):
     lock_human_edits: bool | None = None
     curated_notes: str | None = None
     extra_tags: list[str] | None = None
+    excluded_tags: list[str] | None = None
+    llm_tags: list[str] | None = None
 
 
 class DocMergeRequest(BaseModel):
@@ -214,6 +224,68 @@ def _assert_no_secrets(text: str) -> None:
                 ],
             },
         )
+
+
+def _normalize_api_tags(tags: list[str], taxonomy: dict[str, Any]) -> list[str]:
+    """Alias-normalize user-supplied tags, rejecting malformed/closed-namespace values."""
+    out: list[str] = []
+    for raw in tags:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        _assert_no_secrets(text)
+        ok, norm, reason = validate_tag(text, taxonomy)
+        if not ok or not norm:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "INVALID_TAG", "message": f"Invalid tag '{text}': {reason}"},
+            )
+        if norm not in out:
+            out.append(norm)
+    return out
+
+
+def _doc_tag_details(root: Path, doc_id: str, meta: dict[str, Any]) -> dict[str, Any]:
+    """Return origin-annotated tag groups plus merged effective tags."""
+    curated = meta.get("curated") or {}
+    details: dict[str, Any] = {
+        "rule_tags": [],
+        "ast_tags": [],
+        "llm_tags": list(meta.get("llm_tags") or []),
+        "extra_tags": list(curated.get("extra_tags") or []),
+        "excluded_tags": list(curated.get("excluded_tags") or []),
+        "effective_tags": [],
+        "symbol_tags": [],
+    }
+    if not index_db_file(root).is_file():
+        details["effective_tags"] = list(
+            dict.fromkeys(details["rule_tags"] + details["llm_tags"] + details["extra_tags"])
+        )
+        return details
+
+    origin_field = {"rule": "rule_tags", "ast": "ast_tags", "llm": "llm_tags", "curated": "extra_tags"}
+    conn, _ = open_index_db(root)
+    try:
+        for row in conn.execute("SELECT tag, origin FROM doc_tags WHERE doc_id = ? ORDER BY tag", (doc_id,)):
+            field = origin_field.get(str(row["origin"]))
+            if field and row["tag"] not in details[field]:
+                details[field].append(row["tag"])
+            if row["tag"] not in details["effective_tags"]:
+                details["effective_tags"].append(row["tag"])
+        details["symbol_tags"] = [
+            r[0]
+            for r in conn.execute(
+                """
+                SELECT DISTINCT st.tag FROM symbol_tags st
+                JOIN code_symbols s ON s.symbol_id = st.symbol_id
+                WHERE s.doc_id = ? ORDER BY st.tag
+                """,
+                (doc_id,),
+            ).fetchall()
+        ]
+    finally:
+        conn.close()
+    return details
 
 
 @router.get("/sources")
@@ -376,6 +448,10 @@ def api_get_catalog(
     scenario: str | None = None,
     tag_type: str | None = None,
     tags: str | None = None,
+    tag_mode: str | None = None,
+    exclude_tags: str | None = None,
+    preset: str | None = None,
+    include_symbols: bool = False,
     owner: str | None = None,
     status: str | None = None,
     update_state: str | None = None,
@@ -390,21 +466,47 @@ def api_get_catalog(
     inc_nr = resolve_include_needs_review(root, include_needs_review)
     db_path = index_db_file(root)
     if not db_path.is_file():
-        return {"total": 0, "docs": [], "taxonomy": taxonomy, "index_ready": False}
+        return {
+            "total": 0,
+            "docs": [],
+            "taxonomy": taxonomy,
+            "index_ready": False,
+            "presets": list_tag_catalog(root)["presets"],
+        }
 
+    tag_params = resolve_tag_params(
+        root,
+        tags=[t.strip() for t in tags.split(",") if t.strip()] if tags else None,
+        exclude_tags=[t.strip() for t in exclude_tags.split(",") if t.strip()] if exclude_tags else None,
+        preset=preset,
+        tag_mode=tag_mode,
+    )
     conn, _ = open_index_db(root)
     try:
-        sql = "SELECT DISTINCT d.* FROM docs_meta d"
+        sql = "SELECT d.* FROM docs_meta d"
         joins: list[str] = []
         where: list[str] = []
         params: list[Any] = []
+        having: str | None = None
+        having_params: list[Any] = []
 
-        tag_list = [t.strip() for t in tags.split(",") if t.strip()] if tags else []
+        tag_list = tag_params["tags"]
         if tag_list:
             joins.append("JOIN doc_tags dt ON d.doc_id = dt.doc_id")
             ph = ",".join("?" for _ in tag_list)
             where.append(f"dt.tag_lower IN ({ph})")
             params.extend(t.lower() for t in tag_list)
+            if tag_params["tag_mode"] == "any":
+                having = "COUNT(DISTINCT dt.tag_lower) >= 1"
+            else:
+                having = "COUNT(DISTINCT dt.tag_lower) = ?"
+                having_params.append(len(tag_list))
+
+        excluded = tag_params["exclude_tags"]
+        if excluded:
+            ph = ",".join("?" for _ in excluded)
+            where.append(f"d.doc_id NOT IN (SELECT doc_id FROM doc_tags WHERE tag_lower IN ({ph}))")
+            params.extend(t.lower() for t in excluded)
 
         if category:
             where.append("d.category = ?")
@@ -436,6 +538,9 @@ def api_get_catalog(
             params.append(llm_processing_state)
 
         full_sql = sql + (" " + " ".join(joins) if joins else "") + (" WHERE " + " AND ".join(where) if where else "")
+        if having:
+            full_sql += f" GROUP BY d.doc_id HAVING {having}"
+            params.extend(having_params)
         full_sql += " ORDER BY d.category, d.scenario, d.doc_id"
         rows = conn.execute(full_sql, params).fetchall()
 
@@ -469,7 +574,27 @@ def api_get_catalog(
             p = max(1, page)
             start = (p - 1) * page_size
             docs = docs[start : start + page_size]
-        return {"total": total, "docs": docs, "taxonomy": taxonomy, "index_ready": True}
+        payload: dict[str, Any] = {
+            "total": total,
+            "docs": docs,
+            "taxonomy": taxonomy,
+            "index_ready": True,
+            "tag_mode": tag_params["tag_mode"],
+            "applied_tags": tag_params["tags"],
+            "excluded_tags": tag_params["exclude_tags"],
+            # Canonical preset order (需求分析 → 编码 → 测试 → 运维) for the perspective switcher.
+            "presets": list_tag_catalog(root)["presets"],
+        }
+        if preset:
+            payload["preset"] = preset
+        if include_symbols:
+            payload["symbols"] = _matching_symbols(
+                conn,
+                tags=tag_params["tags"],
+                tag_mode=tag_params["tag_mode"],
+                exclude_tags=tag_params["exclude_tags"],
+            )
+        return payload
     finally:
         conn.close()
 
@@ -482,6 +607,10 @@ def api_search(
     scenario: str | None = None,
     tag_type: str | None = None,
     tags: str | None = None,
+    tag_mode: str | None = None,
+    exclude_tags: str | None = None,
+    preset: str | None = None,
+    include_symbols: bool = False,
     owner: str | None = None,
     status: str | None = None,
     entity: str | None = None,
@@ -501,6 +630,11 @@ def api_search(
             scenarios=scns,
             tag_type=tag_type,
             tags=tag_list,
+            tag_mode=tag_mode,
+            exclude_tags=[t.strip() for t in exclude_tags.split(",") if t.strip()] if exclude_tags else None,
+            preset=preset,
+            include_symbols=include_symbols,
+            owner=owner,
             status=status,
             entity=entity,
             regex=regex,
@@ -508,6 +642,30 @@ def api_search(
             include_needs_review=include_needs_review,
         )
     return {"generation_id": gen_id, **data}
+
+
+@router.get("/tags/facets")
+def api_tag_facets(
+    request: Request,
+    category: str | None = None,
+    scenario: str | None = None,
+    status: str | None = None,
+    preset: str | None = None,
+    tags: str | None = None,
+    tag_mode: str | None = None,
+    include_needs_review: bool | None = None,
+) -> dict[str, Any]:
+    root = _root(request)
+    return tag_facets(
+        root,
+        categories=[c.strip() for c in category.split(",") if c.strip()] if category else None,
+        scenarios=[s.strip() for s in scenario.split(",") if s.strip()] if scenario else None,
+        status=status,
+        preset=preset,
+        tags=[t.strip() for t in tags.split(",") if t.strip()] if tags else None,
+        tag_mode=tag_mode,
+        include_needs_review=include_needs_review,
+    )
 
 
 def _resolve_job_candidate_markdown(
@@ -652,6 +810,7 @@ def api_get_doc(request: Request, doc_id: str) -> dict[str, Any]:
         "extraction_md": extraction_md,
         "extraction": extraction_data,
         "meta": meta,
+        "tag_details": _doc_tag_details(root, doc_id, meta),
         "proposed_md": proposed_md,
         "proposed_meta": proposed_meta,
         "pending_extraction_job": pending_job,
@@ -845,8 +1004,9 @@ def api_update_doc(request: Request, doc_id: str, body: DocUpdateRequest) -> dic
             meta["category"] = body.category
         if body.scenario is not None:
             meta["scenario"] = body.scenario
+        taxonomy = load_taxonomy(root)
         if body.tags is not None:
-            meta["tags"] = body.tags
+            meta["tags"] = _normalize_api_tags(body.tags, taxonomy)
         if body.owner is not None:
             gov["owner"] = body.owner
         if body.lock_human_edits is not None:
@@ -857,7 +1017,22 @@ def api_update_doc(request: Request, doc_id: str, body: DocUpdateRequest) -> dic
             _assert_no_secrets(body.curated_notes)
             curated["notes"] = body.curated_notes
         if body.extra_tags is not None:
-            curated["extra_tags"] = body.extra_tags
+            curated["extra_tags"] = _normalize_api_tags(body.extra_tags, taxonomy)
+        if body.excluded_tags is not None:
+            curated["excluded_tags"] = _normalize_api_tags(body.excluded_tags, taxonomy)
+        if body.llm_tags is not None:
+            normalized_llm = _normalize_api_tags(body.llm_tags, taxonomy)
+            if normalized_llm:
+                meta["llm_tags"] = normalized_llm
+                kept = set(normalized_llm)
+                details = [d for d in (meta.get("llm_tag_details") or []) if d.get("tag") in kept]
+                if details:
+                    meta["llm_tag_details"] = details
+                else:
+                    meta.pop("llm_tag_details", None)
+            else:
+                meta.pop("llm_tags", None)
+                meta.pop("llm_tag_details", None)
 
         new_rev = current_rev + 1
         gov["revision"] = new_rev
@@ -880,6 +1055,8 @@ def api_update_doc(request: Request, doc_id: str, body: DocUpdateRequest) -> dic
             "ok": True,
             "doc_id": doc_id,
             "revision": new_rev,
+            "tags": meta.get("tags") or [],
+            "tag_details": _doc_tag_details(root, doc_id, meta),
             "llm_processing_state": _compute_llm_processing_state(meta, new_md, doc_dir=ddir),
         }
 
@@ -1055,8 +1232,7 @@ def api_merge_doc(request: Request, doc_id: str, body: DocMergeRequest) -> dict[
                     merged_items = _parse_extraction_markdown_items(ext_only_md)
                 else:
                     merged_items = c_data.get("items") or []
-                if cand_json.is_file() or (body.action == "custom" and body.merged_content is not None):
-                    _atomic_write_text(
+                if cand_json.is_file() or (body.action == "custom" and body.merged_content is not None):                    _atomic_write_text(
                         ddir / "extraction.json",
                         json.dumps(
                             {
@@ -1074,6 +1250,8 @@ def api_merge_doc(request: Request, doc_id: str, body: DocMergeRequest) -> dict[
                             indent=2,
                         ),
                     )
+                if c_data:
+                    apply_suggested_tags(meta, c_data, load_taxonomy(root))
                 _atomic_write_json(meta_path, meta)
                 conn.execute(
                     "UPDATE extraction_jobs SET status = 'succeeded', phase = 'published', finished_at = ? WHERE job_id = ?",
@@ -1095,6 +1273,9 @@ def api_merge_doc(request: Request, doc_id: str, body: DocMergeRequest) -> dict[
             proposed_meta = json.loads(prop_meta_path.read_text(encoding="utf-8")) if prop_meta_path.is_file() else dict(meta)
             if "curated" in meta:
                 proposed_meta["curated"] = meta["curated"]
+            for llm_key in ("llm_tags", "llm_tag_details"):
+                if llm_key in meta:
+                    proposed_meta[llm_key] = meta[llm_key]
             proposed_meta.setdefault("governance", {})["revision"] = new_rev
             proposed_meta["governance"]["lock_human_edits"] = meta.get("governance", {}).get("lock_human_edits", True)
             if meta.get("governance", {}).get("status") == "published":

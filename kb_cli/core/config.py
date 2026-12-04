@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import shutil
 from pathlib import Path
@@ -14,6 +15,7 @@ from kb_cli.core.envelope import EXIT_ERROR, KBError
 DEFAULT_KB_CLI_YAML = """version: "1.1"
 search:
   include_needs_review: true
+  default_tag_mode: all
 extraction:
   max_concurrent_jobs: 1
   profiles: {}
@@ -75,17 +77,70 @@ def load_config(root: Path) -> dict[str, Any]:
     # selected explicitly by the caller.
     search_cfg.pop("default_status", None)
     search_cfg.setdefault("include_needs_review", True)
+    search_cfg.setdefault("default_tag_mode", "all")
     web_cfg = data.setdefault("web", {})
     web_cfg.setdefault("port", 8765)
     return data
 
 
+_TAG_SECTIONS = ("tag_taxonomy", "tag_aliases", "tag_presets")
+_SCENARIO_TAG_KEYS = ("default_tags", "default_tag_type")
+
+
+def _fill_missing(target: dict[str, Any], base: dict[str, Any]) -> None:
+    """Recursively copy keys absent from `target` using `base` values (target wins)."""
+    for key, value in base.items():
+        if key not in target:
+            target[key] = copy.deepcopy(value)
+        elif isinstance(target[key], dict) and isinstance(value, dict):
+            _fill_missing(target[key], value)
+
+
+def _merge_tag_defaults(bundled: dict[str, Any], workspace: dict[str, Any]) -> dict[str, Any]:
+    """Backfill tag taxonomy sections so older workspaces still understand namespaced tags."""
+    for section in _TAG_SECTIONS:
+        base_val = bundled.get(section)
+        if not isinstance(base_val, dict) or not base_val:
+            continue
+        cur_val = workspace.get(section)
+        if not isinstance(cur_val, dict) or not cur_val:
+            workspace[section] = copy.deepcopy(base_val)
+        else:
+            _fill_missing(cur_val, base_val)
+
+    bundled_cats = bundled.get("categories") or {}
+    for cat, cat_val in (workspace.get("categories") or {}).items():
+        if not isinstance(cat_val, dict):
+            continue
+        base_scns = ((bundled_cats.get(cat) or {}).get("scenarios") or {})
+        for scn, scn_val in (cat_val.get("scenarios") or {}).items():
+            if not isinstance(scn_val, dict):
+                continue
+            base_scn = base_scns.get(scn) or {}
+            for key in _SCENARIO_TAG_KEYS:
+                if key not in scn_val and key in base_scn:
+                    scn_val[key] = copy.deepcopy(base_scn[key])
+    return workspace
+
+
 def load_taxonomy(root: Path) -> dict[str, Any]:
-    """Load rules/taxonomy.yaml (falling back to bundled contract)."""
+    """Load rules/taxonomy.yaml, backfilling tag taxonomy sections from the bundled contract.
+
+    Existing workspaces keep their own categories/parsers, but gain `tag_taxonomy`,
+    `tag_aliases`, `tag_presets`, and per-scenario `default_tags` / `default_tag_type`
+    when those sections are missing locally.
+    """
+    bundled_path = _resources_dir() / "contracts" / "taxonomy.yaml"
     rule_path = root / "rules" / "taxonomy.yaml"
     if not rule_path.is_file():
-        rule_path = _resources_dir() / "contracts" / "taxonomy.yaml"
-    return yaml.safe_load(rule_path.read_text(encoding="utf-8")) or {}
+        return yaml.safe_load(bundled_path.read_text(encoding="utf-8")) or {}
+    workspace = yaml.safe_load(rule_path.read_text(encoding="utf-8")) or {}
+    if not isinstance(workspace, dict):
+        return {}
+    if not bundled_path.is_file():
+        return workspace
+    bundled = yaml.safe_load(bundled_path.read_text(encoding="utf-8")) or {}
+    return _merge_tag_defaults(bundled, workspace)
 
 
 def load_meta_schema(root: Path) -> dict[str, Any]:

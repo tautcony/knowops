@@ -10,13 +10,53 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from kb_cli.core.config import load_config
+from kb_cli.core.config import load_config, load_taxonomy
 from kb_cli.core.doc_utils import find_doc_dir, read_source_code_for_meta
 from kb_cli.core.envelope import EXIT_ERROR, KBError
 from kb_cli.core.extraction.state import compute_llm_processing_state
 from kb_cli.core.redact import redact_text
 from kb_cli.core.db import index_db_file, open_index_db
 from kb_cli.core.pipeline.meta import extract_sections
+from kb_cli.core.tags import dedupe, expand_preset, normalize_tags
+
+
+def resolve_tag_params(
+    root: Path,
+    *,
+    tags: list[str] | str | None = None,
+    exclude_tags: list[str] | str | None = None,
+    preset: str | None = None,
+    tag_mode: str | None = None,
+) -> dict[str, Any]:
+    """Normalize tag inputs, expand preset tags, and resolve the effective tag mode."""
+    taxonomy = load_taxonomy(root)
+    config = load_config(root)
+
+    def _as_list(value: list[str] | str | None) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            return [p.strip() for p in value.split(",") if p.strip()]
+        return [str(v).strip() for v in value if str(v).strip()]
+
+    required = normalize_tags(_as_list(tags), taxonomy)
+    excluded = normalize_tags(_as_list(exclude_tags), taxonomy)
+    if preset:
+        try:
+            expanded = expand_preset(preset, taxonomy, config)
+        except ValueError as exc:
+            raise KBError(code="UNKNOWN_TAG_PRESET", message=str(exc), exit_code=EXIT_ERROR)
+        required = dedupe(expanded["tags"] + required)
+        excluded = dedupe(expanded["exclude_tags"] + excluded)
+
+    mode = (tag_mode or ((config.get("search") or {}).get("default_tag_mode")) or "all").strip().lower()
+    if mode not in ("all", "any"):
+        raise KBError(
+            code="INVALID_TAG_MODE",
+            message=f"Invalid tag mode '{tag_mode}'. Expected 'all' or 'any'.",
+            exit_code=EXIT_ERROR,
+        )
+    return {"tags": required, "exclude_tags": excluded, "tag_mode": mode}
 
 
 def resolve_include_needs_review(root: Path, flag: bool | None) -> bool:
@@ -37,22 +77,35 @@ def _filter_candidates(
     scenarios: list[str] | None = None,
     tag_type: str | None = None,
     tags: list[str] | None = None,
+    tag_mode: str = "all",
+    exclude_tags: list[str] | None = None,
     owner: str | None = None,
     status: str | None = None,
     entity: str | None = None,
     related_to: str | None = None,
     include_needs_review: bool = True,
 ) -> list[sqlite3.Row]:
-    sql = "SELECT DISTINCT d.* FROM docs_meta d"
-    joins: list[str] = []
     where: list[str] = []
+    joins: list[str] = []
     params: list[Any] = []
+    having: str | None = None
+    having_params: list[Any] = []
 
     if tags:
         joins.append("JOIN doc_tags dt ON d.doc_id = dt.doc_id")
         placeholders = ",".join("?" for _ in tags)
         where.append(f"dt.tag_lower IN ({placeholders})")
         params.extend(t.lower() for t in tags)
+        if tag_mode == "any":
+            having = "COUNT(DISTINCT dt.tag_lower) >= 1"
+        else:
+            having = "COUNT(DISTINCT dt.tag_lower) = ?"
+            having_params.append(len(tags))
+
+    if exclude_tags:
+        placeholders = ",".join("?" for _ in exclude_tags)
+        where.append(f"d.doc_id NOT IN (SELECT doc_id FROM doc_tags WHERE tag_lower IN ({placeholders}))")
+        params.extend(t.lower() for t in exclude_tags)
 
     if entity:
         joins.append("JOIN doc_entities de ON d.doc_id = de.doc_id")
@@ -93,13 +146,74 @@ def _filter_candidates(
     if not include_needs_review:
         where.append("d.update_state != 'needs_review'")
 
-    full_sql = sql
+    full_sql = "SELECT d.* FROM docs_meta d"
     if joins:
         full_sql += " " + " ".join(joins)
     if where:
         full_sql += " WHERE " + " AND ".join(where)
+    if having:
+        full_sql += f" GROUP BY d.doc_id HAVING {having}"
+        params.extend(having_params)
     full_sql += " ORDER BY d.category, d.scenario, d.doc_id"
     return conn.execute(full_sql, params).fetchall()
+
+
+def _matching_symbols(
+    conn: sqlite3.Connection,
+    *,
+    tags: list[str] | None,
+    tag_mode: str = "all",
+    exclude_tags: list[str] | None = None,
+    limit: int = 500,
+) -> list[dict[str, Any]]:
+    """Return code symbols whose symbol_tags satisfy the requested tag filter."""
+    if not tags:
+        return []
+    required = {t.lower() for t in tags}
+    excluded = {t.lower() for t in (exclude_tags or [])}
+    rows = conn.execute(
+        """
+        SELECT st.symbol_id, st.tag, s.doc_id, s.repo_id, s.file_path, s.lang, s.kind,
+               s.qualified_name, s.name, s.start_line, s.end_line
+        FROM symbol_tags st
+        JOIN code_symbols s ON s.symbol_id = st.symbol_id
+        """
+    ).fetchall()
+    grouped: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        entry = grouped.setdefault(
+            row["symbol_id"],
+            {
+                "symbol_id": row["symbol_id"],
+                "doc_id": row["doc_id"],
+                "repo_id": row["repo_id"],
+                "file_path": row["file_path"],
+                "lang": row["lang"],
+                "kind": row["kind"],
+                "name": row["name"],
+                "qualified_name": row["qualified_name"],
+                "start_line": row["start_line"],
+                "end_line": row["end_line"],
+                "tags": [],
+            },
+        )
+        entry["tags"].append(row["tag"])
+
+    out: list[dict[str, Any]] = []
+    for entry in grouped.values():
+        lowered = {t.lower() for t in entry["tags"]}
+        if excluded & lowered:
+            continue
+        if tag_mode == "any":
+            if not (required & lowered):
+                continue
+        elif not required <= lowered:
+            continue
+        entry["tags"] = sorted(entry["tags"])
+        out.append(entry)
+        if len(out) >= limit:
+            break
+    return out
 
 
 def browse_docs(
@@ -109,11 +223,18 @@ def browse_docs(
     scenarios: list[str] | None = None,
     tag_type: str | None = None,
     tags: list[str] | None = None,
+    tag_mode: str | None = None,
+    exclude_tags: list[str] | None = None,
+    preset: str | None = None,
+    include_symbols: bool = False,
     owner: str | None = None,
     status: str | None = None,
     include_needs_review: bool | None = None,
 ) -> tuple[dict[str, Any], int | None]:
     inc_nr = resolve_include_needs_review(root, include_needs_review)
+    tag_params = resolve_tag_params(
+        root, tags=tags, exclude_tags=exclude_tags, preset=preset, tag_mode=tag_mode
+    )
     conn, gen_id = _open_readonly_db(root)
     try:
         rows = _filter_candidates(
@@ -121,7 +242,9 @@ def browse_docs(
             categories=categories,
             scenarios=scenarios,
             tag_type=tag_type,
-            tags=tags,
+            tags=tag_params["tags"],
+            tag_mode=tag_params["tag_mode"],
+            exclude_tags=tag_params["exclude_tags"],
             owner=owner,
             status=status,
             include_needs_review=inc_nr,
@@ -134,6 +257,8 @@ def browse_docs(
                 "category": r["category"],
                 "scenario": r["scenario"],
                 "summary": r["summary"],
+                "tag_type": r["tag_type"],
+                "tags": json.loads(r["tags_json"] or "[]"),
                 "status": r["status"],
                 "update_state": r["update_state"],
                 "revision": r["revision"],
@@ -142,11 +267,24 @@ def browse_docs(
             }
             for r in rows
         ]
-        return {
+        data: dict[str, Any] = {
             "total": len(docs),
             "include_needs_review": inc_nr,
+            "tag_mode": tag_params["tag_mode"],
+            "applied_tags": tag_params["tags"],
+            "excluded_tags": tag_params["exclude_tags"],
             "docs": docs,
-        }, gen_id
+        }
+        if preset:
+            data["preset"] = preset
+        if include_symbols:
+            data["symbols"] = _matching_symbols(
+                conn,
+                tags=tag_params["tags"],
+                tag_mode=tag_params["tag_mode"],
+                exclude_tags=tag_params["exclude_tags"],
+            )
+        return data, gen_id
     finally:
         conn.close()
 
@@ -205,8 +343,13 @@ def search_docs(
     scenarios: list[str] | None = None,
     tag_type: str | None = None,
     tags: list[str] | None = None,
+    tag_mode: str | None = None,
+    exclude_tags: list[str] | None = None,
+    preset: str | None = None,
+    include_symbols: bool = False,
     entity: str | None = None,
     related_to: str | None = None,
+    owner: str | None = None,
     status: str | None = None,
     top_k: int = 10,
     include_needs_review: bool | None = None,
@@ -219,6 +362,9 @@ def search_docs(
             raise KBError(code="INVALID_REGEX", message=f"Invalid regex '{query}': {exc}", exit_code=EXIT_ERROR)
 
     inc_nr = resolve_include_needs_review(root, include_needs_review)
+    tag_params = resolve_tag_params(
+        root, tags=tags, exclude_tags=exclude_tags, preset=preset, tag_mode=tag_mode
+    )
     conn, gen_id = _open_readonly_db(root)
     try:
         rows = _filter_candidates(
@@ -226,11 +372,24 @@ def search_docs(
             categories=categories,
             scenarios=scenarios,
             tag_type=tag_type,
-            tags=tags,
+            tags=tag_params["tags"],
+            tag_mode=tag_params["tag_mode"],
+            exclude_tags=tag_params["exclude_tags"],
             entity=entity,
             related_to=related_to,
+            owner=owner,
             status=status,
             include_needs_review=inc_nr,
+        )
+        symbols = (
+            _matching_symbols(
+                conn,
+                tags=tag_params["tags"],
+                tag_mode=tag_params["tag_mode"],
+                exclude_tags=tag_params["exclude_tags"],
+            )
+            if include_symbols
+            else []
         )
     finally:
         conn.close()
@@ -384,13 +543,21 @@ def search_docs(
     hits.sort(key=lambda h: (-h["score"], h["doc_id"]))
     hits = hits[:top_k]
 
-    return {
+    data: dict[str, Any] = {
         "query": query,
         "mode": "regex" if regex else "scoped_rg",
         "candidate_docs": len(candidate_files),
         "include_needs_review": inc_nr,
+        "tag_mode": tag_params["tag_mode"],
+        "applied_tags": tag_params["tags"],
+        "excluded_tags": tag_params["exclude_tags"],
         "hits": hits,
-    }, gen_id
+    }
+    if preset:
+        data["preset"] = preset
+    if include_symbols:
+        data["symbols"] = symbols
+    return data, gen_id
 
 
 def fetch_doc(

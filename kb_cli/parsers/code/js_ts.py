@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from kb_cli.parsers.code.hints import annotate_hints
 from kb_cli.parsers.models import CodeEdge, CodeSymbol, ParseResult
 
 _VUE_SCRIPT_RE = re.compile(r"<script\b[^>]*>(.*?)</script>", re.DOTALL | re.IGNORECASE)
@@ -378,6 +379,7 @@ def parse_js_ts(
         if current_class and brace_depth < class_depth:
             current_class = None
 
+    annotate_hints(symbols, text, lang)
     type_count = sum(1 for s in symbols if s.kind in ("class", "interface"))
     fn_count = sum(1 for s in symbols if s.kind in ("function", "method"))
     summary = f"{lang} module {file_name}: {type_count} type(s), {fn_count} function(s)/method(s), {len(edges)} edge(s)."

@@ -5,11 +5,77 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
 
 VALID_KINDS = {"fact", "conflict", "open_question"}
+CONTROLLED_NAMESPACES = ("role", "stage", "ops", "req")
+TAG_RE = re.compile(r"^[a-z][a-z0-9_]*:[a-z0-9][a-z0-9_-]*$")
+
+
+def load_tag_taxonomy(snapshot_dir: Path) -> tuple[dict[str, Any], dict[str, str]]:
+    """Load the tag taxonomy/aliases injected into the job snapshot (may be absent)."""
+    path = snapshot_dir / "tag_taxonomy.json"
+    if not path.is_file():
+        return {}, {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}, {}
+    taxonomy = data.get("tag_taxonomy") or {}
+    aliases = {str(k).strip().lower(): str(v).strip() for k, v in (data.get("tag_aliases") or {}).items()}
+    return taxonomy, aliases
+
+
+def normalize_tag(raw: str, aliases: dict[str, str]) -> str | None:
+    """Mirror kb_cli.core.tags.normalize_tag for snapshot-isolated agents."""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    alias = aliases.get(text.lower())
+    if alias:
+        return alias.lower()
+    ns, sep, value = text.partition(":")
+    if sep:
+        ns_norm = ns.strip().lower()
+        value_norm = re.sub(r"\s+", "_", value.strip().lower())
+        candidate = f"{ns_norm}:{value_norm}"
+        return candidate if TAG_RE.match(candidate) else None
+    slug = re.sub(r"[^a-z0-9_\u4e00-\u9fff-]", "", re.sub(r"[\s-]+", "_", text.lower())).strip("_")
+    return f"topic:{slug}" if slug and TAG_RE.match(f"topic:{slug}") else None
+
+
+def check_tags(
+    values: Any,
+    field: str,
+    taxonomy: dict[str, Any],
+    aliases: dict[str, str],
+    errors: list[str],
+) -> None:
+    if values is None:
+        return
+    if not isinstance(values, list):
+        errors.append(f"{field}: must be a list.")
+        return
+    for idx, entry in enumerate(values):
+        raw = entry.get("tag") if isinstance(entry, dict) else entry
+        if isinstance(entry, dict) and not str(raw or "").strip():
+            errors.append(f"{field}[{idx}]: object form requires a non-empty 'tag'.")
+            continue
+        if not isinstance(raw, str):
+            errors.append(f"{field}[{idx}]: must be a string or {{tag, confidence, reason}} object.")
+            continue
+        norm = normalize_tag(raw, aliases)
+        if not norm:
+            errors.append(f"{field}[{idx}]: invalid tag '{raw}' (expected <namespace>:<value>).")
+            continue
+        ns, _sep, value = norm.partition(":")
+        allowed = ((taxonomy.get(ns) or {}).get("values") or {})
+        allowed_keys = set(allowed.keys()) if isinstance(allowed, dict) else set(allowed)
+        if ns in CONTROLLED_NAMESPACES and allowed_keys and value not in allowed_keys:
+            errors.append(f"{field}[{idx}]: '{value}' is not an allowed value for namespace '{ns}'.")
 
 
 def _norm_ws(text: str) -> str:
@@ -41,15 +107,21 @@ def verify_candidate(
     inputs_map: dict[str, list[str]],
     *,
     fix_quotes: bool = False,
+    taxonomy: dict[str, Any] | None = None,
+    aliases: dict[str, str] | None = None,
 ) -> tuple[list[str], int]:
     errors: list[str] = []
     fixed = 0
+    taxonomy = taxonomy or {}
+    aliases = aliases or {}
     if not isinstance(candidate, dict):
         return ["Candidate output must be a JSON object."], 0
 
     items = candidate.get("items")
     if not isinstance(items, list) or len(items) == 0:
         return ["Candidate output must contain a non-empty 'items' list."], 0
+
+    check_tags(candidate.get("suggested_tags"), "suggested_tags", taxonomy, aliases, errors)
 
     for idx, item in enumerate(items):
         prefix = f"items[{idx}]"
@@ -65,6 +137,8 @@ def verify_candidate(
             errors.append(f"{prefix}: missing non-empty 'title'.")
         if not content:
             errors.append(f"{prefix}: missing non-empty 'content'.")
+
+        check_tags(item.get("tags"), f"{prefix}.tags", taxonomy, aliases, errors)
 
         evidences = item.get("evidences") or []
         if kind in ("fact", "conflict") and (not isinstance(evidences, list) or len(evidences) == 0):
@@ -127,6 +201,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: candidate file not found: {cand_path}", file=sys.stderr)
         return 1
 
+    taxonomy, aliases = load_tag_taxonomy(snap_dir)
     inputs_map = load_inputs(snap_dir)
     if not inputs_map:
         print(f"ERROR: no snapshot inputs found under {snap_dir / 'inputs'}", file=sys.stderr)
@@ -138,7 +213,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: invalid JSON in {cand_path}: {exc}", file=sys.stderr)
         return 1
 
-    errors, fixed = verify_candidate(candidate, inputs_map, fix_quotes=args.fix_quotes)
+    errors, fixed = verify_candidate(
+        candidate, inputs_map, fix_quotes=args.fix_quotes, taxonomy=taxonomy, aliases=aliases
+    )
     if args.fix_quotes and fixed > 0:
         cand_path.write_text(json.dumps(candidate, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 

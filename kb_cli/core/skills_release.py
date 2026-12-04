@@ -40,8 +40,8 @@ def render_agents_block(skills_dir: str = DEFAULT_SKILLS_DIR) -> str:
         f"- **Use read-only `kb-cli` Agent skills** installed under `{norm_dir}/`:\n"
         "  - `kb-analyze` (orchestrated progressive retrieval & 4-part evidence-backed answers)\n"
         "  - `kb-browse`, `kb-search`, `kb-codegraph`, `kb-fetch`, `kb-expand`\n"
-        "- **Read-only boundary**: Only invoke read-only `kb-cli` commands (`browse`, `search`, `codegraph`, `fetch`, `expand`, `source status`).\n"
-        "- **Forbidden**: Never read `kb/sources/archive/` or invoke write/governance commands (`init`, `sync`, `ingest`, `normalize`, `meta`, `index`, `merge`, `review`, `update`, `extract`, `pipeline run`).\n"
+        "- **Read-only boundary**: Only invoke read-only `kb-cli` commands (`browse`, `search`, `codegraph`, `fetch`, `expand`, `tags list`, `tags facets`, `source status`).\n"
+        "- **Forbidden**: Never read `kb/sources/archive/` or invoke write/governance commands (`init`, `sync`, `ingest`, `normalize`, `meta`, `index`, `merge`, `review`, `update`, `tags retag`, `extract`, `pipeline run`).\n"
         f"{AGENTS_END}"
     )
 

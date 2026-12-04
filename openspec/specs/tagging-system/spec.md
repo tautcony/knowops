@@ -1,13 +1,12 @@
-# Spec Delta
+# tagging-system Specification
 
 ## Purpose
-
 Provides a multi-dimensional namespaced tagging taxonomy, alias normalization, rule/AST/LLM tag generation, curated override and exclusion governance, tag facet aggregation, and perspective-based retrieval presets across documents and code symbols.
 
-## ADDED Requirements
+## Requirements
 
 ### Requirement: Controlled Namespaced Tag Taxonomy and Alias Normalization
-The system SHALL define controlled namespaces (`role`, `stage`, `ops`, `req`), semi-controlled/open namespaces (`domain`, `tech`, `topic`), `tag_aliases` (e.g., `运维` -> `role:ops`, `需求` -> `role:req`), `tag_presets` (`ops`, `req`), and per-scenario `default_tags` and `default_tag_type` in `rules/taxonomy.yaml`. `load_taxonomy` SHALL deep-merge missing tag taxonomy defaults from the bundled contract for existing workspaces, and tag normalization SHALL resolve aliases case-insensitively and coerce valid unprefixed non-alias tags to `topic:<normalized_value>`.
+The system SHALL define controlled namespaces (`role`, `stage`, `ops`, `req`), semi-controlled/open namespaces (`domain`, `tech`, `topic`), `tag_aliases` (e.g., `运维` -> `role:ops`, `需求` -> `role:req`), `tag_presets` (`req`, `dev`, `test`, `ops`, i.e. 需求分析/编码/测试/运维, exposed in that canonical order by `tags list` and every consumer), and per-scenario `default_tags` and `default_tag_type` in `rules/taxonomy.yaml`. `load_taxonomy` SHALL deep-merge missing tag taxonomy defaults from the bundled contract for existing workspaces, and tag normalization SHALL resolve aliases case-insensitively and coerce valid unprefixed non-alias tags to `topic:<normalized_value>`.
 
 #### Scenario: Alias resolution and open-namespace coercion
 - **WHEN** a user or pipeline provides `运维` or `Clock Skew`

@@ -77,6 +77,11 @@ def merge_doc(
     if accept_proposed:
         if "curated" in current_meta:
             proposed_meta["curated"] = current_meta["curated"]
+        # LLM-derived tags are owned by the extraction pipeline; an upstream document
+        # replacement (e.g. new commit) must not silently drop them.
+        for key in ("llm_tags", "llm_tag_details"):
+            if key in current_meta:
+                proposed_meta[key] = current_meta[key]
         proposed_meta["governance"]["revision"] = new_rev
         proposed_meta["governance"]["lock_human_edits"] = current_meta["governance"].get("lock_human_edits", True)
         if current_meta["governance"].get("status") == "published":

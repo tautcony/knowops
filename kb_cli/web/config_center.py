@@ -5,6 +5,7 @@ from __future__ import annotations
 import difflib
 import io
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,7 @@ from kb_cli.core.doc_utils import sha256_bytes
 from kb_cli.core.envelope import KBError
 from kb_cli.core.lock import workspace_lock
 from kb_cli.core.pipeline.sources import FORBIDDEN_SECRET_KEYS, URL_CREDENTIAL_RE, load_registry
+from kb_cli.core.tags import is_valid_tag, iter_known_tags
 
 CONFIG_FILES = {
     "workspace": "kb-cli.yaml",
@@ -34,6 +36,7 @@ EFFECTIVE_SCOPES = {
     },
     "taxonomy": {
         "categories": "UI tree updates immediately after save; parser routing & extraction_profile bindings apply to the next ingest or extraction submit.",
+        "tag_taxonomy": "Applies to the next meta/retag/index run and to extraction job snapshots created afterwards.",
     },
 }
 
@@ -107,6 +110,96 @@ def _list_available_skills(root: Path) -> list[str]:
     from kb_cli.core.extraction.profiles import list_extraction_skills
 
     return sorted(s["skill_id"] for s in list_extraction_skills(root))
+
+
+_NS_CODE_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+_VALUE_CODE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+_TAG_TIERS = ("controlled", "semi", "open")
+
+
+def _validate_tag_sections(
+    proposed_plain: dict[str, Any],
+) -> tuple[list[dict[str, str]], list[str]]:
+    """Validate optional tag_taxonomy / tag_aliases / tag_presets sections."""
+    errors: list[dict[str, str]] = []
+    warnings: list[str] = []
+
+    tag_taxonomy = proposed_plain.get("tag_taxonomy")
+    if tag_taxonomy is not None:
+        if not isinstance(tag_taxonomy, dict):
+            errors.append({"field": "tag_taxonomy", "message": "tag_taxonomy must be a mapping."})
+        else:
+            for ns, ns_cfg in tag_taxonomy.items():
+                field = f"tag_taxonomy.{ns}"
+                if not _NS_CODE_RE.match(str(ns)):
+                    errors.append({"field": field, "message": "Namespace codes must match ^[a-z][a-z0-9_]*$."})
+                if not isinstance(ns_cfg, dict):
+                    errors.append({"field": field, "message": "Namespace definition must be a mapping."})
+                    continue
+                tier = ns_cfg.get("tier")
+                if tier is not None and str(tier) not in _TAG_TIERS:
+                    errors.append({"field": f"{field}.tier", "message": "tier must be 'controlled', 'semi', or 'open'."})
+                values = ns_cfg.get("values")
+                if values is not None and not isinstance(values, (dict, list)):
+                    errors.append({"field": f"{field}.values", "message": "values must be a mapping or a list."})
+                    continue
+                raw_values = list(values.keys()) if isinstance(values, dict) else list(values or [])
+                for value in raw_values:
+                    if not _VALUE_CODE_RE.match(str(value)):
+                        errors.append(
+                            {
+                                "field": f"{field}.values.{value}",
+                                "message": "Tag values must match ^[a-z0-9][a-z0-9_-]*$.",
+                            }
+                        )
+
+    aliases = proposed_plain.get("tag_aliases")
+    if aliases is not None:
+        if not isinstance(aliases, dict):
+            errors.append({"field": "tag_aliases", "message": "tag_aliases must be a mapping of alias -> tag."})
+        else:
+            known = {tag for _ns, tag, _label in iter_known_tags(proposed_plain)}
+            for alias, target in aliases.items():
+                if not str(alias).strip():
+                    errors.append({"field": "tag_aliases", "message": "Alias keys must be non-empty."})
+                    continue
+                if not is_valid_tag(str(target).strip()):
+                    errors.append(
+                        {
+                            "field": f"tag_aliases.{alias}",
+                            "message": f"Alias target '{target}' must match <namespace>:<value> in lowercase.",
+                        }
+                    )
+                elif known and str(target).strip() not in known:
+                    warnings.append(f"Alias '{alias}' points to undeclared tag '{target}'.")
+
+    presets = proposed_plain.get("tag_presets")
+    if presets is not None:
+        if not isinstance(presets, dict):
+            errors.append({"field": "tag_presets", "message": "tag_presets must be a mapping of preset name to preset."})
+        else:
+            for name, preset in presets.items():
+                field = f"tag_presets.{name}"
+                if not isinstance(preset, dict):
+                    errors.append({"field": field, "message": "Preset must be a mapping."})
+                    continue
+                for key in ("tags", "exclude_tags"):
+                    vals = preset.get(key)
+                    if vals is None:
+                        continue
+                    if not isinstance(vals, list) or any(not isinstance(x, str) for x in vals):
+                        errors.append({"field": f"{field}.{key}", "message": f"'{key}' must be a list of tag strings."})
+                        continue
+                    for tag in vals:
+                        if not is_valid_tag(tag.strip()):
+                            errors.append(
+                                {
+                                    "field": f"{field}.{key}",
+                                    "message": f"Invalid tag '{tag}'; expected <namespace>:<value> in lowercase.",
+                                }
+                            )
+
+    return errors, warnings
 
 
 def get_config_state(root: Path, config_id: str) -> dict[str, Any]:
@@ -199,6 +292,33 @@ def validate_config_draft(
             if not isinstance(port, int) or port < 1 or port > 65535:
                 errors.append({"field": "web.port", "message": "web.port must be an integer between 1 and 65535."})
         enh = proposed_plain.get("extraction") or {}
+        mode = (proposed_plain.get("search") or {}).get("default_tag_mode")
+        if mode is not None and str(mode).strip().lower() not in ("all", "any"):
+            errors.append({"field": "search.default_tag_mode", "message": "default_tag_mode must be 'all' or 'any'."})
+        presets = (proposed_plain.get("search") or {}).get("presets")
+        if presets is not None:
+            if not isinstance(presets, dict):
+                errors.append({"field": "search.presets", "message": "search.presets must be a mapping of preset name to preset."})
+            else:
+                for pname, pval in presets.items():
+                    if not isinstance(pval, dict):
+                        errors.append({"field": f"search.presets.{pname}", "message": "Preset must be a mapping."})
+                        continue
+                    for key in ("tags", "exclude_tags"):
+                        vals = pval.get(key)
+                        if vals is None:
+                            continue
+                        if not isinstance(vals, list) or any(not isinstance(x, str) for x in vals):
+                            errors.append({"field": f"search.presets.{pname}.{key}", "message": f"'{key}' must be a list of tag strings."})
+                            continue
+                        for tag in vals:
+                            if not is_valid_tag(tag.strip()):
+                                errors.append(
+                                    {
+                                        "field": f"search.presets.{pname}.{key}",
+                                        "message": f"Invalid tag '{tag}'; expected <namespace>:<value> in lowercase.",
+                                    }
+                                )
         mcj = enh.get("max_concurrent_jobs")
         if mcj is not None and (not isinstance(mcj, int) or mcj < 1):
             errors.append({"field": "extraction.max_concurrent_jobs", "message": "max_concurrent_jobs must be >= 1."})
@@ -388,6 +508,38 @@ def validate_config_draft(
                                 "message": f"Referenced extraction_profile '{ep}' does not exist in kb-cli.yaml.",
                             }
                         )
+                    default_tags = sv.get("default_tags")
+                    if default_tags is not None:
+                        if not isinstance(default_tags, list) or any(not isinstance(x, str) for x in default_tags):
+                            errors.append(
+                                {
+                                    "field": f"categories.{ck}.scenarios.{sk}.default_tags",
+                                    "message": "default_tags must be a list of tag strings.",
+                                }
+                            )
+                        else:
+                            for tag in default_tags:
+                                if not is_valid_tag(tag.strip()):
+                                    errors.append(
+                                        {
+                                            "field": f"categories.{ck}.scenarios.{sk}.default_tags",
+                                            "message": f"Invalid tag '{tag}'; expected <namespace>:<value> in lowercase.",
+                                        }
+                                    )
+                    default_tag_type = sv.get("default_tag_type")
+                    if default_tag_type is not None and (
+                        not isinstance(default_tag_type, str) or not default_tag_type.strip()
+                    ):
+                        errors.append(
+                            {
+                                "field": f"categories.{ck}.scenarios.{sk}.default_tag_type",
+                                "message": "default_tag_type must be a non-empty string.",
+                            }
+                        )
+
+            tag_errors, tag_warnings = _validate_tag_sections(proposed_plain)
+            errors.extend(tag_errors)
+            warnings.extend(tag_warnings)
 
     udiff = "".join(
         difflib.unified_diff(

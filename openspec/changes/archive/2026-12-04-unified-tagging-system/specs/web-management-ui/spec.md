@@ -17,8 +17,12 @@ The system SHALL extend `GET /api/docs/{doc_id}` to return origin-annotated tag 
 - **THEN** the server persists normalized tags, increments `revision`, refreshes `index.sqlite`, and returns `409 Conflict` if `expected_revision` is stale
 
 ### Requirement: Catalog Perspective Switcher and DocDetail Tag Editor
-The Web UI `/catalog` view SHALL provide a perspective preset switcher (`全部 / 运维视角 / 需求分析视角`) and namespaced tag facet filters forwarding `preset`, `tags`, `tag_mode`, `exclude_tags`, `owner`, and `include_symbols` to both `/api/catalog` and `/api/search`; `/docs/:docId` SHALL provide a multi-origin tag viewer/editor supporting curated additions, exclusions, and `409` conflict banner handling on metadata save.
+The Web UI `/catalog` view SHALL provide a perspective preset switcher (`全部 / 需求分析视角 / 编码视角 / 测试视角 / 运维视角`, rendered in that order from `presets[]` returned by `GET /api/catalog`) and namespaced tag facet filters forwarding `preset`, `tags`, `tag_mode`, `exclude_tags`, `owner`, and `include_symbols` to both `/api/catalog` and `/api/search`; `/docs/:docId` SHALL provide a multi-origin tag viewer/editor supporting curated additions, exclusions, and `409` conflict banner handling on metadata save.
 
 #### Scenario: Filtering catalog by Ops perspective and tag facet
 - **WHEN** a user selects the "运维视角 (Ops)" preset and clicks `ops:config` in the `/catalog` tag facet panel
 - **THEN** the catalog table and instant search forward `preset=ops` and `tags=ops:config` and display only matching documents
+
+#### Scenario: Perspective switcher covers the delivery chain
+- **WHEN** a client loads `/api/catalog`
+- **THEN** the response `presets[]` lists `req`, `dev`, `test`, `ops` in that order with labels 需求分析视角/编码视角/测试视角/运维视角, and any workspace-defined custom presets follow afterwards

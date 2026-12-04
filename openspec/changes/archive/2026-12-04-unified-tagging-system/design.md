@@ -8,7 +8,7 @@
 
 **Goals:**
 - Unify document parsing (`meta.py`), AST symbol extraction (`codegraph`), and LLM knowledge extraction (`extraction`) around a single namespaced tag model (`namespace:value`).
-- Support perspective-driven retrieval (`role:ops` for Ops/DevOps, `role:req` for Requirements Analysis) with `AND`/`OR`/`NOT` filtering, alias normalization, and workspace presets.
+- Support perspective-driven retrieval across the delivery chain — `role:req` (需求分析), `role:dev` (编码), `role:test` (测试), `role:ops` (运维) — with `AND`/`OR`/`NOT` filtering, alias normalization, and workspace presets.
 - Preserve human authority: human additions (`curated.extra_tags`) and human rejections (`curated.excluded_tags`) must never be overwritten by automated `meta`, `retag`, or `extraction` runs.
 - Keep `doc.meta.json` backward-compatible with existing v1.1 documents (missing `llm_tags` or `curated.excluded_tags` default to `[]`).
 
@@ -25,7 +25,7 @@
   - *Semi-Controlled* (`domain`, `tech`): seeded in `tag_taxonomy`, extensible by deterministic rules/AST/LLM.
   - *Open* (`topic`): arbitrary normalized values. Unprefixed tags that do not match `tag_aliases` are coerced to `topic:<slug>` (spaces/hyphens normalized to `_`).
 - **Scenario Defaults**: Each scenario under `categories.<cat>.scenarios.<scn>` may define `default_tags: [...]` and `default_tag_type: "..."`.
-- **Presets**: `tag_presets` in `taxonomy.yaml` defines `{ops: {label, tags: ["role:ops"], exclude_tags: ["stage:deprecated"]}, req: {label, tags: ["role:req"], exclude_tags: ["stage:deprecated"]}}`, overridable via `kb-cli.yaml` `search.presets`.
+- **Presets**: `tag_presets` in `taxonomy.yaml` defines four role-aligned perspectives in the canonical delivery order `req` → `dev` → `test` → `ops` (需求分析/编码/测试/运维), each as `{label, tags: ["role:<x>"], exclude_tags: ["stage:deprecated"]}`, overridable via `kb-cli.yaml` `search.presets`. `list_tag_catalog` emits `presets[]` in that canonical order (custom presets appended after) so CLI, Web switcher and skills agree.
 - **Workspace Backward Compatibility (`config.py:load_taxonomy`)**: Because `init_workspace` does not overwrite `<ws>/rules/taxonomy.yaml`, `load_taxonomy(root)` will deep-merge `tag_taxonomy`, `tag_aliases`, `tag_presets`, and per-scenario `default_tags`/`default_tag_type` from the bundled `contracts/taxonomy.yaml` when missing in `<ws>/rules/taxonomy.yaml`. `config_center.py` (`validate_config_draft`) will validate these optional sections.
 
 ### 2. Metadata Schema & `confidence` Persistence (`rules/meta.schema.json`)

@@ -16,3 +16,11 @@ You are extracting structured, verifiable project knowledge from redacted docume
    - `open_question`: Ambiguity or missing detail that cannot be confirmed from the snapshots.
 3. Never include unredacted secrets, passwords, tokens, or private keys.
 4. Output valid JSON matching the candidate schema (`schema_version: "1.0"`, `items: [...]`).
+
+## Tags
+
+5. Emit document-level `suggested_tags` and optional per-item `items[].tags`, using the controlled taxonomy in `tag_taxonomy.json` at the snapshot root:
+   - Format is lowercase `<namespace>:<value>`, e.g. `role:ops`, `ops:config`, `req:interface_contract`, `topic:clock_skew`.
+   - Prefer values enumerated under `tag_taxonomy.<namespace>.values`; `tag_aliases` entries are normalized automatically.
+   - `suggested_tags` accepts strings or `{"tag": "...", "confidence": 0.0-1.0, "reason": "..."}` objects.
+   - Only tag what the evidence supports. Omit tags when unsure instead of guessing, and never invent `topic:` tags from generic words.

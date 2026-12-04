@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from kb_cli.core.config import load_taxonomy
 from kb_cli.core.db import migrate_jobs_db
 from kb_cli.core.doc_utils import find_doc_dir, read_source_code_for_meta, sha256_text, utc_now_iso
 from kb_cli.core.extraction.profiles import resolve_profile, snapshot_profile_to_dir
@@ -259,7 +260,22 @@ def _create_job_snapshot(
         encoding="utf-8",
     )
     snapshot_profile_to_dir(profile, sdir)
+    _snapshot_tag_taxonomy(root, sdir)
     return sdir
+
+
+def _snapshot_tag_taxonomy(root: Path, sdir: Path) -> None:
+    """Expose the controlled tag taxonomy to isolated extraction agents."""
+    taxonomy = load_taxonomy(root)
+    payload = {
+        "tag_taxonomy": taxonomy.get("tag_taxonomy") or {},
+        "tag_aliases": taxonomy.get("tag_aliases") or {},
+        "tag_presets": taxonomy.get("tag_presets") or {},
+    }
+    (sdir / "tag_taxonomy.json").write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
 
 
 def submit_job(

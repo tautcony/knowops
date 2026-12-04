@@ -8,6 +8,7 @@ from typing import Any
 import tree_sitter
 import tree_sitter_java
 
+from kb_cli.parsers.code.hints import annotate_hints
 from kb_cli.parsers.code.sql import _extract_sql_edges
 from kb_cli.parsers.models import CodeEdge, CodeSymbol, ParseResult
 
@@ -359,6 +360,7 @@ def parse_java(
     summary = f"Java 源码文件 {file_path}，包含 {len(symbols)} 个符号与 {len(edges)} 条静态依赖边。"
     dedup_entities = list(dict.fromkeys(e for e in entities if e))
 
+    annotate_hints(symbols, text, "java")
     return ParseResult(
         title=title,
         summary=summary,

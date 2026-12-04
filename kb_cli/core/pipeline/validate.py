@@ -24,6 +24,19 @@ def _collect_all_doc_dirs(root: Path, doc_id: str | None = None) -> list[Path]:
     return sorted(p.parent for p in docs_root.glob("*/*/*/doc.meta.json"))
 
 
+def _tag_arrays(meta: dict[str, Any]) -> dict[str, list[str]]:
+    """Collect every tag-bearing array so tag values get the same secret scan as doc.md."""
+    curated = meta.get("curated") or {}
+    arrays = {
+        "tags": list(meta.get("tags") or []),
+        "llm_tags": list(meta.get("llm_tags") or []),
+        "llm_tag_details": [str(d.get("tag")) for d in (meta.get("llm_tag_details") or []) if isinstance(d, dict)],
+        "curated.extra_tags": list(curated.get("extra_tags") or []),
+        "curated.excluded_tags": list(curated.get("excluded_tags") or []),
+    }
+    return {k: [str(v) for v in vals if v] for k, vals in arrays.items()}
+
+
 def validate_docs(
     root: Path,
     *,
@@ -131,7 +144,7 @@ def validate_docs(
                     }
                 )
 
-        # 6. Unredacted secret leak check
+        # 6. Unredacted secret leak check (doc.md body and every tag/entity array)
         findings = detect_unredacted_secrets(md_text)
         for f in findings:
             violations.append(
@@ -141,6 +154,16 @@ def validate_docs(
                     "message": f"Unredacted {f.rule_type} detected at line {f.line_no}",
                 }
             )
+        for field, values in _tag_arrays(meta).items():
+            for value in values:
+                if detect_unredacted_secrets(str(value)):
+                    violations.append(
+                        {
+                            "doc_id": did,
+                            "rule": "redaction_leak",
+                            "message": f"Unredacted secret detected in {field}: '{value}'",
+                        }
+                    )
 
     report = {
         "generated_at": utc_now_iso(),

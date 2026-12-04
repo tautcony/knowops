@@ -24,6 +24,26 @@ def ensure_column(conn: sqlite3.Connection, table: str, column: str, definition:
     return True
 
 
+_SYMBOL_TAGS_DDL = """
+CREATE TABLE IF NOT EXISTS symbol_tags (
+    symbol_id       TEXT NOT NULL,
+    tag             TEXT NOT NULL,
+    tag_lower       TEXT NOT NULL,
+    namespace       TEXT NOT NULL DEFAULT 'topic',
+    origin          TEXT NOT NULL DEFAULT 'ast',
+    PRIMARY KEY (symbol_id, tag_lower)
+)
+"""
+
+
+def _namespace_of(tag: str) -> str:
+    """Derive the namespace of a tag, falling back to the open `topic` namespace."""
+    prefix, sep, _value = tag.partition(":")
+    if sep and prefix and prefix[0].islower() and all(ch.isalnum() or ch == "_" for ch in prefix):
+        return prefix
+    return "topic"
+
+
 def migrate_index_db_in_tx(conn: sqlite3.Connection, root: Path) -> None:
     """Apply all index.db schema and column migrations inside an active transaction."""
     if ensure_column(conn, "docs_meta", "llm_processing_state", "TEXT NOT NULL DEFAULT 'not_processed'"):
@@ -41,6 +61,21 @@ def migrate_index_db_in_tx(conn: sqlite3.Connection, root: Path) -> None:
                 conn.execute("UPDATE docs_meta SET llm_processing_state = ? WHERE doc_id = ?", (state, did))
 
     ensure_column(conn, "doc_relations", "status", "TEXT NOT NULL DEFAULT 'confirmed'")
+
+    # Tags: ALTER TABLE must run before any index on the new columns is created.
+    added_namespace = ensure_column(conn, "doc_tags", "namespace", "TEXT NOT NULL DEFAULT 'topic'")
+    ensure_column(conn, "doc_tags", "origin", "TEXT NOT NULL DEFAULT 'rule'")
+    ensure_column(conn, "doc_tags", "confidence", "REAL")
+    if added_namespace:
+        for did, tag, tag_lower in conn.execute("SELECT doc_id, tag, tag_lower FROM doc_tags").fetchall():
+            conn.execute(
+                "UPDATE doc_tags SET namespace = ? WHERE doc_id = ? AND tag_lower = ?",
+                (_namespace_of(tag), did, tag_lower),
+            )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_doc_tags_namespace ON doc_tags(namespace)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_doc_tags_origin ON doc_tags(origin)")
+    conn.execute(_SYMBOL_TAGS_DDL)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_symbol_tags_lower ON symbol_tags(tag_lower)")
 
 
 def migrate_jobs_db(conn: sqlite3.Connection) -> None:
@@ -82,10 +117,20 @@ def open_index_db(
         if create:
             ensure_index_schema(conn, root)
         else:
-            # Fast-path check: only run DDL/migrations if any expected column is missing
+            # Fast-path check: only run DDL/migrations if any expected column/table is missing
             docs_cols = {r[1] for r in conn.execute("PRAGMA table_info(docs_meta)").fetchall()}
             rel_cols = {r[1] for r in conn.execute("PRAGMA table_info(doc_relations)").fetchall()}
-            if "llm_processing_state" not in docs_cols or "status" not in rel_cols:
+            tag_cols = {r[1] for r in conn.execute("PRAGMA table_info(doc_tags)").fetchall()}
+            has_symbol_tags = (
+                conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'symbol_tags'").fetchone()
+                is not None
+            )
+            if (
+                "llm_processing_state" not in docs_cols
+                or "status" not in rel_cols
+                or not {"namespace", "origin", "confidence"} <= tag_cols
+                or not has_symbol_tags
+            ):
                 ensure_index_schema(conn, root)
                 conn.execute("BEGIN IMMEDIATE")
                 migrate_index_db_in_tx(conn, root)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 
 from kb_cli.parsers.code.sql import _extract_sql_edges
+from kb_cli.parsers.code.hints import annotate_hints
 from kb_cli.parsers.models import CodeEdge, CodeSymbol, ParseResult
 
 _FUNC_DEF_RE = re.compile(r"^\s*(?:function\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)\s*\{?|^\s*function\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{?")
@@ -295,6 +296,7 @@ def parse_shell(
                     )
                 )
 
+    annotate_hints(symbols, text, "shell")
     summary = f"Shell 脚本 {file_path}，包含 {len(symbols)} 个符号与 {len(edges)} 条调用/配置引用边。"
     return ParseResult(
         title=script_name,

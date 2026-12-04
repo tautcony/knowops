@@ -21,6 +21,9 @@ class CodeSymbol:
     signature: str | None
     start_line: int
     end_line: int
+    # Optional language-derived hints used for symbol-level tagging, e.g.
+    # {"tags": ["req:interface_contract"], "routes": ["POST /orders"]}.
+    hints: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass

@@ -47,6 +47,8 @@ VALID_CLI_COMMANDS = {
     "fetch",
     "expand",
     "codegraph",
+    "tags list",
+    "tags facets",
 }
 
 
@@ -85,7 +87,7 @@ def test_skill_frontmatter_and_cli_examples(group: str, name: str) -> None:
                 continue
             tokens = line.split()[1:]
             assert tokens, f"Empty kb-cli invocation in {skill_path}"
-            if tokens[0] in ("source", "pipeline") and len(tokens) >= 2:
+            if tokens[0] in ("source", "pipeline", "tags") and len(tokens) >= 2:
                 cmd = f"{tokens[0]} {tokens[1]}"
             else:
                 cmd = tokens[0]
@@ -122,6 +124,23 @@ def test_agent_skills_readonly_constraints(name: str) -> None:
     assert "kb/sources/archive/" in body
     for forbidden_verb in ("sync", "ingest", "normalize", "meta", "index", "merge", "review"):
         assert forbidden_verb in body
+
+
+@pytest.mark.parametrize("name", ["kb-browse", "kb-search", "kb-analyze"])
+def test_perspective_tag_guidance_in_agent_skills(name: str) -> None:
+    body = (REPO_ROOT / "skills" / "agent" / name / "SKILL.md").read_text(encoding="utf-8")
+    assert "tags list" in body
+    assert "tags facets" in body
+    assert "tags retag" in body  # documented as forbidden
+    assert "--preset" in body
+    assert "--tag-mode" in body
+
+
+def test_packaged_agent_skills_match_workspace_copies() -> None:
+    for name in AGENT_SKILLS:
+        workspace = (REPO_ROOT / "skills" / "agent" / name / "SKILL.md").read_text(encoding="utf-8")
+        packaged = (REPO_ROOT / "kb_cli" / "resources" / "skills" / "agent" / name / "SKILL.md").read_text(encoding="utf-8")
+        assert workspace == packaged, f"{name}/SKILL.md differs between skills/ and kb_cli/resources/skills/"
 
 
 def test_kb_fetch_and_analyze_disciplines() -> None:

@@ -14,6 +14,8 @@ categories:
         codegraph_enabled: true
         template: "templates/doc_code.md"
         default_source_types: ["git"]
+        default_tag_type: "code"
+        default_tags: ["role:dev", "domain:code", "tech:java"]
       js_ts:
         label: "JavaScript / TypeScript"
         parser: "code_js_ts"
@@ -23,6 +25,8 @@ categories:
         codegraph_enabled: true
         template: "templates/doc_code.md"
         default_source_types: ["git", "local_dir"]
+        default_tag_type: "code"
+        default_tags: ["role:dev", "domain:code", "tech:js_ts"]
       vue:
         label: "Vue"
         parser: "code_js_ts"
@@ -32,6 +36,8 @@ categories:
         codegraph_enabled: true
         template: "templates/doc_code.md"
         default_source_types: ["git", "local_dir"]
+        default_tag_type: "code"
+        default_tags: ["role:dev", "domain:code", "tech:vue"]
       python:
         label: "Python"
         parser: "code_python"
@@ -41,6 +47,8 @@ categories:
         codegraph_enabled: true
         template: "templates/doc_code.md"
         default_source_types: ["git", "local_dir"]
+        default_tag_type: "code"
+        default_tags: ["role:dev", "domain:code", "tech:python"]
       shell:
         label: "SHELL"
         parser: "code_shell"
@@ -50,6 +58,8 @@ categories:
         codegraph_enabled: true
         template: "templates/doc_code.md"
         default_source_types: ["git", "local_dir"]
+        default_tag_type: "code"
+        default_tags: ["role:dev", "ops:deploy", "domain:code", "tech:shell"]
       sql:
         label: "SQL"
         parser: "code_sql"
@@ -59,6 +69,8 @@ categories:
         codegraph_enabled: true
         template: "templates/doc_code.md"
         default_source_types: ["git", "local_dir"]
+        default_tag_type: "code"
+        default_tags: ["role:dev", "req:data_model", "domain:code", "tech:sql"]
       db_pkg_prc:
         label: "数据库存储过程PKG\\PRC"
         parser: "code_pkg_prc"
@@ -68,6 +80,8 @@ categories:
         codegraph_enabled: true
         template: "templates/doc_code.md"
         default_source_types: ["git", "export"]
+        default_tag_type: "code"
+        default_tags: ["role:dev", "req:data_model", "domain:code", "tech:plsql"]
       general:
         label: "通用代码 (兜底)"
         parser: "code_generic"
@@ -77,6 +91,8 @@ categories:
         codegraph_enabled: true
         template: "templates/doc_code.md"
         default_source_types: ["git", "local_dir"]
+        default_tag_type: "code"
+        default_tags: ["role:dev", "domain:code", "tech:generic"]
 
   product_doc:
     label: "产品类文档"
@@ -103,6 +119,8 @@ categories:
         default_source_types:
           - local_dir
           - upload
+        default_tag_type: "product_doc"
+        default_tags: ["role:dev", "stage:design", "domain:product"]
       deployment_arch:
         label: "部署架构图"
         parser: "doc_diagram"
@@ -125,6 +143,8 @@ categories:
         default_source_types:
           - local_dir
           - upload
+        default_tag_type: "product_doc"
+        default_tags: ["role:ops", "stage:design", "ops:deploy", "domain:product"]
       data_dictionary:
         label: "数据字典"
         parser: "doc_table"
@@ -143,6 +163,8 @@ categories:
           - local_dir
           - upload
           - git
+        default_tag_type: "product_doc"
+        default_tags: ["role:req", "req:data_model", "domain:data"]
       core_data_flow:
         label: "核心数据流向图"
         parser: "doc_diagram"
@@ -165,6 +187,8 @@ categories:
         default_source_types:
           - local_dir
           - upload
+        default_tag_type: "product_doc"
+        default_tags: ["role:req", "req:data_model", "domain:data"]
       online_api:
         label: "联机接口定义"
         parser: "doc_api"
@@ -182,6 +206,8 @@ categories:
           - git
           - local_dir
           - upload
+        default_tag_type: "product_doc"
+        default_tags: ["role:req", "req:interface_contract", "domain:product"]
       batch_api:
         label: "批量接口定义"
         parser: "doc_api"
@@ -199,6 +225,8 @@ categories:
           - git
           - local_dir
           - upload
+        default_tag_type: "product_doc"
+        default_tags: ["role:req", "req:interface_contract", "domain:product"]
       requirement_spec:
         label: "需求说明书"
         parser: "doc_office"
@@ -215,6 +243,8 @@ categories:
         default_source_types:
           - local_dir
           - upload
+        default_tag_type: "product_doc"
+        default_tags: ["role:req", "stage:plan", "domain:product"]
         extraction_profile: profile-1
       tech_design:
         label: "技术方案"
@@ -233,6 +263,8 @@ categories:
           - git
           - local_dir
           - upload
+        default_tag_type: "product_doc"
+        default_tags: ["role:dev", "stage:design", "domain:product"]
       user_story:
         label: "用户故事"
         parser: "doc_table"
@@ -250,6 +282,8 @@ categories:
         default_source_types:
           - export
           - local_dir
+        default_tag_type: "product_doc"
+        default_tags: ["role:pm", "req:acceptance", "domain:product"]
 
   log:
     label: "日志类"
@@ -261,6 +295,8 @@ categories:
         default_source_types:
           - export
           - local_dir
+        default_tag_type: "log"
+        default_tags: ["role:ops", "ops:incident", "domain:log"]
         redact_sensitive: true
       batch_log:
         label: "批量日志"
@@ -269,6 +305,8 @@ categories:
         default_source_types:
           - export
           - local_dir
+        default_tag_type: "log"
+        default_tags: ["role:ops", "ops:incident", "domain:log"]
         redact_sensitive: true
 
   test:
@@ -281,6 +319,8 @@ categories:
         default_source_types:
           - export
           - upload
+        default_tag_type: "test"
+        default_tags: ["role:test", "domain:test"]
       defect_drill_prod_issues:
         label: "功能测试问题、演练问题、生产问题"
         parser: "test_issue"
@@ -289,6 +329,8 @@ categories:
           - export
           - upload
           - local_dir
+        default_tag_type: "test"
+        default_tags: ["role:test", "ops:incident", "domain:test"]
       perf_test_points:
         label: "性能测试点"
         parser: "doc_office"
@@ -296,6 +338,8 @@ categories:
         default_source_types:
           - local_dir
           - upload
+        default_tag_type: "test"
+        default_tags: ["role:test", "ops:capacity", "domain:test"]
       non_func_test_points:
         label: "非功能测试点"
         parser: "doc_office"
@@ -303,6 +347,8 @@ categories:
         default_source_types:
           - local_dir
           - upload
+        default_tag_type: "test"
+        default_tags: ["role:test", "req:non_functional", "domain:test"]
 
   release:
     label: "版本类"
@@ -314,6 +360,8 @@ categories:
         default_source_types:
           - export
           - local_dir
+        default_tag_type: "release"
+        default_tags: ["role:ops", "stage:release", "ops:deploy", "domain:release"]
         redact_sensitive: true
       artifact_version:
         label: "制品库版本"
@@ -322,6 +370,8 @@ categories:
         default_source_types:
           - export
           - local_dir
+        default_tag_type: "release"
+        default_tags: ["role:ops", "stage:release", "domain:release"]
       pipeline_scan_issues:
         label: "版本流水线扫描问题"
         parser: "release_scan"
@@ -329,6 +379,8 @@ categories:
         default_source_types:
           - export
           - local_dir
+        default_tag_type: "release"
+        default_tags: ["role:ops", "stage:release", "ops:incident", "domain:release"]
 
   other:
     label: "其他类"
@@ -340,6 +392,8 @@ categories:
         default_source_types:
           - git
           - local_dir
+        default_tag_type: "config"
+        default_tags: ["role:ops", "ops:config", "domain:config"]
         redact_sensitive: true
       config_files:
         label: "配置文件"
@@ -348,6 +402,8 @@ categories:
         default_source_types:
           - git
           - local_dir
+        default_tag_type: "config"
+        default_tags: ["role:ops", "ops:config", "domain:config"]
         redact_sensitive: true
       product_health_profile:
         label: "产品健康档案"
@@ -356,6 +412,149 @@ categories:
         default_source_types:
           - local_dir
           - upload
+        default_tag_type: "product_doc"
+        default_tags: ["role:pm", "domain:product"]
+
+# 统一标签体系：所有标签形如 <namespace>:<value>（小写，value 可用 _ / -）
+# 治理层级：controlled（role/stage/ops/req，值域封闭）/ semi（domain/tech，可扩展）/ open（topic）
+tag_taxonomy:
+  role:
+    label: "工作视角"
+    description: "文档或代码符号面向的读者角色"
+    tier: "controlled"
+    values:
+      ops: {label: "运维", description: "部署、配置、监控与排障"}
+      req: {label: "需求分析", description: "需求、接口契约与验收"}
+      dev: {label: "开发", description: "实现与代码结构"}
+      test: {label: "测试", description: "用例、缺陷与验证"}
+      pm: {label: "产品", description: "产品规划与业务"}
+  stage:
+    label: "生命周期阶段"
+    description: "内容所属的研发/运维阶段"
+    tier: "controlled"
+    values:
+      plan: {label: "规划", description: "需求与规划阶段"}
+      design: {label: "设计", description: "方案与架构设计阶段"}
+      develop: {label: "开发", description: "编码实现阶段"}
+      test: {label: "测试", description: "测试与验证阶段"}
+      release: {label: "发布", description: "发布与版本阶段"}
+      operate: {label: "运行", description: "运行与运维阶段"}
+      deprecated: {label: "已废弃", description: "内容已失效，检索时默认排除"}
+  ops:
+    label: "运维维度"
+    description: "运维视角下的操作与关注点"
+    tier: "controlled"
+    values:
+      deploy: {label: "部署发布", description: "部署、发布与回滚操作"}
+      config: {label: "配置", description: "配置项、环境变量与参数"}
+      monitor: {label: "监控告警", description: "监控指标与告警规则"}
+      backup: {label: "备份恢复", description: "备份与恢复流程"}
+      incident: {label: "故障排障", description: "故障定位与处理"}
+      rollback: {label: "回滚", description: "版本回滚"}
+      capacity: {label: "容量性能", description: "容量与性能治理"}
+  req:
+    label: "需求维度"
+    description: "需求分析视角下的关注点"
+    tier: "controlled"
+    values:
+      interface_contract: {label: "接口契约", description: "联机/批量接口定义与契约"}
+      data_model: {label: "数据模型", description: "表结构、数据字典与数据流"}
+      business_rule: {label: "业务规则", description: "业务规则与校验逻辑"}
+      acceptance: {label: "验收标准", description: "用户故事与验收条件"}
+      non_functional: {label: "非功能", description: "性能、安全、可用性等非功能需求"}
+      integration: {label: "集成", description: "系统间集成与依赖"}
+  domain:
+    label: "业务/内容域"
+    description: "半受控：内建常见域，可由规则/AST/LLM 扩展"
+    tier: "semi"
+    values:
+      code: {label: "代码", description: "源代码与代码结构"}
+      config: {label: "配置", description: "配置与环境定义"}
+      log: {label: "日志", description: "运行日志与问题记录"}
+      test: {label: "测试", description: "测试资产"}
+      release: {label: "版本", description: "版本与制品"}
+      product: {label: "产品", description: "产品与需求文档"}
+      data: {label: "数据", description: "数据模型与数据流"}
+      infra: {label: "基础设施", description: "主机、网络与中间件"}
+  tech:
+    label: "技术栈"
+    description: "半受控：内建常见技术栈，可扩展"
+    tier: "semi"
+    values:
+      java: {label: "Java", description: "Java 语言"}
+      js_ts: {label: "JS/TS", description: "JavaScript / TypeScript"}
+      vue: {label: "Vue", description: "Vue 前端"}
+      python: {label: "Python", description: "Python 语言"}
+      shell: {label: "Shell", description: "Shell 脚本"}
+      sql: {label: "SQL", description: "SQL"}
+      plsql: {label: "PL/SQL", description: "数据库存储过程"}
+      generic: {label: "通用代码", description: "其他编程语言"}
+      kubernetes: {label: "Kubernetes", description: "容器编排"}
+      oracle: {label: "Oracle", description: "Oracle 数据库"}
+      spring: {label: "Spring", description: "Spring 框架"}
+      redis: {label: "Redis", description: "Redis 缓存"}
+      mq: {label: "消息队列", description: "消息中间件"}
+  topic:
+    label: "主题"
+    description: "开放命名空间：未命中别名的无前缀标签统一归入 topic:<slug>"
+    tier: "open"
+    values: {}
+
+# 别名表（大小写不敏感）：中文/简称标签归一为受控命名空间标签
+tag_aliases:
+  运维: role:ops
+  ops: role:ops
+  "运维视角": role:ops
+  需求: role:req
+  需求分析: role:req
+  req: role:req
+  开发: role:dev
+  dev: role:dev
+  测试: role:test
+  test: role:test
+  产品: role:pm
+  pm: role:pm
+  部署: ops:deploy
+  发布: stage:release
+  上线: ops:deploy
+  配置: ops:config
+  监控: ops:monitor
+  告警: ops:monitor
+  排障: ops:incident
+  故障: ops:incident
+  回滚: ops:rollback
+  容量: ops:capacity
+  接口契约: req:interface_contract
+  接口: req:interface_contract
+  数据模型: req:data_model
+  业务规则: req:business_rule
+  验收: req:acceptance
+  非功能: req:non_functional
+  废弃: stage:deprecated
+  已废弃: stage:deprecated
+
+# 视角预设：--preset / Web 视角切换器展开为固定标签集（可被 kb-cli.yaml search.presets 覆盖）
+tag_presets:
+  req:
+    label: "需求分析视角"
+    description: "面向需求、接口契约、数据模型与验收的文档与代码"
+    tags: ["role:req"]
+    exclude_tags: ["stage:deprecated"]
+  dev:
+    label: "编码视角"
+    description: "面向实现、代码结构与配置的开发视角"
+    tags: ["role:dev"]
+    exclude_tags: ["stage:deprecated"]
+  test:
+    label: "测试视角"
+    description: "面向用例、缺陷与验证的测试视角"
+    tags: ["role:test"]
+    exclude_tags: ["stage:deprecated"]
+  ops:
+    label: "运维视角"
+    description: "面向部署、配置、监控与排障的文档与代码"
+    tags: ["role:ops"]
+    exclude_tags: ["stage:deprecated"]
 
 # 非 Git 文件名版本/日期后缀剥离正则（用于归一生成稳定 source_key）
 # 若同目录同时存在多个文件归一后命中同一 source_key，sync 报错并提示人工清理或用 kb-cli update 显式绑定

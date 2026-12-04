@@ -32,6 +32,7 @@ from kb_cli.core.pipeline.sources import add_source, compute_degraded_sources, g
 from kb_cli.core.pipeline.sync import sync_sources
 from kb_cli.core.pipeline.update import update_document
 from kb_cli.core.pipeline.validate import validate_docs
+from kb_cli.core.tags import list_tag_catalog, retag_docs, tag_facets
 
 
 @dataclass
@@ -49,8 +50,10 @@ source_app = typer.Typer(help="Manage data sources in kb/sources/registry.yaml."
 pipeline_app = typer.Typer(help="Run full governance pipeline.", no_args_is_help=True)
 extract_app = typer.Typer(help="Manage asynchronous Agent knowledge extraction jobs.", no_args_is_help=True)
 skills_app = typer.Typer(help="Manage read-only Agent query skills and AGENTS.md instructions.", no_args_is_help=True)
+tags_app = typer.Typer(help="Inspect and re-evaluate namespaced tags.", no_args_is_help=True)
 app.add_typer(source_app, name="source")
 app.add_typer(skills_app, name="skills")
+app.add_typer(tags_app, name="tags")
 app.add_typer(pipeline_app, name="pipeline")
 app.add_typer(extract_app, name="extract")
 
@@ -661,6 +664,131 @@ def _split_csv(val: str | None) -> list[str] | None:
     return parts or None
 
 
+def _run_tags_read(
+    *,
+    command_name: str,
+    json_mode: bool,
+    root: Path,
+    fn: Callable[[Path], tuple[dict[str, Any], str]],
+) -> None:
+    """Run a read-only tags command under LOCK_SH, reporting degraded sources."""
+    gen_id: int | None = None
+    degraded: list[dict[str, Any]] = []
+    try:
+        ws = require_workspace(root)
+        with workspace_lock(ws, exclusive=False):
+            degraded = compute_degraded_sources(ws)
+            data, human_text = fn(ws)
+        if isinstance(data, dict):
+            gen_id = data.get("generation_id")
+        emit_response(
+            json_mode=json_mode,
+            command=command_name,
+            ok=True,
+            generation_id=gen_id,
+            degraded_sources=degraded,
+            data=data,
+            human_text=human_text,
+        )
+    except KBError as exc:
+        emit_response(
+            json_mode=json_mode,
+            command=command_name,
+            ok=False,
+            generation_id=gen_id,
+            degraded_sources=degraded,
+            data=exc.details or {},
+            errors=[exc.to_dict()],
+            exit_code=exc.exit_code,
+        )
+
+
+@tags_app.command("list")
+def cmd_tags_list(
+    ctx: typer.Context,
+    root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
+    json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
+) -> None:
+    """List configured tag namespaces, controlled values, aliases, and presets."""
+    root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
+
+    def _exec(ws: Path) -> tuple[dict[str, Any], str]:
+        data = list_tag_catalog(ws)
+        lines = [
+            f"- {ns['namespace']} ({ns.get('tier') or 'semi'}): {len(ns['values'])} value(s)"
+            for ns in data["namespaces"]
+        ]
+        lines += [f"- preset {p['name']}: {', '.join(p['tags']) or '-'}" for p in data["presets"]]
+        return data, "\n".join(lines) if lines else "No tag taxonomy configured."
+
+    _run_tags_read(command_name="tags list", json_mode=json_mode, root=root, fn=_exec)
+
+
+@tags_app.command("facets")
+def cmd_tags_facets(
+    ctx: typer.Context,
+    category: str | None = typer.Option(None, "--category", help="Comma-separated category filter."),
+    scenario: str | None = typer.Option(None, "--scenario", help="Comma-separated scenario filter."),
+    status: str | None = typer.Option(None, "--status", help="Status filter."),
+    preset: str | None = typer.Option(None, "--preset", help="Perspective preset (req / dev / test / ops)."),
+    tags: str | None = typer.Option(None, "--tags", help="Comma-separated tag filter."),
+    tag_mode: str | None = typer.Option(None, "--tag-mode", help="all|any (default from kb-cli.yaml)."),
+    include_needs_review: bool = typer.Option(False, "--include-needs-review", help="Include needs_review docs."),
+    exclude_needs_review: bool = typer.Option(False, "--exclude-needs-review", help="Exclude needs_review docs."),
+    root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
+    json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
+) -> None:
+    """Report document and symbol tag counts grouped by namespace."""
+    root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
+    nr = _resolve_nr_flag(include_needs_review, exclude_needs_review)
+
+    def _exec(ws: Path) -> tuple[dict[str, Any], str]:
+        data = tag_facets(
+            ws,
+            categories=_split_csv(category),
+            scenarios=_split_csv(scenario),
+            status=status,
+            preset=preset,
+            tags=_split_csv(tags),
+            tag_mode=tag_mode,
+            include_needs_review=nr,
+        )
+        if not data.get("index_ready"):
+            return data, "Index not ready. Run 'kb-cli index' first."
+        lines = [
+            f"- {item['tag']} docs={item['documents']} symbols={item['symbols']}"
+            for ns_items in data["namespaces"].values()
+            for item in ns_items
+        ]
+        return data, "\n".join(lines) if lines else "No tags indexed."
+
+    _run_tags_read(command_name="tags facets", json_mode=json_mode, root=root, fn=_exec)
+
+
+@tags_app.command("retag")
+def cmd_tags_retag(
+    ctx: typer.Context,
+    doc_id: str | None = typer.Option(None, "--doc", help="Retag a specific doc_id."),
+    force: bool = typer.Option(False, "--force", help="Retag documents with lock_human_edits enabled."),
+    root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
+    json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
+) -> None:
+    """Re-evaluate deterministic rule tags on kb/docs/ without requiring staging."""
+    root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
+
+    def _exec() -> tuple[dict[str, Any], str]:
+        ws = require_workspace(root)
+        with workspace_lock(ws, exclusive=True):
+            res = retag_docs(ws, doc_id=doc_id, force=force)
+        text = (
+            f"Retagged {len(res['retagged'])} doc(s), unchanged={len(res['unchanged'])}, "
+            f"skipped_locked={len(res['skipped_locked'])}"
+        )
+        return res, text
+
+    _run_command(command_name="tags retag", json_mode=json_mode, fn=_exec)
+
+
 def _resolve_nr_flag(include_nr: bool, exclude_nr: bool) -> bool | None:
     if include_nr and exclude_nr:
         raise KBError(code="INVALID_ARGUMENTS", message="Cannot pass both --include-needs-review and --exclude-needs-review.")
@@ -677,7 +805,11 @@ def cmd_browse(
     category: str | None = typer.Option(None, "--category", help="Comma-separated category filter."),
     scenario: str | None = typer.Option(None, "--scenario", help="Comma-separated scenario filter."),
     tag_type: str | None = typer.Option(None, "--tag-type", help="Tag type filter."),
-    tags: str | None = typer.Option(None, "--tags", help="Comma-separated tags filter."),
+    tags: str | None = typer.Option(None, "--tags", help="Comma-separated tags filter (alias-normalized)."),
+    tag_mode: str | None = typer.Option(None, "--tag-mode", help="Tag combination mode: all|any (default from kb-cli.yaml)."),
+    exclude_tags: str | None = typer.Option(None, "--exclude-tags", help="Comma-separated tags to exclude."),
+    preset: str | None = typer.Option(None, "--preset", help="Perspective preset (req / dev / test / ops)."),
+    include_symbols: bool = typer.Option(False, "--include-symbols", help="Include matching code symbols."),
     owner: str | None = typer.Option(None, "--owner", help="Owner filter."),
     status: str | None = typer.Option(None, "--status", help="Status filter."),
     include_needs_review: bool = typer.Option(False, "--include-needs-review", help="Include needs_review docs."),
@@ -702,6 +834,10 @@ def cmd_browse(
                 scenarios=_split_csv(scenario),
                 tag_type=tag_type,
                 tags=_split_csv(tags),
+                tag_mode=tag_mode,
+                exclude_tags=_split_csv(exclude_tags),
+                preset=preset,
+                include_symbols=include_symbols,
                 owner=owner,
                 status=status,
                 include_needs_review=nr,
@@ -740,7 +876,11 @@ def cmd_search(
     category: str | None = typer.Option(None, "--category", help="Comma-separated category filter."),
     scenario: str | None = typer.Option(None, "--scenario", help="Comma-separated scenario filter."),
     tag_type: str | None = typer.Option(None, "--tag-type", help="Tag type filter."),
-    tags: str | None = typer.Option(None, "--tags", help="Comma-separated tags filter."),
+    tags: str | None = typer.Option(None, "--tags", help="Comma-separated tags filter (alias-normalized)."),
+    tag_mode: str | None = typer.Option(None, "--tag-mode", help="Tag combination mode: all|any (default from kb-cli.yaml)."),
+    exclude_tags: str | None = typer.Option(None, "--exclude-tags", help="Comma-separated tags to exclude."),
+    preset: str | None = typer.Option(None, "--preset", help="Perspective preset (req / dev / test / ops)."),
+    include_symbols: bool = typer.Option(False, "--include-symbols", help="Include matching code symbols."),
     entity: str | None = typer.Option(None, "--entity", help="Entity filter."),
     related_to: str | None = typer.Option(None, "--related-to", help="Filter to docs related to doc_id."),
     status: str | None = typer.Option(None, "--status", help="Status filter."),
@@ -768,6 +908,10 @@ def cmd_search(
                 scenarios=_split_csv(scenario),
                 tag_type=tag_type,
                 tags=_split_csv(tags),
+                tag_mode=tag_mode,
+                exclude_tags=_split_csv(exclude_tags),
+                preset=preset,
+                include_symbols=include_symbols,
                 entity=entity,
                 related_to=related_to,
                 status=status,

@@ -10,9 +10,47 @@ allowed-tools: Bash(kb-cli:*)
 
 ## 只读权限边界
 
-- **仅允许只读命令**：`browse`、`search`、`codegraph`、`fetch`、`expand`、`source status`。
-- **严禁**：读取 `kb/sources/archive/`，或调用任何写入命令（`sync`、`ingest`、`normalize`、`meta`、`index`、`merge`、`review`、`update`、`init`、`source add`、`pipeline run`）。
+- **仅允许只读命令**：`browse`、`search`、`codegraph`、`fetch`、`expand`、`tags list`、`tags facets`、`source status`。
+- **严禁**：读取 `kb/sources/archive/`，或调用任何写入命令（`sync`、`ingest`、`normalize`、`meta`、`index`、`merge`、`review`、`update`、`init`、`source add`、`tags retag`、`pipeline run`）。
 - **宿主隔离说明**：本规范属于行为约束层；若宿主 Agent 额外开放了通用 Shell 或文件读取工具，需配合宿主工具/路径白名单才能实现硬隔离。
+
+## 视角路由（需求分析 / 编码 / 测试 / 运维）
+
+先判断提问视角，再用预设标签缩圈，避免把不同角色的内容混在一起。视角顺序固定为
+**需求分析 → 编码 → 测试 → 运维**（`tags list` 的 `presets[]` 即按此顺序返回；自定义预设追加在后）：
+
+| 视角 | `--preset` | 关注内容 | 常用细化标签 |
+|---|---|---|---|
+| 需求分析 | `req` | 需求说明书、接口契约、数据模型、验收 | `req:interface_contract`、`req:data_model`、`req:acceptance`、`req:non_functional` |
+| 编码 | `dev` | 实现、代码结构与配置 | `domain:code`、`tech:*`、`ops:config` |
+| 测试 | `test` | 用例、缺陷与验证 | `role:test`、`domain:test`、`req:acceptance` |
+| 运维 | `ops` | 部署、配置、监控、排障 | `ops:deploy`、`ops:config`、`ops:monitor`、`ops:incident` |
+
+```bash
+# 需求分析视角：需求说明书、接口契约、数据模型、验收
+kb-cli browse --preset req --json
+kb-cli search "订单" --preset req --tags req:interface_contract --json
+
+# 编码视角：实现与代码结构
+kb-cli browse --preset dev --include-symbols --json
+kb-cli search "PaymentService" --preset dev --tags tech:java --include-symbols --json
+
+# 测试视角：用例、缺陷与验证
+kb-cli browse --preset test --json
+kb-cli search "回归" --preset test --json
+
+# 运维视角：部署、配置、监控、排障
+kb-cli browse --preset ops --include-symbols --json
+kb-cli search "timeout" --preset ops --tags ops:config --tag-mode all --json
+
+# 先看标签分布，再决定从哪个命名空间缩圈
+kb-cli tags facets --preset ops --json
+kb-cli tags list --json
+```
+
+- `--preset` 展开的标签始终与显式 `--tags` 取交集，`--exclude-tags` 优先级最高，预设通常已默认排除 `stage:deprecated`。
+- `--tags` 默认 `all`（交集），`--tag-mode any` 为并集；标签别名会先归一（`运维` → `role:ops`、`需求` → `role:req`、`开发` → `role:dev`、`测试` → `role:test`）。
+- 响应里的 `applied_tags` 是归一后的真实过滤集，引用命中范围时应以它为准，不要复述用户原始输入。
 
 ## 渐进式取数流程
 

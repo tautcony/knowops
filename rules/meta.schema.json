@@ -57,7 +57,30 @@
     "tags": {
       "type": "array",
       "items": { "type": "string", "minLength": 1, "maxLength": 64 },
-      "uniqueItems": true
+      "uniqueItems": true,
+      "description": "确定性规则标签与 AST 派生标签（origin=rule/ast）"
+    },
+    "llm_tags": {
+      "type": "array",
+      "default": [],
+      "items": { "type": "string", "minLength": 1, "maxLength": 64 },
+      "uniqueItems": true,
+      "description": "LLM 提炼产出的标签（origin=llm），与 tags/curated.extra_tags 合并后生效"
+    },
+    "llm_tag_details": {
+      "type": "array",
+      "default": [],
+      "description": "LLM 标签置信度与理由（可选），供 index.sqlite 落库 confidence",
+      "items": {
+        "type": "object",
+        "required": ["tag"],
+        "additionalProperties": false,
+        "properties": {
+          "tag": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "confidence": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+          "reason": { "type": ["string", "null"] }
+        }
+      }
     },
     "entities": {
       "type": "array",
@@ -202,8 +225,16 @@
         "extra_tags": {
           "type": "array",
           "default": [],
-          "items": { "type": "string" },
-          "uniqueItems": true
+          "items": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "uniqueItems": true,
+          "description": "人工追加标签（origin=curated），自动治理不得覆盖"
+        },
+        "excluded_tags": {
+          "type": "array",
+          "default": [],
+          "items": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "uniqueItems": true,
+          "description": "人工排除标签；命中者不进入生效标签集，自动治理不得重新加入"
         },
         "reviewer": { "type": ["string", "null"] },
         "reviewed_at": { "type": ["string", "null"], "format": "date-time" }

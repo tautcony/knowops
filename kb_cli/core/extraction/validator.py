@@ -9,12 +9,86 @@ from typing import Any
 from kb_cli.core.extraction.state import ENH_END, ENH_START
 from kb_cli.core.envelope import EXIT_VALIDATION_FAILED, KBError
 from kb_cli.core.redact import detect_unredacted_secrets
+from kb_cli.core.tags import normalize_tag, validate_tag
 
 _VALID_KINDS = {"fact", "conflict", "open_question"}
 
 
 def _norm_ws(text: str) -> str:
     return " ".join(text.split())
+
+
+def _raw_tag_value(entry: Any) -> tuple[str, float | None, str | None]:
+    if isinstance(entry, dict):
+        raw = str(entry.get("tag") or "").strip()
+        conf = entry.get("confidence")
+        reason = entry.get("reason")
+        return (
+            raw,
+            float(conf) if isinstance(conf, (int, float)) else None,
+            str(reason) if reason else None,
+        )
+    return str(entry or "").strip(), None, None
+
+
+def collect_suggested_tags(
+    candidate: dict[str, Any],
+    taxonomy: dict[str, Any] | None = None,
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """Normalize ``suggested_tags`` (and per-item ``tags``) into llm_tags + tag details."""
+    tags: list[str] = []
+    details: list[dict[str, Any]] = []
+
+    def _add(raw: Any) -> None:
+        value, conf, reason = _raw_tag_value(raw)
+        norm = normalize_tag(value, taxonomy)
+        if not norm:
+            return
+        if norm not in tags:
+            tags.append(norm)
+        detail: dict[str, Any] = {"tag": norm}
+        if conf is not None:
+            detail["confidence"] = max(0.0, min(1.0, conf))
+        if reason:
+            detail["reason"] = reason
+        if len(detail) > 1 and not any(d["tag"] == norm for d in details):
+            details.append(detail)
+
+    for entry in candidate.get("suggested_tags") or []:
+        _add(entry)
+    for item in candidate.get("items") or []:
+        if isinstance(item, dict):
+            for entry in item.get("tags") or []:
+                _add(entry)
+    return tags, details
+
+
+def _validate_tag_list(
+    values: Any,
+    field: str,
+    taxonomy: dict[str, Any] | None,
+    errors: list[str],
+) -> None:
+    if values is None:
+        return
+    if not isinstance(values, list):
+        errors.append(f"{field}: must be a list.")
+        return
+    for idx, entry in enumerate(values):
+        if isinstance(entry, dict):
+            if not str(entry.get("tag") or "").strip():
+                errors.append(f"{field}[{idx}]: object form requires a non-empty 'tag'.")
+                continue
+        elif not isinstance(entry, str):
+            errors.append(f"{field}[{idx}]: must be a string or {{tag, confidence, reason}} object.")
+            continue
+        raw, _conf, _reason = _raw_tag_value(entry)
+        ok, _norm, reason = validate_tag(raw, taxonomy)
+        if not ok:
+            errors.append(f"{field}[{idx}]: invalid tag '{raw}' ({reason}).")
+            continue
+        if detect_unredacted_secrets(raw):
+            errors.append(f"{field}[{idx}]: unredacted secret detected in tag.")
 
 
 def load_snapshot_inputs(snapshot_dir: Path) -> dict[str, list[str]]:
@@ -42,8 +116,15 @@ def load_snapshot_inputs(snapshot_dir: Path) -> dict[str, list[str]]:
     return result
 
 
-def validate_candidate(candidate: dict[str, Any], inputs_map: dict[str, list[str]]) -> list[str]:
-    """Validate candidate JSON against evidence snapshots and redaction rules.
+def validate_candidate(
+    candidate: dict[str, Any],
+    inputs_map: dict[str, list[str]],
+    taxonomy: dict[str, Any] | None = None,
+) -> list[str]:
+    """Validate candidate JSON against evidence snapshots, tag rules, and redaction rules.
+
+    `taxonomy` is optional for backward compatibility; when provided, `suggested_tags`
+    and per-item `tags` are validated against the controlled tag namespaces.
 
     Returns a list of error strings (empty if valid).
     """
@@ -54,6 +135,8 @@ def validate_candidate(candidate: dict[str, Any], inputs_map: dict[str, list[str
     items = candidate.get("items")
     if not isinstance(items, list) or len(items) == 0:
         return ["Candidate output must contain a non-empty 'items' list."]
+
+    _validate_tag_list(candidate.get("suggested_tags"), "suggested_tags", taxonomy, errors)
 
     for idx, item in enumerate(items):
         prefix = f"items[{idx}]"
@@ -74,6 +157,8 @@ def validate_candidate(candidate: dict[str, Any], inputs_map: dict[str, list[str
             leaks = detect_unredacted_secrets(text_val)
             if leaks:
                 errors.append(f"{prefix}.{field_name}: unredacted secret detected ({leaks[0].rule_type}).")
+
+        _validate_tag_list(item.get("tags"), f"{prefix}.tags", taxonomy, errors)
 
         evidences = item.get("evidences") or []
         if kind in ("fact", "conflict") and (not isinstance(evidences, list) or len(evidences) == 0):
@@ -116,8 +201,12 @@ def validate_candidate(candidate: dict[str, Any], inputs_map: dict[str, list[str
     return errors
 
 
-def assert_valid_candidate(candidate: dict[str, Any], inputs_map: dict[str, list[str]]) -> None:
-    errs = validate_candidate(candidate, inputs_map)
+def assert_valid_candidate(
+    candidate: dict[str, Any],
+    inputs_map: dict[str, list[str]],
+    taxonomy: dict[str, Any] | None = None,
+) -> None:
+    errs = validate_candidate(candidate, inputs_map, taxonomy)
     if errs:
         raise KBError(
             code="EXTRACTMENT_VALIDATION_FAILED",
