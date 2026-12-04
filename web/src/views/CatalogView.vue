@@ -97,6 +97,7 @@
           <n-data-table
             v-else
             remote
+            size="small"
             :columns="columns"
             :data="docs"
             :loading="loading"
@@ -356,14 +357,17 @@ const columns = [
     ellipsis: { tooltip: true },
     render: (row: any) =>
       h(
-        NButton,
+        'a',
         {
-          text: true,
-          type: 'primary',
-          style: 'max-width: 100%; justify-content: flex-start;',
-          onClick: () => router.push(`/docs/${row.doc_id}`),
+          href: 'javascript:void(0)',
+          title: row.title || row.doc_id,
+          style: 'display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #18a058; text-decoration: none; line-height: 1.6; vertical-align: middle;',
+          onClick: (e: Event) => {
+            e.preventDefault()
+            router.push(`/docs/${row.doc_id}`)
+          },
         },
-        { default: () => row.title || row.doc_id },
+        row.title || row.doc_id,
       ),
   },
   {

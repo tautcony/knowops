@@ -6,7 +6,7 @@
       <n-button @click="loadJobs" :loading="loading">刷新</n-button>
     </n-space>
 
-    <n-data-table :columns="columns" :data="jobs" :loading="loading" :row-key="(r: any) => r.job_id" :scroll-x="1150" />
+    <n-data-table :columns="columns" :data="jobs" :loading="loading" :row-key="(r: any) => r.job_id" :scroll-x="1150" size="small" />
     <n-space justify="end" style="margin-top: 12px">
       <n-pagination
         v-model:page="page"

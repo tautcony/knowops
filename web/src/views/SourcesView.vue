@@ -9,7 +9,14 @@
         <n-alert v-if="degradedSources.length > 0" type="warning" style="margin-bottom: 12px">
           存在降级数据源：{{ degradedSources.map((source) => source.source_id || source.id).join(', ') }}
         </n-alert>
-        <n-data-table :columns="columns" :data="sources" :loading="loading" :row-key="(row: any) => row.id" :scroll-x="1120" />
+        <n-data-table
+          :columns="columns"
+          :data="sources"
+          :loading="loading"
+          :row-key="(row: any) => row.id"
+          :scroll-x="1240"
+          size="small"
+        />
       </n-tab-pane>
       <n-tab-pane name="registry" tab="来源配置" display-directive="show:lazy">
         <SourceRegistry />
@@ -135,43 +142,55 @@ function triggerUpload(sourceId: string) {
 }
 
 const columns = [
-  { title: 'ID', key: 'id', width: 160 },
+  { title: 'ID', key: 'id', width: 180, ellipsis: { tooltip: true } },
   {
     title: '类型',
     key: 'type',
-    width: 100,
+    width: 90,
     render: (row: any) => h(NTag, { size: 'small', type: 'info' }, { default: () => row.type }),
   },
   {
     title: '地址 / 路径',
     key: 'location',
+    minWidth: 180,
     ellipsis: { tooltip: true },
     render: (row: any) => row.path || row.url || '-',
   },
   {
     title: 'Commit SHA',
     key: 'processed_commit_sha',
-    render: (row: any) => row.processed_commit_sha ? String(row.processed_commit_sha).slice(0, 10) : '-',
+    width: 120,
+    render: (row: any) => (row.processed_commit_sha ? String(row.processed_commit_sha).slice(0, 10) : '-'),
   },
   {
     title: '最近同步',
     key: 'last_sync_at',
-    render: (row: any) => h('div', { title: row.last_error || undefined }, [
-      row.last_sync_at || '尚未同步',
-      row.last_error ? h(NTag, { type: 'error', size: 'tiny', style: 'margin-left: 6px' }, { default: () => '有错误' }) : null,
-    ]),
+    width: 210,
+    render: (row: any) =>
+      h(
+        'div',
+        {
+          title: row.last_error || undefined,
+          style: 'display: flex; align-items: center; gap: 6px; white-space: nowrap',
+        },
+        [
+          h('span', null, row.last_sync_at || '尚未同步'),
+          row.last_error ? h(NTag, { type: 'error', size: 'tiny' }, { default: () => '有错误' }) : null,
+        ],
+      ),
   },
   {
     title: '待合并 / 不支持',
     key: 'counts',
+    width: 130,
     render: (row: any) => `${row.pending_merge_count || 0} / ${row.unsupported_count || 0}`,
   },
   {
     title: '操作',
     key: 'actions',
-    width: 390,
+    width: 320,
     render: (row: any) =>
-      h('div', { style: 'display: flex; align-items: center; gap: 8px; flex-wrap: wrap' }, [
+      h('div', { style: 'display: flex; align-items: center; gap: 8px; flex-wrap: nowrap' }, [
         ...(row.type === 'upload'
           ? [
               h(

@@ -9,16 +9,16 @@
 
     <n-tabs v-model:value="activeTab" type="line">
       <n-tab-pane name="pending_merge" :tab="`待合并 (${pendingMerge.length})`">
-        <n-data-table :columns="mergeColumns" :data="pendingMerge" :loading="loading" />
+        <n-data-table size="small" :columns="mergeColumns" :data="pendingMerge" :loading="loading" :scroll-x="820" />
       </n-tab-pane>
       <n-tab-pane name="needs_review" :tab="`待复核 (${needsReview.length})`">
-        <n-data-table :columns="docColumns" :data="needsReview" :loading="loading" />
+        <n-data-table size="small" :columns="docColumns" :data="needsReview" :loading="loading" :scroll-x="860" />
       </n-tab-pane>
       <n-tab-pane name="violations" :tab="`校验报错 (${violations.length})`">
-        <n-data-table :columns="violationColumns" :data="violations" :loading="loading" />
+        <n-data-table size="small" :columns="violationColumns" :data="violations" :loading="loading" :scroll-x="900" />
       </n-tab-pane>
       <n-tab-pane name="deprecated" :tab="`已废弃 (${deprecated.length})`">
-        <n-data-table :columns="docColumns" :data="deprecated" :loading="loading" />
+        <n-data-table size="small" :columns="docColumns" :data="deprecated" :loading="loading" :scroll-x="860" />
       </n-tab-pane>
     </n-tabs>
 
@@ -177,16 +177,18 @@ async function rerunGovernance(docId: string) {
 }
 
 const mergeColumns = [
-  { title: 'Doc ID', key: 'doc_id' },
+  { title: 'Doc ID', key: 'doc_id', minWidth: 240, ellipsis: { tooltip: true } },
   {
     title: '来源',
     key: 'merge_kind',
+    width: 200,
     render: (r: any) =>
       h(NTag, { size: 'small', type: r.job_id ? 'info' : 'warning' }, { default: () => (r.job_id ? `Agent (${r.job_id})` : '上游 .proposed') }),
   },
   {
     title: '操作',
     key: 'actions',
+    width: 140,
     render: (r: any) =>
       h(NButton, {
         size: 'small',
@@ -197,15 +199,15 @@ const mergeColumns = [
 ]
 
 const violationColumns = [
-  { title: 'Doc ID', key: 'doc_id' },
-  { title: '规则', key: 'rule', width: 180 },
-  { title: '错误信息', key: 'message' },
+  { title: 'Doc ID', key: 'doc_id', minWidth: 200, ellipsis: { tooltip: true } },
+  { title: '规则', key: 'rule', width: 180, ellipsis: { tooltip: true } },
+  { title: '错误信息', key: 'message', minWidth: 240, ellipsis: { tooltip: true } },
   {
     title: '操作',
     key: 'actions',
     width: 180,
     render: (r: any) =>
-      h(NSpace, null, {
+      h(NSpace, { wrap: false }, {
         default: () => [
           h(NButton, { size: 'small', onClick: () => router.push(`/docs/${r.doc_id}`) }, { default: () => '查看' }),
           h(NButton, { size: 'small', type: 'primary', onClick: () => rerunGovernance(r.doc_id) }, { default: () => '重跑校验' }),
@@ -218,12 +220,26 @@ const docColumns = [
   {
     title: '文档',
     key: 'doc_id',
+    minWidth: 240,
+    ellipsis: { tooltip: true },
     render: (r: any) =>
-      h(NButton, { text: true, type: 'primary', onClick: () => router.push(`/docs/${r.doc_id}`) }, { default: () => r.title || r.doc_id }),
+      h(
+        'a',
+        {
+          href: 'javascript:void(0)',
+          title: r.title || r.doc_id,
+          style: 'display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #18a058; text-decoration: none; line-height: 1.6; vertical-align: middle;',
+          onClick: (e: Event) => {
+            e.preventDefault()
+            router.push(`/docs/${r.doc_id}`)
+          },
+        },
+        r.title || r.doc_id,
+      ),
   },
-  { title: '分类/场景', key: 'cat', render: (r: any) => `${r.category}/${r.scenario}` },
-  { title: '状态', key: 'status' },
-  { title: '更新时间', key: 'updated_at' },
+  { title: '分类/场景', key: 'cat', width: 200, ellipsis: { tooltip: true }, render: (r: any) => `${r.category}/${r.scenario}` },
+  { title: '状态', key: 'status', width: 110 },
+  { title: '更新时间', key: 'updated_at', width: 190 },
 ]
 
 onMounted(() => loadReport(false))

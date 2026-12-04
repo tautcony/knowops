@@ -8,7 +8,7 @@
     :data="syncJobs"
     :loading="jobsLoading"
     :row-key="(row: any) => row.job_id"
-    :scroll-x="1050"
+    :scroll-x="1180"
     size="small"
   />
   <n-space justify="end" style="margin-top: 12px">
@@ -213,8 +213,8 @@ async function retrySync(source: string) {
 }
 
 const jobColumns = [
-  { title: 'Job ID', key: 'job_id', width: 160 },
-  { title: '数据源', key: 'source_id', width: 150 },
+  { title: 'Job ID', key: 'job_id', width: 160, ellipsis: { tooltip: true } },
+  { title: '数据源', key: 'source_id', width: 160, ellipsis: { tooltip: true } },
   {
     title: '模式',
     key: 'full',
@@ -247,7 +247,7 @@ const jobColumns = [
     render: (row: any) =>
       row.counts ? `${row.counts.succeeded_count} / ${row.counts.pending_merge_count} / ${row.counts.failed_count}` : '-',
   },
-  { title: '创建时间', key: 'created_at' },
+  { title: '创建时间', key: 'created_at', width: 190 },
   {
     title: '操作',
     key: 'actions',

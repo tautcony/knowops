@@ -52,6 +52,7 @@
         :loading="loading"
         :row-key="(r: any) => r.id"
         :pagination="{ pageSize: 20 }"
+        :scroll-x="840"
         size="small"
       />
     </n-card>
