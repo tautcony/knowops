@@ -48,14 +48,58 @@
             <n-timeline-item
               v-for="ev in jobEvents"
               :key="ev.event_id"
-              :title="`#${ev.event_id} [${ev.phase}] ${ev.event_type}`"
+              :type="eventTimelineType(ev)"
               :time="ev.created_at"
             >
-              <MarkdownPreview
-                v-if="ev.event_type === 'message_update' || ev.event_type === 'tool_call'"
-                :content="ev.message || ''"
-              />
-              <div v-else style="white-space: pre-wrap; word-break: break-word">{{ ev.message }}</div>
+              <template #header>
+                <n-space align="center" size="small">
+                  <n-tag size="tiny" :type="eventTimelineType(ev)">{{ ev.event_type }}</n-tag>
+                  <span style="font-weight: 600; font-size: 13px">#{{ ev.event_id }} [{{ ev.phase }}]</span>
+                </n-space>
+              </template>
+
+              <!-- Collapsible Tool Call Card -->
+              <n-collapse v-if="isToolEvent(ev)" style="margin-top: 4px">
+                <n-collapse-item :name="ev.event_id">
+                  <template #header>
+                    <n-space align="center" size="small" :wrap="false" style="max-width: 440px">
+                      <n-tag size="tiny" type="info">{{ parseToolEvent(ev).toolName }}</n-tag>
+                      <n-tag size="tiny" :type="toolStatusTagType(parseToolEvent(ev).status)">
+                        {{ parseToolEvent(ev).status }}
+                      </n-tag>
+                      <span class="ev-preview-text">{{ parseToolEvent(ev).summary }}</span>
+                    </n-space>
+                  </template>
+                  <div class="tool-detail-box">
+                    <div v-if="parseToolEvent(ev).argsText" style="margin-bottom: 6px">
+                      <div class="detail-label">参数 (Args)</div>
+                      <n-code :code="parseToolEvent(ev).argsText" language="json" word-wrap />
+                    </div>
+                    <div v-if="parseToolEvent(ev).resultText">
+                      <div class="detail-label">输出 (Result)</div>
+                      <n-code :code="parseToolEvent(ev).resultText" language="text" word-wrap />
+                    </div>
+                  </div>
+                </n-collapse-item>
+              </n-collapse>
+
+              <!-- Collapsible Agent Message Card -->
+              <n-collapse v-else-if="ev.event_type === 'message_update'" style="margin-top: 4px">
+                <n-collapse-item :name="ev.event_id">
+                  <template #header>
+                    <n-space align="center" size="small" :wrap="false" style="max-width: 440px">
+                      <n-tag size="tiny" type="primary">{{ parseMessageEvent(ev).turnLabel }}</n-tag>
+                      <span class="ev-preview-text">{{ parseMessageEvent(ev).preview }}</span>
+                    </n-space>
+                  </template>
+                  <div class="msg-detail-box">
+                    <MarkdownPreview :content="parseMessageEvent(ev).body" />
+                  </div>
+                </n-collapse-item>
+              </n-collapse>
+
+              <!-- Regular Lifecycle Event -->
+              <div v-else class="plain-ev-box">{{ ev.message }}</div>
             </n-timeline-item>
           </n-timeline>
         </template>
@@ -70,6 +114,9 @@ import { useRouter } from 'vue-router'
 import {
   NAlert,
   NButton,
+  NCode,
+  NCollapse,
+  NCollapseItem,
   NDataTable,
   NDescriptions,
   NDescriptionsItem,
@@ -101,6 +148,85 @@ const jobEvents = ref<any[]>([])
 const lastEventId = ref(0)
 let listTimer: number | null = null
 let eventTimer: number | null = null
+
+function eventTimelineType(ev: any): 'default' | 'info' | 'success' | 'warning' | 'error' {
+  const t = String(ev?.event_type || '')
+  if (t === 'succeeded' || t === 'published') return 'success'
+  if (t === 'failed' || t === 'error') return 'error'
+  if (t === 'pending_merge' || t === 'cancelled' || t === 'superseded') return 'warning'
+  if (t === 'message_update') return 'info'
+  if (isToolEvent(ev)) {
+    const st = parseToolEvent(ev).status
+    if (st === 'error') return 'error'
+    if (st === 'done') return 'success'
+    return 'warning'
+  }
+  return 'info'
+}
+
+function isToolEvent(ev: any): boolean {
+  const t = String(ev?.event_type || '')
+  return t === 'tool_call' || t === 'tool_execution_start' || t === 'tool_execution_end' || t === 'tool_call_update'
+}
+
+function toolStatusTagType(st: string): 'success' | 'error' | 'warning' | 'info' {
+  if (st === 'done') return 'success'
+  if (st === 'error') return 'error'
+  if (st === 'running') return 'warning'
+  return 'info'
+}
+
+function parseToolEvent(ev: any): { toolName: string; status: string; summary: string; argsText: string; resultText: string } {
+  const msg = String(ev?.message || '')
+  // 1. Structured Markdown emitted by worker.py
+  const headMatch = msg.match(/^\*\*Tool `([^`]+)`\*\* \(`([^`]+)`\)/)
+  if (headMatch) {
+    const toolName = headMatch[1]
+    const status = headMatch[2]
+    const argsMatch = msg.match(/- Args: `([^`]*)`/)
+    const argsText = argsMatch ? argsMatch[1] : ''
+    const resMatch = msg.match(/- Result:\n```text\n([\s\S]*?)\n```/)
+    const resultText = resMatch ? resMatch[1] : ''
+    let summary = argsText
+    try {
+      const parsed = JSON.parse(argsText)
+      summary = parsed.path || parsed.command || parsed.query || argsText
+    } catch {
+      // keep raw
+    }
+    return { toolName, status, summary: String(summary).slice(0, 80), argsText, resultText }
+  }
+  // 2. Fallback for legacy raw JSON tool events
+  try {
+    const raw = JSON.parse(msg)
+    const toolName = String(raw.toolName || raw.title || 'tool')
+    const status = raw.type === 'tool_execution_end' ? (raw.isError ? 'error' : 'done') : 'running'
+    const argsText = raw.args ? JSON.stringify(raw.args, null, 2) : ''
+    let resultText = ''
+    if (raw.result && Array.isArray(raw.result.content)) {
+      resultText = raw.result.content.map((c: any) => c.text || '').join('\n')
+    } else if (typeof raw.result === 'string') {
+      resultText = raw.result
+    }
+    const summary = String(raw.args?.path || raw.args?.command || resultText || '').replace(/\s+/g, ' ').slice(0, 80)
+    return { toolName, status, summary, argsText, resultText }
+  } catch {
+    return { toolName: 'tool', status: 'info', summary: msg.slice(0, 80), argsText: '', resultText: msg }
+  }
+}
+
+function parseMessageEvent(ev: any): { turnLabel: string; preview: string; body: string } {
+  const msg = String(ev?.message || '')
+  const m = msg.match(/^(?:\*\*\[?(Turn \d+)\]?\*\*|\[(Turn \d+)\])\s*([\s\S]*)$/)
+  if (m) {
+    const turnLabel = m[1] || m[2] || 'Turn'
+    const body = (m[3] || '').trim()
+    const preview = body.replace(/[#`*_\n\r]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80) || '(empty)'
+    return { turnLabel, preview, body }
+  }
+  const preview = msg.replace(/[#`*_\n\r]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80)
+  return { turnLabel: 'Message', preview, body: msg }
+}
 
 const statusOptions = [
   'queued',
@@ -223,3 +349,36 @@ onBeforeUnmount(() => {
   stopEventPolling()
 })
 </script>
+
+<style scoped>
+.ev-preview-text {
+  color: #555;
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 280px;
+  display: inline-block;
+  vertical-align: middle;
+}
+.tool-detail-box,
+.msg-detail-box {
+  background: #fafafa;
+  border: 1px solid #eee;
+  border-radius: 6px;
+  padding: 8px 10px;
+}
+.detail-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: #666;
+  margin-bottom: 4px;
+}
+.plain-ev-box {
+  font-size: 13px;
+  color: #444;
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin-top: 2px;
+}
+</style>
