@@ -379,6 +379,7 @@ function drawArrow(
 }
 
 function rebuild(keepPositions = true, autoFit = false): void {
+  cancelSliceSettle()
   const previous = keepPositions
     ? new Map((layout.value?.nodes ?? []).map((node) => [node.id, { x: node.x, y: node.y }]))
     : undefined
@@ -392,14 +393,25 @@ function rebuild(keepPositions = true, autoFit = false): void {
   layout.value = sim
   hoverId.value = null
   if (autoFit && sim.nodes.length > 0) {
-    // Settle the initial layout before framing so nodes don't drift out of view afterward.
-    sim.settle(180)
-    fit()
-    hasFitted = true
+    if (sim.nodes.length <= SETTLE_SYNC_MAX_NODES) {
+      // Settle the initial layout before framing so nodes don't drift out of view afterward.
+      sim.settle(180)
+      fit()
+      hasFitted = true
+      startLoop()
+    } else {
+      // Large graphs are settled in time slices, otherwise the synchronous
+      // settle blocks the main thread for hundreds of milliseconds.
+      settleInSlices(sim, 180, () => {
+        fit()
+        hasFitted = true
+        startLoop()
+      })
+    }
   } else {
     sim.reheat(0.85)
+    startLoop()
   }
-  startLoop()
 }
 
 function resize(): void {
@@ -424,6 +436,39 @@ function resize(): void {
       y: view.value.y + (height - previousHeight) / 2,
     })
   }
+}
+
+// Graphs above this size are settled across animation frames instead of in one
+// synchronous burst, keeping the first paint responsive.
+const SETTLE_SYNC_MAX_NODES = 400
+const SETTLE_FRAME_BUDGET_MS = 8
+let settleRaf = 0
+
+function cancelSliceSettle(): void {
+  if (settleRaf) {
+    cancelAnimationFrame(settleRaf)
+    settleRaf = 0
+  }
+}
+
+function settleInSlices(sim: ForceLayout, maxTicks: number, done: () => void): void {
+  cancelSliceSettle()
+  let ticks = 0
+  const run = () => {
+    settleRaf = 0
+    const startedAt = performance.now()
+    while (ticks < maxTicks && sim.alpha > 0.03 && performance.now() - startedAt < SETTLE_FRAME_BUDGET_MS) {
+      sim.tick()
+      ticks += 1
+    }
+    draw()
+    if (ticks < maxTicks && sim.alpha > 0.03) {
+      settleRaf = requestAnimationFrame(run)
+    } else {
+      done()
+    }
+  }
+  settleRaf = requestAnimationFrame(run)
 }
 
 function startLoop(): void {
@@ -657,6 +702,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   if (raf) cancelAnimationFrame(raf)
   if (animRaf) cancelAnimationFrame(animRaf)
+  cancelSliceSettle()
   resizeObserver?.disconnect()
 })
 
