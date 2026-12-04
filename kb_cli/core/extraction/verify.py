@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from kb_cli.core.envelope import KBError
-from kb_cli.core.extraction.pi_adapter import build_pi_command, build_pi_prompt
+from kb_cli.core.extraction.pi_adapter import _build_acp_skill_section, build_pi_command, build_pi_prompt
 from kb_cli.core.extraction.profiles import resolve_skill_dir
 
 
@@ -214,9 +214,14 @@ def verify_extraction_profile(
     rendered_prompt = build_pi_prompt(root / "<snapshot_dir>", prompt)
     if agent == "acp":
         sys_prefix = f"[System Prompt]\n{system_prompt}\n\n" if system_prompt else ""
-        preview_cmd = [resolved_bin or "pi-acp", "(stdio JSON-RPC: initialize -> session/new -> session/prompt)"]
-        rendered_full = sys_prefix + rendered_prompt + f"\nModel hint: {model}"
-        injection_mode = "ACP session/prompt 前置注入"
+        skill_section = _build_acp_skill_section(skill_files)
+        skill_block = f"\n\n{skill_section}" if skill_section else ""
+        preview_cmd = [
+            resolved_bin or "pi-acp",
+            "(stdio JSON-RPC: initialize -> session/new -> session/set_config_option[model/thought_level] -> session/prompt)",
+        ]
+        rendered_full = sys_prefix + rendered_prompt + f"\nModel hint: {model}{skill_block}"
+        injection_mode = "ACP session/prompt 内联注入（快照同步写入 .agents/skills 与 .pi/skills）"
     else:
         preview_cmd = build_pi_command(
             resolved_bin=resolved_bin or "pi",
@@ -231,8 +236,10 @@ def verify_extraction_profile(
         rendered_full = rendered_prompt
         injection_mode = "--append-system-prompt 参数注入"
 
-    command_str = " ".join(shlex.quote(part) for part in preview_cmd[:-1]) + (
-        f" {shlex.quote('<rendered_prompt>')}" if agent == "pi" else ""
+    command_str = (
+        " ".join(shlex.quote(part) for part in preview_cmd)
+        if agent == "acp"
+        else (" ".join(shlex.quote(part) for part in preview_cmd[:-1]) + f" {shlex.quote('<rendered_prompt>')}")
     )
     prompts_check: dict[str, Any] = {
         "status": "ok" if (system_prompt or prompt) else "info",

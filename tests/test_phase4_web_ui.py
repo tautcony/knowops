@@ -951,3 +951,27 @@ print('{"ok": true}')
     assert snapped_meta["provider"] == "deepseek"
     assert snapped_meta["system_prompt"] == "Strict mode"
     assert snapped_meta["agent_bin"] == str(mock_pi)
+    assert (snap_dir / ".agents" / "skills" / "extract-project-knowledge" / "SKILL.md").is_file()
+    assert (snap_dir / ".pi" / "skills" / "extract-project-knowledge" / "SKILL.md").is_file()
+    assert (snap_dir / "skills" / "extract-project-knowledge" / "SKILL.md").is_file()
+
+    # 4. Verify ACP mode inlines skill contents and lists set_config_option in command preview
+    acp_verify = client.post(
+        "/api/config/extraction/verify",
+        json={
+            "profile_id": "acp-prof",
+            "profile": {
+                "agent": "acp",
+                "agent_bin": str(mock_pi),
+                "model": "deepseek-flash",
+                "system_prompt": "ACP sys",
+                "skills": ["extract-project-knowledge"],
+            },
+        },
+    )
+    assert acp_verify.status_code == 200
+    acp_body = acp_verify.json()
+    assert acp_body["ok"] is True
+    assert "<skill path=" in acp_body["checks"]["prompts"]["rendered_prompt_preview"]
+    assert "name: extract-project-knowledge" in acp_body["checks"]["prompts"]["rendered_prompt_preview"]
+    assert "session/set_config_option" in acp_body["checks"]["prompts"]["command_preview"]

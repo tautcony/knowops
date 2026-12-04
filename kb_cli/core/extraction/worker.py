@@ -218,7 +218,12 @@ def process_one_job(
 
     try:
         profile_meta = json.loads((sdir / "profile.json").read_text(encoding="utf-8"))
-        skill_files = [sdir / "skills" / sid / "SKILL.md" for sid in (profile_meta.get("skills") or [])]
+        skill_files = [
+            (sdir / ".agents" / "skills" / sid / "SKILL.md")
+            if (sdir / ".agents" / "skills" / sid / "SKILL.md").is_file()
+            else (sdir / "skills" / sid / "SKILL.md")
+            for sid in (profile_meta.get("skills") or [])
+        ]
 
         agent_name = str(profile_meta.get("agent") or "pi")
         update_job_phase(root, job_id=job_id, lease_token=lease_token, phase="agent_exec")

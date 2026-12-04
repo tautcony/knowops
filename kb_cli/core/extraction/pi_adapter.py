@@ -145,6 +145,39 @@ def build_pi_command(
     return cmd
 
 
+def _build_acp_skill_section(skill_files: list[Path]) -> str:
+    """Inline SKILL.md contents for ACP agents so skills apply even if project trust blocks cwd discovery."""
+    blocks: list[str] = []
+    for sf in skill_files:
+        if sf.is_file():
+            try:
+                content = sf.read_text(encoding="utf-8").strip()
+            except Exception:
+                content = ""
+            if content:
+                blocks.append(f'<skill path="{sf}">\n{content}\n</skill>')
+                continue
+        blocks.append(f"Use skill file: {sf}")
+    return "\n\n".join(blocks)
+
+
+def _match_acp_model_option(config_options: Any, model: str, provider: str = "") -> str | None:
+    if not isinstance(config_options, list) or not model:
+        return None
+    for opt in config_options:
+        if not isinstance(opt, dict) or opt.get("id") != "model":
+            continue
+        choices = opt.get("options") or []
+        target_with_prov = f"{provider}/{model}" if provider and "/" not in model else model
+        for ch in choices:
+            val = str((ch or {}).get("value") or "")
+            if not val:
+                continue
+            if val == target_with_prov or val == model or val.endswith(f"/{model}"):
+                return val
+    return None
+
+
 def run_acp_agent(
     *,
     snapshot_dir: Path,
@@ -153,6 +186,8 @@ def run_acp_agent(
     skill_files: list[Path],
     timeout_sec: int = 1800,
     acp_bin: str | None = None,
+    provider: str = "",
+    thinking: str = "",
     system_prompt: str = "",
     on_event: Callable[[dict[str, Any]], None] | None = None,
     on_heartbeat: Callable[[], None] | None = None,
@@ -169,7 +204,7 @@ def run_acp_agent(
 
     env = os.environ.copy()
     env["KB_EXTRACT_SNAPSHOT_DIR"] = str(snapshot_dir)
-    env["PI_NO_PROJECT_CONFIG"] = "1"
+    env.pop("PI_NO_PROJECT_CONFIG", None)
 
     proc = subprocess.Popen(
         [resolved_bin],
@@ -273,11 +308,36 @@ def run_acp_agent(
         _rpc_call(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}}, min(30.0, float(timeout_sec)))
         sess_res = _rpc_call(2, "session/new", {"cwd": str(snapshot_dir), "mcpServers": []}, min(30.0, float(timeout_sec)))
         session_id = str(sess_res.get("sessionId") or "")
-        skill_hint = f"\nUse skill files: {', '.join(str(sf) for sf in skill_files)}" if skill_files else ""
+        next_id = 3
+        matched_model = _match_acp_model_option(sess_res.get("configOptions"), model, provider)
+        if matched_model and matched_model != next((o.get("currentValue") for o in (sess_res.get("configOptions") or []) if isinstance(o, dict) and o.get("id") == "model"), None):
+            try:
+                _rpc_call(
+                    next_id,
+                    "session/set_config_option",
+                    {"sessionId": session_id, "configId": "model", "value": matched_model},
+                    min(15.0, float(timeout_sec)),
+                )
+            except PiExecutionError:
+                pass
+            next_id += 1
+        if thinking.strip():
+            try:
+                _rpc_call(
+                    next_id,
+                    "session/set_config_option",
+                    {"sessionId": session_id, "configId": "thought_level", "value": thinking.strip()},
+                    min(15.0, float(timeout_sec)),
+                )
+            except PiExecutionError:
+                pass
+            next_id += 1
+        skill_section = _build_acp_skill_section(skill_files)
+        skill_block = f"\n\n{skill_section}" if skill_section else ""
         sys_prefix = f"[System Prompt]\n{system_prompt.strip()}\n\n" if system_prompt.strip() else ""
-        full_prompt = sys_prefix + build_pi_prompt(snapshot_dir, prompt) + f"\nModel hint: {model}{skill_hint}"
+        full_prompt = sys_prefix + build_pi_prompt(snapshot_dir, prompt) + f"\nModel hint: {model}{skill_block}"
         prompt_res = _rpc_call(
-            3,
+            next_id,
             "session/prompt",
             {"sessionId": session_id, "prompt": [{"type": "text", "text": full_prompt}]},
             float(timeout_sec),
@@ -353,6 +413,8 @@ def run_pi_agent(
             skill_files=skill_files,
             timeout_sec=timeout_sec,
             acp_bin=pi_bin,
+            provider=provider,
+            thinking=thinking,
             system_prompt=system_prompt,
             on_event=on_event,
             on_heartbeat=on_heartbeat,

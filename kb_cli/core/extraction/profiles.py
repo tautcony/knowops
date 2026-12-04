@@ -172,17 +172,22 @@ def resolve_profile(
 
 
 def snapshot_profile_to_dir(profile: ResolvedProfile, dest_dir: Path) -> list[Path]:
-    """Copy profile config and skill directories into job snapshot dir. Returns snapped SKILL.md paths."""
-    skills_dest = dest_dir / "skills"
-    skills_dest.mkdir(parents=True, exist_ok=True)
+    """Copy profile config and skill directories into job snapshot dir (.agents/skills, .pi/skills, skills).
+
+    Returns snapped SKILL.md paths under .agents/skills/.
+    """
     snapped_skill_files: list[Path] = []
-    for sid in profile.skills:
-        src_dir = profile.skill_paths[sid]
-        dst_dir = skills_dest / sid
-        if dst_dir.exists():
-            shutil.rmtree(dst_dir)
-        shutil.copytree(src_dir, dst_dir)
-        snapped_skill_files.append(dst_dir / "SKILL.md")
+    for rel_root in (".agents/skills", ".pi/skills", "skills"):
+        skills_dest = dest_dir / rel_root
+        skills_dest.mkdir(parents=True, exist_ok=True)
+        for sid in profile.skills:
+            src_dir = profile.skill_paths[sid]
+            dst_dir = skills_dest / sid
+            if dst_dir.exists():
+                shutil.rmtree(dst_dir)
+            shutil.copytree(src_dir, dst_dir)
+            if rel_root == ".agents/skills":
+                snapped_skill_files.append(dst_dir / "SKILL.md")
 
     profile_meta = {
         "profile_id": profile.profile_id,
