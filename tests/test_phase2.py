@@ -34,18 +34,18 @@ from kb_cli.core.extraction.state import (
 from kb_cli.core.extraction.validator import validate_candidate
 from kb_cli.core.extraction.worker import run_worker
 from kb_cli.parsers.base import BaseParser
-from kb_cli.parsers.config_kv import ConfigKvParser
-from kb_cli.parsers.doc_api import DocApiParser
-from kb_cli.parsers.doc_diagram import DocDiagramParser
-from kb_cli.parsers.doc_office import DocOfficeParser
-from kb_cli.parsers.doc_table import DocTableParser
-from kb_cli.parsers.log_pattern import LogPatternParser
+from kb_cli.parsers.ops.config_kv import ConfigKvParser
+from kb_cli.parsers.docs.api import DocApiParser
+from kb_cli.parsers.docs.diagram import DocDiagramParser
+from kb_cli.parsers.docs.office import DocOfficeParser
+from kb_cli.parsers.docs.table import DocTableParser
+from kb_cli.parsers.ops.log_pattern import LogPatternParser
 from kb_cli.parsers.models import ParserContext
-from kb_cli.parsers.release_artifact import ReleaseArtifactParser
-from kb_cli.parsers.release_log import ReleaseLogParser
-from kb_cli.parsers.release_scan import ReleaseScanParser
-from kb_cli.parsers.test_excel import TestExcelParser
-from kb_cli.parsers.test_issue import TestIssueParser
+from kb_cli.parsers.ops.release_artifact import ReleaseArtifactParser
+from kb_cli.parsers.ops.release_log import ReleaseLogParser
+from kb_cli.parsers.ops.release_scan import ReleaseScanParser
+from kb_cli.parsers.ops.test_excel import TestExcelParser
+from kb_cli.parsers.ops.test_issue import TestIssueParser
 
 runner = CliRunner()
 

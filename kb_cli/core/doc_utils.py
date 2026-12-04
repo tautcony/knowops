@@ -8,14 +8,65 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-ALLOWED_PLAIN_EXTENSIONS = {
-    ".md",
-    ".txt",
+JS_TS_EXTENSIONS: tuple[str, ...] = (
+    ".ts",
+    ".tsx",
+    ".mts",
+    ".cts",
+    ".js",
+    ".jsx",
+    ".mjs",
+    ".cjs",
+    ".vue",
+)
+
+GENERIC_CODE_EXT_LANG: dict[str, str] = {
+    ".go": "go",
+    ".rs": "rust",
+    ".c": "c",
+    ".h": "c",
+    ".cc": "cpp",
+    ".cpp": "cpp",
+    ".cxx": "cpp",
+    ".hpp": "cpp",
+    ".hh": "cpp",
+    ".kt": "kotlin",
+    ".kts": "kotlin",
+    ".scala": "scala",
+    ".rb": "ruby",
+    ".php": "php",
+    ".cs": "csharp",
+    ".swift": "swift",
+    ".lua": "lua",
+    ".r": "r",
+    ".groovy": "groovy",
+}
+
+GENERIC_CODE_EXTENSIONS: tuple[str, ...] = tuple(sorted(GENERIC_CODE_EXT_LANG.keys()))
+
+CODE_SPECIFIC_EXTENSIONS = {
     ".java",
+    ".py",
     ".sql",
     ".pkg",
     ".prc",
     ".sh",
+    ".bash",
+    *JS_TS_EXTENSIONS,
+}
+
+ALL_CODE_EXTENSIONS = CODE_SPECIFIC_EXTENSIONS | set(GENERIC_CODE_EXTENSIONS)
+
+ALLOWED_PLAIN_EXTENSIONS = {
+    ".md",
+    ".txt",
+    ".java",
+    ".py",
+    ".sql",
+    ".pkg",
+    ".prc",
+    ".sh",
+    ".bash",
     ".yaml",
     ".yml",
     ".json",
@@ -23,6 +74,8 @@ ALLOWED_PLAIN_EXTENSIONS = {
     ".xml",
     ".csv",
     ".log",
+    *JS_TS_EXTENSIONS,
+    *GENERIC_CODE_EXTENSIONS,
 }
 
 ALLOWED_RICH_EXTENSIONS = ALLOWED_PLAIN_EXTENSIONS | {
@@ -146,11 +199,84 @@ def match_glob(rel_path: str, pattern: str) -> bool:
     return False
 
 
-def match_path_mapping(rel_path: str, path_mappings: list[dict[str, Any]]) -> dict[str, Any] | None:
+def resolve_code_scenario_by_ext(
+    rel_path: str,
+    taxonomy: dict[str, Any] | None = None,
+) -> str | None:
+    """Resolve a code scenario under categories.code from file extension."""
+    ext = Path(rel_path).suffix.lower()
+    if not ext:
+        return None
+    code_scenarios = ((taxonomy or {}).get("categories") or {}).get("code", {}).get("scenarios") or {}
+
+    # 1. Check explicit scenario parsers[].formats in taxonomy (excluding general/auto)
+    for scn_key, scn_cfg in code_scenarios.items():
+        if scn_key in ("general", "auto", "*"):
+            continue
+        for entry in (scn_cfg or {}).get("parsers") or []:
+            if not isinstance(entry, dict):
+                continue
+            formats = [
+                str(f).lower() if str(f).startswith(".") else f".{str(f).lower()}"
+                for f in (entry.get("formats") or [])
+            ]
+            if ext in formats:
+                return scn_key
+
+    # 2. Built-in specific extension -> scenario fallback
+    builtin_map = {
+        ".java": "java",
+        ".py": "python",
+        ".sql": "sql",
+        ".sh": "shell",
+        ".bash": "shell",
+        ".pkg": "db_pkg_prc",
+        ".prc": "db_pkg_prc",
+        **{ext_item: "js_ts" for ext_item in JS_TS_EXTENSIONS},
+    }
+    if ext in builtin_map:
+        scn = builtin_map[ext]
+        if not code_scenarios or scn in code_scenarios:
+            return scn
+
+    # 3. Fallback general code scenario for other recognized code extensions
+    if ext in ALL_CODE_EXTENSIONS:
+        if not code_scenarios or "general" in code_scenarios:
+            return "general"
+        if "other" in code_scenarios:
+            return "other"
+    return None
+
+
+def match_path_mapping(
+    rel_path: str,
+    path_mappings: list[dict[str, Any]],
+    taxonomy: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
     for mapping in path_mappings:
         glob_pat = mapping.get("glob")
-        if glob_pat and match_glob(rel_path, glob_pat):
-            return mapping
+        if not glob_pat or not match_glob(rel_path, glob_pat):
+            continue
+        doc_type = str(mapping.get("doc_type") or "").strip()
+        cat = mapping.get("category")
+        scn = mapping.get("scenario")
+        if (not cat or not scn) and "/" in doc_type:
+            parts = doc_type.split("/", 1)
+            cat = cat or parts[0].strip()
+            scn = scn or parts[1].strip()
+        if doc_type in ("code/auto", "code/*") or (cat == "code" and scn in ("auto", "*", None, "")):
+            resolved_scn = resolve_code_scenario_by_ext(rel_path, taxonomy)
+            if not resolved_scn:
+                continue
+            return {
+                **mapping,
+                "category": "code",
+                "scenario": resolved_scn,
+                "doc_type": f"code/{resolved_scn}",
+            }
+        if cat and scn and (not mapping.get("category") or not mapping.get("scenario")):
+            return {**mapping, "category": cat, "scenario": scn}
+        return mapping
     return None
 
 
@@ -236,9 +362,20 @@ def resolve_parser_name(
         return str(scn_cfg["parser"])
     # Fallback by extension for code category
     if category == "code":
-        ext_map = {".java": "code_java", ".sql": "code_sql", ".sh": "code_shell", ".pkg": "code_pkg_prc", ".prc": "code_pkg_prc"}
+        ext_map = {
+            ".java": "code_java",
+            ".py": "code_python",
+            ".sql": "code_sql",
+            ".sh": "code_shell",
+            ".bash": "code_shell",
+            ".pkg": "code_pkg_prc",
+            ".prc": "code_pkg_prc",
+            **{ext_item: "code_js_ts" for ext_item in JS_TS_EXTENSIONS},
+        }
         if ext in ext_map:
             return ext_map[ext]
+        if ext in GENERIC_CODE_EXT_LANG:
+            return "code_generic"
     return "text"
 
 

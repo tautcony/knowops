@@ -10,7 +10,7 @@ import yaml
 from typer.testing import CliRunner
 
 from kb_cli.cli import app
-from kb_cli.core.normalize import normalize_markdown_body
+from kb_cli.core.pipeline.normalize import normalize_markdown_body
 from kb_cli.core.redact import detect_unredacted_secrets, redact_text
 
 runner = CliRunner()

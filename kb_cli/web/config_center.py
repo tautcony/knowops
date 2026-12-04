@@ -15,7 +15,7 @@ from kb_cli.core.config import load_config, load_taxonomy
 from kb_cli.core.doc_utils import sha256_bytes
 from kb_cli.core.envelope import KBError
 from kb_cli.core.lock import workspace_lock
-from kb_cli.core.sources import FORBIDDEN_SECRET_KEYS, URL_CREDENTIAL_RE, load_registry
+from kb_cli.core.pipeline.sources import FORBIDDEN_SECRET_KEYS, URL_CREDENTIAL_RE, load_registry
 
 CONFIG_FILES = {
     "workspace": "kb-cli.yaml",
@@ -296,6 +296,8 @@ def validate_config_draft(
             for ck, cv in cats.items()
             for sk in (cv.get("scenarios") or {}).keys()
         }
+        if "code" in cats:
+            valid_doc_types.update({"code/auto", "code/*"})
         seen_ids: set[str] = set()
         for idx, src in enumerate(proposed_plain.get("sources") or []):
             if not isinstance(src, dict):

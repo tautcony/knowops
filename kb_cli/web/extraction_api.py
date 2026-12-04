@@ -16,7 +16,7 @@ from kb_cli.core.doc_utils import find_doc_dir, sha256_text, utc_now_iso
 from kb_cli.core.extraction.profiles import resolve_profile
 from kb_cli.core.extraction.queue import _create_job_snapshot
 from kb_cli.core.extraction.state import compute_base_fingerprint, strip_extraction_section
-from kb_cli.core.index import _compute_llm_processing_state
+from kb_cli.core.search.index import _compute_llm_processing_state
 from kb_cli.web.extraction_store import (
     ACTIVE_JOB_STATUSES,
     append_job_event,

@@ -41,6 +41,33 @@ categories:
         codegraph_enabled: true
         template: "templates/doc_code.md"
         default_source_types: ["git", "export"]
+      python:
+        label: "Python"
+        parser: "code_python"
+        parsers:
+          - formats: [".py"]
+            parser: "code_python"
+        codegraph_enabled: true
+        template: "templates/doc_code.md"
+        default_source_types: ["git", "local_dir"]
+      js_ts:
+        label: "JavaScript / TypeScript"
+        parser: "code_js_ts"
+        parsers:
+          - formats: [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".vue"]
+            parser: "code_js_ts"
+        codegraph_enabled: true
+        template: "templates/doc_code.md"
+        default_source_types: ["git", "local_dir"]
+      general:
+        label: "通用代码 (兜底)"
+        parser: "code_generic"
+        parsers:
+          - formats: [".go", ".rs", ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".kt", ".kts", ".scala", ".rb", ".php", ".cs", ".swift", ".lua", ".r", ".groovy"]
+            parser: "code_generic"
+        codegraph_enabled: true
+        template: "templates/doc_code.md"
+        default_source_types: ["git", "local_dir"]
 
   product_doc:
     label: "产品类文档"

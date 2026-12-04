@@ -11,10 +11,10 @@ import yaml
 from typer.testing import CliRunner
 
 from kb_cli.cli import app
-from kb_cli.parsers.code_java import parse_java
-from kb_cli.parsers.code_pkg_prc import parse_pkg_prc
-from kb_cli.parsers.code_shell import parse_shell
-from kb_cli.parsers.code_sql import parse_sql
+from kb_cli.parsers.code.java import parse_java
+from kb_cli.parsers.code.pkg_prc import parse_pkg_prc
+from kb_cli.parsers.code.shell import parse_shell
+from kb_cli.parsers.code.sql import parse_sql
 
 runner = CliRunner()
 
@@ -203,3 +203,119 @@ def test_index_rebuild_and_repo_codegraph_recompute(tmp_path: Path) -> None:
     assert reb_data["rebuild_state"] == "ready"
     assert reb_data["generation_id"] == 1
     assert (ws / "kb" / "index" / "catalog.json").is_file()
+
+
+def test_code_auto_mapping_python_and_generic_codegraph(tmp_path: Path) -> None:
+    repo = tmp_path / "poly_repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "config", "user.name", "T")
+    (repo / "app").mkdir()
+    (repo / "app" / "service.py").write_text(
+        (
+            "import os\n"
+            "from app.helper import compute_total\n\n"
+            "class OrderService:\n"
+            "    def process(self, amount: int) -> int:\n"
+            "        mode = os.getenv('ORDER_MODE')\n"
+            "        return compute_total(amount)\n"
+        ),
+        encoding="utf-8",
+    )
+    (repo / "app" / "helper.py").write_text(
+        "def compute_total(x: int) -> int:\n    return x * 2\n",
+        encoding="utf-8",
+    )
+    (repo / "app" / "client.ts").write_text(
+        (
+            "import { api } from './api'\n"
+            "export class ClientGateway {\n"
+            "}\n"
+            "export async function fetchOrder(id: string) {\n"
+            "  const endpoint = process.env.API_ENDPOINT\n"
+            "  return api(id)\n"
+            "}\n"
+        ),
+        encoding="utf-8",
+    )
+    (repo / "app" / "worker.go").write_text(
+        (
+            "package main\n"
+            "import \"os\"\n"
+            "type WorkerPool struct {\n"
+            "    Size int\n"
+            "}\n"
+            "func runWorker() {\n"
+            "    _ = os.Getenv(\"WORKER_QUEUE\")\n"
+            "}\n"
+        ),
+        encoding="utf-8",
+    )
+    (repo / "README.md").write_text("# Polyglot Repo\n\nOverview.\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "init")
+
+    ws = tmp_path / "ws"
+    assert runner.invoke(app, ["init", "--dir", str(ws)]).exit_code == 0
+    reg = {
+        "version": "1.1",
+        "sources": [
+            {
+                "source_id": "poly",
+                "source_type": "git",
+                "path": str(repo),
+                "path_mappings": [
+                    {"glob": "**/*", "doc_type": "code/auto"},
+                    {"glob": "**/*.md", "doc_type": "product_doc/requirement_spec"},
+                ],
+            }
+        ],
+    }
+    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
+
+    run_res = runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all"])
+    assert run_res.exit_code == 0, run_res.output
+
+    # Verify auto mapping routed .py -> code/python, .ts -> code/js_ts, .go -> code/general, .md -> product_doc/requirement_spec
+    assert len(list((ws / "kb" / "docs" / "code" / "python").glob("*/doc.meta.json"))) == 2
+    assert len(list((ws / "kb" / "docs" / "code" / "js_ts").glob("*/doc.meta.json"))) == 1
+    assert len(list((ws / "kb" / "docs" / "code" / "general").glob("*/doc.meta.json"))) == 1
+    assert len(list((ws / "kb" / "docs" / "product_doc" / "requirement_spec").glob("*/doc.meta.json"))) == 1
+
+    # Query Python symbols and callers/config in CodeGraph
+    py_sym = runner.invoke(app, ["--root", str(ws), "codegraph", "OrderService.process", "--mode", "symbol", "--json"])
+    assert py_sym.exit_code == 0, py_sym.output
+    py_data = json.loads(py_sym.output)["data"]
+    assert len(py_data["symbols"]) >= 1
+    assert py_data["symbols"][0]["lang"] == "python"
+
+    py_callers = runner.invoke(app, ["--root", str(ws), "codegraph", "compute_total", "--mode", "callers", "--json"])
+    assert py_callers.exit_code == 0, py_callers.output
+    assert len(json.loads(py_callers.output)["data"]["edges"]) >= 1
+
+    py_cfg = runner.invoke(app, ["--root", str(ws), "codegraph", "ORDER_MODE", "--mode", "config", "--json"])
+    assert py_cfg.exit_code == 0, py_cfg.output
+    assert len(json.loads(py_cfg.output)["data"]["edges"]) >= 1
+
+    # Query dedicated JS/TS TypeScript symbols & config in CodeGraph
+    ts_sym = runner.invoke(app, ["--root", str(ws), "codegraph", "fetchOrder", "--mode", "symbol", "--json"])
+    assert ts_sym.exit_code == 0, ts_sym.output
+    ts_data = json.loads(ts_sym.output)["data"]
+    assert len(ts_data["symbols"]) >= 1
+    assert ts_data["symbols"][0]["lang"] == "typescript"
+
+    ts_cfg = runner.invoke(app, ["--root", str(ws), "codegraph", "API_ENDPOINT", "--mode", "config", "--json"])
+    assert ts_cfg.exit_code == 0, ts_cfg.output
+    assert len(json.loads(ts_cfg.output)["data"]["edges"]) >= 1
+
+    # Query generic Go fallback symbols & config in CodeGraph
+    go_sym = runner.invoke(app, ["--root", str(ws), "codegraph", "runWorker", "--mode", "symbol", "--json"])
+    assert go_sym.exit_code == 0, go_sym.output
+    go_data = json.loads(go_sym.output)["data"]
+    assert len(go_data["symbols"]) >= 1
+    assert go_data["symbols"][0]["lang"] == "go"
+
+    go_cfg = runner.invoke(app, ["--root", str(ws), "codegraph", "WORKER_QUEUE", "--mode", "config", "--json"])
+    assert go_cfg.exit_code == 0, go_cfg.output
+    assert len(json.loads(go_cfg.output)["data"]["edges"]) >= 1

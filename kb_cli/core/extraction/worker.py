@@ -33,9 +33,9 @@ from kb_cli.core.extraction.validator import (
     render_extraction_section,
 )
 from kb_cli.core.envelope import EXIT_ERROR, EXIT_MERGE_CONFLICT, KBError
-from kb_cli.core.index import run_index
+from kb_cli.core.search.index import run_index
 from kb_cli.core.lock import workspace_lock
-from kb_cli.core.meta import extract_sections
+from kb_cli.core.pipeline.meta import extract_sections
 
 
 def _atomic_write_text(path: Path, text: str) -> None:

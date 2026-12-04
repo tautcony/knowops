@@ -14,7 +14,7 @@ from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from kb_cli.core.codegraph import query_codegraph
+from kb_cli.core.search.codegraph import query_codegraph
 from kb_cli.core.config import load_config, load_taxonomy
 from kb_cli.core.doc_utils import find_doc_dir, sha256_text, utc_now_iso
 from kb_cli.core.extraction.state import (
@@ -24,16 +24,16 @@ from kb_cli.core.extraction.state import (
 )
 from kb_cli.core.extraction.validator import render_extraction_section
 from kb_cli.core.envelope import KBError
-from kb_cli.core.index import _compute_llm_processing_state, index_db_path, run_index
+from kb_cli.core.search.index import _compute_llm_processing_state, index_db_path, run_index
 from kb_cli.core.lock import workspace_lock
-from kb_cli.core.merge_review import merge_doc
-from kb_cli.core.meta import extract_sections
-from kb_cli.core.pipeline import run_pipeline
-from kb_cli.core.query import resolve_include_needs_review, search_docs
+from kb_cli.core.pipeline.merge_review import merge_doc
+from kb_cli.core.pipeline.meta import extract_sections
+from kb_cli.core.pipeline.runner import run_pipeline
+from kb_cli.core.search.query import resolve_include_needs_review, search_docs
 from kb_cli.core.redact import detect_unredacted_secrets
-from kb_cli.core.sources import compute_degraded_sources, get_source_status, list_sources, load_sync_state
-from kb_cli.core.update import update_document
-from kb_cli.core.validate import validate_docs
+from kb_cli.core.pipeline.sources import compute_degraded_sources, get_source_status, list_sources, load_sync_state
+from kb_cli.core.pipeline.update import update_document
+from kb_cli.core.pipeline.validate import validate_docs
 from kb_cli.web.extraction_store import append_job_event, extraction_job_dir, open_jobs_db, row_to_job
 
 EXTRACTMENT_START = "<!-- kb-cli:extraction:start -->"

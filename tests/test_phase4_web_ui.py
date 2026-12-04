@@ -12,8 +12,8 @@ from typer.testing import CliRunner
 from kb_cli.cli import app as cli_app
 from kb_cli.core.config import init_workspace
 from kb_cli.core.doc_utils import utc_now_iso
-from kb_cli.core.pipeline import run_pipeline
-from kb_cli.core.sources import add_source
+from kb_cli.core.pipeline.runner import run_pipeline
+from kb_cli.core.pipeline.sources import add_source
 from kb_cli.web.app import create_app
 from kb_cli.web.extraction_store import append_job_event, extraction_job_dir, open_jobs_db
 
@@ -482,8 +482,8 @@ def test_config_center_profile_deletion_and_source_id_validation(tmp_path: Path)
 
 def test_git_sync_ref_isolation_and_full_deletion_tracking(tmp_path: Path) -> None:
     import subprocess
-    from kb_cli.core.sources import load_sync_state
-    from kb_cli.core.sync import sync_sources
+    from kb_cli.core.pipeline.sources import load_sync_state
+    from kb_cli.core.pipeline.sync import sync_sources
 
     repo = tmp_path / "upstream"
     repo.mkdir()
@@ -615,7 +615,7 @@ def test_web_merge_rejects_stale_base_fingerprint_and_marks_superseded(tmp_path:
 
 
 def test_custom_merge_syncs_extraction_json_and_search_fetch_coordinates_and_staleness(tmp_path: Path) -> None:
-    from kb_cli.core.query import fetch_doc, search_docs
+    from kb_cli.core.search.query import fetch_doc, search_docs
 
     ws, doc_id = _setup_workspace(tmp_path)
     client = TestClient(create_app(ws))
@@ -759,8 +759,8 @@ def test_config_center_blocks_deleting_bound_profile_and_normalizes_legacy_sourc
 
 def test_validation_report_refresh_returns_violations_and_cli_review_updates_index(tmp_path: Path) -> None:
     from kb_cli.core.doc_utils import find_doc_dir
-    from kb_cli.core.merge_review import review_doc
-    from kb_cli.core.query import fetch_doc, search_docs
+    from kb_cli.core.pipeline.merge_review import review_doc
+    from kb_cli.core.search.query import fetch_doc, search_docs
 
     ws, doc_id = _setup_workspace(tmp_path)
     client = TestClient(create_app(ws))
@@ -790,8 +790,8 @@ def test_validation_report_refresh_returns_violations_and_cli_review_updates_ind
 
 
 def test_upload_source_type_sync_and_file_upload(tmp_path: Path) -> None:
-    from kb_cli.core.sources import add_source, list_sources
-    from kb_cli.core.sync import sync_sources
+    from kb_cli.core.pipeline.sources import add_source, list_sources
+    from kb_cli.core.pipeline.sync import sync_sources
 
     ws, _ = _setup_workspace(tmp_path)
     added = add_source(ws, source_id="manual-uploads", source_type="upload")
@@ -1069,8 +1069,8 @@ for line in sys.stdin:
 
 def test_local_git_repo_source_sync_and_config_validation(tmp_path: Path) -> None:
     import subprocess
-    from kb_cli.core.sources import add_source, list_sources
-    from kb_cli.core.sync import sync_sources
+    from kb_cli.core.pipeline.sources import add_source, list_sources
+    from kb_cli.core.pipeline.sync import sync_sources
 
     ws, _ = _setup_workspace(tmp_path)
     local_repo = tmp_path / "local_git_repo"

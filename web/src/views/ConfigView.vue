@@ -14,7 +14,7 @@
       <!-- Tab 1: Sources -->
       <n-tab-pane name="sources" tab="数据源 (kb/sources/registry.yaml)">
         <n-space justify="space-between" align="center" style="margin-bottom: 10px">
-          <span>文件：<code>{{ states.sources?.file_path }}</code> | Revision: <code>{{ states.sources?.config_revision?.slice(0, 12) }}</code></span>
+          <span>文件：<code>{{ states.sources?.file_path }}</code></span>
           <n-space>
             <n-button size="small" @click="addSourceEntry">新增数据源</n-button>
             <n-button size="small" type="primary" @click="validateAndPreview('sources', { sources: buildCleanSources() })">校验并预览 YAML Diff</n-button>
@@ -38,8 +38,12 @@
                 </n-space>
               </template>
               <n-form label-placement="left" label-width="150" size="small">
-                <n-form-item label="ID (source_id)"><n-input v-model:value="src.source_id" /></n-form-item>
-                <n-form-item label="类型 (source_type)">
+                <n-form-item>
+                  <template #label><FieldLabel label="数据源 ID" yaml-key="source_id" /></template>
+                  <n-input v-model:value="src.source_id" />
+                </n-form-item>
+                <n-form-item>
+                  <template #label><FieldLabel label="数据源类型" yaml-key="source_type" /></template>
                   <n-select
                     v-model:value="src.source_type"
                     :options="[
@@ -50,7 +54,8 @@
                   />
                 </n-form-item>
                 <template v-if="src.source_type === 'git'">
-                  <n-form-item label="Git 仓库来源">
+                  <n-form-item>
+                    <template #label><FieldLabel label="Git 仓库来源" yaml-key="url / path" /></template>
                     <n-radio-group
                       v-model:value="src._git_mode"
                       size="small"
@@ -61,32 +66,41 @@
                     </n-radio-group>
                   </n-form-item>
                   <template v-if="src._git_mode === 'local'">
-                    <n-form-item label="本地 Git 路径 (path)">
+                    <n-form-item>
+                      <template #label><FieldLabel label="本地 Git 路径" yaml-key="path" /></template>
                       <n-input v-model:value="src.path" placeholder="如 /Users/you/repos/my-project（需包含 .git 目录）" />
                     </n-form-item>
-                    <n-form-item label="Branch / Ref (可选)">
-                      <n-input v-model:value="src.branch" placeholder="留空默认使用当前 HEAD" />
+                    <n-form-item>
+                      <template #label><FieldLabel label="Branch / Ref" yaml-key="branch" /></template>
+                      <n-input v-model:value="src.branch" placeholder="可选，留空默认使用当前 HEAD" />
                     </n-form-item>
                   </template>
                   <template v-else>
-                    <n-form-item label="Git URL">
+                    <n-form-item>
+                      <template #label><FieldLabel label="Git URL" yaml-key="url" /></template>
                       <n-input v-model:value="src.url" placeholder="如 https://github.com/org/repo.git 或 git@..." />
                     </n-form-item>
-                    <n-form-item label="Branch">
+                    <n-form-item>
+                      <template #label><FieldLabel label="Branch" yaml-key="branch" /></template>
                       <n-input v-model:value="src.branch" placeholder="默认 main" />
                     </n-form-item>
-                    <n-form-item label="凭据引用 (auth_env)">
-                      <n-input v-model:value="src.auth_env" placeholder="如 KB_GIT_TOKEN" />
+                    <n-form-item>
+                      <template #label><FieldLabel label="凭据引用" yaml-key="auth_env" /></template>
+                      <n-input v-model:value="src.auth_env" placeholder="可选，如 KB_GIT_TOKEN" />
                     </n-form-item>
                   </template>
                 </template>
-                <n-form-item v-else :label="src.source_type === 'upload' ? '上传目录' : '本地路径'">
+                <n-form-item v-else>
+                  <template #label>
+                    <FieldLabel :label="src.source_type === 'upload' ? '上传目录' : '本地路径'" yaml-key="path" />
+                  </template>
                   <n-input
                     v-model:value="src.path"
                     :placeholder="src.source_type === 'upload' ? `默认 kb/sources/files/${src.source_id || '<source_id>'}` : '如 /Users/you/docs'"
                   />
                 </n-form-item>
-                <n-form-item label="路径映射">
+                <n-form-item>
+                  <template #label><FieldLabel label="路径映射" yaml-key="path_mappings" /></template>
                   <div style="width: 100%">
                     <div
                       v-for="(pm, pIdx) in (src.path_mappings || [])"
@@ -116,7 +130,7 @@
       <!-- Tab 2: Taxonomy -->
       <n-tab-pane name="taxonomy" tab="知识类型与解析 (rules/taxonomy.yaml)">
         <n-space justify="space-between" align="center" style="margin-bottom: 10px">
-          <span>文件：<code>{{ states.taxonomy?.file_path }}</code> | Revision: <code>{{ states.taxonomy?.config_revision?.slice(0, 12) }}</code></span>
+          <span>文件：<code>{{ states.taxonomy?.file_path }}</code></span>
           <n-space>
             <n-input v-model:value="newCategoryKey" size="small" placeholder="新一级分类 Key (如 domain_doc)" style="width: 220px" />
             <n-button size="small" @click="addCategory">新增一级分类</n-button>
@@ -154,7 +168,8 @@
                 </n-space>
               </template>
               <n-form label-placement="left" label-width="140" size="small" style="margin-bottom: 8px">
-                <n-form-item label="分类显示名称 (label)">
+                <n-form-item>
+                  <template #label><FieldLabel label="分类显示名称" yaml-key="label" /></template>
                   <n-input v-model:value="catVal.label" placeholder="如 代码类 / 产品类文档" style="max-width: 360px" />
                 </n-form-item>
               </n-form>
@@ -177,10 +192,12 @@
                   </n-space>
                 </template>
                 <n-form label-placement="left" label-width="160" size="small">
-                  <n-form-item label="场景名称 (label)">
+                  <n-form-item>
+                    <template #label><FieldLabel label="场景名称" yaml-key="label" /></template>
                     <n-input v-model:value="scnVal.label" placeholder="如 JAVA / 总体架构图" />
                   </n-form-item>
-                  <n-form-item label="默认解析器 (parser)">
+                  <n-form-item>
+                    <template #label><FieldLabel label="默认解析器" yaml-key="parser" /></template>
                     <n-select
                       v-model:value="scnVal.parser"
                       filterable
@@ -190,7 +207,8 @@
                       :options="parserSelectOptions"
                     />
                   </n-form-item>
-                  <n-form-item label="萃取 Profile">
+                  <n-form-item>
+                    <template #label><FieldLabel label="萃取 Profile" yaml-key="extraction_profile" /></template>
                     <n-select
                       v-model:value="scnVal.extraction_profile"
                       clearable
@@ -198,13 +216,16 @@
                       :options="profileSelectOptions"
                     />
                   </n-form-item>
-                  <n-form-item label="CodeGraph 启用">
+                  <n-form-item>
+                    <template #label><FieldLabel label="CodeGraph 启用" yaml-key="codegraph_enabled" /></template>
                     <n-switch v-model:value="scnVal.codegraph_enabled" />
                   </n-form-item>
-                  <n-form-item label="模板路径 (template)">
+                  <n-form-item>
+                    <template #label><FieldLabel label="模板路径" yaml-key="template" /></template>
                     <n-input v-model:value="scnVal.template" placeholder="如 templates/doc_code.md" />
                   </n-form-item>
-                  <n-form-item label="默认数据源类型">
+                  <n-form-item>
+                    <template #label><FieldLabel label="默认数据源类型" yaml-key="default_source_types" /></template>
                     <n-select
                       v-model:value="scnVal.default_source_types"
                       multiple
@@ -213,7 +234,8 @@
                       :options="sourceTypeSelectOptions"
                     />
                   </n-form-item>
-                  <n-form-item label="格式解析规则 (parsers)">
+                  <n-form-item>
+                    <template #label><FieldLabel label="格式解析规则" yaml-key="parsers" /></template>
                     <div style="width: 100%">
                       <div
                         v-for="(rule, rIdx) in (scnVal.parsers || [])"
@@ -249,7 +271,7 @@
       <!-- Tab 3: Extraction Profiles -->
       <n-tab-pane name="extraction" tab="Agent 知识萃取 (kb-cli.yaml)">
         <n-space justify="space-between" align="center" style="margin-bottom: 10px">
-          <span>文件：<code>{{ states.workspace?.file_path }}</code> | Revision: <code>{{ states.workspace?.config_revision?.slice(0, 12) }}</code></span>
+          <span>文件：<code>{{ states.workspace?.file_path }}</code></span>
           <n-space>
             <n-input v-model:value="newProfileId" size="small" placeholder="新 Profile ID (如 project-knowledge)" style="width: 230px" />
             <n-button size="small" @click="addProfile">新增 Profile</n-button>
@@ -257,7 +279,8 @@
           </n-space>
         </n-space>
         <n-form label-placement="left" label-width="140" size="small" style="margin-bottom: 12px">
-          <n-form-item label="最大并发任务数">
+          <n-form-item>
+            <template #label><FieldLabel label="最大并发任务数" yaml-key="extraction.max_concurrent_jobs" /></template>
             <n-input-number v-model:value="extractionDraft.max_concurrent_jobs" :min="1" />
           </n-form-item>
         </n-form>
@@ -294,22 +317,26 @@
                 </n-space>
               </template>
               <n-form label-placement="left" label-width="160" size="small">
-                <n-form-item label="Agent 类型">
+                <n-form-item>
+                  <template #label><FieldLabel label="Agent 类型" yaml-key="agent" /></template>
                   <n-select
                     v-model:value="prof.agent"
                     :options="[{ label: 'acp (ACP JSON-RPC，默认)', value: 'acp' }, { label: 'pi (Pi CLI)', value: 'pi' }]"
                   />
                 </n-form-item>
-                <n-form-item label="Agent 启动命令 (可选)">
+                <n-form-item>
+                  <template #label><FieldLabel label="Agent 启动命令" yaml-key="agent_bin" /></template>
                   <n-input
                     v-model:value="prof.agent_bin"
-                    :placeholder="prof.agent === 'acp' ? '如 pi-acp 或 npx -y @agentclientprotocol/codex-acp' : '留空默认使用 KB_PI_BIN 或 pi'"
+                    :placeholder="prof.agent === 'acp' ? '可选，如 pi-acp 或 npx -y @agentclientprotocol/codex-acp' : '可选，留空默认使用 KB_PI_BIN 或 pi'"
                   />
                 </n-form-item>
-                <n-form-item label="Provider (可选)">
-                  <n-input v-model:value="prof.provider" placeholder="如 deepseek / openai（留空则由 Model 自动匹配）" />
+                <n-form-item>
+                  <template #label><FieldLabel label="Provider" yaml-key="provider" /></template>
+                  <n-input v-model:value="prof.provider" placeholder="可选，如 deepseek / openai（留空由 Model 自动匹配）" />
                 </n-form-item>
-                <n-form-item label="Model">
+                <n-form-item>
+                  <template #label><FieldLabel label="Model" yaml-key="model" /></template>
                   <div style="width: 100%">
                     <n-input v-model:value="prof.model" placeholder="如 deepseek-flash 或 openai/gpt-4o-mini" />
                     <n-space
@@ -330,28 +357,40 @@
                     </n-space>
                   </div>
                 </n-form-item>
-                <n-form-item label="Thinking 级别">
+                <n-form-item>
+                  <template #label><FieldLabel label="Thinking 级别" yaml-key="thinking" /></template>
                   <n-select
                     v-model:value="prof.thinking"
                     :options="thinkingOptions"
                     placeholder="默认（不传 --thinking）"
                   />
                 </n-form-item>
-                <n-form-item label="Skills">
+                <n-form-item>
+                  <template #label><FieldLabel label="Skills" yaml-key="skills" /></template>
                   <n-select v-model:value="prof.skills" multiple :options="skillSelectOptions" />
                 </n-form-item>
-                <n-form-item label="工具白名单 (可选)">
-                  <n-input v-model:value="prof.tools" placeholder="如 read,bash,edit,write（留空使用 Agent 默认工具）" />
+                <n-form-item>
+                  <template #label><FieldLabel label="工具白名单" yaml-key="tools" /></template>
+                  <n-input v-model:value="prof.tools" placeholder="可选，如 read,bash,edit,write（留空使用 Agent 默认工具）" />
                 </n-form-item>
-                <n-form-item label="Timeout (sec)"><n-input-number v-model:value="prof.timeout_sec" :min="30" /></n-form-item>
-                <n-form-item label="Max Attempts"><n-input-number v-model:value="prof.max_attempts" :min="1" /></n-form-item>
-                <n-form-item label="单 Profile 并发 (可选)">
-                  <n-input-number v-model:value="prof.max_concurrency" :min="1" clearable placeholder="继承全局最大并发" />
+                <n-form-item>
+                  <template #label><FieldLabel label="超时时间 (秒)" yaml-key="timeout_sec" /></template>
+                  <n-input-number v-model:value="prof.timeout_sec" :min="30" />
                 </n-form-item>
-                <n-form-item label="系统提示词 (system_prompt)">
+                <n-form-item>
+                  <template #label><FieldLabel label="最大尝试次数" yaml-key="max_attempts" /></template>
+                  <n-input-number v-model:value="prof.max_attempts" :min="1" />
+                </n-form-item>
+                <n-form-item>
+                  <template #label><FieldLabel label="单 Profile 并发" yaml-key="max_concurrency" /></template>
+                  <n-input-number v-model:value="prof.max_concurrency" :min="1" clearable placeholder="可选，继承全局最大并发" />
+                </n-form-item>
+                <n-form-item>
+                  <template #label><FieldLabel label="系统提示词" yaml-key="system_prompt" /></template>
                   <MonacoEditor v-model="prof.system_prompt" language="markdown" height="140px" />
                 </n-form-item>
-                <n-form-item label="任务启动提示词 (prompt)">
+                <n-form-item>
+                  <template #label><FieldLabel label="任务启动提示词" yaml-key="prompt" /></template>
                   <MonacoEditor v-model="prof.prompt" language="markdown" height="160px" />
                 </n-form-item>
               </n-form>
@@ -363,19 +402,22 @@
       <!-- Tab 4: Search / Web -->
       <n-tab-pane name="runtime" tab="检索与 Web (kb-cli.yaml)">
         <n-space justify="space-between" align="center" style="margin-bottom: 10px">
-          <span>文件：<code>{{ states.workspace?.file_path }}</code> | Revision: <code>{{ states.workspace?.config_revision?.slice(0, 12) }}</code></span>
+          <span>文件：<code>{{ states.workspace?.file_path }}</code></span>
           <n-button size="small" type="primary" @click="validateAndPreview('workspace', runtimeDraft)">校验并预览 YAML Diff</n-button>
         </n-space>
         <n-form label-placement="left" label-width="160" size="small" style="max-width: 640px">
           <n-h4>Web 服务</n-h4>
-          <n-form-item label="默认端口 (web.port)">
+          <n-form-item>
+            <template #label><FieldLabel label="默认端口" yaml-key="web.port" /></template>
             <n-input-number v-model:value="runtimeDraft.web.port" :min="1" :max="65535" />
           </n-form-item>
           <n-h4>检索默认参数</n-h4>
-          <n-form-item label="默认状态 (default_status)">
+          <n-form-item>
+            <template #label><FieldLabel label="默认状态" yaml-key="search.default_status" /></template>
             <n-input v-model:value="runtimeDraft.search.default_status" />
           </n-form-item>
-          <n-form-item label="包含待审核 (include_needs_review)">
+          <n-form-item>
+            <template #label><FieldLabel label="包含待审核" yaml-key="search.include_needs_review" /></template>
             <n-switch v-model:value="runtimeDraft.search.include_needs_review" />
           </n-form-item>
         </n-form>
@@ -492,6 +534,7 @@ import {
   useMessage,
 } from 'naive-ui'
 import { ApiError, apiFetch } from '../api/client'
+import FieldLabel from '../components/FieldLabel.vue'
 import MonacoDiffEditor from '../components/MonacoDiffEditor.vue'
 import MonacoEditor from '../components/MonacoEditor.vue'
 
@@ -530,6 +573,9 @@ const docTypeSelectOptions = computed(() => {
   for (const [ck, cv] of Object.entries(taxonomyDraft.value || {})) {
     const catLabel = (cv as any)?.label || ck
     const children: Array<{ label: string; value: string }> = []
+    if (ck === 'code') {
+      children.push({ label: '自动按后缀识别代码类型 (code/auto)', value: 'code/auto' })
+    }
     for (const [sk, sv] of Object.entries((cv as any)?.scenarios || {})) {
       const scnLabel = (sv as any)?.label || sk
       const val = `${ck}/${sk}`
@@ -547,7 +593,7 @@ const skillSelectOptions = computed(() =>
 const parserSelectOptions = computed(() => {
   const fromApi: string[] = states.taxonomy?.options?.parsers || states.workspace?.options?.parsers || []
   const defaults = [
-    'text', 'code_java', 'code_sql', 'code_shell', 'code_pkg_prc',
+    'text', 'code_java', 'code_python', 'code_js_ts', 'code_sql', 'code_shell', 'code_pkg_prc', 'code_generic',
     'doc_office', 'doc_table', 'doc_api', 'doc_diagram',
     'log_pattern', 'config_kv', 'test_excel', 'test_issue',
     'release_log', 'release_artifact', 'release_scan',

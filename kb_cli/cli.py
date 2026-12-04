@@ -8,7 +8,7 @@ from typing import Any, Callable
 
 import typer
 
-from kb_cli.core.codegraph import query_codegraph
+from kb_cli.core.search.codegraph import query_codegraph
 from kb_cli.core.config import init_workspace, require_workspace
 from kb_cli.core.extraction.queue import (
     cancel_job,
@@ -19,19 +19,19 @@ from kb_cli.core.extraction.queue import (
 )
 from kb_cli.core.extraction.worker import merge_extraction_job, run_worker
 from kb_cli.core.envelope import EXIT_ERROR, EXIT_OK, KBError, emit_response
-from kb_cli.core.index import get_generation_id, run_index
-from kb_cli.core.ingest import ingest_items
+from kb_cli.core.search.index import get_generation_id, run_index
+from kb_cli.core.pipeline.ingest import ingest_items
 from kb_cli.core.lock import workspace_lock
-from kb_cli.core.merge_review import merge_doc, review_doc
-from kb_cli.core.meta import apply_meta_items
-from kb_cli.core.normalize import normalize_items
-from kb_cli.core.pipeline import run_pipeline
-from kb_cli.core.query import browse_docs, expand_doc, fetch_doc, search_docs
+from kb_cli.core.pipeline.merge_review import merge_doc, review_doc
+from kb_cli.core.pipeline.meta import apply_meta_items
+from kb_cli.core.pipeline.normalize import normalize_items
+from kb_cli.core.pipeline.runner import run_pipeline
+from kb_cli.core.search.query import browse_docs, expand_doc, fetch_doc, search_docs
 from kb_cli.core.skills_release import DEFAULT_SKILLS_DIR, release_agent_skills, sync_agents_md
-from kb_cli.core.sources import add_source, compute_degraded_sources, get_source_status, list_sources
-from kb_cli.core.sync import sync_sources
-from kb_cli.core.update import update_document
-from kb_cli.core.validate import validate_docs
+from kb_cli.core.pipeline.sources import add_source, compute_degraded_sources, get_source_status, list_sources
+from kb_cli.core.pipeline.sync import sync_sources
+from kb_cli.core.pipeline.update import update_document
+from kb_cli.core.pipeline.validate import validate_docs
 
 
 @dataclass
