@@ -46,7 +46,7 @@
           <n-h4>阶段事件流 (latest_event={{ lastEventId }})</n-h4>
           <n-timeline>
             <n-timeline-item
-              v-for="ev in jobEvents"
+              v-for="ev in displayEvents"
               :key="ev.event_id"
               :type="eventTimelineType(ev)"
               :time="ev.created_at"
@@ -109,7 +109,7 @@
 </template>
 
 <script setup lang="ts">
-import { h, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, h, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   NAlert,
@@ -183,6 +183,7 @@ function toolStatusTagType(st: string): 'success' | 'error' | 'warning' | 'info'
 }
 
 function parseToolEvent(ev: any): { toolName: string; status: string; summary: string; argsText: string; resultText: string } {
+  if (ev?._toolParsed) return ev._toolParsed
   const msg = String(ev?.message || '')
   // 1. Structured Markdown emitted by worker.py
   const headMatch = msg.match(/^\*\*Tool `([^`]+)`\*\* \(`([^`]+)`\)/)
@@ -242,6 +243,54 @@ function parseMessageEvent(ev: any): { turnLabel: string; preview: string; body:
   const preview = msg.replace(/[#`*_\n\r]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80)
   return { turnLabel: 'Message', preview, body: msg }
 }
+
+function extractToolCallId(ev: any): string {
+  const msg = String(ev?.message || '')
+  return msg.match(/"toolCallId"\s*:\s*"([^"]+)"/)?.[1] || msg.match(/"tool_call_id"\s*:\s*"([^"]+)"/)?.[1] || ''
+}
+
+const displayEvents = computed(() => {
+  const out: any[] = []
+  const byTcId = new Map<string, number>()
+
+  for (const ev of jobEvents.value) {
+    if (!isToolEvent(ev)) {
+      out.push(ev)
+      continue
+    }
+    const parsed = parseToolEvent(ev)
+    const tcId = extractToolCallId(ev)
+    if (tcId && byTcId.has(tcId)) {
+      const idx = byTcId.get(tcId)!
+      const prev = out[idx]
+      const prevParsed = prev._toolParsed || parseToolEvent(prev)
+      const mergedParsed = {
+        toolName: parsed.toolName !== 'tool' ? parsed.toolName : prevParsed.toolName,
+        status: parsed.status || prevParsed.status,
+        summary:
+          parsed.summary && !parsed.summary.startsWith('{"type"')
+            ? parsed.summary
+            : prevParsed.summary,
+        argsText: parsed.argsText || prevParsed.argsText,
+        resultText:
+          parsed.resultText && !parsed.resultText.startsWith('{"type"')
+            ? parsed.resultText
+            : prevParsed.resultText,
+      }
+      out[idx] = {
+        ...prev,
+        event_type: 'tool_call',
+        created_at: ev.created_at,
+        _toolParsed: mergedParsed,
+      }
+    } else {
+      const item = { ...ev, event_type: 'tool_call', _toolParsed: parsed }
+      if (tcId) byTcId.set(tcId, out.length)
+      out.push(item)
+    }
+  }
+  return out
+})
 
 const statusOptions = [
   'queued',
