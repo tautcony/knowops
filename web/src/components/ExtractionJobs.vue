@@ -386,12 +386,16 @@ async function pollJobEvents() {
   const jobId = activeJob.value?.job_id
   if (!drawerOpen.value || !jobId) return
   try {
-    const res = await apiFetch(`/api/extraction/jobs/${encodeURIComponent(jobId)}?after_event=0`)
+    // Fetch only the events that arrived since the previous poll; the backend
+    // filters on event_id > after_event.
+    const res = await apiFetch(`/api/extraction/jobs/${encodeURIComponent(jobId)}?after_event=${lastEventId.value}`)
     if (!drawerOpen.value || activeJob.value?.job_id !== jobId) return
     activeJob.value = res.job
-    if (res.events) {
-      jobEvents.value = res.events
-      lastEventId.value = res.last_event_id || 0
+    if (res.events && res.events.length > 0) {
+      jobEvents.value = lastEventId.value === 0 ? res.events : [...jobEvents.value, ...res.events]
+    }
+    if (typeof res.last_event_id === 'number') {
+      lastEventId.value = res.last_event_id
     }
     if (res.job && ['succeeded', 'failed', 'cancelled', 'superseded'].includes(res.job.status)) {
       stopEventPolling()
