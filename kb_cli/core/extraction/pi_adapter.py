@@ -109,7 +109,8 @@ def build_pi_prompt(snapshot_dir: Path, profile_prompt: str) -> str:
         f"Snapshot directory: {snapshot_dir}\n"
         f"Inputs manifest: inputs/manifest.json\n"
         f"Input files: {', '.join(input_files)}\n"
-        "Return valid JSON with keys 'schema_version' and 'items' (each item having kind, title, content, evidences)."
+        "Write the final JSON to `candidate.json` in the snapshot directory (or output valid JSON directly) "
+        "with keys 'schema_version' and 'items' (each item having kind, title, content, evidences)."
     ).strip()
 
 
@@ -277,14 +278,17 @@ def run_acp_agent(
     candidate = _extract_json_from_text(full_text) if full_text else None
     if candidate is None and isinstance(prompt_res, dict):
         candidate = _extract_candidate_from_event({"type": "result", **prompt_res})
-    cand_file = snapshot_dir / "candidate.json"
-    if candidate is None and cand_file.is_file():
-        try:
-            loaded = json.loads(cand_file.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                candidate = loaded
-        except Exception:
-            pass
+    if candidate is None:
+        for fname in ("candidate.json", "out.json", "output.json"):
+            cand_file = snapshot_dir / fname
+            if cand_file.is_file():
+                try:
+                    loaded = json.loads(cand_file.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict) and "items" in loaded:
+                        candidate = loaded
+                        break
+                except Exception:
+                    pass
     if candidate is None:
         raise PiExecutionError("INVALID_AGENT_OUTPUT", "ACP agent finished without producing valid candidate JSON.", transient=False)
     return PiRunResult(candidate=candidate, events=events, raw_stdout="".join(stdout_lines))
@@ -430,14 +434,17 @@ def run_pi_agent(
         transient = proc.returncode in (75, 111) or "rate limit" in err_msg.lower() or "timeout" in err_msg.lower() or "temporar" in err_msg.lower()
         raise PiExecutionError("AGENT_FAILED", err_msg[:500], transient=transient)
 
-    cand_file = snapshot_dir / "candidate.json"
-    if candidate is None and cand_file.is_file():
-        try:
-            loaded = json.loads(cand_file.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                candidate = loaded
-        except Exception:
-            pass
+    if candidate is None:
+        for fname in ("candidate.json", "out.json", "output.json"):
+            cand_file = snapshot_dir / fname
+            if cand_file.is_file():
+                try:
+                    loaded = json.loads(cand_file.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict) and "items" in loaded:
+                        candidate = loaded
+                        break
+                except Exception:
+                    pass
 
     if candidate is None and stdout_data:
         candidate = _extract_json_from_text(stdout_data)

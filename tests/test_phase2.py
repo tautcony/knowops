@@ -746,6 +746,38 @@ print(json.dumps({
     assert tool_calls[0]["payload"]["status"] == "done"
     assert tool_calls[0]["payload"]["args"]["path"] == "inputs/primary.md"
 
+    # 1b. Mock Pi writing out.json file and emitting only a text summary
+    mock_pi_file = tmp_path / "mock_pi_outfile.py"
+    mock_pi_file.write_text(
+        """#!/usr/bin/env python3
+import json
+from pathlib import Path
+
+snap = Path.cwd()
+lines = (snap / "inputs" / "primary.md").read_text(encoding="utf-8").splitlines()
+quote = next(ln for ln in lines if "Always verify" in ln)
+line_no = lines.index(quote) + 1
+cand = {
+    "schema_version": "1.0",
+    "items": [
+        {
+            "kind": "fact",
+            "title": "Outfile Rule",
+            "content": f"Verified from out.json: {quote}",
+            "evidences": [{"input_id": "primary", "start_line": line_no, "end_line": line_no, "quote": quote}],
+        }
+    ],
+}
+(snap / "out.json").write_text(json.dumps(cand, ensure_ascii=False), encoding="utf-8")
+print(json.dumps({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Output written to out.json."}]}}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    mock_pi_file.chmod(0o755)
+    job_out = submit_job(ws, doc_id="doc-pi-list", rerun=True)
+    res_out = process_one_job(ws, worker_id="w-outfile", pi_bin=str(mock_pi_file))
+    assert res_out is not None and res_out["status"] == "succeeded", res_out
+
     # 2. Mock ACP JSON-RPC 2.0 agent (initialize -> session/new -> session/update -> session/prompt)
     cfg_path = ws / "kb-cli.yaml"
     cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
