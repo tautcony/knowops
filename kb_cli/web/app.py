@@ -15,6 +15,7 @@ from kb_cli.web.config_api import router as config_router
 from kb_cli.web.docs_api import router as docs_router
 from kb_cli.web.extraction_api import router as extraction_router
 from kb_cli.web.extraction_store import get_latest_worker_heartbeat, open_jobs_db
+from kb_cli.web.graph_api import router as graph_router
 from kb_cli.web.pricing_api import router as pricing_router
 from kb_cli.web.sync_jobs import resume_sync_jobs
 
@@ -65,6 +66,7 @@ def create_app(workspace_root: Path, static_dir: Path | None = None) -> FastAPI:
 
     app.include_router(docs_router)
     app.include_router(extraction_router)
+    app.include_router(graph_router)
     app.include_router(config_router)
     app.include_router(pricing_router)
 

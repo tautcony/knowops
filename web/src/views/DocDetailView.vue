@@ -300,6 +300,10 @@
             </n-tab-pane>
 
             <n-tab-pane name="relations" tab="关联与图谱">
+              <n-space justify="space-between" align="center" style="margin-bottom: 6px">
+                <span style="font-size: 12px; color: #6b756f">文档级关联与 CodeGraph 派生关系的集中视图。</span>
+                <n-button size="tiny" secondary type="primary" @click="openInGraph">在全局图谱中查看</n-button>
+              </n-space>
               <n-h4>Outgoing 关联 ({{ (doc.relations?.outgoing || []).length }})</n-h4>
               <n-collapse
                 v-if="(doc.relations?.outgoing || []).length > 10"
@@ -653,8 +657,11 @@ const relationTypeOptions = [
   'supersedes',
 ].map((v) => ({ label: v, value: v }))
 
-function edgeStatusType(status: string): 'success' | 'info' | 'default' {
-  if (status === 'resolved') return 'success'
+function openInGraph(): void {
+  router.push({ name: 'graph', query: { focus: `doc:${docId.value}` } })
+}
+
+function edgeStatusType(status: string): 'success' | 'info' | 'default' {  if (status === 'resolved') return 'success'
   if (status === 'external') return 'info'
   return 'default'
 }

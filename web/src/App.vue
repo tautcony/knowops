@@ -98,6 +98,7 @@ const navGroups = [
     label: '知识库',
     items: [
       { label: pageTitles.catalog, path: '/catalog', short: '文' },
+      { label: pageTitles.graph, path: '/graph', short: '图' },
       { label: pageTitles.quality, path: '/quality', short: '审' },
     ],
   },

@@ -1,0 +1,104 @@
+import { apiFetch } from './client'
+
+export interface GraphNodeMeta {
+  doc_id?: string
+  title?: string
+  category?: string
+  scenario?: string
+  status?: string
+  update_state?: string
+  tags?: string[]
+  summary?: string
+  path?: string
+  owner?: string | null
+  updated_at?: string
+  symbol_id?: string
+  repo_id?: string
+  lang?: string
+  kind?: string
+  name?: string
+  qualified_name?: string
+  file_path?: string
+  start_line?: number
+  end_line?: number
+}
+
+export interface GraphNode {
+  id: string
+  kind: 'doc' | 'symbol'
+  label: string
+  group: string
+  degree: number
+  meta: GraphNodeMeta
+}
+
+export interface GraphEdge {
+  id: string
+  source: string
+  target: string
+  type: string
+  scope: 'doc' | 'code'
+  status: string
+  weight: number
+  note?: string | null
+}
+
+export interface GraphStats {
+  node_count: number
+  edge_count: number
+  doc_nodes: number
+  symbol_nodes: number
+  doc_edges: number
+  code_edges: number
+  isolated_nodes: number
+  total_doc_candidates: number
+  total_symbol_candidates: number
+  total_nodes: number
+}
+
+export interface GraphFacets {
+  categories?: string[]
+  scenarios?: string[]
+  relation_types?: string[]
+  symbol_kinds?: string[]
+  langs?: string[]
+  repos?: string[]
+  tags?: string[]
+}
+
+export interface GraphPayload {
+  index_ready: boolean
+  codegraph_ready: boolean
+  scope: string
+  limit: number
+  truncated: boolean
+  generation_id: string | null
+  stats: GraphStats
+  facets: GraphFacets
+  nodes: GraphNode[]
+  edges: GraphEdge[]
+}
+
+export interface GraphQuery {
+  scope: string
+  q?: string
+  category?: string | null
+  tags?: string[]
+  relationTypes?: string[]
+  edgeTypes?: string[]
+  symbolKinds?: string[]
+  limit?: number
+}
+
+export function fetchGraph(query: GraphQuery): Promise<GraphPayload> {
+  const params = new URLSearchParams()
+  params.set('scope', query.scope)
+  params.set('limit', String(query.limit ?? 240))
+  if (query.q) params.set('q', query.q)
+  if (query.category) params.set('category', query.category)
+  if (query.tags?.length) params.set('tags', query.tags.join(','))
+  if (query.relationTypes?.length) params.set('relation_types', query.relationTypes.join(','))
+  if (query.edgeTypes?.length) params.set('edge_types', query.edgeTypes.join(','))
+  if (query.symbolKinds?.length) params.set('symbol_kinds', query.symbolKinds.join(','))
+  return apiFetch<GraphPayload>(`/api/graph?${params.toString()}`)
+}

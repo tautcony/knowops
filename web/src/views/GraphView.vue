@@ -1,0 +1,1205 @@
+<template>
+  <div class="page-wrap graph-page">
+    <div class="graph-header">
+      <div class="graph-header__left">
+        <n-h2 style="margin: 0">关联与图谱</n-h2>
+      </div>
+      <div class="graph-header__stats">
+        <n-tooltip v-if="payload?.truncated" trigger="hover">
+          <template #trigger>
+            <n-tag type="warning" size="small" :bordered="false" style="cursor: help">
+              已截断 {{ payload?.stats.node_count }}/{{ payload?.stats.total_nodes }}
+            </n-tag>
+          </template>
+          当前上限 {{ filters.limit }} 个节点，可在工具栏调大节点上限或通过搜索/筛选缩小范围。
+        </n-tooltip>
+        <div class="stat-pill">
+          <span>节点 <b>{{ graph.nodes.length }}</b></span>
+          <span class="stat-sep">·</span>
+          <span class="stat-doc">文档 {{ visibleDocCount }}</span>
+          <span class="stat-sym">符号 {{ visibleSymbolCount }}</span>
+          <span class="stat-sep">|</span>
+          <span>关系 <b>{{ graph.edges.length }}</b></span>
+        </div>
+        <n-button size="small" :loading="loading" @click="load">刷新</n-button>
+      </div>
+    </div>
+
+    <n-card size="small" class="graph-toolbar">
+      <div class="toolbar-row">
+        <n-radio-group v-model:value="filters.scope" size="small" @update:value="onScopeChange">
+          <n-radio-button value="all">全部</n-radio-button>
+          <n-radio-button value="docs">文档关联</n-radio-button>
+          <n-radio-button value="code">代码图谱</n-radio-button>
+        </n-radio-group>
+
+        <div class="search-box">
+          <n-input
+            v-model:value="filters.q"
+            size="small"
+            clearable
+            placeholder="搜索标题 / 符号 / 路径 (Enter 检索)"
+            style="width: 224px"
+            @keyup.enter="applySearch"
+            @clear="clearSearch"
+          />
+          <n-button size="small" type="primary" secondary :disabled="!filters.q.trim()" @click="applySearch">
+            检索
+          </n-button>
+        </div>
+
+        <n-select
+          v-model:value="filters.category"
+          size="small"
+          clearable
+          :disabled="filters.scope === 'code'"
+          :placeholder="filters.scope === 'code' ? '仅文档可用' : '文档分类'"
+          style="width: 122px"
+          :options="categoryOptions"
+          @update:value="load"
+        />
+
+        <n-select
+          v-model:value="filters.tags"
+          size="small"
+          multiple
+          filterable
+          tag
+          clearable
+          :disabled="filters.scope === 'code'"
+          max-tag-count="responsive"
+          :placeholder="filters.scope === 'code' ? '仅文档可用' : '标签'"
+          style="min-width: 150px; flex: 1; max-width: 230px"
+          :options="tagOptions"
+          @update:value="load"
+        />
+
+        <n-select
+          v-model:value="filters.limit"
+          size="small"
+          style="width: 112px"
+          :options="limitOptions"
+          @update:value="load"
+        />
+
+        <n-button
+          size="small"
+          :type="hideIsolated ? 'primary' : 'default'"
+          :secondary="hideIsolated"
+          @click="hideIsolated = !hideIsolated"
+        >
+          {{ hideIsolated ? '已隐藏孤立点' : '隐藏孤立点' }}
+        </n-button>
+
+        <n-popover trigger="click" placement="bottom-end" style="max-width: 320px">
+          <template #trigger>
+            <n-button size="small" secondary>
+              关系类型 {{ enabledTypes.length }}/{{ typeOptions.length }}
+            </n-button>
+          </template>
+          <div class="type-popover">
+            <div class="type-popover__head">
+              <span>显示的关系</span>
+              <n-button text size="tiny" type="primary" @click="resetTypes">全选</n-button>
+            </div>
+            <n-checkbox-group v-model:value="enabledTypes">
+              <div class="type-option-list">
+                <n-checkbox v-for="option in typeOptions" :key="option.type" :value="option.type">
+                  <span class="type-option">
+                    <span class="legend-dot" :style="{ background: option.color }" />
+                    <span>{{ option.label }}</span>
+                    <span class="muted">{{ option.count }}</span>
+                  </span>
+                </n-checkbox>
+              </div>
+            </n-checkbox-group>
+          </div>
+        </n-popover>
+      </div>
+    </n-card>
+
+    <n-alert v-if="loadError" type="error" :show-icon="true" closable style="flex: 0 0 auto" @close="loadError = ''">
+      {{ loadError }}
+    </n-alert>
+
+    <div class="graph-body">
+      <div class="graph-stage">
+        <GraphCanvas
+          ref="canvasRef"
+          :nodes="graph.nodes"
+          :edges="graph.edges"
+          :selected-id="selectedId"
+          :highlight-ids="localMatchIds"
+          @select="selectNode"
+          @focus="focusNode"
+          @zoom-change="onZoomChange"
+        >
+          <div class="graph-overlay graph-hint">
+            <template v-if="focusId && focusedNode">
+              <span class="focus-badge">聚焦</span>
+              <strong class="focus-name">{{ focusedNode.label }}</strong>
+              <n-radio-group v-model:value="focusDepth" size="small" class="focus-depth">
+                <n-radio-button :value="1">1跳</n-radio-button>
+                <n-radio-button :value="2">2跳</n-radio-button>
+              </n-radio-group>
+              <n-button text size="tiny" type="primary" @click="clearFocus">退出 (Esc)</n-button>
+            </template>
+            <template v-else-if="localMatchIds.length > 0">
+              <span>高亮匹配 <b>{{ localMatchIds.length }}</b> 个节点</span>
+              <n-button text size="tiny" type="primary" @click="jumpToFirstMatch">定位</n-button>
+            </template>
+            <template v-else>滚轮缩放 · 拖拽平移 · 点击查看详情 · 双击聚焦</template>
+          </div>
+
+          <div class="graph-overlay graph-actions">
+            <div class="zoom-group">
+              <button type="button" class="hud-btn" title="缩小" @click="zoomOut">−</button>
+              <span class="zoom-label">{{ Math.round(zoomLevel * 100) }}%</span>
+              <button type="button" class="hud-btn" title="放大" @click="zoomIn">+</button>
+            </div>
+            <button type="button" class="hud-btn" @click="fitView">适应视图</button>
+            <button type="button" class="hud-btn" @click="relayout">重新布局</button>
+          </div>
+
+          <div v-if="visibleGroups.length > 0" class="graph-overlay graph-legend">
+            <button
+              v-for="item in visibleGroups"
+              :key="item.key"
+              type="button"
+              class="legend-chip"
+              :class="{ 'is-off': hiddenGroups.includes(item.key) }"
+              :title="`点击${hiddenGroups.includes(item.key) ? '显示' : '隐藏'}「${item.label}」`"
+              @click="toggleGroup(item.key)"
+            >
+              <span
+                :class="item.kind === 'doc' ? 'legend-square' : 'legend-dot'"
+                :style="{ background: item.color }"
+              />
+              <span class="legend-name">{{ item.label }}</span>
+              <span class="legend-count">{{ item.count }}</span>
+            </button>
+            <button
+              v-if="hiddenGroups.length > 0"
+              type="button"
+              class="legend-reset"
+              @click="hiddenGroups = []"
+            >
+              显示全部
+            </button>
+          </div>
+
+          <div v-if="loading" class="graph-loading">
+            <n-spin size="large" />
+          </div>
+        </GraphCanvas>
+
+        <div v-if="!loading && graph.nodes.length === 0" class="graph-empty">
+          <n-empty :description="emptyText" />
+        </div>
+
+        <div v-else-if="!loading && graph.edges.length === 0" class="graph-notice">
+          当前范围只有孤立节点，未发现关联边。
+        </div>
+      </div>
+
+      <aside v-if="selectedNode" class="graph-panel">
+        <div class="panel-head">
+          <div class="panel-head__main">
+            <n-tag
+              size="tiny"
+              :bordered="false"
+              :color="{ color: selectedColor, textColor: '#ffffff' }"
+            >
+              {{ selectedNode.kind === 'doc' ? '文档' : '代码符号' }} · {{ groupLabel(selectedNode.kind, selectedNode.group) }}
+            </n-tag>
+            <h3 class="panel-title">{{ selectedNode.label }}</h3>
+            <div class="panel-sub-row">
+              <span class="panel-sub">{{ selectedNode.kind === 'doc' ? selectedNode.meta.doc_id : selectedNode.meta.qualified_name }}</span>
+              <button
+                type="button"
+                class="copy-btn"
+                title="复制标识"
+                @click="copyText(selectedNode.kind === 'doc' ? selectedNode.meta.doc_id : selectedNode.meta.qualified_name)"
+              >
+                复制
+              </button>
+            </div>
+          </div>
+          <n-button text size="small" aria-label="关闭详情" @click="selectNode(null)">✕</n-button>
+        </div>
+
+        <div class="panel-facts">
+          <span>连接 <b>{{ selectedNode.degree }}</b></span>
+          <span v-if="selectedNode.kind === 'doc' && selectedNode.meta.status">状态 <b>{{ selectedNode.meta.status }}</b></span>
+          <span v-if="selectedNode.kind === 'symbol' && selectedNode.meta.lang">语言 <b>{{ selectedNode.meta.lang }}</b></span>
+        </div>
+
+        <div v-if="selectedNode.meta.tags?.length" class="panel-tags">
+          <n-tag v-for="tag in selectedNode.meta.tags.slice(0, 8)" :key="tag" size="tiny" :bordered="false">
+            {{ tag }}
+          </n-tag>
+          <span v-if="selectedNode.meta.tags.length > 8" class="muted small">+{{ selectedNode.meta.tags.length - 8 }}</span>
+        </div>
+
+        <p v-if="selectedNode.meta.summary" class="panel-summary">{{ selectedNode.meta.summary }}</p>
+
+        <div v-if="selectedNode.kind === 'symbol'" class="panel-meta">
+          <div class="panel-meta__row">
+            <code>{{ selectedNode.meta.file_path }}:{{ selectedNode.meta.start_line }}</code>
+          </div>
+          <div v-if="selectedNode.meta.repo_id" class="panel-meta__sub">仓库：{{ selectedNode.meta.repo_id }}</div>
+        </div>
+
+        <div class="panel-actions">
+          <n-button
+            v-if="focusId === selectedNode.id"
+            size="small"
+            type="warning"
+            secondary
+            @click="clearFocus"
+          >
+            退出聚焦
+          </n-button>
+          <n-button v-else size="small" type="primary" secondary @click="focusNode(selectedNode.id)">
+            聚焦此节点
+          </n-button>
+          <n-button size="small" secondary @click="panToNode(selectedNode.id)">居中</n-button>
+          <router-link
+            v-if="selectedNode.meta.doc_id"
+            class="panel-link"
+            :to="`/docs/${encodeURIComponent(selectedNode.meta.doc_id)}`"
+          >
+            {{ selectedNode.kind === 'doc' ? '打开文档' : '所属文档' }} →
+          </router-link>
+        </div>
+
+        <div class="panel-section">
+          <div class="panel-section__title">关联 ({{ selectedNeighbors.length }})</div>
+          <div v-for="[type, items] in neighborGroups" :key="type" class="neighbor-group">
+            <div class="neighbor-group__head">
+              <span class="legend-dot" :style="{ background: colorForEdge(type) }" />
+              <span>{{ edgeLabel(type) }}</span>
+              <span class="muted">{{ items.length }}</span>
+            </div>
+            <button
+              v-for="item in visibleNeighbors(type, items)"
+              :key="`${item.edge.id}-${item.direction}`"
+              type="button"
+              class="neighbor-item"
+              @click="selectAndPan(item.node.id)"
+            >
+              <span class="neighbor-arrow">{{ item.direction === 'out' ? '→' : '←' }}</span>
+              <span class="neighbor-label">{{ item.node.label }}</span>
+              <span class="neighbor-kind">{{ groupLabel(item.node.kind, item.node.group) }}</span>
+            </button>
+            <button
+              v-if="items.length > 8"
+              type="button"
+              class="neighbor-more"
+              @click="toggleExpandGroup(type)"
+            >
+              {{ expandedNeighborGroups.has(type) ? '收起' : `展开全部 ${items.length} 条` }}
+            </button>
+          </div>
+          <div v-if="selectedNeighbors.length === 0" class="muted small">该节点暂无关联边。</div>
+        </div>
+      </aside>
+    </div>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
+import {
+  NAlert,
+  NButton,
+  NCard,
+  NCheckbox,
+  NCheckboxGroup,
+  NEmpty,
+  NH2,
+  NInput,
+  NPopover,
+  NRadioButton,
+  NRadioGroup,
+  NSelect,
+  NSpin,
+  NTag,
+  NTooltip,
+  useMessage,
+} from 'naive-ui'
+import GraphCanvas from '../components/GraphCanvas.vue'
+import { fetchGraph, type GraphEdge, type GraphNode, type GraphPayload } from '../api/graph'
+import { colorForEdge, colorForGroup, edgeLabel, groupLabel } from '../utils/graphTheme'
+
+interface NeighborEntry {
+  edge: GraphEdge
+  node: GraphNode
+  direction: 'out' | 'in'
+}
+
+const route = useRoute()
+const message = useMessage()
+const canvasRef = ref<InstanceType<typeof GraphCanvas> | null>(null)
+
+const loading = ref(false)
+const loadError = ref('')
+const payload = ref<GraphPayload | null>(null)
+const selectedId = ref<string | null>(null)
+const focusId = ref<string | null>(null)
+const focusDepth = ref<1 | 2>(1)
+const hideIsolated = ref(false)
+const hiddenGroups = ref<string[]>([])
+const disabledTypes = ref<string[]>([])
+const appliedQuery = ref('')
+const zoomLevel = ref(1)
+const expandedNeighborGroups = ref<Set<string>>(new Set())
+
+const filters = reactive({
+  scope: 'all',
+  q: '',
+  category: null as string | null,
+  tags: [] as string[],
+  limit: 240,
+})
+
+const limitOptions = [
+  { label: '120 节点', value: 120 },
+  { label: '240 节点', value: 240 },
+  { label: '500 节点', value: 500 },
+  { label: '1000 节点', value: 1000 },
+]
+
+const nodeMap = computed(() => new Map((payload.value?.nodes ?? []).map((node) => [node.id, node])))
+const allEdges = computed(() => payload.value?.edges ?? [])
+
+const categoryOptions = computed(() =>
+  (payload.value?.facets.categories ?? []).map((category) => ({
+    label: groupLabel('doc', category),
+    value: category,
+  })),
+)
+
+const tagOptions = computed(() =>
+  (payload.value?.facets.tags ?? []).map((tag) => ({ label: tag, value: tag })),
+)
+
+const graph = computed(() => {
+  let nodes = payload.value?.nodes ?? []
+  let edges = allEdges.value
+
+  if (focusId.value) {
+    let frontier = new Set<string>([focusId.value])
+    const keep = new Set<string>([focusId.value])
+    for (let hop = 0; hop < focusDepth.value; hop += 1) {
+      const next = new Set<string>()
+      for (const edge of edges) {
+        if (frontier.has(edge.source) && !keep.has(edge.target)) next.add(edge.target)
+        if (frontier.has(edge.target) && !keep.has(edge.source)) next.add(edge.source)
+      }
+      for (const id of next) keep.add(id)
+      frontier = next
+    }
+    nodes = nodes.filter((node) => keep.has(node.id))
+    edges = edges.filter((edge) => keep.has(edge.source) && keep.has(edge.target))
+  }
+
+  if (hiddenGroups.value.length > 0) {
+    const hidden = new Set(hiddenGroups.value)
+    nodes = nodes.filter((node) => !hidden.has(`${node.kind}:${node.group}`))
+    const ids = new Set(nodes.map((node) => node.id))
+    edges = edges.filter((edge) => ids.has(edge.source) && ids.has(edge.target))
+  }
+
+  if (disabledTypes.value.length > 0) {
+    const disabled = new Set(disabledTypes.value)
+    edges = edges.filter((edge) => !disabled.has(edge.type))
+  }
+
+  if (hideIsolated.value) {
+    const connected = new Set<string>()
+    for (const edge of edges) {
+      connected.add(edge.source)
+      connected.add(edge.target)
+    }
+    if (focusId.value) connected.add(focusId.value)
+    if (selectedId.value) connected.add(selectedId.value)
+    nodes = nodes.filter((node) => connected.has(node.id))
+  }
+
+  return { nodes, edges }
+})
+
+const visibleDocCount = computed(() => graph.value.nodes.filter((n) => n.kind === 'doc').length)
+const visibleSymbolCount = computed(() => graph.value.nodes.filter((n) => n.kind === 'symbol').length)
+
+const localMatchIds = computed(() => {
+  const q = filters.q.trim().toLowerCase()
+  if (!q) return []
+  return graph.value.nodes
+    .filter((node) => {
+      if (node.label.toLowerCase().includes(q)) return true
+      if (node.meta.doc_id?.toLowerCase().includes(q)) return true
+      if (node.meta.qualified_name?.toLowerCase().includes(q)) return true
+      if (node.meta.file_path?.toLowerCase().includes(q)) return true
+      return false
+    })
+    .map((node) => node.id)
+})
+
+const visibleGroups = computed(() => {
+  const counts = new Map<string, number>()
+  for (const node of graph.value.nodes) {
+    const key = `${node.kind}:${node.group}`
+    counts.set(key, (counts.get(key) ?? 0) + 1)
+  }
+  const groups = new Map<string, { key: string; kind: string; group: string; label: string; color: string; count: number }>()
+  for (const node of payload.value?.nodes ?? []) {
+    const key = `${node.kind}:${node.group}`
+    if (groups.has(key)) continue
+    groups.set(key, {
+      key,
+      kind: node.kind,
+      group: node.group,
+      label: groupLabel(node.kind, node.group),
+      color: colorForGroup(node.kind, node.group),
+      count: counts.get(key) ?? 0,
+    })
+  }
+  return [...groups.values()].sort((a, b) => b.count - a.count)
+})
+
+const typeOptions = computed(() => {
+  const counts = new Map<string, number>()
+  for (const edge of allEdges.value) counts.set(edge.type, (counts.get(edge.type) ?? 0) + 1)
+  return [...counts.entries()]
+    .map(([type, count]) => ({ type, count, color: colorForEdge(type), label: edgeLabel(type) }))
+    .sort((a, b) => b.count - a.count)
+})
+
+const enabledTypes = computed<string[]>({
+  get: () => typeOptions.value.filter((option) => !disabledTypes.value.includes(option.type)).map((option) => option.type),
+  set: (value) => {
+    const selected = new Set(value)
+    disabledTypes.value = typeOptions.value.filter((option) => !selected.has(option.type)).map((option) => option.type)
+  },
+})
+
+const selectedNode = computed(() => (selectedId.value ? nodeMap.value.get(selectedId.value) ?? null : null))
+const focusedNode = computed(() => (focusId.value ? nodeMap.value.get(focusId.value) ?? null : null))
+const selectedColor = computed(() =>
+  selectedNode.value ? colorForGroup(selectedNode.value.kind, selectedNode.value.group) : '#258252',
+)
+
+const selectedNeighbors = computed<NeighborEntry[]>(() => {
+  if (!selectedId.value) return []
+  const entries: NeighborEntry[] = []
+  for (const edge of allEdges.value) {
+    if (edge.source === selectedId.value) {
+      const node = nodeMap.value.get(edge.target)
+      if (node) entries.push({ edge, node, direction: 'out' })
+    } else if (edge.target === selectedId.value) {
+      const node = nodeMap.value.get(edge.source)
+      if (node) entries.push({ edge, node, direction: 'in' })
+    }
+  }
+  return entries
+})
+
+const neighborGroups = computed(() => {
+  const groups = new Map<string, NeighborEntry[]>()
+  for (const entry of selectedNeighbors.value) {
+    const list = groups.get(entry.edge.type)
+    if (list) list.push(entry)
+    else groups.set(entry.edge.type, [entry])
+  }
+  return [...groups.entries()].sort((a, b) => b[1].length - a[1].length)
+})
+
+const emptyText = computed(() => {
+  if (!payload.value) return '暂无数据'
+  if (!payload.value.index_ready) return '索引尚未生成：请先运行 kb-cli index 或完成一次同步'
+  if (focusId.value) return '该节点没有可见的邻居'
+  if (payload.value.stats.edge_count === 0) return '当前范围没有关联边；可在文档详情页的「关联与图谱」中添加关联'
+  return '当前筛选条件下没有节点'
+})
+
+async function load(): Promise<void> {
+  loading.value = true
+  loadError.value = ''
+  try {
+    payload.value = await fetchGraph({
+      scope: filters.scope,
+      q: appliedQuery.value || undefined,
+      category: filters.scope === 'code' ? null : filters.category,
+      tags: filters.scope === 'code' ? [] : filters.tags,
+      limit: filters.limit,
+    })
+    if (selectedId.value && !nodeMap.value.has(selectedId.value)) selectedId.value = null
+    if (focusId.value && !nodeMap.value.has(focusId.value)) focusId.value = null
+  } catch (error) {
+    const errMsg = error instanceof Error ? error.message : String(error)
+    loadError.value = `图谱加载失败：${errMsg}`
+  } finally {
+    loading.value = false
+  }
+}
+
+function applySearch(): void {
+  appliedQuery.value = filters.q.trim()
+  void load()
+}
+
+function clearSearch(): void {
+  filters.q = ''
+  if (appliedQuery.value) {
+    appliedQuery.value = ''
+    void load()
+  }
+}
+
+function onScopeChange(): void {
+  focusId.value = null
+  hiddenGroups.value = []
+  disabledTypes.value = []
+  void load()
+}
+
+function resetTypes(): void {
+  disabledTypes.value = []
+}
+
+function selectNode(id: string | null): void {
+  selectedId.value = id
+  expandedNeighborGroups.value = new Set()
+}
+
+function selectAndPan(id: string): void {
+  selectNode(id)
+  canvasRef.value?.panTo(id)
+}
+
+function panToNode(id: string): void {
+  canvasRef.value?.panTo(id)
+}
+
+function jumpToFirstMatch(): void {
+  const first = localMatchIds.value[0]
+  if (first) selectAndPan(first)
+}
+
+function focusNode(id: string): void {
+  focusId.value = id
+  selectedId.value = id
+  void nextTick(() => canvasRef.value?.fit())
+}
+
+function clearFocus(): void {
+  focusId.value = null
+  void nextTick(() => canvasRef.value?.fit())
+}
+
+function toggleGroup(key: string): void {
+  const index = hiddenGroups.value.indexOf(key)
+  if (index >= 0) hiddenGroups.value.splice(index, 1)
+  else hiddenGroups.value.push(key)
+}
+
+function visibleNeighbors(type: string, items: NeighborEntry[]): NeighborEntry[] {
+  return expandedNeighborGroups.value.has(type) ? items : items.slice(0, 8)
+}
+
+function toggleExpandGroup(type: string): void {
+  const next = new Set(expandedNeighborGroups.value)
+  if (next.has(type)) next.delete(type)
+  else next.add(type)
+  expandedNeighborGroups.value = next
+}
+
+function copyText(text?: string): void {
+  if (!text) return
+  void navigator.clipboard?.writeText(text).then(() => {
+    message.success('已复制到剪贴板')
+  })
+}
+
+function fitView(): void {
+  canvasRef.value?.fit()
+}
+
+function relayout(): void {
+  canvasRef.value?.relayout()
+}
+
+function zoomIn(): void {
+  canvasRef.value?.zoomIn()
+}
+
+function zoomOut(): void {
+  canvasRef.value?.zoomOut()
+}
+
+function onZoomChange(k: number): void {
+  zoomLevel.value = k
+}
+
+function onKeyDown(event: KeyboardEvent): void {
+  if (event.key !== 'Escape') return
+  if (focusId.value) {
+    clearFocus()
+  } else if (selectedId.value) {
+    selectNode(null)
+  }
+}
+
+watch(focusDepth, () => {
+  if (focusId.value) {
+    void nextTick(() => canvasRef.value?.fit())
+  }
+})
+
+onMounted(async () => {
+  window.addEventListener('keydown', onKeyDown)
+  await load()
+  const focus = typeof route.query.focus === 'string' ? route.query.focus : ''
+  if (focus && nodeMap.value.has(focus)) {
+    focusId.value = focus
+    selectedId.value = focus
+    await nextTick()
+    canvasRef.value?.fit()
+  }
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKeyDown)
+})
+</script>
+
+<style scoped>
+.graph-page {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  height: calc(100dvh - 88px);
+  min-height: 540px;
+}
+
+.graph-header {
+  align-items: center;
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  gap: 10px;
+  justify-content: space-between;
+}
+
+.graph-header__stats {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.stat-pill {
+  align-items: center;
+  background: #f4f7f5;
+  border: 1px solid #e3ebe6;
+  border-radius: 999px;
+  color: #4b564f;
+  display: inline-flex;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  gap: 6px;
+  padding: 4px 12px;
+}
+
+.stat-pill b {
+  color: #17251e;
+}
+
+.stat-sep {
+  color: #b8c4bc;
+}
+
+.stat-doc {
+  color: #258252;
+}
+
+.stat-sym {
+  color: #2563eb;
+}
+
+.graph-toolbar {
+  flex: 0 0 auto;
+}
+
+.graph-toolbar :deep(.n-card__content) {
+  padding: 9px 12px;
+}
+
+.toolbar-row {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.search-box {
+  display: flex;
+  gap: 6px;
+}
+
+.type-popover {
+  min-width: 220px;
+}
+
+.type-popover__head {
+  align-items: center;
+  display: flex;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+
+.type-option-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.type-option {
+  align-items: center;
+  display: inline-flex;
+  gap: 6px;
+}
+
+.graph-body {
+  display: flex;
+  flex: 1;
+  gap: 12px;
+  min-height: 0;
+}
+
+.graph-stage {
+  background: #ffffff;
+  border: 1px solid #e2eae5;
+  border-radius: 12px;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  position: relative;
+}
+
+.graph-overlay {
+  position: absolute;
+  z-index: 2;
+}
+
+.graph-hint {
+  align-items: center;
+  background: rgba(255, 255, 255, 0.88);
+  backdrop-filter: blur(8px);
+  border: 1px solid #e2eae5;
+  border-radius: 999px;
+  box-shadow: 0 2px 8px rgba(23, 37, 30, 0.06);
+  color: #55615a;
+  display: flex;
+  font-size: 11px;
+  gap: 8px;
+  left: 12px;
+  padding: 5px 12px;
+  top: 10px;
+}
+
+.focus-badge {
+  background: #258252;
+  border-radius: 4px;
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+}
+
+.focus-name {
+  color: #17251e;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.graph-actions {
+  align-items: center;
+  background: rgba(255, 255, 255, 0.88);
+  backdrop-filter: blur(8px);
+  border: 1px solid #e2eae5;
+  border-radius: 8px;
+  box-shadow: 0 2px 8px rgba(23, 37, 30, 0.06);
+  display: flex;
+  gap: 4px;
+  padding: 3px;
+  right: 12px;
+  top: 10px;
+}
+
+.zoom-group {
+  align-items: center;
+  border-right: 1px solid #e6ece8;
+  display: inline-flex;
+  gap: 2px;
+  margin-right: 2px;
+  padding-right: 4px;
+}
+
+.zoom-label {
+  color: #4b564f;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  min-width: 38px;
+  text-align: center;
+}
+
+.hud-btn {
+  background: transparent;
+  border: 0;
+  border-radius: 5px;
+  color: #2c3a32;
+  cursor: pointer;
+  font-size: 11px;
+  height: 24px;
+  padding: 0 8px;
+  transition: background 0.15s;
+}
+
+.hud-btn:hover {
+  background: #eef4f0;
+  color: #17643b;
+}
+
+.graph-legend {
+  align-items: center;
+  background: rgba(255, 255, 255, 0.86);
+  backdrop-filter: blur(8px);
+  border: 1px solid #e2eae5;
+  border-radius: 10px;
+  bottom: 10px;
+  box-shadow: 0 2px 10px rgba(23, 37, 30, 0.06);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  left: 10px;
+  max-width: calc(100% - 20px);
+  padding: 5px 8px;
+}
+
+.legend-chip {
+  align-items: center;
+  background: #ffffff;
+  border: 1px solid #e2e9e5;
+  border-radius: 999px;
+  color: #33413a;
+  cursor: pointer;
+  display: inline-flex;
+  font-size: 11px;
+  gap: 5px;
+  padding: 2px 8px;
+  transition: border-color 0.15s, opacity 0.15s;
+}
+
+.legend-chip:hover {
+  border-color: #9ec5af;
+}
+
+.legend-chip.is-off {
+  opacity: 0.42;
+  text-decoration: line-through;
+}
+
+.legend-dot {
+  border-radius: 50%;
+  display: inline-block;
+  flex: 0 0 auto;
+  height: 8px;
+  width: 8px;
+}
+
+.legend-square {
+  border-radius: 2px;
+  display: inline-block;
+  flex: 0 0 auto;
+  height: 8px;
+  width: 8px;
+}
+
+.legend-name {
+  white-space: nowrap;
+}
+
+.legend-count {
+  color: #7a857f;
+  font-variant-numeric: tabular-nums;
+}
+
+.legend-reset {
+  background: transparent;
+  border: 0;
+  color: #258252;
+  cursor: pointer;
+  font-size: 11px;
+  padding: 2px 6px;
+}
+
+.legend-reset:hover {
+  text-decoration: underline;
+}
+
+.graph-loading {
+  align-items: center;
+  background: rgba(247, 250, 248, 0.62);
+  display: flex;
+  inset: 0;
+  justify-content: center;
+  position: absolute;
+  z-index: 3;
+}
+
+.graph-empty {
+  align-items: center;
+  display: flex;
+  inset: 0;
+  justify-content: center;
+  pointer-events: none;
+  position: absolute;
+  z-index: 2;
+}
+
+.graph-notice {
+  background: rgba(255, 255, 255, 0.92);
+  border: 1px solid #eadfc8;
+  border-radius: 8px;
+  bottom: 14px;
+  color: #8a6a2f;
+  font-size: 12px;
+  padding: 6px 10px;
+  position: absolute;
+  right: 14px;
+  z-index: 2;
+}
+
+.graph-panel {
+  background: #ffffff;
+  border: 1px solid #e2eae5;
+  border-radius: 12px;
+  flex: 0 0 340px;
+  overflow-y: auto;
+  padding: 14px 16px 18px;
+}
+
+.panel-head {
+  align-items: flex-start;
+  display: flex;
+  gap: 8px;
+  justify-content: space-between;
+}
+
+.panel-head__main {
+  min-width: 0;
+}
+
+.panel-title {
+  font-size: 16px;
+  line-height: 1.35;
+  margin: 6px 0 3px;
+  overflow-wrap: anywhere;
+}
+
+.panel-sub-row {
+  align-items: center;
+  display: flex;
+  gap: 6px;
+}
+
+.panel-sub {
+  color: #7a857f;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.copy-btn {
+  background: #f2f6f3;
+  border: 0;
+  border-radius: 4px;
+  color: #4b564f;
+  cursor: pointer;
+  flex: 0 0 auto;
+  font-size: 10px;
+  padding: 1px 6px;
+}
+
+.copy-btn:hover {
+  background: #e3ece6;
+  color: #17643b;
+}
+
+.panel-facts {
+  color: #4b564f;
+  display: flex;
+  flex-wrap: wrap;
+  font-size: 12px;
+  gap: 12px;
+  margin-top: 10px;
+}
+
+.panel-facts b {
+  color: #1f2d26;
+}
+
+.panel-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 10px;
+}
+
+.panel-summary {
+  color: #55615a;
+  display: -webkit-box;
+  font-size: 12px;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+  line-height: 1.6;
+  margin: 10px 0 0;
+  overflow: hidden;
+}
+
+.panel-meta {
+  background: #f6f9f7;
+  border-radius: 8px;
+  color: #4b564f;
+  font-size: 11px;
+  margin-top: 10px;
+  padding: 8px 10px;
+}
+
+.panel-meta__row code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  overflow-wrap: anywhere;
+}
+
+.panel-meta__sub {
+  color: #7a857f;
+  margin-top: 3px;
+}
+
+.panel-actions {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.panel-link {
+  color: #17643b;
+  font-size: 12px;
+  margin-left: auto;
+  text-decoration: none;
+}
+
+.panel-link:hover {
+  text-decoration: underline;
+}
+
+.panel-section {
+  border-top: 1px solid #eef2ef;
+  margin-top: 14px;
+  padding-top: 12px;
+}
+
+.panel-section__title {
+  color: #33413a;
+  font-size: 12px;
+  font-weight: 650;
+  margin-bottom: 8px;
+}
+
+.neighbor-group {
+  margin-bottom: 10px;
+}
+
+.neighbor-group__head {
+  align-items: center;
+  color: #4b564f;
+  display: flex;
+  font-size: 11px;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.neighbor-item {
+  align-items: center;
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  color: #2c3a32;
+  cursor: pointer;
+  display: flex;
+  font-size: 12px;
+  gap: 6px;
+  padding: 4px 6px;
+  text-align: left;
+  width: 100%;
+}
+
+.neighbor-item:hover {
+  background: #f2f6f3;
+}
+
+.neighbor-arrow {
+  color: #8a958e;
+  flex: 0 0 auto;
+}
+
+.neighbor-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.neighbor-kind {
+  color: #8a958e;
+  flex: 0 0 auto;
+  font-size: 10px;
+}
+
+.neighbor-more {
+  background: transparent;
+  border: 0;
+  color: #258252;
+  cursor: pointer;
+  font-size: 11px;
+  margin-top: 2px;
+  padding: 2px 6px;
+}
+
+.neighbor-more:hover {
+  text-decoration: underline;
+}
+
+.muted {
+  color: #8a958e;
+}
+
+.small {
+  font-size: 11px;
+}
+
+@media (max-width: 1180px) {
+  .graph-panel {
+    flex-basis: 300px;
+  }
+}
+</style>
