@@ -6,20 +6,43 @@
           bordered
           collapse-mode="width"
           :collapsed-width="64"
-          :width="210"
+          :width="216"
           show-trigger
           v-model:collapsed="collapsed"
+          class="app-sidebar"
         >
-          <div style="padding: 16px; font-weight: 700; font-size: 16px; border-bottom: 1px solid #efeff5">
-            {{ collapsed ? 'KB' : 'kb-cli 工作台' }}
-          </div>
-          <n-menu
-            :collapsed="collapsed"
-            :collapsed-width="64"
-            :options="menuOptions"
-            :value="activeKey"
-            @update:value="(k: string) => router.push(k)"
-          />
+          <nav class="sidebar-nav" aria-label="主导航">
+            <router-link to="/catalog" class="brand" aria-label="KnowOps" title="KnowOps">
+              {{ collapsed ? 'KO' : 'KnowOps' }}
+            </router-link>
+            <div v-for="group in navGroups" :key="group.label" class="nav-group" role="group" :aria-label="group.label">
+              <div v-if="!collapsed" class="nav-heading">{{ group.label }}</div>
+              <router-link
+                v-for="item in group.items"
+                :key="item.path"
+                :to="item.path"
+                class="nav-link"
+                :class="{ 'is-current': activePath === item.path }"
+                :aria-current="activePath === item.path ? 'page' : undefined"
+                :aria-label="item.label"
+                :title="collapsed ? item.label : undefined"
+              >
+                {{ collapsed ? item.short : item.label }}
+              </router-link>
+            </div>
+            <div class="nav-settings">
+              <router-link
+                to="/config"
+                class="nav-link"
+                :class="{ 'is-current': activePath === '/config' }"
+                aria-label="工作区设置"
+                :title="collapsed ? '工作区设置' : undefined"
+              >
+                <span aria-hidden="true">⚙</span>
+                <span v-if="!collapsed">工作区设置</span>
+              </router-link>
+            </div>
+          </nav>
         </n-layout-sider>
         <n-layout>
           <n-layout-header bordered style="padding: 10px 20px; display: flex; justify-content: space-between; align-items: center">
@@ -43,37 +66,42 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { useRoute } from 'vue-router'
 import {
   NConfigProvider,
   NLayout,
   NLayoutContent,
   NLayoutHeader,
   NLayoutSider,
-  NMenu,
   NMessageProvider,
   NSpace,
   NTag,
 } from 'naive-ui'
 import { useWorkspaceStore } from './stores/workspace'
+import { pageTitles } from './router'
 
 const route = useRoute()
-const router = useRouter()
 const wsStore = useWorkspaceStore()
 const collapsed = ref(false)
 
-const menuOptions = [
-  { label: '数据源同步', key: '/sources' },
-  { label: '知识目录与检索', key: '/catalog' },
-  { label: '质量与待办', key: '/quality' },
-  { label: '萃取任务队列', key: '/jobs' },
-  { label: '配置中心', key: '/config' },
+const navGroups = [
+  {
+    label: '知识库',
+    items: [
+      { label: pageTitles.catalog, path: '/catalog', short: '文' },
+      { label: pageTitles.quality, path: '/quality', short: '审' },
+    ],
+  },
+  {
+    label: '接入与处理',
+    items: [
+      { label: pageTitles.sources, path: '/sources', short: '源' },
+      { label: pageTitles.jobs, path: '/jobs', short: '任' },
+    ],
+  },
 ]
 
-const activeKey = computed(() => {
-  if (route.path.startsWith('/docs/')) return '/catalog'
-  return route.path
-})
+const activePath = computed(() => route.name === 'document' ? '/catalog' : route.path)
 
 onMounted(() => wsStore.startPolling())
 onBeforeUnmount(() => wsStore.stopPolling())
@@ -87,5 +115,71 @@ body {
 .page-wrap {
   max-width: 1440px;
   margin: 0 auto;
+}
+.n-layout-sider.app-sidebar {
+  height: 100dvh;
+  position: sticky;
+  top: 0;
+}
+.sidebar-nav {
+  display: flex;
+  flex-direction: column;
+  min-height: calc(100dvh - 24px);
+  padding: 12px 10px;
+}
+.brand {
+  align-items: center;
+  color: #17251e;
+  display: flex;
+  font-size: 22px;
+  font-weight: 750;
+  height: 48px;
+  letter-spacing: -0.04em;
+  padding: 0 10px;
+  text-decoration: none;
+}
+.nav-group {
+  margin-top: 20px;
+}
+.nav-heading {
+  color: #606a64;
+  font-size: 12px;
+  padding: 0 10px 6px;
+}
+.nav-link {
+  align-items: center;
+  border-radius: 6px;
+  color: #303a34;
+  display: flex;
+  gap: 8px;
+  min-height: 40px;
+  padding: 0 10px;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.nav-link + .nav-link {
+  margin-top: 3px;
+}
+.nav-link:hover {
+  background: #f2f5f3;
+}
+.nav-link.is-current {
+  background: #e8f3eb;
+  box-shadow: inset 3px 0 #258252;
+  color: #17643b;
+  font-weight: 650;
+}
+.nav-settings {
+  border-top: 1px solid #ebefed;
+  margin-top: auto;
+  padding-top: 8px;
+}
+.n-layout-sider--collapsed .sidebar-nav .nav-link,
+.n-layout-sider--collapsed .sidebar-nav .brand {
+  justify-content: center;
+  padding: 0;
+}
+.n-layout-sider--collapsed .sidebar-nav .brand {
+  font-size: 17px;
 }
 </style>

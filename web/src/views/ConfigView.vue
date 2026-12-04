@@ -1,147 +1,14 @@
 <template>
   <div class="page-wrap">
     <n-space justify="space-between" align="center" style="margin-bottom: 12px">
-      <n-h2 style="margin: 0">工作区 YAML 配置中心</n-h2>
-      <n-button @click="loadAllConfigs" :loading="loading">刷新磁盘配置</n-button>
+      <n-h2 style="margin: 0">工作区设置</n-h2>
+      <n-button @click="saveDialog?.reload()" :loading="loading">刷新磁盘配置</n-button>
     </n-space>
 
-    <n-alert v-if="conflictState" type="error" closable style="margin-bottom: 12px" @close="conflictState = null">
-      配置冲突（409）：{{ conflictState.message }}。当前表单草稿已保留，可先对比磁盘最新版本后再保存。
-      <n-button text type="primary" style="margin-left: 8px" @click="loadAllConfigs">放弃草稿并加载磁盘最新</n-button>
-    </n-alert>
+    <ConfigSaveDialog ref="saveDialog" @reload="loadAllConfigs" />
 
     <n-tabs v-model:value="activeTab" type="line">
-      <!-- Tab 1: Sources -->
-      <n-tab-pane name="sources" tab="数据源 (kb/sources/registry.yaml)">
-        <n-space justify="space-between" align="center" style="margin-bottom: 10px">
-          <span>文件：<code>{{ states.sources?.file_path }}</code></span>
-          <n-space>
-            <n-button size="small" @click="addSourceEntry">新增数据源</n-button>
-            <n-button size="small" type="primary" @click="validateAndPreview('sources', { sources: buildCleanSources() })">校验并预览 YAML Diff</n-button>
-          </n-space>
-        </n-space>
-        <n-alert v-if="sourcesDraft.length === 0" type="info" style="margin-bottom: 12px">
-          当前尚未配置任何数据源。请点击上方「新增数据源」开始配置。
-        </n-alert>
-        <n-tabs v-else v-model:value="activeSourceTab" type="card" animated>
-          <n-tab-pane
-            v-for="(src, idx) in sourcesDraft"
-            :key="idx"
-            :name="String(idx)"
-            :tab="`${src.source_id || '(未命名)'} (${src.source_type || 'git'})`"
-          >
-            <n-card size="small">
-              <template #header>
-                <n-space justify="space-between" align="center">
-                  <strong>#{{ idx + 1 }} {{ src.source_id || '(未命名)' }}</strong>
-                  <n-button size="tiny" type="error" @click="deleteSourceEntry(idx)">删除</n-button>
-                </n-space>
-              </template>
-              <n-form label-placement="left" label-width="150" size="small">
-                <n-form-item>
-                  <template #label><FieldLabel label="数据源 ID" yaml-key="source_id" /></template>
-                  <n-input v-model:value="src.source_id" />
-                </n-form-item>
-                <n-form-item>
-                  <template #label><FieldLabel label="数据源类型" yaml-key="source_type" /></template>
-                  <n-select
-                    v-model:value="src.source_type"
-                    :options="[
-                      { label: 'git (Git 仓库)', value: 'git' },
-                      { label: 'local_dir (本地目录)', value: 'local_dir' },
-                      { label: 'upload (上传文件)', value: 'upload' },
-                    ]"
-                  />
-                </n-form-item>
-                <template v-if="src.source_type === 'git'">
-                  <n-form-item>
-                    <template #label><FieldLabel label="Git 仓库来源" yaml-key="url / path" /></template>
-                    <n-radio-group
-                      v-model:value="src._git_mode"
-                      size="small"
-                      @update:value="(val: 'remote' | 'local') => onGitModeChange(src, val)"
-                    >
-                      <n-radio-button value="remote">远程 Git URL</n-radio-button>
-                      <n-radio-button value="local">本地 Git 仓库路径</n-radio-button>
-                    </n-radio-group>
-                  </n-form-item>
-                  <template v-if="src._git_mode === 'local'">
-                    <n-form-item>
-                      <template #label><FieldLabel label="本地 Git 路径" yaml-key="path" /></template>
-                      <n-input v-model:value="src.path" placeholder="如 /Users/you/repos/my-project（需包含 .git 目录）" />
-                    </n-form-item>
-                    <n-form-item>
-                      <template #label><FieldLabel label="Branch / Ref" yaml-key="branch" /></template>
-                      <n-input v-model:value="src.branch" placeholder="可选，留空默认使用当前 HEAD" />
-                    </n-form-item>
-                  </template>
-                  <template v-else>
-                    <n-form-item>
-                      <template #label><FieldLabel label="Git URL" yaml-key="url" /></template>
-                      <n-input v-model:value="src.url" placeholder="如 https://github.com/org/repo.git 或 git@..." />
-                    </n-form-item>
-                    <n-form-item>
-                      <template #label><FieldLabel label="Branch" yaml-key="branch" /></template>
-                      <n-input v-model:value="src.branch" placeholder="默认 main" />
-                    </n-form-item>
-                    <n-form-item>
-                      <template #label><FieldLabel label="凭据引用" yaml-key="auth_env" /></template>
-                      <n-input v-model:value="src.auth_env" placeholder="可选，如 KB_GIT_TOKEN" />
-                    </n-form-item>
-                  </template>
-                </template>
-                <n-form-item v-else>
-                  <template #label>
-                    <FieldLabel :label="src.source_type === 'upload' ? '上传目录' : '本地路径'" yaml-key="path" />
-                  </template>
-                  <n-input
-                    v-model:value="src.path"
-                    :placeholder="src.source_type === 'upload' ? `默认 kb/sources/files/${src.source_id || '<source_id>'}` : '如 /Users/you/docs'"
-                  />
-                </n-form-item>
-                <n-form-item>
-                  <template #label><FieldLabel label="遵循 .gitignore" yaml-key="respect_gitignore" /></template>
-                  <n-switch v-model:value="src.respect_gitignore" />
-                </n-form-item>
-                <n-form-item>
-                  <template #label><FieldLabel label="排除规则" yaml-key="exclude" /></template>
-                  <div style="width: 100%">
-                    <n-dynamic-tags v-model:value="src.exclude" />
-                    <div style="font-size: 12px; color: #9ca3af; margin-top: 4px">
-                      支持 Glob 模式，如 <code>web/static/**</code>、<code>dist/**</code>、<code>**/__pycache__/**</code>
-                    </div>
-                  </div>
-                </n-form-item>
-                <n-form-item>
-                  <template #label><FieldLabel label="路径映射" yaml-key="path_mappings" /></template>
-                  <div style="width: 100%">
-                    <div
-                      v-for="(pm, pIdx) in (src.path_mappings || [])"
-                      :key="pIdx"
-                      style="display: flex; gap: 8px; align-items: center; margin-bottom: 6px"
-                    >
-                      <n-input v-model:value="pm.glob" placeholder="Glob 模式，如 **/*.md" style="flex: 1; min-width: 160px" />
-                      <n-select
-                        v-model:value="pm.doc_type"
-                        filterable
-                        :consistent-menu-width="false"
-                        placeholder="选择知识类型"
-                        :options="docTypeSelectOptions"
-                        style="flex: 1.4; min-width: 280px"
-                      />
-                      <n-button size="tiny" type="error" @click="src.path_mappings.splice(pIdx, 1)">删除</n-button>
-                    </div>
-                    <n-button size="tiny" @click="addPathMapping(src)">+ 新增路径映射</n-button>
-                  </div>
-                </n-form-item>
-              </n-form>
-            </n-card>
-          </n-tab-pane>
-        </n-tabs>
-      </n-tab-pane>
-
-      <!-- Tab 2: Taxonomy -->
-      <n-tab-pane name="taxonomy" tab="知识类型与解析 (rules/taxonomy.yaml)">
+      <n-tab-pane name="taxonomy" tab="分类与解析">
         <n-space justify="space-between" align="center" style="margin-bottom: 10px">
           <span>文件：<code>{{ states.taxonomy?.file_path }}</code></span>
           <n-space>
@@ -151,8 +18,8 @@
           </n-space>
         </n-space>
         <n-alert v-if="profileSelectOptions.length === 0" type="info" style="margin-bottom: 10px">
-          尚未配置知识萃取 Profile，绑定下拉列表为空。
-          <n-button text type="primary" @click="activeTab = 'extraction'">前往「Agent 知识萃取」新增 Profile</n-button>
+          尚未配置知识提炼 Profile，绑定下拉列表为空。
+          <n-button text type="primary" @click="activeTab = 'extraction'">前往「提炼配置」新增 Profile</n-button>
         </n-alert>
         <n-alert v-if="Object.keys(taxonomyDraft).length === 0" type="info" style="margin-bottom: 12px">
           当前尚未定义任何一级分类。请在上方输入分类 Key 并点击「新增一级分类」。
@@ -221,11 +88,11 @@
                     />
                   </n-form-item>
                   <n-form-item>
-                    <template #label><FieldLabel label="萃取 Profile" yaml-key="extraction_profile" /></template>
+                    <template #label><FieldLabel label="提炼 Profile" yaml-key="extraction_profile" /></template>
                     <n-select
                       v-model:value="scnVal.extraction_profile"
                       clearable
-                      placeholder="绑定萃取 Profile（可选）"
+                      placeholder="绑定提炼 Profile（可选）"
                       :options="profileSelectOptions"
                     />
                   </n-form-item>
@@ -281,8 +148,7 @@
         </n-tabs>
       </n-tab-pane>
 
-      <!-- Tab 3: Extraction Profiles -->
-      <n-tab-pane name="extraction" tab="Agent 知识萃取 (kb-cli.yaml)">
+      <n-tab-pane name="extraction" tab="提炼配置">
         <n-space justify="space-between" align="center" style="margin-bottom: 10px">
           <span>文件：<code>{{ states.workspace?.file_path }}</code></span>
           <n-space>
@@ -298,7 +164,7 @@
           </n-form-item>
         </n-form>
         <n-alert v-if="Object.keys(extractionDraft.profiles).length === 0" type="info" style="margin-bottom: 12px">
-          当前尚未定义任何知识萃取 Profile。请在上方输入 Profile ID 并点击「新增 Profile」。
+          当前尚未定义任何知识提炼 Profile。请在上方输入 Profile ID 并点击「新增 Profile」。
         </n-alert>
         <n-tabs
           v-else
@@ -412,8 +278,7 @@
         </n-tabs>
       </n-tab-pane>
 
-      <!-- Tab 4: Search / Web -->
-      <n-tab-pane name="runtime" tab="检索与 Web (kb-cli.yaml)">
+      <n-tab-pane name="runtime" tab="检索与 Web">
         <n-space justify="space-between" align="center" style="margin-bottom: 10px">
           <span>文件：<code>{{ states.workspace?.file_path }}</code></span>
           <n-button size="small" type="primary" @click="validateAndPreview('workspace', runtimeDraft)">校验并预览 YAML Diff</n-button>
@@ -436,8 +301,7 @@
         </n-form>
       </n-tab-pane>
 
-      <!-- Tab 5: Extraction Skills -->
-      <n-tab-pane name="skills" tab="萃取 Skills">
+      <n-tab-pane name="skills" tab="提炼 Skills">
         <n-space justify="space-between" align="center" style="margin-bottom: 10px">
           <span style="font-size: 13px; color: #6b7280">
             工作区自定义 <code>skills/extraction/*/SKILL.md</code> 可按产品情况新增与编辑；继承自当前项目或内置合约的 Skills 为只读。
@@ -586,35 +450,6 @@
       </template>
     </n-modal>
 
-    <n-modal v-model:show="previewOpen" preset="card" :title="`YAML 变更预览 (${previewConfigId})`" style="width: 90vw; max-width: 1180px">
-      <n-alert v-if="previewResult?.errors?.length" type="error" style="margin-bottom: 10px">
-        <div v-for="(err, i) in previewResult.errors" :key="i">{{ err.field }}: {{ err.message }}</div>
-      </n-alert>
-      <n-alert v-else type="success" style="margin-bottom: 10px">
-        校验通过。生效范围：{{ JSON.stringify(previewResult?.effective_scope || {}) }}
-      </n-alert>
-      <MonacoDiffEditor
-        v-if="previewOpen"
-        :original="previewResult?.original_yaml || ''"
-        :modified="previewResult?.proposed_yaml || ''"
-        language="yaml"
-        :read-only="true"
-        height="460px"
-      />
-      <template #footer>
-        <n-space justify="end">
-          <n-button @click="previewOpen = false">取消</n-button>
-          <n-button
-            type="primary"
-            :disabled="!previewResult?.valid"
-            :loading="saving"
-            @click="confirmSaveConfig"
-          >
-            确认写入磁盘
-          </n-button>
-        </n-space>
-      </template>
-    </n-modal>
   </div>
 </template>
 
@@ -625,7 +460,6 @@ import {
   NAlert,
   NButton,
   NCard,
-  NDynamicTags,
   NForm,
   NFormItem,
   NH2,
@@ -635,8 +469,6 @@ import {
   NList,
   NListItem,
   NModal,
-  NRadioButton,
-  NRadioGroup,
   NSelect,
   NSpace,
   NSwitch,
@@ -645,23 +477,19 @@ import {
   NTag,
   useMessage,
 } from 'naive-ui'
-import { ApiError, apiFetch } from '../api/client'
+import { apiFetch } from '../api/client'
 import FieldLabel from '../components/FieldLabel.vue'
-import MonacoDiffEditor from '../components/MonacoDiffEditor.vue'
+import ConfigSaveDialog from '../components/ConfigSaveDialog.vue'
 import MonacoEditor from '../components/MonacoEditor.vue'
 
 const route = useRoute()
 const router = useRouter()
 const message = useMessage()
 const loading = ref(false)
-const saving = ref(false)
+const saveDialog = ref<InstanceType<typeof ConfigSaveDialog> | null>(null)
 const configReady = ref(false)
-const activeTab = ref(String(route.query.tab || 'sources'))
+const activeTab = ref(String(route.query.tab || 'taxonomy'))
 const states = reactive<Record<string, any>>({})
-const conflictState = ref<any>(null)
-
-const sourcesDraft = ref<any[]>([])
-const activeSourceTab = ref(route.query.source !== undefined ? String(route.query.source) : '0')
 const taxonomyDraft = ref<Record<string, any>>({})
 const extractionDraft = reactive<{ max_concurrent_jobs: number; profiles: Record<string, any> }>({
   max_concurrent_jobs: 1,
@@ -672,33 +500,9 @@ const runtimeDraft = reactive<any>({
   search: { default_status: 'published', include_needs_review: true },
 })
 
-const previewOpen = ref(false)
-const previewConfigId = ref<'workspace' | 'sources' | 'taxonomy'>('sources')
-const previewPatch = ref<any>(null)
-const previewResult = ref<any>(null)
-
 const profileSelectOptions = computed(() =>
   Object.keys(extractionDraft.profiles || {}).map((p) => ({ label: p, value: p })),
 )
-const docTypeSelectOptions = computed(() => {
-  const groups: Array<{ type: 'group'; label: string; key: string; children: Array<{ label: string; value: string }> }> = []
-  for (const [ck, cv] of Object.entries(taxonomyDraft.value || {})) {
-    const catLabel = (cv as any)?.label || ck
-    const children: Array<{ label: string; value: string }> = []
-    if (ck === 'code') {
-      children.push({ label: '自动按后缀识别代码类型 (code/auto)', value: 'code/auto' })
-    }
-    for (const [sk, sv] of Object.entries((cv as any)?.scenarios || {})) {
-      const scnLabel = (sv as any)?.label || sk
-      const val = `${ck}/${sk}`
-      children.push({ label: `${scnLabel} (${val})`, value: val })
-    }
-    if (children.length) {
-      groups.push({ type: 'group', label: `${catLabel} (${ck})`, key: ck, children })
-    }
-  }
-  return groups
-})
 const skillSelectOptions = computed(() => {
   const merged = new Set<string>(states.workspace?.options?.skills || [])
   for (const sk of skillsList.value) {
@@ -747,7 +551,7 @@ async function createSkill() {
     message.warning('请输入新 Skill ID')
     return
   }
-  const template = `---\nname: ${sid}\ndescription: 产品定制萃取规则说明\n---\n\n# ${sid}\n\n在此编写适用于当前产品/领域的知识萃取规范与输出要求。\n`
+  const template = `---\nname: ${sid}\ndescription: 产品定制提炼规则说明\n---\n\n# ${sid}\n\n在此编写适用于当前产品/领域的知识提炼规范与输出要求。\n`
   skillSaving.value = true
   try {
     await apiFetch(`/api/extraction/skills/${encodeURIComponent(sid)}`, {
@@ -819,45 +623,14 @@ const newScenarioKey = ref('')
 
 async function loadAllConfigs() {
   loading.value = true
-  conflictState.value = null
   try {
-    const [ws, src, tax] = await Promise.all([
+    const [ws, tax] = await Promise.all([
       apiFetch('/api/config/workspace'),
-      apiFetch('/api/config/sources'),
       apiFetch('/api/config/taxonomy'),
     ])
     states.workspace = ws
-    states.sources = src
     states.taxonomy = tax
 
-    sourcesDraft.value = JSON.parse(JSON.stringify(src.data?.sources || [])).map((item: any) => {
-      const normalized = { ...item }
-      if (!normalized.source_id && normalized.id) {
-        normalized.source_id = normalized.id
-        delete normalized.id
-      }
-      if (!normalized.source_type && normalized.type) {
-        normalized.source_type = normalized.type
-        delete normalized.type
-      }
-      if (!Array.isArray(normalized.path_mappings)) {
-        normalized.path_mappings = []
-      }
-      if (!Array.isArray(normalized.exclude)) {
-        normalized.exclude = []
-      }
-      normalized.respect_gitignore = normalized.respect_gitignore !== false
-      normalized._git_mode = normalized.source_type === 'git' && normalized.path && !normalized.url ? 'local' : 'remote'
-      return normalized
-    })
-    if (sourcesDraft.value.length === 0) {
-      activeSourceTab.value = ''
-    } else {
-      const idx = Number(activeSourceTab.value)
-      if (Number.isNaN(idx) || idx < 0 || idx >= sourcesDraft.value.length) {
-        activeSourceTab.value = '0'
-      }
-    }
     const rawTax = JSON.parse(JSON.stringify(tax.data?.categories || {}))
     for (const ck of Object.keys(rawTax)) {
       const cv = rawTax[ck] || {}
@@ -914,89 +687,6 @@ async function loadAllConfigs() {
   } finally {
     loading.value = false
   }
-}
-
-function firstDefaultDocType(): string {
-  return docTypeSelectOptions.value[0]?.children?.[0]?.value || 'product_doc/requirement_spec'
-}
-
-function addSourceEntry() {
-  sourcesDraft.value.push({
-    source_id: `source-${sourcesDraft.value.length + 1}`,
-    source_type: 'git',
-    _git_mode: 'local',
-    path: '',
-    url: '',
-    branch: '',
-    respect_gitignore: true,
-    exclude: [],
-    path_mappings: [{ glob: '**/*', doc_type: firstDefaultDocType() }],
-  })
-  activeSourceTab.value = String(sourcesDraft.value.length - 1)
-}
-
-function deleteSourceEntry(idx: number) {
-  sourcesDraft.value.splice(idx, 1)
-  if (sourcesDraft.value.length === 0) {
-    activeSourceTab.value = ''
-    return
-  }
-  const current = Number(activeSourceTab.value)
-  if (Number.isNaN(current) || current >= sourcesDraft.value.length) {
-    activeSourceTab.value = String(sourcesDraft.value.length - 1)
-  } else if (current > idx) {
-    activeSourceTab.value = String(current - 1)
-  }
-}
-
-function onGitModeChange(src: any, mode: 'remote' | 'local') {
-  if (mode === 'local') {
-    src.url = ''
-    src.auth_env = ''
-  } else {
-    src.path = ''
-  }
-}
-
-function buildCleanSources() {
-  return sourcesDraft.value.map((raw: any) => {
-    const clean = { ...raw }
-    const gitMode = clean._git_mode
-    delete clean._git_mode
-    if (clean.source_type === 'git') {
-      if (gitMode === 'local') {
-        if (!clean.url) delete clean.url
-        if (!clean.auth_env) delete clean.auth_env
-        if (!clean.branch) delete clean.branch
-      } else {
-        if (!clean.path) delete clean.path
-      }
-    } else {
-      delete clean.url
-      delete clean.branch
-      delete clean.auth_env
-      if (clean.source_type === 'upload' && !clean.path && clean.source_id) {
-        clean.path = `kb/sources/files/${clean.source_id}`
-      }
-    }
-    if (clean.respect_gitignore !== false) {
-      delete clean.respect_gitignore
-    }
-    if (!Array.isArray(clean.exclude) || clean.exclude.length === 0) {
-      delete clean.exclude
-    } else {
-      clean.exclude = clean.exclude.map((s: string) => String(s).trim()).filter(Boolean)
-      if (clean.exclude.length === 0) delete clean.exclude
-    }
-    return clean
-  })
-}
-
-function addPathMapping(src: any) {
-  if (!Array.isArray(src.path_mappings)) {
-    src.path_mappings = []
-  }
-  src.path_mappings.push({ glob: '**/*.md', doc_type: firstDefaultDocType() })
 }
 
 function addCategory() {
@@ -1103,11 +793,9 @@ const newProfileId = ref('')
 const activeProfileTab = ref(route.query.profile !== undefined ? String(route.query.profile) : '')
 
 function syncRouteQuery() {
-  if (!configReady.value) return
-  const query: Record<string, string> = { tab: activeTab.value || 'sources' }
-  if (query.tab === 'sources' && activeSourceTab.value !== '') {
-    query.source = activeSourceTab.value
-  } else if (query.tab === 'taxonomy' && activeCategoryTab.value) {
+  if (!configReady.value || route.name !== 'config') return
+  const query: Record<string, string> = { tab: activeTab.value }
+  if (query.tab === 'taxonomy' && activeCategoryTab.value) {
     query.category = activeCategoryTab.value
   } else if (query.tab === 'extraction' && activeProfileTab.value) {
     query.profile = activeProfileTab.value
@@ -1115,7 +803,6 @@ function syncRouteQuery() {
   const cur = route.query
   const same =
     String(cur.tab || '') === (query.tab || '') &&
-    String(cur.source || '') === (query.source || '') &&
     String(cur.category || '') === (query.category || '') &&
     String(cur.profile || '') === (query.profile || '')
   if (!same) {
@@ -1123,7 +810,7 @@ function syncRouteQuery() {
   }
 }
 
-watch([activeTab, activeSourceTab, activeCategoryTab, activeProfileTab], () => {
+watch([activeTab, activeCategoryTab, activeProfileTab], () => {
   syncRouteQuery()
 })
 
@@ -1132,9 +819,6 @@ watch(
   (q) => {
     if (q.tab && String(q.tab) !== activeTab.value) {
       activeTab.value = String(q.tab)
-    }
-    if (q.source !== undefined && String(q.source) !== activeSourceTab.value) {
-      activeSourceTab.value = String(q.source)
     }
     if (q.category !== undefined && String(q.category) !== activeCategoryTab.value) {
       activeCategoryTab.value = String(q.category)
@@ -1268,47 +952,8 @@ function deleteProfile(pid: string) {
   }
 }
 
-async function validateAndPreview(configId: 'workspace' | 'sources' | 'taxonomy', patch: any) {
-  previewConfigId.value = configId
-  previewPatch.value = patch
-  try {
-    previewResult.value = await apiFetch(`/api/config/${configId}/validate`, {
-      method: 'POST',
-      body: JSON.stringify({
-        expected_config_revision: states[configId]?.config_revision,
-        patch,
-      }),
-    })
-    previewOpen.value = true
-  } catch (e: any) {
-    message.error(e.message || '校验失败')
-  }
-}
-
-async function confirmSaveConfig() {
-  saving.value = true
-  try {
-    const cid = previewConfigId.value
-    const res = await apiFetch(`/api/config/${cid}`, {
-      method: 'PATCH',
-      body: JSON.stringify({
-        expected_config_revision: states[cid]?.config_revision,
-        patch: previewPatch.value,
-      }),
-    })
-    message.success(`已保存 ${res.file_path} (Rev ${String(res.config_revision).slice(0, 8)})`)
-    previewOpen.value = false
-    await loadAllConfigs()
-  } catch (e: any) {
-    previewOpen.value = false
-    if (e instanceof ApiError && e.status === 409) {
-      conflictState.value = e.detail
-    } else {
-      message.error(e.message || '保存失败')
-    }
-  } finally {
-    saving.value = false
-  }
+function validateAndPreview(configId: 'workspace' | 'taxonomy', patch: unknown) {
+  return saveDialog.value?.preview(configId, states[configId]?.config_revision, patch)
 }
 
 onMounted(() => {

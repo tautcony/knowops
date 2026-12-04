@@ -1,30 +1,33 @@
 <template>
   <div class="page-wrap">
     <n-space justify="space-between" align="center" style="margin-bottom: 12px">
-      <n-h2 style="margin: 0">质量与更新待办看板</n-h2>
+      <n-h2 style="margin: 0">审核与质量</n-h2>
       <n-space>
         <n-button @click="loadReport(true)" :loading="loading">重新校验</n-button>
       </n-space>
     </n-space>
 
-    <n-tabs type="line">
+    <n-tabs v-model:value="activeTab" type="line">
       <n-tab-pane name="pending_merge" :tab="`待合并 (${pendingMerge.length})`">
         <n-data-table :columns="mergeColumns" :data="pendingMerge" :loading="loading" />
       </n-tab-pane>
-      <n-tab-pane name="violations" :tab="`校验报错 (${violations.length})`">
-        <n-data-table :columns="violationColumns" :data="violations" :loading="loading" />
-      </n-tab-pane>
       <n-tab-pane name="needs_review" :tab="`待复核 (${needsReview.length})`">
         <n-data-table :columns="docColumns" :data="needsReview" :loading="loading" />
+      </n-tab-pane>
+      <n-tab-pane name="violations" :tab="`校验报错 (${violations.length})`">
+        <n-data-table :columns="violationColumns" :data="violations" :loading="loading" />
       </n-tab-pane>
       <n-tab-pane name="deprecated" :tab="`已废弃 (${deprecated.length})`">
         <n-data-table :columns="docColumns" :data="deprecated" :loading="loading" />
       </n-tab-pane>
     </n-tabs>
 
-    <n-modal v-model:show="diffModalOpen" preset="card" :title="`Diff 合并：${mergeTarget?.doc_id || ''}`" style="width: 92vw; max-width: 1280px">
-      <n-alert v-if="mergeTarget?.job_id" type="info" style="margin-bottom: 10px">
-        Agent 萃取候选（Job ID: {{ mergeTarget.job_id }}）。右侧可编辑合并结果。
+    <n-modal :show="diffModalOpen" preset="card" :title="`审核候选稿：${mergeTarget?.docId || ''}`" style="width: 92vw; max-width: 1280px" @update:show="(show) => { if (!show) closeMerge() }">
+      <n-alert v-if="jobQuery && !mergeTarget?.jobId" type="warning" style="margin-bottom: 10px">
+        这篇文档有上游变更。处理本次变更后将打开知识提炼候选稿。
+      </n-alert>
+      <n-alert v-else-if="mergeTarget?.jobId" type="info" style="margin-bottom: 10px">
+        知识提炼候选稿（任务 ID: {{ mergeTarget.jobId }}）。左侧为当前提炼结果，右侧可编辑。
       </n-alert>
       <MonacoDiffEditor
         v-if="diffModalOpen"
@@ -35,7 +38,7 @@
       />
       <template #footer>
         <n-space justify="end">
-          <n-button @click="diffModalOpen = false">取消</n-button>
+          <n-button :disabled="merging" @click="closeMerge">取消</n-button>
           <n-button @click="submitMerge('keep_human')" :loading="merging">保留人工</n-button>
           <n-button type="info" @click="submitMerge('custom')" :loading="merging">保存右侧手工合并</n-button>
           <n-button type="primary" @click="submitMerge('accept_proposed')" :loading="merging">采纳候选</n-button>
@@ -46,8 +49,8 @@
 </template>
 
 <script setup lang="ts">
-import { h, onMounted, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, h, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import {
   NAlert,
   NButton,
@@ -64,19 +67,23 @@ import { apiFetch } from '../api/client'
 import MonacoDiffEditor from '../components/MonacoDiffEditor.vue'
 
 const router = useRouter()
+const route = useRoute()
 const message = useMessage()
 const loading = ref(false)
 const violations = ref<any[]>([])
 const pendingMerge = ref<any[]>([])
 const needsReview = ref<any[]>([])
 const deprecated = ref<any[]>([])
+const activeTab = ref('pending_merge')
 
 const diffModalOpen = ref(false)
-const mergeTarget = ref<any>(null)
+const mergeTarget = ref<{ docId: string; jobId: string | null } | null>(null)
 const originalMd = ref('')
 const candidateMd = ref('')
 const currentRevision = ref(1)
 const merging = ref(false)
+const docQuery = computed(() => route.name === 'quality' && typeof route.query.doc === 'string' ? route.query.doc : '')
+const jobQuery = computed(() => route.name === 'quality' && typeof route.query.job === 'string' ? route.query.job : '')
 
 async function loadReport(refresh = false) {
   loading.value = true
@@ -93,38 +100,61 @@ async function loadReport(refresh = false) {
   }
 }
 
-async function openMergeModal(row: any) {
+async function loadMergeFromRoute() {
+  const docId = docQuery.value
+  const jobId = jobQuery.value
+  diffModalOpen.value = false
+  if (!docId) return
+  activeTab.value = 'pending_merge'
   try {
-    const doc = await apiFetch(`/api/docs/${encodeURIComponent(row.doc_id)}`)
-    mergeTarget.value = row
-    originalMd.value = doc.content || ''
-    currentRevision.value = doc.meta?.governance?.revision || 1
-    if (row.job_id && doc.pending_extraction_job?.candidate_content) {
+    const doc = await apiFetch(`/api/docs/${encodeURIComponent(docId)}`)
+    if (docId !== docQuery.value || jobId !== jobQuery.value) return
+
+    if (doc.proposed_md != null || doc.proposed_meta != null) {
+      mergeTarget.value = { docId, jobId: null }
+      originalMd.value = doc.content ?? ''
+      candidateMd.value = doc.proposed_md ?? originalMd.value
+    } else if (jobId && doc.pending_extraction_job?.job_id === jobId && doc.pending_extraction_job.candidate_content != null) {
+      mergeTarget.value = { docId, jobId }
+      originalMd.value = doc.extraction_md ?? ''
       candidateMd.value = doc.pending_extraction_job.candidate_content
     } else {
-      candidateMd.value = doc.proposed_md || doc.content || ''
+      message.warning('该候选稿已处理或无法获取')
+      return
     }
+    currentRevision.value = doc.meta?.governance?.revision || 1
     diffModalOpen.value = true
-  } catch (e: any) {
-    message.error(e.message || '加载待合并文档失败')
+  } catch (error) {
+    if (docId === docQuery.value && jobId === jobQuery.value) {
+      message.error(error instanceof Error ? error.message : '加载待合并文档失败')
+    }
   }
 }
 
+function closeMerge() {
+  if (merging.value) return
+  diffModalOpen.value = false
+  router.replace({ query: { ...route.query, doc: undefined, job: undefined } })
+}
+
 async function submitMerge(action: 'accept_proposed' | 'keep_human' | 'custom') {
-  if (!mergeTarget.value) return
+  const target = mergeTarget.value
+  if (!target || merging.value) return
   merging.value = true
   try {
-    await apiFetch(`/api/docs/${encodeURIComponent(mergeTarget.value.doc_id)}/merge`, {
+    await apiFetch(`/api/docs/${encodeURIComponent(target.docId)}/merge`, {
       method: 'POST',
       body: JSON.stringify({
         expected_revision: currentRevision.value,
         action,
-        job_id: mergeTarget.value.job_id || null,
+        job_id: target.jobId,
         merged_content: action === 'custom' ? candidateMd.value : null,
       }),
     })
     message.success('合并操作已完成')
-    diffModalOpen.value = false
+    if (target.docId !== docQuery.value) return
+    if (jobQuery.value && !target.jobId) await loadMergeFromRoute()
+    else await router.replace({ query: { ...route.query, doc: undefined, job: undefined } })
     await loadReport(true)
   } catch (e: any) {
     message.error(e.message || '合并失败')
@@ -158,7 +188,11 @@ const mergeColumns = [
     title: '操作',
     key: 'actions',
     render: (r: any) =>
-      h(NButton, { size: 'small', type: 'primary', onClick: () => openMergeModal(r) }, { default: () => 'Diff 合并' }),
+      h(NButton, {
+        size: 'small',
+        type: 'primary',
+        onClick: () => router.push({ name: 'quality', query: { doc: r.doc_id, job: r.job_id || undefined } }),
+      }, { default: () => '审核候选稿' }),
   },
 ]
 
@@ -193,4 +227,5 @@ const docColumns = [
 ]
 
 onMounted(() => loadReport(false))
+watch([docQuery, jobQuery], loadMergeFromRoute, { immediate: true })
 </script>

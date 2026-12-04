@@ -1,14 +1,14 @@
 <template>
   <div class="page-wrap">
     <n-space justify="space-between" align="center" style="margin-bottom: 12px">
-      <n-h2 style="margin: 0">知识目录与检索工作台</n-h2>
+      <n-h2 style="margin: 0">文档</n-h2>
       <n-space>
         <n-button
           type="primary"
           :disabled="checkedRowKeys.length === 0"
           @click="openBatchExtractModal"
         >
-          批量萃取 ({{ checkedRowKeys.length }})
+          批量提炼 ({{ checkedRowKeys.length }})
         </n-button>
         <n-button @click="loadCatalog" :loading="loading">刷新</n-button>
       </n-space>
@@ -18,13 +18,13 @@
       <n-space wrap align="center">
         <n-input
           v-model:value="searchQuery"
-          placeholder="ripgrep 正文检索 (回车搜索)..."
+          placeholder="搜索文档正文"
           clearable
           style="width: 260px"
           @keyup.enter="runSearch"
           @clear="clearSearch"
         />
-        <n-button type="primary" secondary @click="runSearch" :disabled="!searchQuery.trim()">检索</n-button>
+        <n-button type="primary" secondary @click="runSearch" :disabled="!searchQuery.trim()">搜索</n-button>
         <n-select
           v-model:value="filters.status"
           placeholder="状态"
@@ -35,7 +35,7 @@
         />
         <n-select
           v-model:value="filters.llm_processing_state"
-          placeholder="萃取状态"
+          placeholder="提炼状态"
           clearable
           style="width: 140px"
           :options="llmStateOptions"
@@ -62,8 +62,8 @@
         <n-card size="small" style="height: 100%">
           <template v-if="searchHits !== null">
             <n-space justify="space-between" align="center" style="margin-bottom: 8px">
-              <span>检索命中 {{ searchHits.length }} 篇</span>
-              <n-button text size="small" @click="clearSearch">返回目录列表</n-button>
+              <span>找到 {{ searchHits.length }} 篇</span>
+              <n-button text size="small" @click="clearSearch">返回文档列表</n-button>
             </n-space>
             <n-list bordered>
               <n-list-item v-for="hit in pagedSearchHits" :key="hit.doc_id">
@@ -109,16 +109,16 @@
       </template>
     </n-split>
 
-    <n-modal v-model:show="batchModalOpen" preset="card" title="批量提交 Agent 知识萃取" style="width: 520px">
+    <n-modal v-model:show="batchModalOpen" preset="card" title="批量提交知识提炼" style="width: 520px">
       <n-form label-placement="left" label-width="110">
         <n-form-item label="选中文档数">
           <span>{{ checkedRowKeys.length }} 篇</span>
         </n-form-item>
-        <n-form-item label="萃取模式">
+        <n-form-item label="提炼模式">
           <n-select
             v-model:value="batchMode"
             :options="[
-              { label: '仅萃取未处理或过期 (submit)', value: 'submit' },
+              { label: '仅处理未提炼或已过期的文档', value: 'submit' },
               { label: '强制重跑 (rerun)', value: 'rerun' },
             ]"
           />
@@ -387,7 +387,7 @@ const columns = [
   },
   { title: '状态', key: 'status', width: 90, render: (row: any) => h(NTag, { size: 'small' }, { default: () => row.status }) },
   {
-    title: '萃取状态',
+    title: '提炼状态',
     key: 'llm_processing_state',
     width: 120,
     render: (row: any) =>

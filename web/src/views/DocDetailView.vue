@@ -2,7 +2,7 @@
   <div class="page-wrap">
     <n-space justify="space-between" align="center" style="margin-bottom: 12px">
       <n-space align="center">
-        <n-button @click="router.push('/catalog')">返回目录</n-button>
+        <n-button @click="router.push('/catalog')">返回文档</n-button>
         <n-h2 style="margin: 0">{{ doc?.meta?.title || docId }}</n-h2>
         <n-tag v-if="doc" size="small">Rev {{ doc.meta?.governance?.revision }}</n-tag>
         <n-tag v-if="doc" size="small" type="info">{{ doc.llm_processing_state }}</n-tag>
@@ -27,10 +27,10 @@
           <n-space v-if="!editMode && (doc.extraction_md || doc.meta?.category === 'code')" justify="space-between" align="center" style="margin-bottom: 10px">
             <n-radio-group v-model:value="viewTarget" size="small" @update:value="onViewTargetChange">
               <n-radio-button value="doc">基础正文 (doc.md)</n-radio-button>
-              <n-radio-button v-if="doc.extraction_md" value="extraction">萃取全文 (extraction.md)</n-radio-button>
+              <n-radio-button v-if="doc.extraction_md" value="extraction">提炼全文 (extraction.md)</n-radio-button>
               <n-radio-button v-if="doc.meta?.category === 'code'" value="raw">原始源码 (git/raw)</n-radio-button>
             </n-radio-group>
-            <n-tag v-if="doc.extraction_md" size="small" type="info">{{ extractionItems.length }} 条萃取知识</n-tag>
+            <n-tag v-if="doc.extraction_md" size="small" type="info">{{ extractionItems.length }} 条提炼知识</n-tag>
           </n-space>
           <MonacoEditor v-if="editMode" v-model="draftContent" language="markdown" height="540px" />
           <MarkdownPreview v-else-if="viewTarget === 'extraction' && doc.extraction_md" :content="doc.extraction_md" :doc-id="docId" />
@@ -82,19 +82,19 @@
               </n-upload>
             </n-tab-pane>
 
-            <n-tab-pane name="extract" tab="Agent 萃取">
+            <n-tab-pane name="extract" tab="知识提炼">
               <n-descriptions bordered :column="1" size="small" style="margin-bottom: 12px">
-                <n-descriptions-item label="萃取状态">{{ doc.llm_processing_state }}</n-descriptions-item>
+                <n-descriptions-item label="提炼状态">{{ doc.llm_processing_state }}</n-descriptions-item>
                 <n-descriptions-item label="上次采用 Profile">{{ doc.last_applied?.profile_id || '-' }}</n-descriptions-item>
                 <n-descriptions-item label="上次采用时间">{{ doc.last_applied?.applied_at || '-' }}</n-descriptions-item>
               </n-descriptions>
               <n-space vertical>
-                <n-select v-model:value="selectedProfile" placeholder="选择萃取 Profile (可选)" clearable :options="profileOptions" />
+                <n-select v-model:value="selectedProfile" placeholder="选择提炼 Profile (可选)" clearable :options="profileOptions" />
                 <n-space>
-                  <n-button size="small" type="primary" @click="submitExtract('submit')">发起萃取</n-button>
-                  <n-button size="small" @click="submitExtract('rerun')">重跑萃取</n-button>
-                  <n-button v-if="doc.pending_extraction_job" size="small" type="warning" @click="router.push('/quality')">
-                    前往 Diff 合并
+                  <n-button size="small" type="primary" @click="submitExtract('submit')">发起提炼</n-button>
+                  <n-button size="small" @click="submitExtract('rerun')">重跑提炼</n-button>
+                  <n-button v-if="doc.pending_extraction_job" size="small" type="warning" @click="router.push({ name: 'quality', query: { doc: docId, job: doc.pending_extraction_job.job_id } })">
+                    审核候选稿
                   </n-button>
                 </n-space>
               </n-space>
@@ -102,7 +102,7 @@
               <template v-if="extractionItems.length">
                 <n-divider />
                 <n-space justify="space-between" align="center" style="margin-bottom: 8px">
-                  <n-h4 style="margin: 0">已萃取知识 ({{ extractionItems.length }})</n-h4>
+                  <n-h4 style="margin: 0">已提炼知识 ({{ extractionItems.length }})</n-h4>
                   <n-space size="small">
                     <n-tag v-if="doc.llm_processing_state === 'stale'" size="tiny" type="warning">对应旧正文 (stale)</n-tag>
                     <n-tag size="tiny" type="success">Fact: {{ kindCounts.fact }}</n-tag>
@@ -117,7 +117,7 @@
                   :bordered="false"
                   style="margin-bottom: 8px"
                 >
-                  当前知识卡片对应旧正文（已过期），建议重跑萃取以同步最新内容。
+                  当前知识卡片对应旧正文（已过期），建议重跑提炼以同步最新内容。
                 </n-alert>
                 <n-collapse>
                   <n-collapse-item v-for="(item, idx) in extractionItems" :key="idx" :name="idx">
