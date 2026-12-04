@@ -194,7 +194,7 @@ def _setup_workspace_with_profile(ws: Path, *, bind_scenario: str | None = None)
 def test_task_1_1_and_1_2_multisheet_incremental_split_and_soft_delete(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     _invoke_json(ws, ["init"])
-    docs_dir = ws / "sources" / "files" / "dict"
+    docs_dir = ws / "kb" / "sources" / "files" / "dict"
     docs_dir.mkdir(parents=True)
 
     xlsx_path = docs_dir / "core_dict.xlsx"
@@ -217,20 +217,20 @@ def test_task_1_1_and_1_2_multisheet_incremental_split_and_soft_delete(tmp_path:
             {
                 "source_id": "dict-src",
                 "source_type": "local_dir",
-                "path": "sources/files/dict",
+                "path": "kb/sources/files/dict",
                 "path_mappings": [
                     {"glob": "**/*", "category": "product_doc", "scenario": "data_dictionary", "owner": "data-owner"}
                 ],
             }
         ],
     }
-    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
+    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
 
     p1 = _invoke_json(ws, ["pipeline", "run", "--all"])
     assert p1["data"]["ingest"]["processed"] == 3
     assert p1["data"]["index"]["indexed_docs"] == 3
 
-    state = json.loads((ws / "sources" / "sync-state.json").read_text(encoding="utf-8"))
+    state = json.loads((ws / "kb" / "sources" / "sync-state.json").read_text(encoding="utf-8"))
     items = state["sources"]["dict-src"]["items"]
     child_keys = [k for k in items if "::" in k]
     assert len(child_keys) == 3
@@ -325,7 +325,7 @@ def test_task_1_3_doc_api_and_doc_diagram(tmp_path: Path) -> None:
     # Diagram localization end-to-end
     ws = tmp_path / "ws"
     _invoke_json(ws, ["init"])
-    diag_dir = ws / "sources" / "files" / "arch"
+    diag_dir = ws / "kb" / "sources" / "files" / "arch"
     diag_dir.mkdir(parents=True)
     (diag_dir / "system_arch.png").write_bytes(_make_minimal_png(16, 8))
     (diag_dir / "flow.svg").write_text(
@@ -338,14 +338,14 @@ def test_task_1_3_doc_api_and_doc_diagram(tmp_path: Path) -> None:
             {
                 "source_id": "arch-src",
                 "source_type": "local_dir",
-                "path": "sources/files/arch",
+                "path": "kb/sources/files/arch",
                 "path_mappings": [
                     {"glob": "**/*", "category": "product_doc", "scenario": "overall_arch", "owner": "arch"}
                 ],
             }
         ],
     }
-    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
+    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
     res = _invoke_json(ws, ["pipeline", "run", "--all"])
     assert res["data"]["index"]["indexed_docs"] == 2
 
@@ -406,7 +406,7 @@ def test_task_1_4_domain_parsers_and_normalize_reprocess(tmp_path: Path) -> None
 
     ws = tmp_path / "ws_reproc"
     _invoke_json(ws, ["init"])
-    pdir = ws / "sources" / "files" / "p"
+    pdir = ws / "kb" / "sources" / "files" / "p"
     pdir.mkdir(parents=True)
     (pdir / "req.md").write_text("# Req\n\n### Skipped Heading\n\n```\nunclosed\n", encoding="utf-8")
     reg = {
@@ -415,12 +415,12 @@ def test_task_1_4_domain_parsers_and_normalize_reprocess(tmp_path: Path) -> None
             {
                 "source_id": "p",
                 "source_type": "local_dir",
-                "path": "sources/files/p",
+                "path": "kb/sources/files/p",
                 "path_mappings": [{"glob": "**/*", "category": "product_doc", "scenario": "requirement_spec"}],
             }
         ],
     }
-    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
+    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
     _invoke_json(ws, ["pipeline", "run", "--all"])
     doc_dir_p = next((ws / "kb" / "docs" / "product_doc" / "requirement_spec").iterdir())
     did = doc_dir_p.name
@@ -596,7 +596,7 @@ def test_task_3_1_validator_and_state_machine(tmp_path: Path) -> None:
 def test_task_3_2_pipeline_with_llm_merge_job_stale_and_superseded(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     _setup_workspace_with_profile(ws, bind_scenario="requirement_spec")
-    src_dir = ws / "sources" / "files" / "reqs"
+    src_dir = ws / "kb" / "sources" / "files" / "reqs"
     src_dir.mkdir(parents=True)
     req_file = src_dir / "reimbursement.md"
     req_file.write_text("# Reimbursement\n\nApproval threshold is 500 RMB.\n", encoding="utf-8")
@@ -607,12 +607,12 @@ def test_task_3_2_pipeline_with_llm_merge_job_stale_and_superseded(tmp_path: Pat
             {
                 "source_id": "reqs",
                 "source_type": "local_dir",
-                "path": "sources/files/reqs",
+                "path": "kb/sources/files/reqs",
                 "path_mappings": [{"glob": "**/*", "category": "product_doc", "scenario": "requirement_spec"}],
             }
         ],
     }
-    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
+    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
 
     # 1. pipeline run --with-llm auto-enqueues job
     p1 = _invoke_json(ws, ["pipeline", "run", "--all", "--with-llm"])

@@ -209,7 +209,7 @@ def find_doc_dir(root: Path, doc_id: str) -> Path | None:
 
 
 def staging_dir(root: Path, doc_id: str) -> Path:
-    return root / "sources" / "staging" / doc_id
+    return root / "kb" / "sources" / "staging" / doc_id
 
 
 def resolve_parser_name(

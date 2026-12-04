@@ -552,7 +552,7 @@ async def api_upload_doc(request: Request, doc_id: str, file: UploadFile = File(
             detail={"code": "FILE_TOO_LARGE", "message": f"File exceeds max upload size ({max_mb} MB)."},
         )
 
-    upload_dir = root / "sources" / "staging" / "uploads" / doc_id
+    upload_dir = root / "kb" / "sources" / "staging" / "uploads" / doc_id
     upload_dir.mkdir(parents=True, exist_ok=True)
     target = (upload_dir / safe_name).resolve()
     if not str(target).startswith(str(upload_dir.resolve()) + os.sep):

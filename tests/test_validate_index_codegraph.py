@@ -91,7 +91,7 @@ run_job
 def test_validate_read_only_and_exit_code_2(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     runner.invoke(app, ["init", "--dir", str(ws)])
-    docs_dir = ws / "sources" / "files" / "docs"
+    docs_dir = ws / "kb" / "sources" / "files" / "docs"
     docs_dir.mkdir(parents=True, exist_ok=True)
     (docs_dir / "guide.md").write_text("# 测试指南\n\n## 1. 说明\n\n正常文档内容。\n", encoding="utf-8")
 
@@ -101,14 +101,14 @@ def test_validate_read_only_and_exit_code_2(tmp_path: Path) -> None:
             {
                 "source_id": "local-docs",
                 "source_type": "local_dir",
-                "path": "sources/files/docs",
+                "path": "kb/sources/files/docs",
                 "path_mappings": [
                     {"glob": "**/*", "category": "product_doc", "scenario": "tech_design", "owner": "doc-owner"}
                 ],
             }
         ],
     }
-    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
+    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
 
     res = runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all", "--json"])
     assert res.exit_code == 0, res.output
@@ -170,7 +170,7 @@ def test_index_rebuild_and_repo_codegraph_recompute(tmp_path: Path) -> None:
             }
         ],
     }
-    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
+    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
 
     assert runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all"]).exit_code == 0
 

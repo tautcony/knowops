@@ -6,7 +6,7 @@ allowed-tools: Bash(kb-cli:*)
 
 # gov-ingest: 分类路由解析、入库前脱敏与 CodeGraph 提取
 
-将 `sources/sync-state.json` 中的待处理文件（或指定文档/路径）按知识分类路由解析、执行入库前敏感信息脱敏，并写入 `sources/staging/<doc_id>/ingested.json`。
+将 `kb/sources/sync-state.json` 中的待处理文件（或指定文档/路径）按知识分类路由解析、执行入库前敏感信息脱敏，并写入 `kb/sources/staging/<doc_id>/ingested.json`。
 
 ## 允许的命令
 

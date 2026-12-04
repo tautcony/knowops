@@ -39,8 +39,8 @@ def update_document(
     old_src = existing_meta.get("source") or {}
     old_raw_str = old_src.get("raw_path")
 
-    # 1. Archive previous raw source (or doc.md fallback) under sources/archive/<doc_id>/
-    archive_dir = root / "sources" / "archive" / doc_id
+    # 1. Archive previous raw source (or doc.md fallback) under kb/sources/archive/<doc_id>/
+    archive_dir = root / "kb" / "sources" / "archive" / doc_id
     archive_dir.mkdir(parents=True, exist_ok=True)
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     archive_path: Path | None = None

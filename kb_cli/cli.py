@@ -44,7 +44,7 @@ app = typer.Typer(
     help="File-First Knowledge Base CLI with CodeGraph and Scoped Ripgrep Search.",
     no_args_is_help=True,
 )
-source_app = typer.Typer(help="Manage data sources in sources/registry.yaml.", no_args_is_help=True)
+source_app = typer.Typer(help="Manage data sources in kb/sources/registry.yaml.", no_args_is_help=True)
 pipeline_app = typer.Typer(help="Run full governance pipeline.", no_args_is_help=True)
 extract_app = typer.Typer(help="Manage asynchronous Agent knowledge extraction jobs.", no_args_is_help=True)
 app.add_typer(source_app, name="source")
@@ -185,7 +185,7 @@ def cmd_source_add(
     root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
     json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
 ) -> None:
-    """Register a git or local_dir source in sources/registry.yaml."""
+    """Register a git or local_dir source in kb/sources/registry.yaml."""
     root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
 
     def _exec() -> tuple[dict[str, Any], str]:
@@ -245,7 +245,7 @@ def cmd_sync(
     root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
     json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
 ) -> None:
-    """Sync Git repositories and local directories into sources/sync-state.json."""
+    """Sync Git repositories and local directories into kb/sources/sync-state.json."""
     root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
     target_source = repo or source
     if all_sources:

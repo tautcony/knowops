@@ -27,10 +27,10 @@ htmlcov/
 *.pem
 
 # kb-cli workspace runtime & derived data (if repo is used as a workspace)
-sources/git/
-sources/files/
-sources/archive/
-sources/sync-state.json
+kb/sources/git/
+kb/sources/files/
+kb/sources/archive/
+kb/sources/sync-state.json
 .kb-cli/
 kb/index/
 kb/docs/**/*.proposed
@@ -40,3 +40,6 @@ reports/
 
 # Node
 node_modules/
+kb/sources/staging/
+kb/docs/**/doc.meta.proposed.json
+.env*

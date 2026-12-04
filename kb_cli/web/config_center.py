@@ -19,7 +19,7 @@ from kb_cli.core.sources import FORBIDDEN_SECRET_KEYS, URL_CREDENTIAL_RE, load_r
 
 CONFIG_FILES = {
     "workspace": "kb-cli.yaml",
-    "sources": "sources/registry.yaml",
+    "sources": "kb/sources/registry.yaml",
     "taxonomy": "rules/taxonomy.yaml",
 }
 

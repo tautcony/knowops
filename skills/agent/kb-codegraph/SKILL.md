@@ -11,7 +11,7 @@ allowed-tools: Bash(kb-cli:*)
 ## 只读权限边界
 
 - **仅允许只读命令**：`browse`、`search`、`codegraph`、`fetch`、`expand`、`source status`。
-- **严禁**：读取 `sources/archive/`，或调用任何写入命令（`sync`、`ingest`、`normalize`、`meta`、`index`、`merge`、`review`、`update`、`init`、`source add`、`pipeline run`）。
+- **严禁**：读取 `kb/sources/archive/`，或调用任何写入命令（`sync`、`ingest`、`normalize`、`meta`、`index`、`merge`、`review`、`update`、`init`、`source add`、`pipeline run`）。
 
 ## 命令示例
 

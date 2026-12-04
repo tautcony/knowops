@@ -458,46 +458,6 @@ print(json.dumps({"type": "result", "candidate": payload}), flush=True)
     assert "<!-- kb-cli:extraction:start -->" in doc_after["content"]
 
 
-def test_legacy_jobs_db_upgrade_allows_worker_heartbeat(tmp_path: Path) -> None:
-    import sqlite3
-    from kb_cli.core.extraction.queue import upsert_worker_heartbeat
-    from kb_cli.web.extraction_store import jobs_db_path, open_jobs_db
-
-    ws, _ = _setup_workspace(tmp_path)
-    dbp = jobs_db_path(ws)
-    dbp.parent.mkdir(parents=True, exist_ok=True)
-    legacy = sqlite3.connect(str(dbp))
-    legacy.executescript(
-        """
-        CREATE TABLE jobs (
-            job_id TEXT PRIMARY KEY, doc_id TEXT NOT NULL, base_revision INTEGER NOT NULL,
-            base_fingerprint TEXT NOT NULL, profile_id TEXT NOT NULL, profile_version TEXT NOT NULL,
-            mode TEXT NOT NULL DEFAULT 'submit', status TEXT NOT NULL, phase TEXT NOT NULL DEFAULT 'queued',
-            attempt INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 3,
-            reference_doc_ids_json TEXT NOT NULL DEFAULT '[]', snapshot_dir TEXT NOT NULL,
-            candidate_path TEXT, error_code TEXT, error_message TEXT, parent_job_id TEXT,
-            created_at TEXT NOT NULL, started_at TEXT, finished_at TEXT, last_heartbeat_at TEXT
-        );
-        CREATE TABLE worker_heartbeats (
-            worker_id TEXT PRIMARY KEY, status TEXT NOT NULL, active_job_id TEXT,
-            last_heartbeat_at TEXT NOT NULL, meta_json TEXT NOT NULL DEFAULT '{}'
-        );
-        INSERT INTO worker_heartbeats (worker_id, status, last_heartbeat_at) VALUES ('old-w', 'idle', '2026-01-01T00:00:00Z');
-        """
-    )
-    legacy.commit()
-    legacy.close()
-
-    conn = open_jobs_db(ws)
-    conn.close()
-
-    # Must not raise NOT NULL constraint failed on last_heartbeat_at
-    upsert_worker_heartbeat(ws, "new-worker", status="active")
-    client = TestClient(create_app(ws))
-    health = client.get("/api/health").json()
-    assert health["worker_heartbeat"]["worker_id"] == "new-worker"
-
-
 def test_config_center_profile_deletion_and_source_id_validation(tmp_path: Path) -> None:
     ws, _ = _setup_workspace(tmp_path)
     client = TestClient(create_app(ws))

@@ -33,4 +33,4 @@ kb-cli validate --doc <doc_id> --strict --json
 | --- | --- | --- |
 | `0` | 校验通过 (`ok: true`) | 检查 `data.checked_docs`，可继续执行 `gov-index`。 |
 | `1` | 运行错误 (`EXIT_ERROR`) | 检查工作区是否已初始化（`kb-cli.yaml`、`rules/`）。 |
-| `2` | 质量门禁失败 (`EXIT_VALIDATION_FAILED` / `VALIDATION_FAILED`) | 读取 `errors[0].details.violations` 或 `reports/validation-report.json` 按 `rule` 修复：`taxonomy_invalid_pair` 修正 `sources/registry.yaml` 映射；`section_line_bounds` 重跑 `kb-cli meta`；`broken_relation` 修正失效 `target_doc_id`；`redaction_leak` 补充脱敏规则后重跑 `ingest -> normalize -> meta`，最后重跑 `kb-cli validate --strict --json`。 |
+| `2` | 质量门禁失败 (`EXIT_VALIDATION_FAILED` / `VALIDATION_FAILED`) | 读取 `errors[0].details.violations` 或 `reports/validation-report.json` 按 `rule` 修复：`taxonomy_invalid_pair` 修正 `kb/sources/registry.yaml` 映射；`section_line_bounds` 重跑 `kb-cli meta`；`broken_relation` 修正失效 `target_doc_id`；`redaction_leak` 补充脱敏规则后重跑 `ingest -> normalize -> meta`，最后重跑 `kb-cli validate --strict --json`。 |

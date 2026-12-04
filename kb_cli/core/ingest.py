@@ -217,7 +217,7 @@ def ingest_items(
     path: Path | None = None,
     doc_type: str | None = None,
 ) -> dict[str, Any]:
-    """Ingest queued items (or a specific doc/file) into sources/staging/ with redaction."""
+    """Ingest queued items (or a specific doc/file) into kb/sources/staging/ with redaction."""
     taxonomy = load_taxonomy(root)
     if path is not None:
         raw_path = path if path.is_absolute() else (root / path)

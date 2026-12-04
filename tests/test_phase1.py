@@ -70,13 +70,13 @@ def test_task_1_1_sync_ref_snapshot_and_full_rescan(tmp_path: Path) -> None:
             }
         ],
     }
-    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
+    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
 
     # Initial pipeline run on main
     p1 = runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all", "--json"])
     assert p1.exit_code == 0, p1.output
 
-    state_before = json.loads((ws / "sources" / "sync-state.json").read_text(encoding="utf-8"))
+    state_before = json.loads((ws / "kb" / "sources" / "sync-state.json").read_text(encoding="utf-8"))
     assert state_before["sources"]["core-git"]["fetched_commit_sha"] == main_sha
     assert state_before["sources"]["core-git"]["processed_commit_sha"] == main_sha
 
@@ -89,7 +89,7 @@ def test_task_1_1_sync_ref_snapshot_and_full_rescan(tmp_path: Path) -> None:
     assert s_ref_data["queued"] == 1
 
     # Watermarks for default branch must NOT be modified
-    state_after = json.loads((ws / "sources" / "sync-state.json").read_text(encoding="utf-8"))
+    state_after = json.loads((ws / "kb" / "sources" / "sync-state.json").read_text(encoding="utf-8"))
     assert state_after["sources"]["core-git"]["fetched_commit_sha"] == main_sha
     assert state_after["sources"]["core-git"]["processed_commit_sha"] == main_sha
     snap_file = Path(state_after["sources"]["core-git"]["ref_snapshots"]["v1.0.0"]["items"]["core-git:src/ServiceA.java"]["raw_path"])
@@ -128,7 +128,7 @@ def test_task_1_2_git_rename_preserves_doc_id_and_curated(tmp_path: Path) -> Non
             }
         ],
     }
-    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
+    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
 
     assert runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all"]).exit_code == 0
     meta_files = list((ws / "kb" / "docs" / "code" / "java").glob("*/doc.meta.json"))
@@ -165,7 +165,7 @@ def test_task_1_2_git_rename_preserves_doc_id_and_curated(tmp_path: Path) -> Non
 def test_task_1_3_nongit_normalization_and_conflict_policy(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     runner.invoke(app, ["init", "--dir", str(ws)])
-    docs_dir = ws / "sources" / "files" / "api"
+    docs_dir = ws / "kb" / "sources" / "files" / "api"
     docs_dir.mkdir(parents=True)
     f1 = docs_dir / "online_pay_v1.2.md"
     f2 = docs_dir / "online_pay_v1.3.md"
@@ -179,14 +179,14 @@ def test_task_1_3_nongit_normalization_and_conflict_policy(tmp_path: Path) -> No
             {
                 "source_id": "local-api",
                 "source_type": "local_dir",
-                "path": "sources/files/api",
+                "path": "kb/sources/files/api",
                 "path_mappings": [
                     {"glob": "**/*", "category": "product_doc", "scenario": "online_api"}
                 ],
             }
         ],
     }
-    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
+    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
 
     # Default policy = error -> must abort with SOURCE_KEY_CONFLICT
     res_err = runner.invoke(app, ["--root", str(ws), "sync", "--all", "--json"])
@@ -205,7 +205,7 @@ def test_task_1_3_nongit_normalization_and_conflict_policy(tmp_path: Path) -> No
     data = json.loads(res_ok.output)["data"]
     assert data["total_queued"] == 1
     assert len(data["warnings"]) == 1
-    state = json.loads((ws / "sources" / "sync-state.json").read_text(encoding="utf-8"))
+    state = json.loads((ws / "kb" / "sources" / "sync-state.json").read_text(encoding="utf-8"))
     item = state["sources"]["local-api"]["items"]["local-api:online_pay.md"]
     assert item["rel_path"] == "online_pay_v1.3.md"
 
@@ -213,7 +213,7 @@ def test_task_1_3_nongit_normalization_and_conflict_policy(tmp_path: Path) -> No
 def test_task_1_4_update_archive_and_human_lock(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     runner.invoke(app, ["init", "--dir", str(ws)])
-    docs_dir = ws / "sources" / "files" / "api"
+    docs_dir = ws / "kb" / "sources" / "files" / "api"
     docs_dir.mkdir(parents=True)
     v1 = docs_dir / "pay_v1.md"
     v1.write_text("# 支付接口\n\n## 1. 概述\n\n版本一内容。\n", encoding="utf-8")
@@ -224,14 +224,14 @@ def test_task_1_4_update_archive_and_human_lock(tmp_path: Path) -> None:
             {
                 "source_id": "local-api",
                 "source_type": "local_dir",
-                "path": "sources/files/api",
+                "path": "kb/sources/files/api",
                 "path_mappings": [
                     {"glob": "**/*", "category": "product_doc", "scenario": "online_api"}
                 ],
             }
         ],
     }
-    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
+    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
     assert runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all"]).exit_code == 0
 
     meta_files = list((ws / "kb" / "docs" / "product_doc" / "online_api").glob("*/doc.meta.json"))
@@ -248,7 +248,7 @@ def test_task_1_4_update_archive_and_human_lock(tmp_path: Path) -> None:
     v2.write_text("# 支付接口\n\n## 1. 概述\n\n版本二内容。\n", encoding="utf-8")
     u1 = runner.invoke(app, ["--root", str(ws), "update", doc_id, "--file", str(v2), "--json"])
     assert u1.exit_code == 0, u1.output
-    archived = list((ws / "sources" / "archive" / doc_id).glob("*_pay_v1.md"))
+    archived = list((ws / "kb" / "sources" / "archive" / doc_id).glob("*_pay_v1.md"))
     assert len(archived) == 1
     assert "版本二内容" in (meta_files[0].parent / "doc.md").read_text(encoding="utf-8")
 
@@ -302,7 +302,7 @@ def test_task_1_5_contracts_custom_taxonomy_ingest_type_pipeline_version_and_mig
     )
     assert ing.exit_code == 0, ing.output
     did = json.loads(ing.output)["data"]["doc_ids"][0]
-    ing_payload = json.loads((ws / "sources" / "staging" / did / "ingested.json").read_text(encoding="utf-8"))
+    ing_payload = json.loads((ws / "kb" / "sources" / "staging" / did / "ingested.json").read_text(encoding="utf-8"))
     assert ing_payload["parser_name"] == "code_java"
     pver1 = ing_payload["pipeline_version"]
     assert "+" in pver1
@@ -361,7 +361,7 @@ def test_task_1_5_contracts_custom_taxonomy_ingest_type_pipeline_version_and_mig
         ["--root", str(ws), "ingest", "--path", str(sample_java), "--type", "custom_domain/mixed_code", "--json"],
     )
     assert ing2.exit_code == 0, ing2.output
-    ing_payload2 = json.loads((ws / "sources" / "staging" / did / "ingested.json").read_text(encoding="utf-8"))
+    ing_payload2 = json.loads((ws / "kb" / "sources" / "staging" / did / "ingested.json").read_text(encoding="utf-8"))
     assert ing_payload2["pipeline_version"] != pver1
 
 
@@ -369,9 +369,9 @@ def test_task_2_1_cross_language_codegraph_resolution(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     runner.invoke(app, ["init", "--dir", str(ws)])
 
-    sh_dir = ws / "sources" / "files" / "shell"
-    java_dir = ws / "sources" / "files" / "java"
-    db_dir = ws / "sources" / "files" / "db"
+    sh_dir = ws / "kb" / "sources" / "files" / "shell"
+    java_dir = ws / "kb" / "sources" / "files" / "java"
+    db_dir = ws / "kb" / "sources" / "files" / "db"
     sh_dir.mkdir(parents=True)
     java_dir.mkdir(parents=True)
     db_dir.mkdir(parents=True)
@@ -418,19 +418,19 @@ END PKG_BATCH_SETTLE;
             {
                 "source_id": "repo-shell",
                 "source_type": "local_dir",
-                "path": "sources/files/shell",
+                "path": "kb/sources/files/shell",
                 "path_mappings": [{"glob": "**/*.sh", "category": "code", "scenario": "shell"}],
             },
             {
                 "source_id": "repo-java",
                 "source_type": "local_dir",
-                "path": "sources/files/java",
+                "path": "kb/sources/files/java",
                 "path_mappings": [{"glob": "**/*.java", "category": "code", "scenario": "java"}],
             },
             {
                 "source_id": "repo-db",
                 "source_type": "local_dir",
-                "path": "sources/files/db",
+                "path": "kb/sources/files/db",
                 "path_mappings": [
                     {"glob": "**/*.pkg", "category": "code", "scenario": "db_pkg_prc"},
                     {"glob": "**/*.sql", "category": "code", "scenario": "sql"},
@@ -438,7 +438,7 @@ END PKG_BATCH_SETTLE;
             },
         ],
     }
-    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
+    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
     p = runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all", "--json"])
     assert p.exit_code == 0, p.output
 
@@ -472,7 +472,7 @@ END PKG_BATCH_SETTLE;
 def test_task_2_2_incremental_codegraph_invalidation(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     runner.invoke(app, ["init", "--dir", str(ws)])
-    code_dir = ws / "sources" / "files" / "java"
+    code_dir = ws / "kb" / "sources" / "files" / "java"
     code_dir.mkdir(parents=True)
 
     (code_dir / "Caller.java").write_text(
@@ -494,12 +494,12 @@ def test_task_2_2_incremental_codegraph_invalidation(tmp_path: Path) -> None:
             {
                 "source_id": "core",
                 "source_type": "local_dir",
-                "path": "sources/files/java",
+                "path": "kb/sources/files/java",
                 "path_mappings": [{"glob": "**/*.java", "category": "code", "scenario": "java"}],
             }
         ],
     }
-    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
+    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
     assert runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all"]).exit_code == 0
 
     db_path = ws / "kb" / "index" / "index.sqlite"

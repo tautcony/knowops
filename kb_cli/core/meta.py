@@ -103,7 +103,7 @@ def _build_meta_dict(
             if isinstance(git_obj_old, dict):
                 registry_url = git_obj_old.get("repo_url", "")
         git_obj = {
-            "repo_url": registry_url or f"sources/git/{payload['source_id']}",
+            "repo_url": registry_url or f"kb/sources/git/{payload['source_id']}",
             "branch": payload.get("branch") or "main",
             "commit_sha": payload.get("commit_sha") or "0000000",
             "file_path": payload["rel_path"],
@@ -171,7 +171,7 @@ def apply_meta_items(
     force: bool = False,
 ) -> dict[str, Any]:
     """Generate/refresh doc.meta.json and write doc.md (or .proposed* when locked)."""
-    staging_root = root / "sources" / "staging"
+    staging_root = root / "kb" / "sources" / "staging"
     state = load_sync_state(root)
 
     # Build lookup of source_cfg info if needed

@@ -1,4 +1,4 @@
-"""Source registry (sources/registry.yaml) and dual-watermark sync state (sources/sync-state.json)."""
+"""Source registry (kb/sources/registry.yaml) and dual-watermark sync state (kb/sources/sync-state.json)."""
 
 from __future__ import annotations
 
@@ -45,12 +45,12 @@ def _check_no_plaintext_secrets(entry: dict[str, Any]) -> None:
 
 
 def load_registry(root: Path) -> dict[str, Any]:
-    reg_path = root / "sources" / "registry.yaml"
+    reg_path = root / "kb" / "sources" / "registry.yaml"
     if not reg_path.is_file():
         return {"version": "1.1", "sources": []}
     data = yaml.safe_load(reg_path.read_text(encoding="utf-8")) or {}
     if not isinstance(data, dict):
-        raise KBError(code="INVALID_REGISTRY", message="sources/registry.yaml must be a YAML mapping.")
+        raise KBError(code="INVALID_REGISTRY", message="kb/sources/registry.yaml must be a YAML mapping.")
     sources = data.get("sources") or []
     for src in sources:
         if isinstance(src, dict):
@@ -60,7 +60,7 @@ def load_registry(root: Path) -> dict[str, Any]:
 
 
 def save_registry(root: Path, data: dict[str, Any]) -> None:
-    reg_path = root / "sources" / "registry.yaml"
+    reg_path = root / "kb" / "sources" / "registry.yaml"
     reg_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = reg_path.with_suffix(".yaml.tmp")
     tmp_path.write_text(
@@ -71,7 +71,7 @@ def save_registry(root: Path, data: dict[str, Any]) -> None:
 
 
 def load_sync_state(root: Path) -> dict[str, Any]:
-    state_path = root / "sources" / "sync-state.json"
+    state_path = root / "kb" / "sources" / "sync-state.json"
     if not state_path.is_file():
         return {"version": "1.1", "sources": {}}
     data = json.loads(state_path.read_text(encoding="utf-8"))
@@ -83,7 +83,7 @@ def load_sync_state(root: Path) -> dict[str, Any]:
 
 
 def save_sync_state(root: Path, state: dict[str, Any]) -> None:
-    state_path = root / "sources" / "sync-state.json"
+    state_path = root / "kb" / "sources" / "sync-state.json"
     state_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = state_path.with_suffix(".json.tmp")
     tmp_path.write_text(

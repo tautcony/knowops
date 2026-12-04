@@ -12,7 +12,7 @@
 
     <n-tabs v-model:value="activeTab" type="line">
       <!-- Tab 1: Sources -->
-      <n-tab-pane name="sources" tab="数据源 (sources/registry.yaml)">
+      <n-tab-pane name="sources" tab="数据源 (kb/sources/registry.yaml)">
         <n-space justify="space-between" align="center" style="margin-bottom: 10px">
           <span>文件：<code>{{ states.sources?.file_path }}</code> | Revision: <code>{{ states.sources?.config_revision?.slice(0, 12) }}</code></span>
           <n-space>

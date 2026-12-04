@@ -218,7 +218,7 @@ def _sync_git_source(
     full: bool,
 ) -> dict[str, Any]:
     source_id = src_cfg["source_id"]
-    repo_dir = root / "sources" / "git" / source_id
+    repo_dir = root / "kb" / "sources" / "git" / source_id
     url = src_cfg["url"]
     branch = src_cfg.get("branch", "main")
     sparse_paths = src_cfg.get("sparse_paths") or []
@@ -297,7 +297,7 @@ def _sync_git_source(
     deprecated = 0
     renamed_count = 0
     unsupported_list: list[dict[str, Any]] = []
-    snapshot_root = (root / "sources" / "staging" / "_snapshots" / source_id / head_sha) if ref else None
+    snapshot_root = (root / "kb" / "sources" / "staging" / "_snapshots" / source_id / head_sha) if ref else None
 
     target_state = (
         src_state.setdefault("ref_snapshots", {}).setdefault(ref, {"items": {}})

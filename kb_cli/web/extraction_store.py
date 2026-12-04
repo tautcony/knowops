@@ -106,66 +106,13 @@ def open_jobs_db(root: Path) -> sqlite3.Connection:
     _ensure_column(conn, "extraction_jobs", "mode", "TEXT NOT NULL DEFAULT 'submit'")
     _ensure_column(conn, "extraction_jobs", "candidate_path", "TEXT")
     _ensure_column(conn, "job_events", "payload_json", "TEXT NOT NULL DEFAULT '{}'")
-
-    hb_cols = {r[1] for r in conn.execute("PRAGMA table_info(worker_heartbeats)").fetchall()}
-    if "last_heartbeat_at" in hb_cols:
-        hb_expr = "COALESCE(NULLIF(last_heartbeat, ''), last_heartbeat_at, '')" if "last_heartbeat" in hb_cols else "COALESCE(last_heartbeat_at, '')"
-        conn.executescript(
-            f"""
-            CREATE TABLE IF NOT EXISTS worker_heartbeats_new (
-                worker_id       TEXT PRIMARY KEY,
-                last_heartbeat  TEXT NOT NULL,
-                status          TEXT NOT NULL DEFAULT 'idle',
-                active_job_id   TEXT,
-                meta_json       TEXT NOT NULL DEFAULT '{{}}'
-            );
-            INSERT OR REPLACE INTO worker_heartbeats_new (worker_id, last_heartbeat, status, active_job_id, meta_json)
-            SELECT
-                worker_id,
-                {hb_expr},
-                COALESCE(status, 'idle'),
-                active_job_id,
-                COALESCE(meta_json, '{{}}')
-            FROM worker_heartbeats;
-            DROP TABLE worker_heartbeats;
-            ALTER TABLE worker_heartbeats_new RENAME TO worker_heartbeats;
-            """
-        )
-    else:
-        _ensure_column(conn, "worker_heartbeats", "last_heartbeat", "TEXT NOT NULL DEFAULT ''")
-        _ensure_column(conn, "worker_heartbeats", "active_job_id", "TEXT")
-        _ensure_column(conn, "worker_heartbeats", "meta_json", "TEXT NOT NULL DEFAULT '{}'")
-
-    # Migrate any legacy `jobs` table rows into `extraction_jobs`
-    legacy = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'"
-    ).fetchone()
-    if legacy:
-        conn.execute(
-            """
-            INSERT OR IGNORE INTO extraction_jobs (
-                job_id, doc_id, base_revision, base_fingerprint, profile_id, profile_version,
-                mode, status, phase, attempt, max_attempts, available_at, heartbeat_at,
-                submitted_at, started_at, finished_at, error_code, error_message,
-                snapshot_dir, candidate_path, parent_job_id, ref_doc_ids_json
-            )
-            SELECT
-                job_id, doc_id, base_revision, base_fingerprint, profile_id, profile_version,
-                mode, status, phase, attempt, max_attempts, created_at, last_heartbeat_at,
-                created_at, started_at, finished_at, error_code, error_message,
-                snapshot_dir, candidate_path, parent_job_id, reference_doc_ids_json
-            FROM jobs
-            """
-        )
-        conn.commit()
+    _ensure_column(conn, "worker_heartbeats", "active_job_id", "TEXT")
+    _ensure_column(conn, "worker_heartbeats", "meta_json", "TEXT NOT NULL DEFAULT '{}'")
     return conn
 
 
 def row_to_job(row: sqlite3.Row) -> dict[str, Any]:
     keys = set(row.keys())
-    ref_raw = row["ref_doc_ids_json"] if "ref_doc_ids_json" in keys else (row["reference_doc_ids_json"] if "reference_doc_ids_json" in keys else "[]")
-    created_val = row["submitted_at"] if "submitted_at" in keys else row["created_at"]
-    hb_val = row["heartbeat_at"] if "heartbeat_at" in keys else (row["last_heartbeat_at"] if "last_heartbeat_at" in keys else None)
     return {
         "job_id": row["job_id"],
         "doc_id": row["doc_id"],
@@ -178,16 +125,16 @@ def row_to_job(row: sqlite3.Row) -> dict[str, Any]:
         "phase": row["phase"],
         "attempt": row["attempt"],
         "max_attempts": row["max_attempts"],
-        "reference_doc_ids": json.loads(ref_raw or "[]"),
+        "reference_doc_ids": json.loads((row["ref_doc_ids_json"] if "ref_doc_ids_json" in keys else "[]") or "[]"),
         "snapshot_dir": row["snapshot_dir"],
         "candidate_path": row["candidate_path"] if "candidate_path" in keys else None,
         "error_code": row["error_code"],
         "error_message": row["error_message"],
         "parent_job_id": row["parent_job_id"],
-        "created_at": created_val,
+        "created_at": row["submitted_at"],
         "started_at": row["started_at"],
         "finished_at": row["finished_at"],
-        "last_heartbeat_at": hb_val,
+        "last_heartbeat_at": row["heartbeat_at"],
     }
 
 
@@ -227,19 +174,16 @@ def compute_profile_version(profile: dict[str, Any], skills_contents: dict[str, 
 
 
 def get_latest_worker_heartbeat(conn: sqlite3.Connection) -> dict[str, Any] | None:
-    cols = {r[1] for r in conn.execute("PRAGMA table_info(worker_heartbeats)").fetchall()}
-    hb_col = "last_heartbeat" if "last_heartbeat" in cols else "last_heartbeat_at"
     row = conn.execute(
-        f"SELECT * FROM worker_heartbeats ORDER BY {hb_col} DESC LIMIT 1"
+        "SELECT * FROM worker_heartbeats ORDER BY last_heartbeat DESC LIMIT 1"
     ).fetchone()
     if not row:
         return None
     keys = set(row.keys())
-    hb_val = row["last_heartbeat"] if "last_heartbeat" in keys and row["last_heartbeat"] else (row["last_heartbeat_at"] if "last_heartbeat_at" in keys else None)
     return {
         "worker_id": row["worker_id"],
         "status": row["status"],
         "active_job_id": row["active_job_id"] if "active_job_id" in keys else None,
-        "last_heartbeat_at": hb_val,
+        "last_heartbeat_at": row["last_heartbeat"],
         "meta": json.loads((row["meta_json"] if "meta_json" in keys else None) or "{}"),
     }

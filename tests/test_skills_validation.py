@@ -119,7 +119,7 @@ def test_governance_skills_requirements() -> None:
 @pytest.mark.parametrize("name", AGENT_SKILLS)
 def test_agent_skills_readonly_constraints(name: str) -> None:
     body = (REPO_ROOT / "skills" / "agent" / name / "SKILL.md").read_text(encoding="utf-8")
-    assert "sources/archive/" in body
+    assert "kb/sources/archive/" in body
     for forbidden_verb in ("sync", "ingest", "normalize", "meta", "index", "merge", "review"):
         assert forbidden_verb in body
 

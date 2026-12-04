@@ -162,7 +162,7 @@ db.password=SuperSecret123!
             },
         ],
     }
-    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(registry, sort_keys=False), encoding="utf-8")
+    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(registry, sort_keys=False), encoding="utf-8")
 
     _invoke_json(ws, ["pipeline", "run", "--all"])
     return ws, ops_dir

@@ -206,7 +206,7 @@ def normalize_items(
     reprocess: bool = False,
     categories: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Normalize staged documents (or reprocess existing docs) into sources/staging/<doc_id>/normalized.md."""
+    """Normalize staged documents (or reprocess existing docs) into kb/sources/staging/<doc_id>/normalized.md."""
     normalized_ids: list[str] = []
     proposed_ids: list[str] = []
 
@@ -278,7 +278,7 @@ def normalize_items(
 
         return {"normalized": len(normalized_ids), "doc_ids": normalized_ids, "proposed": proposed_ids}
 
-    staging_root = root / "sources" / "staging"
+    staging_root = root / "kb" / "sources" / "staging"
     if not staging_root.is_dir():
         return {"normalized": 0, "doc_ids": [], "proposed": []}
 

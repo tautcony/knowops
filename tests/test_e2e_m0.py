@@ -94,7 +94,7 @@ run_settle
 def test_codegraph_not_ready_before_git_sync(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     runner.invoke(app, ["init", "--dir", str(ws)])
-    docs_dir = ws / "sources" / "files" / "docs"
+    docs_dir = ws / "kb" / "sources" / "files" / "docs"
     docs_dir.mkdir(parents=True, exist_ok=True)
     (docs_dir / "intro.md").write_text("# 介绍\n\n## 1. 概述\n\n纯文档工作区。\n", encoding="utf-8")
     reg = {
@@ -103,12 +103,12 @@ def test_codegraph_not_ready_before_git_sync(tmp_path: Path) -> None:
             {
                 "source_id": "local-docs",
                 "source_type": "local_dir",
-                "path": "sources/files/docs",
+                "path": "kb/sources/files/docs",
                 "path_mappings": [{"glob": "**/*", "category": "product_doc", "scenario": "tech_design"}],
             }
         ],
     }
-    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
+    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
     assert runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all"]).exit_code == 0
 
     # browse works, codegraph returns CODEGRAPH_NOT_READY
@@ -128,7 +128,7 @@ def test_m0_end_to_end_vertical_slice(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     runner.invoke(app, ["init", "--dir", str(ws)])
 
-    local_docs = ws / "sources" / "files" / "product_doc"
+    local_docs = ws / "kb" / "sources" / "files" / "product_doc"
     local_docs.mkdir(parents=True, exist_ok=True)
     (local_docs / "auth_design.md").write_text(
         "# 统一鉴权技术方案\n\n## 1. 鉴权流程\n\n核心鉴权服务负责校验 Token，异常返回 KP_AUTH_001。\n",
@@ -155,14 +155,14 @@ def test_m0_end_to_end_vertical_slice(tmp_path: Path) -> None:
             {
                 "source_id": "local-product-docs",
                 "source_type": "local_dir",
-                "path": "sources/files/product_doc",
+                "path": "kb/sources/files/product_doc",
                 "path_mappings": [
                     {"glob": "**/*", "category": "product_doc", "scenario": "tech_design", "owner": "arch-owner"}
                 ],
             },
         ],
     }
-    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
+    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
 
     # 1. Run full pipeline
     p1 = runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all", "--json"])

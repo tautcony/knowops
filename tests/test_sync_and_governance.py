@@ -48,7 +48,7 @@ def test_sync_idempotent_and_unsupported_does_not_block(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     runner.invoke(app, ["init", "--dir", str(ws)])
 
-    docs_dir = ws / "sources" / "files" / "product_doc"
+    docs_dir = ws / "kb" / "sources" / "files" / "product_doc"
     docs_dir.mkdir(parents=True, exist_ok=True)
     (docs_dir / "arch_v1.0.md").write_text("# 总体架构\n\n## 1. 背景\n\n这是系统总体架构说明。\n", encoding="utf-8")
     (docs_dir / "spec.bin").write_bytes(b"\x00\x01\x02fake-binary")
@@ -59,7 +59,7 @@ def test_sync_idempotent_and_unsupported_does_not_block(tmp_path: Path) -> None:
             {
                 "source_id": "local-docs",
                 "source_type": "local_dir",
-                "path": "sources/files/product_doc",
+                "path": "kb/sources/files/product_doc",
                 "path_mappings": [
                     {
                         "glob": "**/*",
@@ -71,7 +71,7 @@ def test_sync_idempotent_and_unsupported_does_not_block(tmp_path: Path) -> None:
             }
         ],
     }
-    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
+    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
 
     res1 = runner.invoke(app, ["--root", str(ws), "sync", "--all", "--json"])
     assert res1.exit_code == 0, res1.output
@@ -81,7 +81,7 @@ def test_sync_idempotent_and_unsupported_does_not_block(tmp_path: Path) -> None:
     assert data1["unsupported"][0]["extension"] == ".bin"
 
     # Mark item done to simulate completed pipeline
-    state_path = ws / "sources" / "sync-state.json"
+    state_path = ws / "kb" / "sources" / "sync-state.json"
     state = json.loads(state_path.read_text(encoding="utf-8"))
     for it in state["sources"]["local-docs"]["items"].values():
         it["status"] = "done"
@@ -132,19 +132,19 @@ def test_git_sync_sparse_and_incremental_diff(tmp_path: Path) -> None:
             }
         ],
     }
-    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
+    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
 
     res = runner.invoke(app, ["--root", str(ws), "sync", "--repo", "core-git", "--json"])
     assert res.exit_code == 0, res.output
     data = json.loads(res.output)["data"]
     assert data["total_queued"] == 1
-    assert not (ws / "sources" / "git" / "core-git" / "other_dir" / "ignored.txt").exists()
+    assert not (ws / "kb" / "sources" / "git" / "core-git" / "other_dir" / "ignored.txt").exists()
 
 
 def test_meta_curated_preservation_human_lock_and_merge_keep_human(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     runner.invoke(app, ["init", "--dir", str(ws)])
-    docs_dir = ws / "sources" / "files" / "config"
+    docs_dir = ws / "kb" / "sources" / "files" / "config"
     docs_dir.mkdir(parents=True, exist_ok=True)
     cfg_file = docs_dir / "app.properties"
     cfg_file.write_text("APP_PORT=8080\nDB_PASSWORD=initialSecret\n", encoding="utf-8")
@@ -155,14 +155,14 @@ def test_meta_curated_preservation_human_lock_and_merge_keep_human(tmp_path: Pat
             {
                 "source_id": "local-cfg",
                 "source_type": "local_dir",
-                "path": "sources/files/config",
+                "path": "kb/sources/files/config",
                 "path_mappings": [
                     {"glob": "**/*", "category": "other", "scenario": "config_files", "owner": "ops"}
                 ],
             }
         ],
     }
-    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
+    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
 
     assert runner.invoke(app, ["--root", str(ws), "sync", "--all"]).exit_code == 0
     assert runner.invoke(app, ["--root", str(ws), "ingest"]).exit_code == 0

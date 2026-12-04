@@ -31,11 +31,11 @@ sources: []
 """
 
 DEFAULT_GITIGNORE_ENTRIES = [
-    "sources/git/",
-    "sources/files/",
-    "sources/archive/",
-    "sources/sync-state.json",
-    "sources/staging/",
+    "kb/sources/git/",
+    "kb/sources/files/",
+    "kb/sources/archive/",
+    "kb/sources/sync-state.json",
+    "kb/sources/staging/",
     "kb/index/",
     "kb/docs/**/*.proposed",
     "kb/docs/**/*.proposed.json",
@@ -117,11 +117,11 @@ def init_workspace(target_dir: Path) -> dict[str, Any]:
     preserved: list[str] = []
 
     dirs = [
-        "sources",
-        "sources/git",
-        "sources/files",
-        "sources/archive",
-        "sources/staging",
+        "kb/sources",
+        "kb/sources/git",
+        "kb/sources/files",
+        "kb/sources/archive",
+        "kb/sources/staging",
         "kb/docs",
         "kb/index",
         "rules",
@@ -142,13 +142,13 @@ def init_workspace(target_dir: Path) -> dict[str, Any]:
         cfg_path.write_text(DEFAULT_KB_CLI_YAML, encoding="utf-8")
         created.append("kb-cli.yaml")
 
-    # sources/registry.yaml
-    reg_path = root / "sources" / "registry.yaml"
+    # kb/sources/registry.yaml
+    reg_path = root / "kb" / "sources" / "registry.yaml"
     if reg_path.exists():
-        preserved.append("sources/registry.yaml")
+        preserved.append("kb/sources/registry.yaml")
     else:
         reg_path.write_text(DEFAULT_REGISTRY_YAML, encoding="utf-8")
-        created.append("sources/registry.yaml")
+        created.append("kb/sources/registry.yaml")
 
     # .gitignore (ensure all required entries exist without wiping user lines)
     gi_path = root / ".gitignore"

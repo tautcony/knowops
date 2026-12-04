@@ -30,7 +30,7 @@ def test_init_fresh_and_idempotent(tmp_path: Path) -> None:
     assert payload["errors"] == []
 
     # Check required files and directories
-    assert (ws / "sources" / "registry.yaml").is_file()
+    assert (ws / "kb" / "sources" / "registry.yaml").is_file()
     assert (ws / "kb" / "docs").is_dir()
     assert (ws / "kb" / "index").is_dir()
     assert (ws / "rules" / "meta.schema.json").is_file()
@@ -42,10 +42,10 @@ def test_init_fresh_and_idempotent(tmp_path: Path) -> None:
 
     gi_text = (ws / ".gitignore").read_text(encoding="utf-8")
     for expected in [
-        "sources/git/",
-        "sources/files/",
-        "sources/archive/",
-        "sources/sync-state.json",
+        "kb/sources/git/",
+        "kb/sources/files/",
+        "kb/sources/archive/",
+        "kb/sources/sync-state.json",
         "kb/index/",
         "kb/docs/**/*.proposed",
         "kb/docs/**/*.proposed.json",
@@ -57,12 +57,12 @@ def test_init_fresh_and_idempotent(tmp_path: Path) -> None:
 
     # Customize kb-cli.yaml and registry.yaml, then re-run init
     (ws / "kb-cli.yaml").write_text("version: '1.1'\ncustom_marker: true\n", encoding="utf-8")
-    (ws / "sources" / "registry.yaml").write_text("version: '1.1'\nsources: []\n# keep\n", encoding="utf-8")
+    (ws / "kb" / "sources" / "registry.yaml").write_text("version: '1.1'\nsources: []\n# keep\n", encoding="utf-8")
 
     res2 = runner.invoke(app, ["init", "--dir", str(ws), "--json"])
     assert res2.exit_code == 0
     assert "custom_marker: true" in (ws / "kb-cli.yaml").read_text(encoding="utf-8")
-    assert "# keep" in (ws / "sources" / "registry.yaml").read_text(encoding="utf-8")
+    assert "# keep" in (ws / "kb" / "sources" / "registry.yaml").read_text(encoding="utf-8")
 
 
 def test_uninitialized_workspace_error(tmp_path: Path) -> None:
@@ -113,7 +113,7 @@ def test_source_add_list_status_and_secret_rejection(tmp_path: Path) -> None:
             "--type",
             "local_dir",
             "--path",
-            "sources/files/docs",
+            "kb/sources/files/docs",
             "--category",
             "product_doc",
             "--scenario",

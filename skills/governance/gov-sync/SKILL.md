@@ -1,12 +1,12 @@
 ---
 name: gov-sync
-description: Synchronize Git repositories and local directories into sources/sync-state.json using deterministic kb-cli source and sync commands.
+description: Synchronize Git repositories and local directories into kb/sources/sync-state.json using deterministic kb-cli source and sync commands.
 allowed-tools: Bash(kb-cli:*)
 ---
 
 # gov-sync: 数据源注册与增量同步
 
-通过确定性 `kb-cli` 命令管理数据源注册与增量同步状态（`sources/registry.yaml` 与 `sources/sync-state.json`）。
+通过确定性 `kb-cli` 命令管理数据源注册与增量同步状态（`kb/sources/registry.yaml` 与 `kb/sources/sync-state.json`）。
 
 ## 允许的命令
 
@@ -39,4 +39,4 @@ kb-cli sync --all [--ref <git_ref>] [--full] --json
 | 退出码 | 含义 | 处理建议 |
 | --- | --- | --- |
 | `0` | 成功 (`ok: true`) | 检查 `data.total_queued` 与 `data.unsupported`，进入 `gov-ingest`。 |
-| `1` | 运行/配置错误 (`EXIT_ERROR`) | 检查 `errors[].code`：`LOCAL_DIR_NOT_FOUND` 检查路径；`GIT_ERROR` 检查仓库 URL/分支/`--auth-env`；`INVALID_REGISTRY` 检查 `sources/registry.yaml`。 |
+| `1` | 运行/配置错误 (`EXIT_ERROR`) | 检查 `errors[].code`：`LOCAL_DIR_NOT_FOUND` 检查路径；`GIT_ERROR` 检查仓库 URL/分支/`--auth-env`；`INVALID_REGISTRY` 检查 `kb/sources/registry.yaml`。 |

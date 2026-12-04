@@ -6,7 +6,7 @@ allowed-tools: Bash(kb-cli:*)
 
 # gov-normalize: 确定性 Markdown 规范化
 
-将 `sources/staging/` 中的已入库内容确定性规范化为标准 `doc.md`（单 H1 标题、连续不跳级 `##`/`###` 标题、代码块语言标注、标准化分段）。
+将 `kb/sources/staging/` 中的已入库内容确定性规范化为标准 `doc.md`（单 H1 标题、连续不跳级 `##`/`###` 标题、代码块语言标注、标准化分段）。
 
 ## 允许的命令
 
@@ -31,4 +31,4 @@ kb-cli normalize --reprocess --category code,product_doc --json
 | 退出码 | 含义 | 处理建议 |
 | --- | --- | --- |
 | `0` | 成功 (`ok: true`) | 检查 `data.normalized` 数量，继续执行 `gov-meta`。 |
-| `1` | 运行错误 (`EXIT_ERROR`) | 确认 `sources/staging/<doc_id>/ingested.json` 存在；若缺失，先运行 `kb-cli ingest --changed --json`。 |
+| `1` | 运行错误 (`EXIT_ERROR`) | 确认 `kb/sources/staging/<doc_id>/ingested.json` 存在；若缺失，先运行 `kb-cli ingest --changed --json`。 |
