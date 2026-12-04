@@ -15,7 +15,7 @@ from kb_cli.core.doc_utils import find_doc_dir, read_source_code_for_meta
 from kb_cli.core.envelope import EXIT_ERROR, KBError
 from kb_cli.core.extraction.state import compute_llm_processing_state
 from kb_cli.core.redact import redact_text
-from kb_cli.core.search.index import index_db_path
+from kb_cli.core.db import index_db_file, open_index_db
 from kb_cli.core.pipeline.meta import extract_sections
 
 
@@ -27,22 +27,7 @@ def resolve_include_needs_review(root: Path, flag: bool | None) -> bool:
 
 
 def _open_readonly_db(root: Path) -> tuple[sqlite3.Connection, int | None]:
-    db_path = index_db_path(root)
-    if not db_path.is_file():
-        raise KBError(
-            code="INDEX_NOT_READY",
-            message="Index database not found. Run 'kb-cli index' or 'kb-cli pipeline run' first.",
-            exit_code=EXIT_ERROR,
-        )
-    conn = sqlite3.connect(str(db_path))
-    conn.row_factory = sqlite3.Row
-    row = conn.execute("SELECT value FROM index_meta WHERE key = 'rebuild_state'").fetchone()
-    if row and row["value"] == "in_progress":
-        conn.close()
-        raise KBError(code="INDEX_REBUILDING", message="Index rebuild is currently in progress.", exit_code=EXIT_ERROR)
-    gen_row = conn.execute("SELECT value FROM index_meta WHERE key = 'generation_id'").fetchone()
-    gen_id = int(gen_row["value"]) if gen_row else None
-    return conn, gen_id
+    return open_index_db(root, check_rebuild_state=True)
 
 
 def _filter_candidates(
@@ -488,7 +473,7 @@ def fetch_doc(
             raise KBError(code="INVALID_LINES", message=f"Line range {start_line}-{end_line} is empty.", exit_code=EXIT_ERROR)
 
     content = "\n".join(md_lines[start_line - 1 : end_line])
-    db_path = index_db_path(root)
+    db_path = index_db_file(root)
     gen_id = None
     if db_path.is_file():
         conn = sqlite3.connect(str(db_path))

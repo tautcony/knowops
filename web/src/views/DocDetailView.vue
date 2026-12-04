@@ -154,84 +154,219 @@
             </n-tab-pane>
 
             <n-tab-pane name="relations" tab="关联 & CodeGraph">
-              <n-h4>Outgoing 关联</n-h4>
-              <n-list size="small" bordered style="margin-bottom: 12px">
-                <n-list-item v-for="r in doc.relations?.outgoing || []" :key="r.target_doc_id">
-                  <n-button text type="primary" @click="router.push(`/docs/${r.target_doc_id}`)">
-                    {{ r.target_doc_id }} ({{ r.relation_type }})
-                  </n-button>
+              <n-h4>Outgoing 关联 ({{ (doc.relations?.outgoing || []).length }})</n-h4>
+              <n-collapse
+                v-if="(doc.relations?.outgoing || []).length > 10"
+                :key="`rel-out-${docId}-${(doc.relations?.outgoing || []).length}`"
+                style="margin-bottom: 12px"
+              >
+                <n-collapse-item :title="`展开 Outgoing 关联 (${(doc.relations?.outgoing || []).length})`" name="out">
+                  <div style="max-height: 240px; overflow-y: auto">
+                    <n-list size="small" bordered>
+                      <n-list-item v-for="r in doc.relations?.outgoing || []" :key="`${r.target_doc_id}-${r.relation_type}-${r.status || 'confirmed'}`">
+                        <n-space justify="space-between" align="center">
+                          <span>
+                            <n-tag size="tiny" type="info" style="margin-right: 4px">{{ r.relation_type }}</n-tag>
+                            <n-tag v-if="r.status === 'draft'" size="tiny" type="warning" style="margin-right: 6px">draft</n-tag>
+                            <n-tag v-else-if="r.status === 'codegraph'" size="tiny" type="success" style="margin-right: 6px">CodeGraph</n-tag>
+                            <n-button text type="primary" @click="router.push(`/docs/${r.target_doc_id}`)">
+                              {{ r.target_doc_id }}
+                            </n-button>
+                            <span v-if="r.note" style="font-size: 12px; color: #6b7280; margin-left: 6px">{{ r.note }}</span>
+                          </span>
+                          <n-space v-if="!r.readonly && r.status !== 'codegraph'" size="small">
+                            <n-button v-if="r.status === 'draft'" size="tiny" type="primary" text @click="confirmRelation(r)">确认</n-button>
+                            <n-button size="tiny" type="error" text @click="removeRelation(r.target_doc_id, r.relation_type)">删除</n-button>
+                          </n-space>
+                        </n-space>
+                      </n-list-item>
+                    </n-list>
+                  </div>
+                </n-collapse-item>
+              </n-collapse>
+              <div v-else-if="(doc.relations?.outgoing || []).length > 0" style="max-height: 240px; overflow-y: auto; margin-bottom: 12px">
+                <n-list size="small" bordered>
+                  <n-list-item v-for="r in doc.relations?.outgoing || []" :key="`${r.target_doc_id}-${r.relation_type}-${r.status || 'confirmed'}`">
+                    <n-space justify="space-between" align="center">
+                      <span>
+                        <n-tag size="tiny" type="info" style="margin-right: 4px">{{ r.relation_type }}</n-tag>
+                        <n-tag v-if="r.status === 'draft'" size="tiny" type="warning" style="margin-right: 6px">draft</n-tag>
+                        <n-tag v-else-if="r.status === 'codegraph'" size="tiny" type="success" style="margin-right: 6px">CodeGraph</n-tag>
+                        <n-button text type="primary" @click="router.push(`/docs/${r.target_doc_id}`)">
+                          {{ r.target_doc_id }}
+                        </n-button>
+                        <span v-if="r.note" style="font-size: 12px; color: #6b7280; margin-left: 6px">{{ r.note }}</span>
+                      </span>
+                      <n-space v-if="!r.readonly && r.status !== 'codegraph'" size="small">
+                        <n-button v-if="r.status === 'draft'" size="tiny" type="primary" text @click="confirmRelation(r)">确认</n-button>
+                        <n-button size="tiny" type="error" text @click="removeRelation(r.target_doc_id, r.relation_type)">删除</n-button>
+                      </n-space>
+                    </n-space>
+                  </n-list-item>
+                </n-list>
+              </div>
+              <div v-else style="font-size: 12px; color: #9ca3af; margin-bottom: 12px">暂无文档级 Outgoing 关联</div>
+
+              <n-h4>Incoming 关联 ({{ (doc.relations?.incoming || []).length }})</n-h4>
+              <n-collapse
+                v-if="(doc.relations?.incoming || []).length > 10"
+                :key="`rel-in-${docId}-${(doc.relations?.incoming || []).length}`"
+                style="margin-bottom: 12px"
+              >
+                <n-collapse-item :title="`展开 Incoming 关联 (${(doc.relations?.incoming || []).length})`" name="in">
+                  <div style="max-height: 240px; overflow-y: auto">
+                    <n-list size="small" bordered>
+                      <n-list-item v-for="r in doc.relations?.incoming || []" :key="`${r.source_doc_id}-${r.relation_type}-${r.status || 'confirmed'}`">
+                        <n-space align="center">
+                          <n-tag size="tiny" type="success">{{ r.relation_type }}</n-tag>
+                          <n-tag v-if="r.status === 'draft'" size="tiny" type="warning">draft</n-tag>
+                          <n-tag v-else-if="r.status === 'codegraph'" size="tiny" type="info">CodeGraph</n-tag>
+                          <n-button text type="primary" @click="router.push(`/docs/${r.source_doc_id}`)">
+                            {{ r.source_doc_id }}
+                          </n-button>
+                          <span v-if="r.note" style="font-size: 12px; color: #6b7280">{{ r.note }}</span>
+                        </n-space>
+                      </n-list-item>
+                    </n-list>
+                  </div>
+                </n-collapse-item>
+              </n-collapse>
+              <div v-else-if="(doc.relations?.incoming || []).length > 0" style="max-height: 240px; overflow-y: auto; margin-bottom: 12px">
+                <n-list size="small" bordered>
+                  <n-list-item v-for="r in doc.relations?.incoming || []" :key="`${r.source_doc_id}-${r.relation_type}-${r.status || 'confirmed'}`">
+                    <n-space align="center">
+                      <n-tag size="tiny" type="success">{{ r.relation_type }}</n-tag>
+                      <n-tag v-if="r.status === 'draft'" size="tiny" type="warning">draft</n-tag>
+                      <n-tag v-else-if="r.status === 'codegraph'" size="tiny" type="info">CodeGraph</n-tag>
+                      <n-button text type="primary" @click="router.push(`/docs/${r.source_doc_id}`)">
+                        {{ r.source_doc_id }}
+                      </n-button>
+                      <span v-if="r.note" style="font-size: 12px; color: #6b7280">{{ r.note }}</span>
+                    </n-space>
+                  </n-list-item>
+                </n-list>
+              </div>
+              <div v-else style="font-size: 12px; color: #9ca3af; margin-bottom: 12px">暂无文档级 Incoming 关联</div>
+
+              <n-h4>添加文档关联</n-h4>
+              <n-space vertical size="small" style="margin-bottom: 14px">
+                <n-select
+                  v-model:value="newRelTarget"
+                  filterable
+                  clearable
+                  placeholder="搜索并选择目标文档..."
+                  size="small"
+                  :options="docTargetOptions"
+                />
+                <n-space align="center">
+                  <n-select v-model:value="newRelType" :options="relationTypeOptions" size="small" style="width: 140px" />
+                  <n-input v-model:value="newRelNote" placeholder="备注 (可选)" size="small" style="width: 160px" />
+                  <n-button size="small" type="primary" :disabled="!newRelTarget" :loading="relSaving" @click="addRelation()">添加</n-button>
+                </n-space>
+              </n-space>
+
+              <n-space justify="space-between" align="center" style="margin-bottom: 6px">
+                <n-h4 style="margin: 0">补充推荐关联 (文档 ↔ 文档 / 语义候选)</n-h4>
+                <n-button size="tiny" @click="loadRelationSuggestions" :loading="suggestionsLoading">刷新推荐</n-button>
+              </n-space>
+              <n-list v-if="relationSuggestions.length > 0" size="small" bordered style="margin-bottom: 14px">
+                <n-list-item v-for="s in relationSuggestions" :key="s.target_doc_id">
+                  <n-space justify="space-between" align="center">
+                    <div>
+                      <n-tag size="tiny" type="warning" style="margin-right: 4px">{{ s.suggested_type }}</n-tag>
+                      <n-button text type="primary" size="tiny" @click="router.push(`/docs/${s.target_doc_id}`)">
+                        {{ s.title || s.target_doc_id }}
+                      </n-button>
+                      <div style="font-size: 12px; color: #6b7280; margin-top: 2px">{{ s.reason }}</div>
+                    </div>
+                    <n-button size="tiny" type="primary" secondary @click="adoptSuggestion(s)">采纳</n-button>
+                  </n-space>
                 </n-list-item>
               </n-list>
-              <n-h4>Incoming 关联</n-h4>
-              <n-list size="small" bordered style="margin-bottom: 12px">
-                <n-list-item v-for="r in doc.relations?.incoming || []" :key="r.source_doc_id">
-                  <n-button text type="primary" @click="router.push(`/docs/${r.source_doc_id}`)">
-                    {{ r.source_doc_id }} ({{ r.relation_type }})
-                  </n-button>
-                </n-list-item>
-              </n-list>
+              <div v-else style="font-size: 12px; color: #9ca3af; margin-bottom: 14px">暂无推荐关联候选</div>
               <template v-if="doc.meta?.category === 'code' && docCodeGraph">
                 <n-h4>本文件 CodeGraph 关系</n-h4>
-                <div v-if="(docCodeGraph.symbols || []).length > 0" style="margin-bottom: 10px">
-                  <div style="font-weight: 600; font-size: 12px; margin-bottom: 4px">本文件符号 ({{ docCodeGraph.symbols.length }})</div>
-                  <n-list size="small" bordered>
-                    <n-list-item v-for="s in docCodeGraph.symbols" :key="s.symbol_id">
-                      <n-space justify="space-between" align="center">
-                        <div>
-                          <n-tag size="tiny" type="info" style="margin-right: 4px">{{ s.kind }}</n-tag>
-                          <code>{{ s.qualified_name || s.name }}</code>
-                          <span style="font-size: 12px; color: #6b7280; margin-left: 6px">L{{ s.start_line }}-L{{ s.end_line }}</span>
-                        </div>
-                        <n-space size="small">
-                          <n-button size="tiny" text type="primary" @click="quickQuery('callers', s.qualified_name || s.name)">Callers</n-button>
-                          <n-button size="tiny" text type="primary" @click="quickQuery('callees', s.qualified_name || s.name)">Callees</n-button>
-                        </n-space>
-                      </n-space>
-                    </n-list-item>
-                  </n-list>
-                </div>
-                <div v-if="(docCodeGraph.outgoing_edges || []).length > 0" style="margin-bottom: 10px">
-                  <div style="font-weight: 600; font-size: 12px; margin-bottom: 4px">对外依赖 ({{ docCodeGraph.outgoing_edges.length }})</div>
-                  <n-list size="small" bordered>
-                    <n-list-item v-for="(e, idx) in docCodeGraph.outgoing_edges" :key="idx">
-                      <n-space justify="space-between" align="center">
-                        <span>
-                          <n-tag size="tiny" :type="edgeStatusType(e.resolution_status)" style="margin-right: 4px">{{ e.edge_type }}</n-tag>
-                          <n-button
-                            v-if="e.target_doc_id && e.target_doc_id !== docId"
-                            text
-                            type="primary"
-                            size="tiny"
-                            @click="router.push(`/docs/${e.target_doc_id}`)"
-                          >
-                            <code>{{ e.target_qname || e.target_name }}</code>
-                          </n-button>
-                          <code v-else>{{ e.target_name }}</code>
-                        </span>
-                        <n-space size="small">
-                          <n-tag size="tiny" :type="edgeStatusType(e.resolution_status)">{{ e.resolution_status }}</n-tag>
-                          <span style="font-size: 12px; color: #6b7280">L{{ e.line_no }}</span>
-                        </n-space>
-                      </n-space>
-                    </n-list-item>
-                  </n-list>
-                </div>
-                <div v-if="(docCodeGraph.incoming_edges || []).length > 0" style="margin-bottom: 12px">
-                  <div style="font-weight: 600; font-size: 12px; margin-bottom: 4px">被外部调用/引用 ({{ docCodeGraph.incoming_edges.length }})</div>
-                  <n-list size="small" bordered>
-                    <n-list-item v-for="(e, idx) in docCodeGraph.incoming_edges" :key="idx">
-                      <n-space justify="space-between" align="center">
-                        <span>
-                          <n-tag size="tiny" type="success" style="margin-right: 4px">{{ e.edge_type }}</n-tag>
-                          <n-button text type="primary" size="tiny" @click="router.push(`/docs/${e.source_doc_id}`)">
-                            <code>{{ e.source_qname || e.file_path }}</code>
-                          </n-button>
-                        </span>
-                        <span style="font-size: 12px; color: #6b7280">{{ e.file_path }}:{{ e.line_no }}</span>
-                      </n-space>
-                    </n-list-item>
-                  </n-list>
-                </div>
+                <n-collapse
+                  :key="`cg-${docId}-${docCodeGraph.symbols?.length || 0}-${docCodeGraph.outgoing_edges?.length || 0}-${docCodeGraph.incoming_edges?.length || 0}`"
+                  :default-expanded-names="cgExpandedNames"
+                  style="margin-bottom: 12px"
+                >
+                  <n-collapse-item
+                    v-if="(docCodeGraph.symbols || []).length > 0"
+                    :title="`本文件符号 (${docCodeGraph.symbols.length})`"
+                    name="symbols"
+                  >
+                    <div style="max-height: 260px; overflow-y: auto">
+                      <n-list size="small" bordered>
+                        <n-list-item v-for="s in docCodeGraph.symbols" :key="s.symbol_id">
+                          <n-space justify="space-between" align="center">
+                            <div>
+                              <n-tag size="tiny" type="info" style="margin-right: 4px">{{ s.kind }}</n-tag>
+                              <code>{{ s.qualified_name || s.name }}</code>
+                              <span style="font-size: 12px; color: #6b7280; margin-left: 6px">L{{ s.start_line }}-L{{ s.end_line }}</span>
+                            </div>
+                            <n-space size="small">
+                              <n-button size="tiny" text type="primary" @click="quickQuery('callers', s.qualified_name || s.name)">Callers</n-button>
+                              <n-button size="tiny" text type="primary" @click="quickQuery('callees', s.qualified_name || s.name)">Callees</n-button>
+                            </n-space>
+                          </n-space>
+                        </n-list-item>
+                      </n-list>
+                    </div>
+                  </n-collapse-item>
+                  <n-collapse-item
+                    v-if="(docCodeGraph.outgoing_edges || []).length > 0"
+                    :title="`对外依赖 (${docCodeGraph.outgoing_edges.length})`"
+                    name="outgoing"
+                  >
+                    <div style="max-height: 280px; overflow-y: auto">
+                      <n-list size="small" bordered>
+                        <n-list-item v-for="(e, idx) in docCodeGraph.outgoing_edges" :key="idx">
+                          <n-space justify="space-between" align="center">
+                            <span>
+                              <n-tag size="tiny" :type="edgeStatusType(e.resolution_status)" style="margin-right: 4px">{{ e.edge_type }}</n-tag>
+                              <n-button
+                                v-if="e.target_doc_id && e.target_doc_id !== docId"
+                                text
+                                type="primary"
+                                size="tiny"
+                                @click="router.push(`/docs/${e.target_doc_id}`)"
+                              >
+                                <code>{{ e.target_qname || e.target_name }}</code>
+                              </n-button>
+                              <code v-else>{{ e.target_name }}</code>
+                            </span>
+                            <n-space size="small">
+                              <n-tag size="tiny" :type="edgeStatusType(e.resolution_status)">{{ e.resolution_status }}</n-tag>
+                              <span style="font-size: 12px; color: #6b7280">L{{ e.line_no }}</span>
+                            </n-space>
+                          </n-space>
+                        </n-list-item>
+                      </n-list>
+                    </div>
+                  </n-collapse-item>
+                  <n-collapse-item
+                    v-if="(docCodeGraph.incoming_edges || []).length > 0"
+                    :title="`被外部调用/引用 (${docCodeGraph.incoming_edges.length})`"
+                    name="incoming"
+                  >
+                    <div style="max-height: 280px; overflow-y: auto">
+                      <n-list size="small" bordered>
+                        <n-list-item v-for="(e, idx) in docCodeGraph.incoming_edges" :key="idx">
+                          <n-space justify="space-between" align="center">
+                            <span>
+                              <n-tag size="tiny" type="success" style="margin-right: 4px">{{ e.edge_type }}</n-tag>
+                              <n-button text type="primary" size="tiny" @click="router.push(`/docs/${e.source_doc_id}`)">
+                                <code>{{ e.source_qname || e.file_path }}</code>
+                              </n-button>
+                            </span>
+                            <span style="font-size: 12px; color: #6b7280">{{ e.file_path }}:{{ e.line_no }}</span>
+                          </n-space>
+                        </n-list-item>
+                      </n-list>
+                    </div>
+                  </n-collapse-item>
+                </n-collapse>
               </template>
               <n-h4>CodeGraph 查询</n-h4>
               <n-space style="margin-bottom: 10px" align="center">
@@ -350,12 +485,40 @@ const cgQuery = ref('')
 const cgResult = ref<any>(null)
 const docCodeGraph = ref<any>(null)
 const cgLoading = ref(false)
+const newRelTarget = ref<string | null>(null)
+const newRelType = ref('references')
+const newRelNote = ref('')
+const relSaving = ref(false)
+const docTargetOptions = ref<Array<{ label: string; value: string }>>([])
+const relationSuggestions = ref<any[]>([])
+const suggestionsLoading = ref(false)
+const relationTypeOptions = [
+  'references',
+  'implements',
+  'depends_on',
+  'uses_config',
+  'reads_table',
+  'writes_table',
+  'tests',
+  'causes',
+  'resolves',
+  'supersedes',
+].map((v) => ({ label: v, value: v }))
 
 function edgeStatusType(status: string): 'success' | 'info' | 'default' {
   if (status === 'resolved') return 'success'
   if (status === 'external') return 'info'
   return 'default'
 }
+
+const cgExpandedNames = computed(() => {
+  if (!docCodeGraph.value) return []
+  const names: string[] = []
+  if ((docCodeGraph.value.symbols || []).length > 0 && docCodeGraph.value.symbols.length <= 10) names.push('symbols')
+  if ((docCodeGraph.value.outgoing_edges || []).length > 0 && docCodeGraph.value.outgoing_edges.length <= 10) names.push('outgoing')
+  if ((docCodeGraph.value.incoming_edges || []).length > 0 && docCodeGraph.value.incoming_edges.length <= 10) names.push('incoming')
+  return names
+})
 
 const rawSourceLang = computed(() => {
   const fpath = String(rawSourceInfo.value?.git?.file_path || rawSourceInfo.value?.raw_path || doc.value?.meta?.title || '').toLowerCase()
@@ -441,6 +604,8 @@ async function loadDoc() {
     metaForm.owner = res.meta?.governance?.owner || ''
     metaForm.lock_human_edits = Boolean(res.meta?.governance?.lock_human_edits)
     metaForm.curated_notes = res.meta?.curated?.notes || ''
+    loadRelationSuggestions()
+    loadDocTargetOptions()
     if (res.meta?.category === 'code') {
       apiFetch(`/api/docs/${encodeURIComponent(docId.value)}/codegraph`)
         .then((cg) => {
@@ -580,6 +745,81 @@ async function queryCodeGraph() {
     message.error(e.message || 'CodeGraph 查询失败')
   } finally {
     cgLoading.value = false
+  }
+}
+
+async function loadDocTargetOptions() {
+  try {
+    const res = await apiFetch('/api/catalog?page=1&page_size=200')
+    docTargetOptions.value = (res.docs || [])
+      .filter((d: any) => d.doc_id !== docId.value)
+      .map((d: any) => ({
+        label: `${d.title || d.doc_id} [${d.category}/${d.scenario}]`,
+        value: d.doc_id,
+      }))
+  } catch {
+    docTargetOptions.value = []
+  }
+}
+
+async function loadRelationSuggestions() {
+  suggestionsLoading.value = true
+  try {
+    const res = await apiFetch(`/api/docs/${encodeURIComponent(docId.value)}/relations/suggestions`)
+    relationSuggestions.value = res.suggestions || []
+  } catch {
+    relationSuggestions.value = []
+  } finally {
+    suggestionsLoading.value = false
+  }
+}
+
+async function addRelation(targetId?: string, relType?: string, note?: string) {
+  const tid = targetId || newRelTarget.value
+  const rtype = relType || newRelType.value
+  const rnote = note !== undefined ? note : newRelNote.value.trim()
+  if (!tid) return
+  relSaving.value = true
+  try {
+    await apiFetch(`/api/docs/${encodeURIComponent(docId.value)}/relations`, {
+      method: 'POST',
+      body: JSON.stringify({
+        target_doc_id: tid,
+        relation_type: rtype,
+        note: rnote || null,
+      }),
+    })
+    message.success('已添加文档关联')
+    if (!targetId) {
+      newRelTarget.value = null
+      newRelNote.value = ''
+    }
+    await loadDoc()
+  } catch (e: any) {
+    message.error(e.message || '添加关联失败')
+  } finally {
+    relSaving.value = false
+  }
+}
+
+async function adoptSuggestion(s: any) {
+  await addRelation(s.target_doc_id, s.suggested_type, s.reason)
+}
+
+async function confirmRelation(r: any) {
+  await addRelation(r.target_doc_id, r.relation_type, r.note || undefined)
+}
+
+async function removeRelation(targetDocId: string, relationType: string) {
+  try {
+    await apiFetch(
+      `/api/docs/${encodeURIComponent(docId.value)}/relations?target_doc_id=${encodeURIComponent(targetDocId)}&relation_type=${encodeURIComponent(relationType)}`,
+      { method: 'DELETE' },
+    )
+    message.success('已删除关联')
+    await loadDoc()
+  } catch (e: any) {
+    message.error(e.message || '删除关联失败')
   }
 }
 

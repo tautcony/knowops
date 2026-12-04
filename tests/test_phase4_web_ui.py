@@ -724,6 +724,15 @@ def test_custom_merge_syncs_extraction_json_and_search_fetch_coordinates_and_sta
     stale_search, _ = search_docs(ws, query="EditedRuleToken99")
     assert stale_search["hits"] == []
 
+    # Stale doc must be accepted by mode="submit" (not skipped as already_current)
+    stale_rev = upd_res.json()["revision"]
+    resubmit = client.post(
+        "/api/extraction/jobs",
+        json={"docs": [{"doc_id": doc_id, "expected_revision": stale_rev}], "profile_id": "project-knowledge", "mode": "submit"},
+    )
+    assert resubmit.status_code == 202
+    assert resubmit.json()["results"][0]["outcome"] == "queued"
+
 
 def test_config_center_blocks_deleting_bound_profile_and_normalizes_legacy_source_fields(tmp_path: Path) -> None:
     ws, _ = _setup_workspace(tmp_path)

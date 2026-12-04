@@ -14,7 +14,7 @@ from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from kb_cli.core.search.codegraph import get_doc_codegraph, query_codegraph
+from kb_cli.core.search.codegraph import get_doc_codegraph, query_codegraph, suggest_doc_relations
 from kb_cli.core.config import load_config, load_taxonomy
 from kb_cli.core.doc_utils import find_doc_dir, sha256_text, utc_now_iso
 from kb_cli.core.extraction.state import (
@@ -24,7 +24,8 @@ from kb_cli.core.extraction.state import (
 )
 from kb_cli.core.extraction.validator import render_extraction_section
 from kb_cli.core.envelope import KBError
-from kb_cli.core.search.index import _compute_llm_processing_state, index_db_path, run_index
+from kb_cli.core.db import index_db_file, open_index_db
+from kb_cli.core.search.index import _compute_llm_processing_state, run_index
 from kb_cli.core.lock import workspace_lock
 from kb_cli.core.pipeline.merge_review import merge_doc
 from kb_cli.core.pipeline.meta import extract_sections
@@ -372,16 +373,12 @@ def api_get_catalog(
     root = _root(request)
     taxonomy = load_taxonomy(root)
     inc_nr = resolve_include_needs_review(root, include_needs_review)
-    db_path = index_db_path(root)
+    db_path = index_db_file(root)
     if not db_path.is_file():
         return {"total": 0, "docs": [], "taxonomy": taxonomy, "index_ready": False}
 
-    conn = sqlite3.connect(str(db_path))
-    conn.row_factory = sqlite3.Row
+    conn, _ = open_index_db(root)
     try:
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(docs_meta)").fetchall()}
-        has_llm_col = "llm_processing_state" in cols
-
         sql = "SELECT DISTINCT d.* FROM docs_meta d"
         joins: list[str] = []
         where: list[str] = []
@@ -419,7 +416,7 @@ def api_get_catalog(
         if source_id:
             where.append("d.source_id = ?")
             params.append(source_id)
-        if llm_processing_state and has_llm_col:
+        if llm_processing_state:
             where.append("d.llm_processing_state = ?")
             params.append(llm_processing_state)
 
@@ -429,9 +426,7 @@ def api_get_catalog(
 
         docs = []
         for r in rows:
-            llm_state = r["llm_processing_state"] if has_llm_col else "not_processed"
-            if llm_processing_state and not has_llm_col and llm_state != llm_processing_state:
-                continue
+            llm_state = r["llm_processing_state"]
             docs.append(
                 {
                     "doc_id": r["doc_id"],
@@ -545,25 +540,72 @@ def api_get_doc(request: Request, doc_id: str) -> dict[str, Any]:
 
     outgoing: list[dict[str, Any]] = []
     incoming: list[dict[str, Any]] = []
-    db_path = index_db_path(root)
-    if db_path.is_file():
-        conn = sqlite3.connect(str(db_path))
-        conn.row_factory = sqlite3.Row
+    if index_db_file(root).is_file():
+        conn, _ = open_index_db(root)
         try:
             outgoing = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT target_doc_id, relation_type, note FROM doc_relations WHERE source_doc_id = ?",
+                    "SELECT target_doc_id, relation_type, note, COALESCE(status, 'confirmed') AS status FROM doc_relations WHERE source_doc_id = ?",
                     (doc_id,),
                 ).fetchall()
             ]
             incoming = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT source_doc_id, relation_type, note FROM doc_relations WHERE target_doc_id = ?",
+                    "SELECT source_doc_id, relation_type, note, COALESCE(status, 'confirmed') AS status FROM doc_relations WHERE target_doc_id = ?",
                     (doc_id,),
                 ).fetchall()
             ]
+            if meta.get("category") == "code":
+                seen_out = {(r["target_doc_id"], r["relation_type"]) for r in outgoing}
+                for er in conn.execute(
+                    """
+                    SELECT ts.doc_id AS target_doc_id, e.edge_type, MIN(e.target_name) AS target_name
+                    FROM code_edges e
+                    JOIN code_symbols ss ON e.source_symbol_id = ss.symbol_id
+                    JOIN code_symbols ts ON e.target_symbol_id = ts.symbol_id
+                    WHERE ss.doc_id = ? AND ts.doc_id != ? AND e.resolution_status = 'resolved'
+                    GROUP BY ts.doc_id, e.edge_type
+                    """,
+                    (doc_id, doc_id),
+                ).fetchall():
+                    key = (er["target_doc_id"], er["edge_type"])
+                    if key not in seen_out:
+                        seen_out.add(key)
+                        outgoing.append(
+                            {
+                                "target_doc_id": er["target_doc_id"],
+                                "relation_type": er["edge_type"],
+                                "note": f"CodeGraph: {er['target_name']}",
+                                "status": "codegraph",
+                                "readonly": True,
+                            }
+                        )
+                seen_in = {(r["source_doc_id"], r["relation_type"]) for r in incoming}
+                for er in conn.execute(
+                    """
+                    SELECT ss.doc_id AS source_doc_id, e.edge_type, MIN(ss.qualified_name) AS source_name
+                    FROM code_edges e
+                    JOIN code_symbols ss ON e.source_symbol_id = ss.symbol_id
+                    JOIN code_symbols ts ON e.target_symbol_id = ts.symbol_id
+                    WHERE ts.doc_id = ? AND ss.doc_id != ? AND e.resolution_status = 'resolved'
+                    GROUP BY ss.doc_id, e.edge_type
+                    """,
+                    (doc_id, doc_id),
+                ).fetchall():
+                    key = (er["source_doc_id"], er["edge_type"])
+                    if key not in seen_in:
+                        seen_in.add(key)
+                        incoming.append(
+                            {
+                                "source_doc_id": er["source_doc_id"],
+                                "relation_type": er["edge_type"],
+                                "note": f"CodeGraph: {er['source_name']}",
+                                "status": "codegraph",
+                                "readonly": True,
+                            }
+                        )
         finally:
             conn.close()
 
@@ -601,6 +643,124 @@ def api_get_doc(request: Request, doc_id: str) -> dict[str, Any]:
         "last_applied": (meta.get("extraction") or {}).get("last_applied"),
         "recent_jobs": recent_jobs,
     }
+
+
+_VALID_RELATION_TYPES = {
+    "implements",
+    "depends_on",
+    "references",
+    "uses_config",
+    "reads_table",
+    "writes_table",
+    "tests",
+    "causes",
+    "resolves",
+    "supersedes",
+}
+
+
+class DocRelationRequest(BaseModel):
+    target_doc_id: str = Field(..., min_length=3)
+    relation_type: str = Field(..., min_length=1)
+    note: str | None = None
+    status: str = Field(default="confirmed")
+
+
+@router.get("/docs/{doc_id}/relations/suggestions")
+def api_suggest_doc_relations(request: Request, doc_id: str, limit: int = 15) -> dict[str, Any]:
+    root = _root(request)
+    return {"doc_id": doc_id, "suggestions": suggest_doc_relations(root, doc_id, limit=limit)}
+
+
+@router.post("/docs/{doc_id}/relations")
+def api_add_doc_relation(request: Request, doc_id: str, body: DocRelationRequest) -> dict[str, Any]:
+    root = _root(request)
+    if body.relation_type not in _VALID_RELATION_TYPES:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "INVALID_RELATION_TYPE",
+                "message": f"Invalid relation_type '{body.relation_type}'.",
+            },
+        )
+    if body.target_doc_id == doc_id:
+        raise HTTPException(status_code=400, detail={"code": "INVALID_RELATION", "message": "Cannot link doc to itself."})
+    if not find_doc_dir(root, body.target_doc_id):
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "TARGET_DOC_NOT_FOUND", "message": f"Target doc '{body.target_doc_id}' not found."},
+        )
+
+    with workspace_lock(root, exclusive=True):
+        ddir = find_doc_dir(root, doc_id)
+        if not ddir or not (ddir / "doc.meta.json").is_file():
+            raise HTTPException(status_code=404, detail={"code": "DOC_NOT_FOUND", "message": f"Document '{doc_id}' not found."})
+        meta_path = ddir / "doc.meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        rels = list(meta.get("relations") or [])
+        target_status = body.status if body.status in ("confirmed", "draft") else "confirmed"
+        existing_rel = next(
+            (r for r in rels if r.get("type") == body.relation_type and r.get("target_doc_id") == body.target_doc_id),
+            None,
+        )
+        changed = False
+        if existing_rel is None:
+            entry: dict[str, Any] = {
+                "type": body.relation_type,
+                "target_doc_id": body.target_doc_id,
+                "status": target_status,
+            }
+            if body.note:
+                entry["note"] = body.note
+            rels.append(entry)
+            meta["relations"] = rels
+            changed = True
+        elif existing_rel.get("status", "confirmed") != target_status:
+            existing_rel["status"] = target_status
+            if body.note:
+                existing_rel["note"] = body.note
+            changed = True
+
+        if changed:
+            gov = meta.setdefault("governance", {})
+            gov["revision"] = int(gov.get("revision", 1)) + 1
+            gov["updated_at"] = utc_now_iso()
+            meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+            run_index(root, doc_id=doc_id, rebuild=False)
+        return {"ok": True, "relations": meta.get("relations") or [], "revision": meta["governance"]["revision"]}
+
+
+@router.delete("/docs/{doc_id}/relations")
+def api_delete_doc_relation(
+    request: Request,
+    doc_id: str,
+    target_doc_id: str = Query(..., min_length=3),
+    relation_type: str | None = None,
+) -> dict[str, Any]:
+    root = _root(request)
+    with workspace_lock(root, exclusive=True):
+        ddir = find_doc_dir(root, doc_id)
+        if not ddir or not (ddir / "doc.meta.json").is_file():
+            raise HTTPException(status_code=404, detail={"code": "DOC_NOT_FOUND", "message": f"Document '{doc_id}' not found."})
+        meta_path = ddir / "doc.meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        rels = list(meta.get("relations") or [])
+        new_rels = [
+            r
+            for r in rels
+            if not (
+                r.get("target_doc_id") == target_doc_id
+                and (relation_type is None or r.get("type") == relation_type)
+            )
+        ]
+        if len(new_rels) != len(rels):
+            meta["relations"] = new_rels
+            gov = meta.setdefault("governance", {})
+            gov["revision"] = int(gov.get("revision", 1)) + 1
+            gov["updated_at"] = utc_now_iso()
+            meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+            run_index(root, doc_id=doc_id, rebuild=False)
+        return {"ok": True, "relations": meta.get("relations") or [], "revision": meta["governance"]["revision"]}
 
 
 @router.get("/docs/{doc_id}/codegraph")

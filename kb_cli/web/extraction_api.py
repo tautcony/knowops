@@ -248,8 +248,9 @@ def api_submit_jobs(
                 )
                 continue
 
+            raw_md = (ddir / "doc.md").read_text(encoding="utf-8") if (ddir / "doc.md").is_file() else ""
             # Check already_current when mode == submit
-            llm_state = _compute_llm_processing_state(meta)
+            llm_state = _compute_llm_processing_state(meta, raw_md, doc_dir=ddir)
             if body.mode == "submit" and llm_state == "current":
                 results.append({"doc_id": ref.doc_id, "outcome": "already_current", "llm_processing_state": llm_state})
                 continue
@@ -274,7 +275,6 @@ def api_submit_jobs(
                 explicit_profile=pid,
             )
             prof_ver = prof_obj.profile_version if prof_obj is not None else compute_profile_version(profile, skills_contents)
-            raw_md = (ddir / "doc.md").read_text(encoding="utf-8") if (ddir / "doc.md").is_file() else ""
             base_md, _ = strip_extraction_section(raw_md)
             base_fp = compute_base_fingerprint(
                 category=str(meta.get("category") or ""),

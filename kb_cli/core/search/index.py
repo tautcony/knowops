@@ -12,7 +12,8 @@ from typing import Any
 
 from dataclasses import asdict
 
-from kb_cli.core.config import load_index_schema_sql, load_taxonomy
+from kb_cli.core.config import load_taxonomy
+from kb_cli.core.db import ensure_index_schema, index_db_file, migrate_index_db_in_tx
 from kb_cli.core.doc_utils import (
     find_doc_dir,
     read_source_code_for_meta,
@@ -27,7 +28,7 @@ from kb_cli.parsers.base import get_parser
 
 
 def index_db_path(root: Path) -> Path:
-    return root / "kb" / "index" / "index.sqlite"
+    return index_db_file(root)
 
 
 def catalog_json_path(root: Path) -> Path:
@@ -58,33 +59,8 @@ def _classify_entity_kind(entity: str) -> str:
     return "other"
 
 
-def _ensure_schema(conn: sqlite3.Connection, root: Path) -> None:
-    ddl = load_index_schema_sql(root)
-    conn.executescript(ddl)
-
-
 def _compute_llm_processing_state(meta: dict[str, Any], md_text: str | None = None, doc_dir: Path | None = None) -> str:
     return compute_llm_processing_state(meta, md_text, doc_dir=doc_dir)
-
-
-def _migrate_docs_meta_in_tx(conn: sqlite3.Connection, root: Path) -> None:
-    """Transactionally add docs_meta.llm_processing_state if missing and backfill existing rows."""
-    cols = {r[1] for r in conn.execute("PRAGMA table_info(docs_meta)").fetchall()}
-    if "llm_processing_state" in cols:
-        return
-    conn.execute("ALTER TABLE docs_meta ADD COLUMN llm_processing_state TEXT NOT NULL DEFAULT 'not_processed'")
-    rows = conn.execute("SELECT doc_id, path FROM docs_meta").fetchall()
-    for did, rel_path in rows:
-        meta_path = root / rel_path / "doc.meta.json"
-        md_path = root / rel_path / "doc.md"
-        if meta_path.is_file():
-            try:
-                meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                md_text = md_path.read_text(encoding="utf-8") if md_path.is_file() else None
-                state = _compute_llm_processing_state(meta, md_text, doc_dir=root / rel_path)
-            except Exception:
-                state = "not_processed"
-            conn.execute("UPDATE docs_meta SET llm_processing_state = ? WHERE doc_id = ?", (state, did))
 
 
 def _upsert_doc_in_tx(conn: sqlite3.Connection, ddir: Path) -> None:
@@ -184,9 +160,10 @@ def _upsert_doc_in_tx(conn: sqlite3.Connection, ddir: Path) -> None:
 
     conn.execute("DELETE FROM doc_relations WHERE source_doc_id = ?", (did,))
     for rel in meta.get("relations") or []:
+        rel_status = str(rel.get("status") or "confirmed")
         conn.execute(
-            "INSERT OR IGNORE INTO doc_relations (source_doc_id, relation_type, target_doc_id, note) VALUES (?, ?, ?, ?)",
-            (did, rel["type"], rel["target_doc_id"], rel.get("note")),
+            "INSERT OR IGNORE INTO doc_relations (source_doc_id, relation_type, target_doc_id, note, status) VALUES (?, ?, ?, ?, ?)",
+            (did, rel["type"], rel["target_doc_id"], rel.get("note"), rel_status),
         )
 
 
@@ -420,9 +397,9 @@ def run_index(
 
     conn = sqlite3.connect(str(db_path))
     try:
-        _ensure_schema(conn, root)
+        ensure_index_schema(conn, root)
         conn.execute("BEGIN IMMEDIATE")
-        _migrate_docs_meta_in_tx(conn, root)
+        migrate_index_db_in_tx(conn, root)
 
         cur = conn.execute("SELECT value FROM index_meta WHERE key = 'generation_id'")
         row = cur.fetchone()
@@ -534,7 +511,7 @@ def run_index(
                     SELECT source_symbol_id, edge_type, target_name, line_no, col_no,
                            target_symbol_id, resolution_status
                     FROM code_edges
-                    WHERE edge_type IN ('calls', 'extends', 'implements', 'reads_table', 'writes_table')
+                    WHERE edge_type IN ('calls', 'imports', 'extends', 'implements', 'reads_table', 'writes_table')
                       AND ({' OR '.join(edge_conds)})
                     """,
                     edge_params,
@@ -568,6 +545,11 @@ def run_index(
         raise
     finally:
         conn.close()
+
+    if doc_id is None:
+        from kb_cli.core.search.codegraph import materialize_doc2code_draft_relations
+
+        materialize_doc2code_draft_relations(root)
 
     return {
         "generation_id": new_gen,

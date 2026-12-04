@@ -281,7 +281,7 @@ def submit_job(
     base_md, _ = strip_extraction_section(md_text)
 
     if skip_if_current and not rerun:
-        if compute_llm_processing_state(meta, md_text) == "current":
+        if compute_llm_processing_state(meta, md_text, doc_dir=ddir) == "current":
             return {"doc_id": doc_id, "accepted": False, "reason": "already_current"}
 
     profile = resolve_profile(

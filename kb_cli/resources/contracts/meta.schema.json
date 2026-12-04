@@ -93,6 +93,10 @@
             "type": "string",
             "pattern": "^[a-z0-9][a-z0-9-]{2,96}$"
           },
+          "status": {
+            "type": "string",
+            "enum": ["confirmed", "draft"]
+          },
           "note": { "type": ["string", "null"] }
         }
       }

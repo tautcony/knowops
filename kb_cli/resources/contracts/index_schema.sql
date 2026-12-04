@@ -72,6 +72,7 @@ CREATE TABLE IF NOT EXISTS doc_relations (
     relation_type   TEXT NOT NULL,
     target_doc_id   TEXT NOT NULL,
     note            TEXT,
+    status          TEXT NOT NULL DEFAULT 'confirmed',
     PRIMARY KEY (source_doc_id, relation_type, target_doc_id)
 );
 

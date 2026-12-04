@@ -464,3 +464,76 @@ def test_code_doc_git_commit_fetch_branch_mismatch_and_extraction_raw(tmp_path: 
     inputs_map = load_snapshot_inputs(sdir)
     assert "source_raw" in inputs_map
     assert any("ERR_MAIN_ONLY" in ln for ln in inputs_map["source_raw"])
+
+
+def test_doc_relation_suggestions_and_web_crud(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+    from kb_cli.web.app import create_app
+
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    (src_dir / "order_engine.py").write_text(
+        "def calculate_discount(price: int) -> int:\n    return price - 10\n",
+        encoding="utf-8",
+    )
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir()
+    (docs_dir / "discount_spec.md").write_text(
+        "# Discount Spec\n\nImplemented in order_engine.py via calculate_discount.\n",
+        encoding="utf-8",
+    )
+
+    ws = tmp_path / "ws"
+    assert runner.invoke(app, ["init", "--dir", str(ws)]).exit_code == 0
+    reg = {
+        "version": "1.1",
+        "sources": [
+            {
+                "source_id": "code-src",
+                "source_type": "local_dir",
+                "path": str(src_dir),
+                "path_mappings": [{"glob": "**/*", "doc_type": "code/auto"}],
+            },
+            {
+                "source_id": "doc-src",
+                "source_type": "local_dir",
+                "path": str(docs_dir),
+                "path_mappings": [{"glob": "**/*.md", "doc_type": "product_doc/requirement_spec"}],
+            },
+        ],
+    }
+    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
+    assert runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all"]).exit_code == 0
+
+    spec_meta = json.loads(next((ws / "kb" / "docs" / "product_doc").glob("*/*/doc.meta.json")).read_text(encoding="utf-8"))
+    code_meta = json.loads(next((ws / "kb" / "docs" / "code").glob("*/*/doc.meta.json")).read_text(encoding="utf-8"))
+    spec_id = spec_meta["doc_id"]
+    code_id = code_meta["doc_id"]
+
+    client = TestClient(create_app(ws))
+    # doc2code should already be materialized as draft after pipeline run
+    spec_doc = client.get(f"/api/docs/{spec_id}").json()
+    assert any(
+        r["target_doc_id"] == code_id and r["status"] == "draft"
+        for r in spec_doc["relations"]["outgoing"]
+    )
+    code_doc = client.get(f"/api/docs/{code_id}").json()
+    assert any(
+        r["source_doc_id"] == spec_id and r["status"] == "draft"
+        for r in code_doc["relations"]["incoming"]
+    )
+    # code2code must NOT appear in suggestions
+    code_sugs = client.get(f"/api/docs/{code_id}/relations/suggestions").json()["suggestions"]
+    assert all(s.get("category") != "code" for s in code_sugs)
+
+    # Confirming the draft relation promotes it to confirmed
+    add_res = client.post(
+        f"/api/docs/{spec_id}/relations",
+        json={"target_doc_id": code_id, "relation_type": "references", "note": "auto-adopted"},
+    )
+    assert add_res.status_code == 200
+    assert any(r["target_doc_id"] == code_id and r.get("status") == "confirmed" for r in add_res.json()["relations"])
+
+    del_res = client.delete(f"/api/docs/{spec_id}/relations?target_doc_id={code_id}&relation_type=references")
+    assert del_res.status_code == 200
+    assert del_res.json()["relations"] == []

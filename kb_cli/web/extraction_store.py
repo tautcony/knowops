@@ -90,10 +90,7 @@ def extraction_job_dir(root: Path, job_id: str) -> Path:
     return root / ".kb-cli" / "extract" / job_id
 
 
-def _ensure_column(conn: sqlite3.Connection, table: str, column: str, definition: str) -> None:
-    cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
-    if column not in cols:
-        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+from kb_cli.core.db import ensure_column as _ensure_column
 
 
 def open_jobs_db(root: Path) -> sqlite3.Connection:
