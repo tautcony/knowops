@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
 from kb_cli.core.envelope import KBError
+from kb_cli.core.extraction.verify import verify_extraction_profile
 from kb_cli.web.config_center import (
     CONFIG_FILES,
     get_config_state,
@@ -31,6 +32,12 @@ class ConfigPatchRequest(BaseModel):
     patch: dict[str, Any] | None = None
 
 
+class ExtractionVerifyRequest(BaseModel):
+    profile_id: str
+    profile: dict[str, Any]
+    probe_live: bool = False
+
+
 def _root(request: Request) -> Path:
     return Path(request.app.state.workspace_root)
 
@@ -41,6 +48,16 @@ def _check_config_id(config_id: str) -> None:
             status_code=404,
             detail={"code": "CONFIG_NOT_FOUND", "message": f"Unknown config_id '{config_id}'. Expected one of {list(CONFIG_FILES)}."},
         )
+
+
+@router.post("/extraction/verify")
+def api_verify_extraction_profile(request: Request, body: ExtractionVerifyRequest) -> dict[str, Any]:
+    return verify_extraction_profile(
+        _root(request),
+        profile_id=body.profile_id,
+        profile=body.profile,
+        probe_live=body.probe_live,
+    )
 
 
 @router.get("/{config_id}")

@@ -204,6 +204,21 @@ def validate_config_draft(
             if not isinstance(pval, dict):
                 errors.append({"field": f"extraction.profiles.{pid}", "message": "Profile must be a mapping."})
                 continue
+            agent_val = str(pval.get("agent") or "pi").strip().lower()
+            if agent_val not in ("pi", "acp"):
+                errors.append({"field": f"extraction.profiles.{pid}.agent", "message": "Agent must be 'pi' or 'acp'."})
+            thinking_val = str(pval.get("thinking") or "").strip().lower()
+            if thinking_val and thinking_val not in ("off", "minimal", "low", "medium", "high", "xhigh", "max"):
+                errors.append({"field": f"extraction.profiles.{pid}.thinking", "message": f"Invalid thinking level '{thinking_val}'."})
+            tsec = pval.get("timeout_sec")
+            if tsec is not None and (not isinstance(tsec, int) or tsec < 1):
+                errors.append({"field": f"extraction.profiles.{pid}.timeout_sec", "message": "timeout_sec must be >= 1."})
+            ma = pval.get("max_attempts")
+            if ma is not None and (not isinstance(ma, int) or ma < 1):
+                errors.append({"field": f"extraction.profiles.{pid}.max_attempts", "message": "max_attempts must be >= 1."})
+            mc = pval.get("max_concurrency")
+            if mc is not None and (not isinstance(mc, int) or mc < 1):
+                errors.append({"field": f"extraction.profiles.{pid}.max_concurrency", "message": "max_concurrency must be >= 1."})
             for sid in pval.get("skills") or []:
                 if available_skills and sid not in available_skills:
                     warnings.append(f"Profile '{pid}' references skill '{sid}' not found in skills/extraction/.")

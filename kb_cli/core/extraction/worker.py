@@ -382,14 +382,19 @@ def process_one_job(
             renew_lease(root, job_id=job_id, lease_token=lease_token, lease_sec=lease_sec)
             upsert_worker_heartbeat(root, worker_id, status="active")
 
+        resolved_bin_override = pi_bin or (str(profile_meta.get("agent_bin") or "").strip() or None)
         pi_res = run_pi_agent(
             snapshot_dir=sdir,
             model=str(profile_meta.get("model") or "openai/gpt-4o-mini"),
             prompt=str(profile_meta.get("prompt") or ""),
             skill_files=skill_files,
             timeout_sec=int(profile_meta.get("timeout_sec") or 1800),
-            pi_bin=pi_bin,
+            pi_bin=resolved_bin_override,
             agent=agent_name,
+            provider=str(profile_meta.get("provider") or ""),
+            thinking=str(profile_meta.get("thinking") or ""),
+            system_prompt=str(profile_meta.get("system_prompt") or ""),
+            tools=str(profile_meta.get("tools") or ""),
             on_event=_on_ev,
             on_heartbeat=_on_hb,
             heartbeat_interval_sec=max(1.0, min(15.0, lease_sec / 3.0)),

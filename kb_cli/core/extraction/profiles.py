@@ -23,6 +23,11 @@ class ResolvedProfile:
     timeout_sec: int
     max_attempts: int
     max_concurrency: int
+    agent_bin: str = ""
+    provider: str = ""
+    thinking: str = ""
+    system_prompt: str = ""
+    tools: str = ""
     skill_paths: dict[str, Path] = field(default_factory=dict)
     profile_version: str = ""
 
@@ -104,9 +109,14 @@ def resolve_profile(
             exit_code=EXIT_ERROR,
         )
 
-    agent = str(raw.get("agent") or "pi")
-    model = str(raw.get("model") or "openai/gpt-4o-mini")
+    agent = str(raw.get("agent") or "pi").strip() or "pi"
+    agent_bin = str(raw.get("agent_bin") or "").strip()
+    provider = str(raw.get("provider") or "").strip()
+    model = str(raw.get("model") or "openai/gpt-4o-mini").strip()
+    thinking = str(raw.get("thinking") or "").strip()
+    system_prompt = str(raw.get("system_prompt") or "").strip()
     prompt = str(raw.get("prompt") or raw.get("startup_prompt") or "").strip()
+    tools = str(raw.get("tools") or "").strip()
     skills = [str(s) for s in (raw.get("skills") or [])]
     timeout_sec = int(raw.get("timeout_sec") or 1800)
     max_attempts = int(raw.get("max_attempts") or 3)
@@ -119,8 +129,13 @@ def resolve_profile(
             {
                 "profile_id": profile_id,
                 "agent": agent,
+                "agent_bin": agent_bin,
+                "provider": provider,
                 "model": model,
+                "thinking": thinking,
+                "system_prompt": system_prompt,
                 "prompt": prompt,
+                "tools": tools,
                 "skills": skills,
                 "timeout_sec": timeout_sec,
                 "max_attempts": max_attempts,
@@ -146,6 +161,11 @@ def resolve_profile(
         timeout_sec=timeout_sec,
         max_attempts=max_attempts,
         max_concurrency=max_concurrency,
+        agent_bin=agent_bin,
+        provider=provider,
+        thinking=thinking,
+        system_prompt=system_prompt,
+        tools=tools,
         skill_paths=skill_paths,
         profile_version=f"sha256:{h.hexdigest()}",
     )
@@ -168,11 +188,17 @@ def snapshot_profile_to_dir(profile: ResolvedProfile, dest_dir: Path) -> list[Pa
         "profile_id": profile.profile_id,
         "profile_version": profile.profile_version,
         "agent": profile.agent,
+        "agent_bin": profile.agent_bin,
+        "provider": profile.provider,
         "model": profile.model,
+        "thinking": profile.thinking,
+        "system_prompt": profile.system_prompt,
         "prompt": profile.prompt,
+        "tools": profile.tools,
         "skills": profile.skills,
         "timeout_sec": profile.timeout_sec,
         "max_attempts": profile.max_attempts,
+        "max_concurrency": profile.max_concurrency,
     }
     (dest_dir / "profile.json").write_text(
         json.dumps(profile_meta, ensure_ascii=False, indent=2),

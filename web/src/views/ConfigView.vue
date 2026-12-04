@@ -101,7 +101,7 @@
           <n-space>
             <n-input v-model:value="newProfileId" size="small" placeholder="新 Profile ID (如 project-knowledge)" style="width: 230px" />
             <n-button size="small" @click="addProfile">新增 Profile</n-button>
-            <n-button size="small" type="primary" @click="validateAndPreview('workspace', { extraction: extractionDraft })">校验并预览 YAML Diff</n-button>
+            <n-button size="small" type="primary" @click="validateAndPreview('workspace', { extraction: buildExtractionPatch() })">校验并预览 YAML Diff</n-button>
           </n-space>
         </n-space>
         <n-form label-placement="left" label-width="140" size="small" style="margin-bottom: 12px">
@@ -116,21 +116,128 @@
           <template #header>
             <n-space align="center" justify="space-between">
               <span>Profile: <code>{{ pid }}</code></span>
-              <n-button size="tiny" type="error" @click="deleteProfile(String(pid))">删除</n-button>
+              <n-space size="small">
+                <n-button
+                  size="tiny"
+                  type="info"
+                  :loading="Boolean(verifyingPid[String(pid)])"
+                  @click="verifyProfile(String(pid), false)"
+                >
+                  可用性检查
+                </n-button>
+                <n-button
+                  size="tiny"
+                  type="warning"
+                  :loading="Boolean(verifyingPid[String(pid)])"
+                  @click="verifyProfile(String(pid), true)"
+                >
+                  实弹探测 (Live)
+                </n-button>
+                <n-button size="tiny" type="error" @click="deleteProfile(String(pid))">删除</n-button>
+              </n-space>
             </n-space>
           </template>
-          <n-form label-placement="left" label-width="120" size="small">
-            <n-form-item label="Agent"><n-input v-model:value="prof.agent" /></n-form-item>
-            <n-form-item label="Model"><n-input v-model:value="prof.model" /></n-form-item>
+          <n-form label-placement="left" label-width="160" size="small">
+            <n-form-item label="Agent 类型">
+              <n-select
+                v-model:value="prof.agent"
+                :options="[{ label: 'pi (Pi CLI)', value: 'pi' }, { label: 'acp (ACP JSON-RPC)', value: 'acp' }]"
+              />
+            </n-form-item>
+            <n-form-item label="Agent 二进制 (可选)">
+              <n-input
+                v-model:value="prof.agent_bin"
+                :placeholder="prof.agent === 'acp' ? '留空默认使用 KB_ACP_BIN 或 pi-acp' : '留空默认使用 KB_PI_BIN 或 pi'"
+              />
+            </n-form-item>
+            <n-form-item label="Provider (可选)">
+              <n-input v-model:value="prof.provider" placeholder="如 deepseek / openai（留空则由 Model 自动匹配）" />
+            </n-form-item>
+            <n-form-item label="Model">
+              <div style="width: 100%">
+                <n-input v-model:value="prof.model" placeholder="如 deepseek-flash 或 openai/gpt-4o-mini" />
+                <n-space
+                  v-if="verifyResults[String(pid)]?.available_models?.length"
+                  size="small"
+                  style="margin-top: 6px"
+                >
+                  <span style="font-size: 12px; opacity: 0.75">已检测到模型：</span>
+                  <n-tag
+                    v-for="m in verifyResults[String(pid)].available_models"
+                    :key="`${m.provider}/${m.model}`"
+                    size="small"
+                    style="cursor: pointer"
+                    @click="applyDetectedModel(prof, m)"
+                  >
+                    {{ m.provider }}/{{ m.model }}
+                  </n-tag>
+                </n-space>
+              </div>
+            </n-form-item>
+            <n-form-item label="Thinking 级别">
+              <n-select
+                v-model:value="prof.thinking"
+                :options="thinkingOptions"
+                placeholder="默认（不传 --thinking）"
+              />
+            </n-form-item>
             <n-form-item label="Skills">
               <n-select v-model:value="prof.skills" multiple :options="skillSelectOptions" />
             </n-form-item>
+            <n-form-item label="工具白名单 (可选)">
+              <n-input v-model:value="prof.tools" placeholder="如 read,bash,edit,write（留空使用 Agent 默认工具）" />
+            </n-form-item>
             <n-form-item label="Timeout (sec)"><n-input-number v-model:value="prof.timeout_sec" :min="30" /></n-form-item>
             <n-form-item label="Max Attempts"><n-input-number v-model:value="prof.max_attempts" :min="1" /></n-form-item>
-            <n-form-item label="启动提示词">
-              <MonacoEditor v-model="prof.prompt" language="markdown" height="180px" />
+            <n-form-item label="单 Profile 并发 (可选)">
+              <n-input-number v-model:value="prof.max_concurrency" :min="1" clearable placeholder="继承全局最大并发" />
+            </n-form-item>
+            <n-form-item label="系统提示词 (system_prompt)">
+              <div style="width: 100%">
+                <div style="font-size: 12px; opacity: 0.72; margin-bottom: 4px">
+                  Pi 模式通过 <code>--append-system-prompt</code> 注入；ACP 模式前置注入到 session/prompt。
+                </div>
+                <MonacoEditor v-model="prof.system_prompt" language="markdown" height="140px" />
+              </div>
+            </n-form-item>
+            <n-form-item label="任务启动提示词 (prompt)">
+              <MonacoEditor v-model="prof.prompt" language="markdown" height="160px" />
             </n-form-item>
           </n-form>
+
+          <n-alert
+            v-if="verifyResults[String(pid)]"
+            :type="verifyResults[String(pid)].ok ? 'success' : 'error'"
+            style="margin-top: 10px"
+          >
+            <template #header>
+              <span>
+                可用性校验结果（{{ verifyResults[String(pid)].probe_live ? '含实弹探测' : '配置与环境检查' }}）
+              </span>
+            </template>
+            <n-space vertical size="small">
+              <div v-for="(label, key) in { agent: 'Agent 可用性', model: '模型可用性', skills: 'Skill 加载', prompts: '提示词注入' }" :key="key">
+                <n-tag size="small" :type="checkTagType(verifyResults[String(pid)].checks?.[key]?.status)">
+                  {{ label }}: {{ verifyResults[String(pid)].checks?.[key]?.status }}
+                </n-tag>
+                <span style="margin-left: 8px; font-size: 13px">{{ verifyResults[String(pid)].checks?.[key]?.message }}</span>
+              </div>
+              <n-collapse v-if="verifyResults[String(pid)].checks?.prompts?.command_preview || verifyResults[String(pid)].checks?.skills?.loaded?.length" style="margin-top: 4px">
+                <n-collapse-item title="查看注入详情与执行命令预览" name="details">
+                  <div v-if="verifyResults[String(pid)].checks?.skills?.loaded?.length" style="margin-bottom: 8px">
+                    <div style="font-weight: 600; font-size: 12px; margin-bottom: 4px">已加载 Skills：</div>
+                    <div v-for="sk in verifyResults[String(pid)].checks.skills.loaded" :key="sk.skill_id" style="font-size: 12px">
+                      <code>{{ sk.skill_id }}</code> [{{ sk.source }}] → <code>{{ sk.path }}</code> ({{ sk.lines }} 行)
+                    </div>
+                  </div>
+                  <div style="font-weight: 600; font-size: 12px; margin-bottom: 4px">命令预览：</div>
+                  <pre style="margin: 0 0 8px 0; padding: 8px; background: rgba(0, 0, 0, 0.05); border-radius: 4px; font-size: 12px; white-space: pre-wrap; word-break: break-all">{{ verifyResults[String(pid)].checks?.prompts?.command_preview }}</pre>
+                  <div style="font-weight: 600; font-size: 12px; margin-bottom: 4px">任务提示词预览：</div>
+                  <pre style="margin: 0; padding: 8px; background: rgba(0, 0, 0, 0.05); border-radius: 4px; font-size: 12px; white-space: pre-wrap; word-break: break-word">{{ verifyResults[String(pid)].checks?.prompts?.rendered_prompt_preview }}</pre>
+                </n-collapse-item>
+              </n-collapse>
+            </n-space>
+          </n-alert>
         </n-card>
       </n-tab-pane>
 
@@ -195,6 +302,8 @@ import {
   NAlert,
   NButton,
   NCard,
+  NCollapse,
+  NCollapseItem,
   NForm,
   NFormItem,
   NH2,
@@ -207,6 +316,7 @@ import {
   NSwitch,
   NTabPane,
   NTabs,
+  NTag,
   useMessage,
 } from 'naive-ui'
 import { ApiError, apiFetch } from '../api/client'
@@ -295,7 +405,14 @@ async function loadAllConfigs() {
     const rawProfiles = JSON.parse(JSON.stringify(enh.profiles || {}))
     for (const pid of Object.keys(rawProfiles)) {
       const p = rawProfiles[pid] || {}
+      p.agent = p.agent || 'pi'
+      p.agent_bin = p.agent_bin || ''
+      p.provider = p.provider || ''
+      p.thinking = p.thinking || ''
+      p.tools = p.tools || ''
+      p.system_prompt = p.system_prompt || ''
       p.prompt = p.prompt ?? p.startup_prompt ?? ''
+      p.max_concurrency = p.max_concurrency ?? null
       delete p.startup_prompt
       rawProfiles[pid] = p
     }
@@ -331,6 +448,85 @@ function addPathMapping(src: any) {
 }
 
 const newProfileId = ref('')
+const verifyResults = reactive<Record<string, any>>({})
+const verifyingPid = reactive<Record<string, boolean>>({})
+const thinkingOptions = [
+  { label: '默认（不指定）', value: '' },
+  { label: 'off', value: 'off' },
+  { label: 'minimal', value: 'minimal' },
+  { label: 'low', value: 'low' },
+  { label: 'medium', value: 'medium' },
+  { label: 'high', value: 'high' },
+  { label: 'xhigh', value: 'xhigh' },
+  { label: 'max', value: 'max' },
+]
+
+function checkTagType(status: string): 'success' | 'warning' | 'error' | 'info' {
+  if (status === 'ok') return 'success'
+  if (status === 'warning') return 'warning'
+  if (status === 'error') return 'error'
+  return 'info'
+}
+
+function applyDetectedModel(prof: any, m: { provider: string; model: string }) {
+  prof.provider = m.provider
+  prof.model = m.model
+}
+
+function buildCleanProfile(p: any) {
+  const out: Record<string, any> = {
+    agent: p.agent || 'pi',
+    model: p.model || '',
+    skills: Array.isArray(p.skills) ? p.skills : [],
+    timeout_sec: p.timeout_sec ?? 1800,
+    max_attempts: p.max_attempts ?? 3,
+    prompt: p.prompt ?? '',
+  }
+  if (p.agent_bin?.trim()) out.agent_bin = p.agent_bin.trim()
+  if (p.provider?.trim()) out.provider = p.provider.trim()
+  if (p.thinking?.trim()) out.thinking = p.thinking.trim()
+  if (p.tools?.trim()) out.tools = p.tools.trim()
+  if (p.system_prompt?.trim()) out.system_prompt = p.system_prompt
+  if (p.max_concurrency != null) out.max_concurrency = p.max_concurrency
+  return out
+}
+
+function buildExtractionPatch() {
+  const cleanProfiles: Record<string, any> = {}
+  for (const [pid, p] of Object.entries(extractionDraft.profiles || {})) {
+    cleanProfiles[pid] = buildCleanProfile(p)
+  }
+  return {
+    max_concurrent_jobs: extractionDraft.max_concurrent_jobs,
+    profiles: cleanProfiles,
+  }
+}
+
+async function verifyProfile(pid: string, probeLive: boolean) {
+  const prof = extractionDraft.profiles[pid]
+  if (!prof) return
+  verifyingPid[pid] = true
+  try {
+    const res = await apiFetch('/api/config/extraction/verify', {
+      method: 'POST',
+      body: JSON.stringify({
+        profile_id: pid,
+        profile: buildCleanProfile(prof),
+        probe_live: probeLive,
+      }),
+    })
+    verifyResults[pid] = res
+    if (res.ok) {
+      message.success(`Profile "${pid}" 可用性检查通过`)
+    } else {
+      message.warning(`Profile "${pid}" 检查发现问题，请查看详情`)
+    }
+  } catch (e: any) {
+    message.error(e.message || '可用性检查失败')
+  } finally {
+    verifyingPid[pid] = false
+  }
+}
 
 function addProfile() {
   const candidate = newProfileId.value.trim() || `profile-${Object.keys(extractionDraft.profiles).length + 1}`
@@ -340,17 +536,24 @@ function addProfile() {
   }
   extractionDraft.profiles[candidate] = {
     agent: 'pi',
+    agent_bin: '',
+    provider: '',
     model: 'openai/gpt-4o-mini',
+    thinking: '',
+    tools: '',
+    system_prompt: '',
     prompt: '',
     skills: [],
     timeout_sec: 1800,
     max_attempts: 3,
+    max_concurrency: null,
   }
   newProfileId.value = ''
 }
 
 function deleteProfile(pid: string) {
   delete extractionDraft.profiles[pid]
+  delete verifyResults[pid]
 }
 
 async function validateAndPreview(configId: 'workspace' | 'sources' | 'taxonomy', patch: any) {

@@ -842,3 +842,115 @@ def test_default_config_excludes_llm(tmp_path: Path) -> None:
     assert ws_cfg.status_code == 200
     assert "llm" not in ws_cfg.json()["data"]
     assert "llm" not in ws_cfg.json()["effective_scope"]
+
+
+def test_extraction_profile_verify_endpoint_and_extended_fields(tmp_path: Path) -> None:
+    from kb_cli.core.extraction.profiles import resolve_profile, snapshot_profile_to_dir
+
+    ws, _ = _setup_workspace(tmp_path)
+    # Create a workspace skill so skill loading check resolves it
+    skill_dir = ws / "skills" / "extraction" / "extract-project-knowledge"
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    (skill_dir / "SKILL.md").write_text("---\nname: extract-project-knowledge\n---\n# Extract\n", encoding="utf-8")
+
+    # Create a mock pi executable supporting --version, --list-models, and -p
+    mock_pi = tmp_path / "mock-pi"
+    mock_pi.write_text(
+        """#!/usr/bin/env python3
+import sys
+args = sys.argv[1:]
+if "--version" in args:
+    print("1.7.0")
+    sys.exit(0)
+if "--list-models" in args:
+    print("provider  model            context  max-out  thinking  images")
+    print("deepseek  deepseek-flash   1M       384K     yes       yes")
+    sys.exit(0)
+print('{"ok": true}')
+""",
+        encoding="utf-8",
+    )
+    mock_pi.chmod(0o755)
+
+    client = TestClient(create_app(ws))
+
+    # 1. Valid profile with mock pi + live probe
+    ok_res = client.post(
+        "/api/config/extraction/verify",
+        json={
+            "profile_id": "project-knowledge",
+            "probe_live": True,
+            "profile": {
+                "agent": "pi",
+                "agent_bin": str(mock_pi),
+                "provider": "deepseek",
+                "model": "deepseek-flash",
+                "thinking": "medium",
+                "tools": "read,write",
+                "system_prompt": "Always output strict JSON.",
+                "prompt": "Extract facts carefully.",
+                "skills": ["extract-project-knowledge"],
+                "timeout_sec": 300,
+                "max_attempts": 2,
+                "max_concurrency": 2,
+            },
+        },
+    )
+    assert ok_res.status_code == 200
+    body = ok_res.json()
+    assert body["ok"] is True
+    assert body["checks"]["agent"]["status"] == "ok"
+    assert body["checks"]["agent"]["version"] == "1.7.0"
+    assert body["checks"]["model"]["status"] == "ok"
+    assert body["checks"]["model"]["live_probe"]["status"] == "ok"
+    assert body["checks"]["skills"]["status"] == "ok"
+    assert body["checks"]["skills"]["loaded"][0]["source"] == "workspace"
+    assert body["checks"]["prompts"]["system_prompt_injected"] is True
+    assert "--append-system-prompt" in body["checks"]["prompts"]["command_preview"]
+    assert "--provider deepseek" in body["checks"]["prompts"]["command_preview"]
+    assert "--thinking medium" in body["checks"]["prompts"]["command_preview"]
+    assert "--tools read,write" in body["checks"]["prompts"]["command_preview"]
+
+    # 2. Missing agent binary and missing skill report errors cleanly
+    bad_res = client.post(
+        "/api/config/extraction/verify",
+        json={
+            "profile_id": "broken",
+            "probe_live": False,
+            "profile": {
+                "agent": "pi",
+                "agent_bin": str(tmp_path / "nonexistent-pi"),
+                "model": "deepseek-flash",
+                "skills": ["missing-skill-xyz"],
+            },
+        },
+    )
+    assert bad_res.status_code == 200
+    bad_body = bad_res.json()
+    assert bad_body["ok"] is False
+    assert bad_body["checks"]["agent"]["status"] == "error"
+    assert bad_body["checks"]["skills"]["status"] == "error"
+
+    # 3. Verify resolve_profile & snapshot_profile_to_dir persist extended fields
+    kb_yaml = ws / "kb-cli.yaml"
+    kb_yaml.write_text(
+        kb_yaml.read_text(encoding="utf-8")
+        + "\n      provider: deepseek\n      thinking: low\n      tools: read\n      system_prompt: Strict mode\n      agent_bin: "
+        + str(mock_pi)
+        + "\n",
+        encoding="utf-8",
+    )
+    resolved = resolve_profile(ws, category="product_doc", scenario="requirement_spec", explicit_profile="project-knowledge")
+    assert resolved is not None
+    assert resolved.provider == "deepseek"
+    assert resolved.thinking == "low"
+    assert resolved.tools == "read"
+    assert resolved.system_prompt == "Strict mode"
+    assert resolved.agent_bin == str(mock_pi)
+    snap_dir = tmp_path / "snap"
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    snapshot_profile_to_dir(resolved, snap_dir)
+    snapped_meta = json.loads((snap_dir / "profile.json").read_text(encoding="utf-8"))
+    assert snapped_meta["provider"] == "deepseek"
+    assert snapped_meta["system_prompt"] == "Strict mode"
+    assert snapped_meta["agent_bin"] == str(mock_pi)

@@ -114,6 +114,37 @@ def build_pi_prompt(snapshot_dir: Path, profile_prompt: str) -> str:
     ).strip()
 
 
+def build_pi_command(
+    *,
+    resolved_bin: str,
+    model: str,
+    skill_files: list[Path],
+    full_prompt: str,
+    provider: str = "",
+    thinking: str = "",
+    system_prompt: str = "",
+    tools: str = "",
+    no_tools: bool = False,
+) -> list[str]:
+    """Build Pi CLI command list with optional provider, thinking, tools, system prompt, and skills."""
+    cmd: list[str] = [resolved_bin, "-p", "--mode", "json", "--no-session"]
+    if provider.strip():
+        cmd.extend(["--provider", provider.strip()])
+    cmd.extend(["--model", model])
+    if thinking.strip():
+        cmd.extend(["--thinking", thinking.strip()])
+    if no_tools:
+        cmd.append("--no-tools")
+    elif tools.strip():
+        cmd.extend(["--tools", tools.strip()])
+    if system_prompt.strip():
+        cmd.extend(["--append-system-prompt", system_prompt.strip()])
+    for sf in skill_files:
+        cmd.extend(["--skill", str(sf)])
+    cmd.append(full_prompt)
+    return cmd
+
+
 def run_acp_agent(
     *,
     snapshot_dir: Path,
@@ -122,6 +153,7 @@ def run_acp_agent(
     skill_files: list[Path],
     timeout_sec: int = 1800,
     acp_bin: str | None = None,
+    system_prompt: str = "",
     on_event: Callable[[dict[str, Any]], None] | None = None,
     on_heartbeat: Callable[[], None] | None = None,
     heartbeat_interval_sec: float = 15.0,
@@ -242,7 +274,8 @@ def run_acp_agent(
         sess_res = _rpc_call(2, "session/new", {"cwd": str(snapshot_dir), "mcpServers": []}, min(30.0, float(timeout_sec)))
         session_id = str(sess_res.get("sessionId") or "")
         skill_hint = f"\nUse skill files: {', '.join(str(sf) for sf in skill_files)}" if skill_files else ""
-        full_prompt = build_pi_prompt(snapshot_dir, prompt) + f"\nModel hint: {model}{skill_hint}"
+        sys_prefix = f"[System Prompt]\n{system_prompt.strip()}\n\n" if system_prompt.strip() else ""
+        full_prompt = sys_prefix + build_pi_prompt(snapshot_dir, prompt) + f"\nModel hint: {model}{skill_hint}"
         prompt_res = _rpc_call(
             3,
             "session/prompt",
@@ -303,6 +336,10 @@ def run_pi_agent(
     timeout_sec: int = 1800,
     pi_bin: str | None = None,
     agent: str = "pi",
+    provider: str = "",
+    thinking: str = "",
+    system_prompt: str = "",
+    tools: str = "",
     on_event: Callable[[dict[str, Any]], None] | None = None,
     on_heartbeat: Callable[[], None] | None = None,
     heartbeat_interval_sec: float = 15.0,
@@ -316,6 +353,7 @@ def run_pi_agent(
             skill_files=skill_files,
             timeout_sec=timeout_sec,
             acp_bin=pi_bin,
+            system_prompt=system_prompt,
             on_event=on_event,
             on_heartbeat=on_heartbeat,
             heartbeat_interval_sec=heartbeat_interval_sec,
@@ -328,11 +366,17 @@ def run_pi_agent(
             transient=False,
         )
 
-    cmd: list[str] = [resolved_bin, "-p", "--mode", "json", "--no-session", "--model", model]
-    for sf in skill_files:
-        cmd.extend(["--skill", str(sf)])
     full_prompt = build_pi_prompt(snapshot_dir, prompt)
-    cmd.append(full_prompt)
+    cmd = build_pi_command(
+        resolved_bin=resolved_bin,
+        model=model,
+        skill_files=skill_files,
+        full_prompt=full_prompt,
+        provider=provider,
+        thinking=thinking,
+        system_prompt=system_prompt,
+        tools=tools,
+    )
 
     env = os.environ.copy()
     env["KB_EXTRACT_SNAPSHOT_DIR"] = str(snapshot_dir)
