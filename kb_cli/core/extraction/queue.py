@@ -121,14 +121,40 @@ def record_job_event(
     phase: str,
     event_type: str,
     message: str,
-) -> None:
+) -> int:
+    return upsert_job_event(
+        root,
+        job_id,
+        phase=phase,
+        event_type=event_type,
+        message=message,
+        event_id=None,
+    )
+
+
+def upsert_job_event(
+    root: Path,
+    job_id: str,
+    *,
+    phase: str,
+    event_type: str,
+    message: str,
+    event_id: int | None = None,
+) -> int:
     redacted_msg, _ = redact_text(message)
     conn = _connect(root)
     try:
-        conn.execute(
+        if event_id is not None:
+            conn.execute(
+                "UPDATE job_events SET phase = ?, event_type = ?, message = ?, created_at = ? WHERE event_id = ?",
+                (phase, event_type, redacted_msg[:4000], utc_now_iso(), event_id),
+            )
+            return event_id
+        cur = conn.execute(
             "INSERT INTO job_events (job_id, phase, event_type, message, created_at) VALUES (?, ?, ?, ?, ?)",
-            (job_id, phase, event_type, redacted_msg[:1000], utc_now_iso()),
+            (job_id, phase, event_type, redacted_msg[:4000], utc_now_iso()),
         )
+        return int(cur.lastrowid)
     finally:
         conn.close()
 

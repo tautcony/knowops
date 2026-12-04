@@ -49,6 +49,57 @@ def _extract_json_from_text(text: str) -> dict[str, Any] | None:
     return None
 
 
+def _extract_text_from_content(content: Any) -> str:
+    """Extract concatenated text from string or Pi/ACP content block list."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict):
+                btype = block.get("type")
+                if btype == "text" and isinstance(block.get("text"), str):
+                    parts.append(block["text"])
+                elif btype is None and isinstance(block.get("text"), str):
+                    parts.append(block["text"])
+        return "\n".join(parts)
+    return ""
+
+
+def _extract_candidate_from_event(ev: dict[str, Any]) -> dict[str, Any] | None:
+    if "items" in ev and "schema_version" in ev:
+        return ev
+    if isinstance(ev.get("candidate"), dict) and "items" in ev["candidate"]:
+        return ev["candidate"]
+    etype = ev.get("type")
+    if etype in ("message_end", "turn_end", "agent_end", "result"):
+        for key in ("content", "text", "output"):
+            text_val = _extract_text_from_content(ev.get(key))
+            if text_val:
+                parsed = _extract_json_from_text(text_val)
+                if parsed is not None:
+                    return parsed
+        msg = ev.get("message")
+        if isinstance(msg, dict):
+            text_val = _extract_text_from_content(msg.get("content"))
+            if text_val:
+                parsed = _extract_json_from_text(text_val)
+                if parsed is not None:
+                    return parsed
+        messages = ev.get("messages")
+        if isinstance(messages, list):
+            for m in reversed(messages):
+                if isinstance(m, dict) and m.get("role") == "assistant":
+                    text_val = _extract_text_from_content(m.get("content"))
+                    if text_val:
+                        parsed = _extract_json_from_text(text_val)
+                        if parsed is not None:
+                            return parsed
+    return None
+
+
 def build_pi_prompt(snapshot_dir: Path, profile_prompt: str) -> str:
     manifest_path = snapshot_dir / "inputs" / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
@@ -62,6 +113,183 @@ def build_pi_prompt(snapshot_dir: Path, profile_prompt: str) -> str:
     ).strip()
 
 
+def run_acp_agent(
+    *,
+    snapshot_dir: Path,
+    model: str,
+    prompt: str,
+    skill_files: list[Path],
+    timeout_sec: int = 1800,
+    acp_bin: str | None = None,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
+    on_heartbeat: Callable[[], None] | None = None,
+    heartbeat_interval_sec: float = 15.0,
+) -> PiRunResult:
+    """Invoke an ACP-compatible agent over stdio JSON-RPC 2.0 (initialize -> session/new -> session/prompt)."""
+    resolved_bin = acp_bin or os.environ.get("KB_ACP_BIN") or "pi-acp"
+    if not Path(resolved_bin).is_file() and shutil.which(resolved_bin) is None:
+        raise PiExecutionError(
+            "ACP_BINARY_NOT_FOUND",
+            f"ACP binary '{resolved_bin}' not found in PATH.",
+            transient=False,
+        )
+
+    env = os.environ.copy()
+    env["KB_EXTRACT_SNAPSHOT_DIR"] = str(snapshot_dir)
+    env["PI_NO_PROJECT_CONFIG"] = "1"
+
+    proc = subprocess.Popen(
+        [resolved_bin],
+        cwd=str(snapshot_dir),
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+
+    events: list[dict[str, Any]] = []
+    stdout_lines: list[str] = []
+    stderr_lines: list[str] = []
+    chunks: list[str] = []
+    responses: dict[int, dict[str, Any]] = {}
+    resp_cond = threading.Condition()
+    stop_hb = threading.Event()
+
+    def _read_stdout() -> None:
+        if proc.stdout is None:
+            return
+        for line in proc.stdout:
+            stdout_lines.append(line)
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                msg = json.loads(s)
+            except Exception:
+                continue
+            if not isinstance(msg, dict):
+                continue
+            if "id" in msg and ("result" in msg or "error" in msg):
+                with resp_cond:
+                    responses[int(msg["id"])] = msg
+                    resp_cond.notify_all()
+            elif msg.get("method") == "session/update":
+                params = msg.get("params") or {}
+                upd = params.get("update") or {}
+                s_upd = upd.get("sessionUpdate")
+                if s_upd == "agent_message_chunk":
+                    content = upd.get("content") or {}
+                    text_part = content.get("text") if isinstance(content, dict) else ""
+                    if text_part:
+                        chunks.append(text_part)
+                        norm_ev = {
+                            "type": "message_update",
+                            "assistantMessageEvent": {"type": "text_delta", "delta": text_part},
+                        }
+                        events.append(norm_ev)
+                        if on_event is not None:
+                            on_event(norm_ev)
+                elif s_upd in ("tool_call", "tool_call_update"):
+                    norm_ev = {"type": s_upd, "title": upd.get("title") or upd.get("toolCallId") or s_upd}
+                    events.append(norm_ev)
+                    if on_event is not None:
+                        on_event(norm_ev)
+
+    def _read_stderr() -> None:
+        if proc.stderr is None:
+            return
+        for line in proc.stderr:
+            stderr_lines.append(line)
+
+    def _heartbeat_loop() -> None:
+        interval = max(0.1, float(heartbeat_interval_sec))
+        while not stop_hb.wait(interval):
+            if on_heartbeat is not None:
+                try:
+                    on_heartbeat()
+                except Exception:
+                    pass
+
+    t_out = threading.Thread(target=_read_stdout, daemon=True)
+    t_err = threading.Thread(target=_read_stderr, daemon=True)
+    t_out.start()
+    t_err.start()
+    t_hb = threading.Thread(target=_heartbeat_loop, daemon=True) if on_heartbeat is not None else None
+    if t_hb is not None:
+        t_hb.start()
+
+    def _rpc_call(req_id: int, method: str, params: dict[str, Any], wait_sec: float) -> dict[str, Any]:
+        assert proc.stdin is not None
+        payload = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}
+        proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        proc.stdin.flush()
+        with resp_cond:
+            if not resp_cond.wait_for(lambda: req_id in responses or proc.poll() is not None, timeout=wait_sec):
+                raise subprocess.TimeoutExpired(cmd=[resolved_bin], timeout=wait_sec)
+            if req_id not in responses:
+                raise PiExecutionError("AGENT_FAILED", f"ACP process exited before responding to '{method}'.", transient=True)
+            resp = responses[req_id]
+        if "error" in resp:
+            err = resp["error"]
+            raise PiExecutionError("AGENT_FAILED", str((err or {}).get("message") or err)[:500], transient=False)
+        return resp.get("result") or {}
+
+    try:
+        _rpc_call(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}}, min(30.0, float(timeout_sec)))
+        sess_res = _rpc_call(2, "session/new", {"cwd": str(snapshot_dir), "mcpServers": []}, min(30.0, float(timeout_sec)))
+        session_id = str(sess_res.get("sessionId") or "")
+        skill_hint = f"\nUse skill files: {', '.join(str(sf) for sf in skill_files)}" if skill_files else ""
+        full_prompt = build_pi_prompt(snapshot_dir, prompt) + f"\nModel hint: {model}{skill_hint}"
+        prompt_res = _rpc_call(
+            3,
+            "session/prompt",
+            {"sessionId": session_id, "prompt": [{"type": "text", "text": full_prompt}]},
+            float(timeout_sec),
+        )
+        if on_event is not None:
+            on_event({"type": "message_end", "message": {"role": "assistant", "content": "".join(chunks)}})
+        if proc.stdin:
+            proc.stdin.close()
+        proc.wait(timeout=5.0)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+        stop_hb.set()
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+        if t_hb is not None:
+            t_hb.join(timeout=1.0)
+        raise PiExecutionError("AGENT_TIMEOUT", f"ACP agent timed out after {timeout_sec}s; process tree terminated.", transient=True)
+    finally:
+        stop_hb.set()
+
+    t_out.join(timeout=5.0)
+    t_err.join(timeout=5.0)
+    if t_hb is not None:
+        t_hb.join(timeout=1.0)
+
+    full_text = "".join(chunks)
+    candidate = _extract_json_from_text(full_text) if full_text else None
+    if candidate is None and isinstance(prompt_res, dict):
+        candidate = _extract_candidate_from_event({"type": "result", **prompt_res})
+    cand_file = snapshot_dir / "candidate.json"
+    if candidate is None and cand_file.is_file():
+        try:
+            loaded = json.loads(cand_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                candidate = loaded
+        except Exception:
+            pass
+    if candidate is None:
+        raise PiExecutionError("INVALID_AGENT_OUTPUT", "ACP agent finished without producing valid candidate JSON.", transient=False)
+    return PiRunResult(candidate=candidate, events=events, raw_stdout="".join(stdout_lines))
+
+
 def run_pi_agent(
     *,
     snapshot_dir: Path,
@@ -70,11 +298,24 @@ def run_pi_agent(
     skill_files: list[Path],
     timeout_sec: int = 1800,
     pi_bin: str | None = None,
+    agent: str = "pi",
     on_event: Callable[[dict[str, Any]], None] | None = None,
     on_heartbeat: Callable[[], None] | None = None,
     heartbeat_interval_sec: float = 15.0,
 ) -> PiRunResult:
-    """Invoke Pi CLI in isolated snapshot cwd, parse JSON event stream, and kill process tree on timeout."""
+    """Invoke Pi CLI (or ACP agent when agent='acp') in isolated snapshot cwd."""
+    if agent.lower() == "acp":
+        return run_acp_agent(
+            snapshot_dir=snapshot_dir,
+            model=model,
+            prompt=prompt,
+            skill_files=skill_files,
+            timeout_sec=timeout_sec,
+            acp_bin=pi_bin,
+            on_event=on_event,
+            on_heartbeat=on_heartbeat,
+            heartbeat_interval_sec=heartbeat_interval_sec,
+        )
     resolved_bin = pi_bin or os.environ.get("KB_PI_BIN") or "pi"
     if not Path(resolved_bin).is_file() and shutil.which(resolved_bin) is None:
         raise PiExecutionError(
@@ -125,22 +366,9 @@ def run_pi_agent(
                 events.append(ev)
                 if on_event is not None:
                     on_event(ev)
-                if "items" in ev and "schema_version" in ev:
-                    candidate = ev
-                elif isinstance(ev.get("candidate"), dict) and "items" in ev["candidate"]:
-                    candidate = ev["candidate"]
-                elif ev.get("type") in ("message_end", "agent_end", "result"):
-                    for key in ("content", "text", "output"):
-                        val = ev.get(key)
-                        if isinstance(val, str):
-                            parsed = _extract_json_from_text(val)
-                            if parsed is not None:
-                                candidate = parsed
-                    msg = ev.get("message")
-                    if isinstance(msg, dict) and isinstance(msg.get("content"), str):
-                        parsed = _extract_json_from_text(msg["content"])
-                        if parsed is not None:
-                            candidate = parsed
+                found = _extract_candidate_from_event(ev)
+                if found is not None:
+                    candidate = found
 
     def _read_stderr() -> None:
         if proc.stderr is None:

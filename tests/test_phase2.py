@@ -672,3 +672,129 @@ def test_task_3_2_pipeline_with_llm_merge_job_stale_and_superseded(tmp_path: Pat
     _invoke_json(ws, ["pipeline", "run", "--all"])
     run_worker(ws, once=True, pi_bin=str(mock_pi_ok))
     assert get_job_status(ws, jid_sup)["status"] == "superseded"
+
+
+def test_pi_list_content_message_update_coalescing_and_acp(tmp_path: Path) -> None:
+    from kb_cli.core.extraction.queue import get_job_status, submit_job
+    from kb_cli.core.extraction.worker import process_one_job
+
+    ws = tmp_path / "ws"
+    _setup_workspace_with_profile(ws, bind_scenario="requirement_spec")
+    f = tmp_path / "spec.md"
+    f.write_text("# Spec\n\nRule: Always verify signatures.\n", encoding="utf-8")
+    _invoke_json(ws, ["ingest", "--path", str(f), "--type", "product_doc/requirement_spec", "--doc", "doc-pi-list"])
+    _invoke_json(ws, ["normalize", "--doc", "doc-pi-list"])
+    _invoke_json(ws, ["meta", "--doc", "doc-pi-list"])
+
+    # 1. Mock Pi emitting 20 streaming message_update deltas + list content blocks in message_end
+    mock_pi = tmp_path / "mock_pi_stream.py"
+    mock_pi.write_text(
+        """#!/usr/bin/env python3
+import json
+from pathlib import Path
+
+snap = Path.cwd()
+lines = (snap / "inputs" / "primary.md").read_text(encoding="utf-8").splitlines()
+quote = next(ln for ln in lines if "Always verify" in ln)
+line_no = lines.index(quote) + 1
+cand = {
+    "schema_version": "1.0",
+    "items": [
+        {
+            "kind": "fact",
+            "title": "Signature Rule",
+            "content": f"Must verify: {quote}",
+            "evidences": [{"input_id": "primary", "start_line": line_no, "end_line": line_no, "quote": quote}],
+        }
+    ],
+}
+cand_str = json.dumps(cand, ensure_ascii=False)
+for ch in [cand_str[i:i+5] for i in range(0, 50, 5)]:
+    print(json.dumps({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": ch}}), flush=True)
+print(json.dumps({
+    "type": "message_end",
+    "message": {
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "thinking": "Extracting signature rule."},
+            {"type": "text", "text": cand_str},
+        ],
+    },
+}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    mock_pi.chmod(0o755)
+
+    job = submit_job(ws, doc_id="doc-pi-list")
+    res = process_one_job(ws, worker_id="w-coalesce", pi_bin=str(mock_pi))
+    assert res is not None and res["status"] == "succeeded", res
+    st = get_job_status(ws, job["job_id"])
+    msg_updates = [ev for ev in st["events"] if ev["event_type"] == "message_update"]
+    assert len(msg_updates) == 1
+    assert "[Turn 1]" in msg_updates[0]["message"]
+    assert "Signature Rule" in msg_updates[0]["message"]
+
+    # 2. Mock ACP JSON-RPC 2.0 agent (initialize -> session/new -> session/update -> session/prompt)
+    cfg_path = ws / "kb-cli.yaml"
+    cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    cfg["extraction"]["profiles"]["acp-profile"] = {
+        "agent": "acp",
+        "model": "acp/default",
+        "prompt": "Extract via ACP",
+        "skills": ["extract-project-knowledge"],
+        "timeout_sec": 30,
+        "max_attempts": 1,
+    }
+    cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+
+    mock_acp = tmp_path / "mock_acp.py"
+    mock_acp.write_text(
+        """#!/usr/bin/env python3
+import json
+import sys
+from pathlib import Path
+
+for raw in sys.stdin:
+    req = json.loads(raw)
+    mid = req["id"]
+    method = req["method"]
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "sess-1"}}), flush=True)
+    elif method == "session/prompt":
+        lines = (Path.cwd() / "inputs" / "primary.md").read_text(encoding="utf-8").splitlines()
+        quote = next(ln for ln in lines if "Always verify" in ln)
+        line_no = lines.index(quote) + 1
+        cand = {
+            "schema_version": "1.0",
+            "items": [
+                {
+                    "kind": "fact",
+                    "title": "ACP Extracted Rule",
+                    "content": f"ACP: {quote}",
+                    "evidences": [{"input_id": "primary", "start_line": line_no, "end_line": line_no, "quote": quote}],
+                }
+            ],
+        }
+        txt = json.dumps(cand, ensure_ascii=False)
+        for part in (txt[:len(txt)//2], txt[len(txt)//2:]):
+            print(json.dumps({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionId": "sess-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": part}}},
+            }), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    mock_acp.chmod(0o755)
+
+    job_acp = submit_job(ws, doc_id="doc-pi-list", profile_id="acp-profile", rerun=True)
+    res_acp = process_one_job(ws, worker_id="w-acp", pi_bin=str(mock_acp))
+    assert res_acp is not None and res_acp["status"] == "succeeded", res_acp
+    st_acp = get_job_status(ws, job_acp["job_id"])
+    acp_updates = [ev for ev in st_acp["events"] if ev["event_type"] == "message_update"]
+    assert len(acp_updates) == 1
+    assert "ACP Extracted Rule" in acp_updates[0]["message"]

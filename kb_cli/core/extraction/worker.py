@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from kb_cli.core.doc_utils import find_doc_dir, utc_now_iso
-from kb_cli.core.extraction.pi_adapter import PiExecutionError, run_pi_agent
+from kb_cli.core.extraction.pi_adapter import PiExecutionError, _extract_text_from_content, run_pi_agent
 from kb_cli.core.extraction.queue import (
     claim_next_job,
     finish_job_status,
@@ -19,6 +19,7 @@ from kb_cli.core.extraction.queue import (
     renew_lease,
     requeue_or_fail_job,
     update_job_phase,
+    upsert_job_event,
     upsert_worker_heartbeat,
 )
 from kb_cli.core.extraction.state import (
@@ -199,14 +200,98 @@ def process_one_job(
         profile_meta = json.loads((sdir / "profile.json").read_text(encoding="utf-8"))
         skill_files = [sdir / "skills" / sid / "SKILL.md" for sid in (profile_meta.get("skills") or [])]
 
+        agent_name = str(profile_meta.get("agent") or "pi")
         update_job_phase(root, job_id=job_id, lease_token=lease_token, phase="agent_exec")
-        record_job_event(root, job_id, phase="agent_exec", event_type="started", message="Starting Pi agent.")
+        record_job_event(root, job_id, phase="agent_exec", event_type="started", message=f"Starting {agent_name} agent.")
+
+        turn_state: dict[str, Any] = {
+            "turn": 1,
+            "event_id": None,
+            "text_chunks": [],
+            "thinking_chars": 0,
+            "last_flush": 0.0,
+        }
+
+        def _flush_turn(force: bool = False) -> None:
+            now_t = time.monotonic()
+            if not force and (now_t - float(turn_state["last_flush"])) < 0.25:
+                return
+            text_body = "".join(turn_state["text_chunks"]).strip()
+            if not text_body and int(turn_state["thinking_chars"]) > 0:
+                msg = f"[Turn {turn_state['turn']}] Thinking ({turn_state['thinking_chars']} chars)..."
+            elif text_body:
+                msg = f"[Turn {turn_state['turn']}] {text_body}"
+            else:
+                return
+            turn_state["event_id"] = upsert_job_event(
+                root,
+                job_id,
+                phase="agent_exec",
+                event_type="message_update",
+                message=msg,
+                event_id=turn_state["event_id"],
+            )
+            turn_state["last_flush"] = now_t
 
         def _on_ev(ev: dict[str, Any]) -> None:
             renew_lease(root, job_id=job_id, lease_token=lease_token, lease_sec=lease_sec)
             upsert_worker_heartbeat(root, worker_id, status="active")
             ev_type = str(ev.get("type") or "event")
-            record_job_event(root, job_id, phase="agent_exec", event_type=ev_type, message=json.dumps(ev, ensure_ascii=False)[:300])
+
+            if ev_type == "turn_start":
+                _flush_turn(force=True)
+                turn_state["turn"] = int(turn_state["turn"]) + 1
+                turn_state["event_id"] = None
+                turn_state["text_chunks"] = []
+                turn_state["thinking_chars"] = 0
+                return
+
+            if ev_type == "message_update":
+                ame = ev.get("assistantMessageEvent") or {}
+                ame_type = str(ame.get("type") or "")
+                if ame_type == "text_delta":
+                    delta = str(ame.get("delta") or "")
+                    if delta:
+                        turn_state["text_chunks"].append(delta)
+                        _flush_turn(force=False)
+                elif ame_type == "thinking_delta":
+                    turn_state["thinking_chars"] = int(turn_state["thinking_chars"]) + len(str(ame.get("delta") or ""))
+                    if turn_state["event_id"] is None:
+                        _flush_turn(force=True)
+                elif ame_type in ("text_end", "thinking_end"):
+                    _flush_turn(force=True)
+                return
+
+            if ev_type == "message_end":
+                msg_obj = ev.get("message") or {}
+                if isinstance(msg_obj, dict):
+                    final_txt = _extract_text_from_content(msg_obj.get("content")).strip()
+                    if final_txt:
+                        turn_state["text_chunks"] = [final_txt]
+                _flush_turn(force=True)
+                turn_state["event_id"] = None
+                turn_state["text_chunks"] = []
+                turn_state["thinking_chars"] = 0
+                return
+
+            if ev_type == "turn_end":
+                _flush_turn(force=True)
+                turn_state["event_id"] = None
+                turn_state["text_chunks"] = []
+                turn_state["thinking_chars"] = 0
+                return
+
+            if ev_type == "agent_end":
+                _flush_turn(force=True)
+                n_msgs = len(ev.get("messages") or [])
+                record_job_event(root, job_id, phase="agent_exec", event_type="agent_end", message=f"Agent finished ({n_msgs} messages).")
+                return
+
+            if ev_type in ("message_start", "agent_start", "agent_settled"):
+                return
+
+            summary = str(ev.get("title") or ev.get("message") or json.dumps(ev, ensure_ascii=False))
+            record_job_event(root, job_id, phase="agent_exec", event_type=ev_type, message=summary[:300])
 
         def _on_hb() -> None:
             renew_lease(root, job_id=job_id, lease_token=lease_token, lease_sec=lease_sec)
@@ -219,6 +304,7 @@ def process_one_job(
             skill_files=skill_files,
             timeout_sec=int(profile_meta.get("timeout_sec") or 1800),
             pi_bin=pi_bin,
+            agent=agent_name,
             on_event=_on_ev,
             on_heartbeat=_on_hb,
             heartbeat_interval_sec=max(1.0, min(15.0, lease_sec / 3.0)),
