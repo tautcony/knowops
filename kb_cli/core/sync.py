@@ -584,6 +584,12 @@ def sync_sources(
             if stype == "git":
                 rep = _sync_git_source(root, src_cfg, src_state, normalize_patterns, ref, full)
             else:
+                if stype == "upload":
+                    upload_dir = Path(src_cfg.get("path") or f"kb/sources/files/{sid}")
+                    resolved_upload_dir = upload_dir if upload_dir.is_absolute() else (root / upload_dir)
+                    resolved_upload_dir.mkdir(parents=True, exist_ok=True)
+                    if not src_cfg.get("path"):
+                        src_cfg = {**src_cfg, "path": str(upload_dir)}
                 rep = _sync_local_dir_source(
                     root,
                     src_cfg,

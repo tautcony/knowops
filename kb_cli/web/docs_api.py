@@ -18,6 +18,7 @@ from kb_cli.core.codegraph import query_codegraph
 from kb_cli.core.config import load_config, load_taxonomy
 from kb_cli.core.doc_utils import find_doc_dir, sha256_text, utc_now_iso
 from kb_cli.core.extraction.state import (
+    compute_base_fingerprint,
     compute_extraction_output_hash,
     strip_extraction_section,
 )
@@ -26,6 +27,7 @@ from kb_cli.core.envelope import KBError
 from kb_cli.core.index import _compute_llm_processing_state, index_db_path, run_index
 from kb_cli.core.lock import workspace_lock
 from kb_cli.core.merge_review import merge_doc
+from kb_cli.core.meta import extract_sections
 from kb_cli.core.pipeline import run_pipeline
 from kb_cli.core.query import resolve_include_needs_review, search_docs
 from kb_cli.core.redact import detect_unredacted_secrets
@@ -115,27 +117,78 @@ def _strip_extraction_block(md_text: str) -> str:
     return pattern.sub("", md_text).rstrip()
 
 
-def _recompute_sections(md_text: str) -> list[dict[str, Any]]:
-    lines = md_text.splitlines()
-    sections: list[dict[str, Any]] = []
-    headings: list[tuple[int, str]] = []
-    for idx, line in enumerate(lines, start=1):
-        m = re.match(r"^(#{1,6})\s+(.+?)\s*$", line)
-        if m:
-            headings.append((idx, m.group(2)))
-    if not headings:
-        return [{"section_id": "sec-1", "title": "Body", "start_line": 1, "end_line": max(1, len(lines))}]
-    for i, (start, title) in enumerate(headings):
-        end = headings[i + 1][0] - 1 if i + 1 < len(headings) else max(start, len(lines))
-        sections.append(
+def _parse_extraction_markdown_items(ext_md: str) -> list[dict[str, Any]]:
+    """Parse edited extraction.md back into structured knowledge card items."""
+    kind_by_heading = {
+        "业务规则与约束": "fact",
+        "资料冲突": "conflict",
+        "待确认项": "open_question",
+    }
+    items: list[dict[str, Any]] = []
+    current_kind = "fact"
+    current_item: dict[str, Any] | None = None
+    fallback_lines: list[str] = []
+
+    for raw_line in ext_md.splitlines():
+        line = raw_line.rstrip()
+        stripped = line.strip()
+        if not stripped or stripped in (EXTRACTMENT_START, EXTRACTMENT_END):
+            continue
+        if stripped.startswith("## "):
+            continue
+        if stripped.startswith("> 任务 "):
+            continue
+        if stripped.startswith("### "):
+            heading = stripped[4:].strip()
+            current_kind = kind_by_heading.get(heading, current_kind)
+            current_item = None
+            continue
+
+        item_match = re.match(r"^-\s+\*\*(.+?)\*\*[：:]\s*(.*)$", stripped)
+        if item_match:
+            current_item = {
+                "kind": current_kind,
+                "title": item_match.group(1).strip(),
+                "content": item_match.group(2).strip(),
+                "evidences": [],
+            }
+            items.append(current_item)
+            continue
+
+        ev_match = re.match(
+            r'^\s+-\s*依据[：:]\s*`?([^`\s]+)`?\s+L(\d+)-L(\d+)\s*[—\-]+\s*"(.*)"\s*$',
+            line,
+        )
+        if ev_match and current_item is not None:
+            current_item["evidences"].append(
+                {
+                    "input_id": ev_match.group(1),
+                    "start_line": int(ev_match.group(2)),
+                    "end_line": int(ev_match.group(3)),
+                    "quote": ev_match.group(4),
+                }
+            )
+            continue
+
+        if current_item is not None and not stripped.startswith("- "):
+            current_item["content"] = (
+                f"{current_item['content']}\n{stripped}".strip()
+                if current_item["content"]
+                else stripped
+            )
+        else:
+            fallback_lines.append(stripped)
+
+    if not items and fallback_lines:
+        items.append(
             {
-                "section_id": f"sec-{i + 1}",
-                "title": title,
-                "start_line": start,
-                "end_line": end,
+                "kind": "fact",
+                "title": "人工合并结果",
+                "content": "\n".join(fallback_lines),
+                "evidences": [],
             }
         )
-    return sections
+    return items
 
 
 def _assert_no_secrets(text: str) -> None:
@@ -204,6 +257,70 @@ def api_sync_source(request: Request, source_id: str, full: bool = False) -> dic
                 return {
                     "ok": True,
                     "source_id": source_id,
+                    "pending_merge": proposed,
+                    "warning": exc.message,
+                    **details,
+                }
+            raise
+
+
+@router.post("/sources/{source_id}/upload")
+async def api_upload_source_file(
+    request: Request,
+    source_id: str,
+    file: UploadFile = File(...),
+    full: bool = False,
+) -> dict[str, Any]:
+    root = _root(request)
+    sources = list_sources(root)
+    src = next((s for s in sources if s.get("source_id") == source_id), None)
+    if not src:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "SOURCE_NOT_FOUND", "message": f"Source '{source_id}' not found."},
+        )
+    stype = src.get("source_type")
+    if stype not in ("upload", "local_dir"):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "INVALID_SOURCE_TYPE",
+                "message": f"Source '{source_id}' has type '{stype}', which does not support file upload.",
+            },
+        )
+
+    safe_name = _sanitize_upload_filename(file.filename)
+    cfg = load_config(root)
+    max_mb = int((cfg.get("web") or {}).get("max_upload_mb", 20))
+    max_bytes = max_mb * 1024 * 1024
+
+    content = await file.read()
+    if len(content) > max_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail={"code": "FILE_TOO_LARGE", "message": f"File exceeds max upload size ({max_mb} MB)."},
+        )
+
+    raw_dir = Path(src.get("path") or f"kb/sources/files/{source_id}")
+    upload_dir = raw_dir if raw_dir.is_absolute() else (root / raw_dir)
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    target = (upload_dir / safe_name).resolve()
+    if not str(target).startswith(str(upload_dir.resolve()) + os.sep):
+        raise HTTPException(status_code=400, detail={"code": "PATH_TRAVERSAL", "message": "Invalid upload target path."})
+    target.write_bytes(content)
+
+    with workspace_lock(root, exclusive=True):
+        try:
+            result = run_pipeline(root, source_id=source_id, full=full)
+            return {"ok": True, "source_id": source_id, "filename": safe_name, "pending_merge": [], **result}
+        except KBError as exc:
+            if exc.code == "HUMAN_LOCK_CONFLICT":
+                details = exc.details or {}
+                proposed = (details.get("meta") or {}).get("proposed") or []
+                return {
+                    "ok": True,
+                    "source_id": source_id,
+                    "filename": safe_name,
                     "pending_merge": proposed,
                     "warning": exc.message,
                     **details,
@@ -525,7 +642,7 @@ def api_update_doc(request: Request, doc_id: str, body: DocUpdateRequest) -> dic
         new_rev = current_rev + 1
         gov["revision"] = new_rev
         gov["updated_at"] = utc_now_iso()
-        meta["sections"] = _recompute_sections(new_md)
+        meta["sections"] = extract_sections(new_md)
 
         if body.content is not None and _strip_extraction_block(new_md) != _strip_extraction_block(current_md):
             base_hash = sha256_text(_strip_extraction_block(new_md))
@@ -634,6 +751,42 @@ def api_merge_doc(request: Request, doc_id: str, body: DocMergeRequest) -> dict[
                     conn.commit()
                     return {"ok": True, "doc_id": doc_id, "job_id": body.job_id, "action": "reject_candidate", "revision": current_rev}
 
+                base_md = md_path.read_text(encoding="utf-8") if md_path.is_file() else ""
+                clean_base, _ = strip_extraction_section(base_md)
+                cur_fp = compute_base_fingerprint(
+                    category=str(meta.get("category") or ""),
+                    scenario=str(meta.get("scenario") or ""),
+                    source_content_hash=str((meta.get("source") or {}).get("content_hash") or ""),
+                    base_md=clean_base,
+                )
+                if cur_fp != row["base_fingerprint"]:
+                    conn.execute(
+                        """
+                        UPDATE extraction_jobs
+                        SET status = 'superseded', phase = 'publish', error_code = 'VERSION_CONFLICT',
+                            error_message = ?, finished_at = ?
+                        WHERE job_id = ?
+                        """,
+                        ("Base document changed while extraction job was pending merge.", utc_now_iso(), body.job_id),
+                    )
+                    append_job_event(
+                        conn,
+                        body.job_id,
+                        phase="publish",
+                        event_type="superseded",
+                        message="Base document fingerprint changed; marked superseded.",
+                    )
+                    conn.commit()
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "code": "VERSION_CONFLICT",
+                            "message": f"Extraction job '{body.job_id}' is superseded because base document '{doc_id}' changed.",
+                            "job_id": body.job_id,
+                            "reason": "base_fingerprint_mismatch",
+                        },
+                    )
+
                 if body.action == "custom" and body.merged_content is not None:
                     merged_md = body.merged_content
                 else:
@@ -641,15 +794,13 @@ def api_merge_doc(request: Request, doc_id: str, body: DocMergeRequest) -> dict[
                         root,
                         doc_id=doc_id,
                         job=row_to_job(row),
-                        base_md=md_path.read_text(encoding="utf-8") if md_path.is_file() else "",
+                        base_md=base_md,
                     )
                     if resolved is None:
                         raise HTTPException(status_code=404, detail={"code": "CANDIDATE_NOT_FOUND", "message": "Extraction candidate file not found."})
                     merged_md = resolved
 
                 _assert_no_secrets(merged_md)
-                base_md = md_path.read_text(encoding="utf-8") if md_path.is_file() else ""
-                clean_base, _ = strip_extraction_section(base_md)
                 _, extracted_part = strip_extraction_section(merged_md)
                 ext_only_md = (extracted_part or merged_md).rstrip() + "\n"
 
@@ -657,7 +808,7 @@ def api_merge_doc(request: Request, doc_id: str, body: DocMergeRequest) -> dict[
                 meta.setdefault("governance", {})["revision"] = new_rev
                 meta["governance"]["update_state"] = "needs_review" if meta["governance"].get("status") == "published" else meta["governance"].get("update_state", "synced")
                 meta["governance"]["updated_at"] = utc_now_iso()
-                meta["sections"] = _recompute_sections(clean_base)
+                meta["sections"] = extract_sections(clean_base)
                 applied_at = utc_now_iso()
                 enh = meta.setdefault("extraction", {})
                 enh["last_applied"] = {
@@ -673,10 +824,14 @@ def api_merge_doc(request: Request, doc_id: str, body: DocMergeRequest) -> dict[
                 if clean_base != base_md:
                     _atomic_write_text(md_path, clean_base)
                 _atomic_write_text(ddir / "extraction.md", ext_only_md.rstrip() + "\n")
-                sdir = Path(row["snapshot_dir"]) if row["snapshot_dir"] else enhance_job_dir(root, body.job_id)
+                sdir = Path(row["snapshot_dir"]) if row["snapshot_dir"] else extraction_job_dir(root, body.job_id)
                 cand_json = sdir / "candidate.validated.json"
-                if cand_json.is_file():
-                    c_data = json.loads(cand_json.read_text(encoding="utf-8"))
+                c_data = json.loads(cand_json.read_text(encoding="utf-8")) if cand_json.is_file() else {}
+                if body.action == "custom" and body.merged_content is not None:
+                    merged_items = _parse_extraction_markdown_items(ext_only_md)
+                else:
+                    merged_items = c_data.get("items") or []
+                if cand_json.is_file() or (body.action == "custom" and body.merged_content is not None):
                     _atomic_write_text(
                         ddir / "extraction.json",
                         json.dumps(
@@ -689,7 +844,7 @@ def api_merge_doc(request: Request, doc_id: str, body: DocMergeRequest) -> dict[
                                 "base_fingerprint": row["base_fingerprint"],
                                 "base_revision": new_rev,
                                 "applied_at": applied_at,
-                                "items": c_data.get("items") or [],
+                                "items": merged_items,
                             },
                             ensure_ascii=False,
                             indent=2,
@@ -720,7 +875,7 @@ def api_merge_doc(request: Request, doc_id: str, body: DocMergeRequest) -> dict[
             proposed_meta["governance"]["lock_human_edits"] = meta.get("governance", {}).get("lock_human_edits", True)
             if meta.get("governance", {}).get("status") == "published":
                 proposed_meta["governance"]["update_state"] = "needs_review"
-            proposed_meta["sections"] = _recompute_sections(body.merged_content)
+            proposed_meta["sections"] = extract_sections(body.merged_content)
             _atomic_write_text(md_path, body.merged_content)
             _atomic_write_json(meta_path, proposed_meta)
             if prop_md_path.is_file():
@@ -768,7 +923,13 @@ def api_validation_report(request: Request, refresh: bool = False) -> dict[str, 
     root = _root(request)
     rep_path = root / "reports" / "validation-report.json"
     if refresh or not rep_path.is_file():
-        validation = validate_docs(root, strict=False)
+        try:
+            validation = validate_docs(root, strict=False)
+        except KBError as exc:
+            if exc.code == "VALIDATION_FAILED":
+                validation = exc.details or {"passed": False, "violations": [], "violation_count": 0}
+            else:
+                raise
     else:
         validation = json.loads(rep_path.read_text(encoding="utf-8"))
 
@@ -834,8 +995,13 @@ def api_governance_run(request: Request, body: GovernanceRunRequest) -> dict[str
     root = _root(request)
     with workspace_lock(root, exclusive=True):
         if body.stage == "validate":
-            res = validate_docs(root, doc_id=body.doc_id, strict=False)
-            return {"ok": True, "stage": "validate", "validate": res}
+            try:
+                res = validate_docs(root, doc_id=body.doc_id, strict=False)
+                return {"ok": True, "stage": "validate", "validate": res}
+            except KBError as exc:
+                if exc.code == "VALIDATION_FAILED":
+                    return {"ok": False, "stage": "validate", "validate": exc.details or {}}
+                raise
         if body.stage == "index":
             res = run_index(root, rebuild=False)
             return {"ok": True, "stage": "index", "index": res}

@@ -13,7 +13,9 @@ from typing import Any
 from kb_cli.core.config import load_config
 from kb_cli.core.doc_utils import find_doc_dir
 from kb_cli.core.envelope import EXIT_ERROR, KBError
+from kb_cli.core.extraction.state import compute_llm_processing_state
 from kb_cli.core.index import index_db_path
+from kb_cli.core.meta import extract_sections
 
 
 def resolve_include_needs_review(root: Path, flag: bool | None) -> bool:
@@ -249,14 +251,21 @@ def search_docs(
     file_map: dict[str, sqlite3.Row] = {}
     candidate_files: list[Path] = []
     for r in rows:
-        md_file = (root / r["path"] / "doc.md").resolve()
+        ddir = (root / r["path"]).resolve()
+        md_file = (ddir / "doc.md").resolve()
+        md_text: str | None = None
         if md_file.is_file():
             file_map[str(md_file)] = r
             candidate_files.append(md_file)
-        ext_file = (root / r["path"] / "extraction.md").resolve()
+            md_text = md_file.read_text(encoding="utf-8")
+        ext_file = (ddir / "extraction.md").resolve()
         if ext_file.is_file():
-            file_map[str(ext_file)] = r
-            candidate_files.append(ext_file)
+            meta_file = ddir / "doc.meta.json"
+            meta = json.loads(meta_file.read_text(encoding="utf-8")) if meta_file.is_file() else {}
+            ext_text = ext_file.read_text(encoding="utf-8")
+            if compute_llm_processing_state(meta, md_text, extraction_md=ext_text, doc_dir=ddir) == "current":
+                file_map[str(ext_file)] = r
+                candidate_files.append(ext_file)
 
     terms = [query] if regex else [t for t in query.split() if t]
     if not terms:
@@ -282,9 +291,14 @@ def search_docs(
     hits: list[dict[str, Any]] = []
     for fpath, matched in per_file_hits.items():
         row = file_map[fpath]
-        meta_path = Path(fpath).parent / "doc.meta.json"
+        fpath_obj = Path(fpath)
+        hit_file = fpath_obj.name
+        meta_path = fpath_obj.parent / "doc.meta.json"
         meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
-        sections = meta.get("sections") or []
+        if hit_file == "extraction.md":
+            sections = extract_sections(fpath_obj.read_text(encoding="utf-8"))
+        else:
+            sections = meta.get("sections") or []
         tags_list = json.loads(row["tags_json"])
 
         matched_lines = sorted({lno for lno, _ in matched})
@@ -308,6 +322,7 @@ def search_docs(
                 "status": row["status"],
                 "update_state": row["update_state"],
                 "match_type": "regex" if regex else "rg",
+                "file": hit_file,
                 "heading": sec["heading"],
                 "anchor": sec["anchor"],
                 "start_line": sec["start_line"],
@@ -334,12 +349,19 @@ def fetch_doc(
     root: Path,
     *,
     doc_id: str,
+    file: str = "doc.md",
     section: str | None = None,
     lines: str | None = None,
     revision: int | None = None,
     with_meta: bool = False,
     include_needs_review: bool | None = None,
 ) -> tuple[dict[str, Any], int | None]:
+    if file not in ("doc.md", "extraction.md"):
+        raise KBError(
+            code="INVALID_FILE",
+            message=f"Unsupported file '{file}'. Expected 'doc.md' or 'extraction.md'.",
+            exit_code=EXIT_ERROR,
+        )
     inc_nr = resolve_include_needs_review(root, include_needs_review)
     ddir = find_doc_dir(root, doc_id)
     if not ddir:
@@ -363,7 +385,11 @@ def fetch_doc(
             details={"doc_id": doc_id, "expected_revision": revision, "current_revision": current_rev},
         )
 
-    md_lines = (ddir / "doc.md").read_text(encoding="utf-8").splitlines()
+    target_path = ddir / file
+    if not target_path.is_file():
+        raise KBError(code="FILE_NOT_FOUND", message=f"File '{file}' not found for '{doc_id}'.", exit_code=EXIT_ERROR)
+    target_text = target_path.read_text(encoding="utf-8")
+    md_lines = target_text.splitlines()
     total_lines = max(1, len(md_lines))
     start_line = 1
     end_line = total_lines
@@ -371,7 +397,8 @@ def fetch_doc(
 
     if section:
         target_sec = None
-        for sec in meta.get("sections") or []:
+        sections_list = extract_sections(target_text) if file == "extraction.md" else (meta.get("sections") or [])
+        for sec in sections_list:
             if sec["anchor"] == section or sec["heading"] == section:
                 target_sec = sec
                 break
@@ -404,6 +431,7 @@ def fetch_doc(
 
     data: dict[str, Any] = {
         "doc_id": doc_id,
+        "file": file,
         "path": ddir.relative_to(root).as_posix(),
         "revision": current_rev,
         "content_hash": (meta.get("source") or {}).get("content_hash"),

@@ -87,11 +87,21 @@
                 <n-space justify="space-between" align="center" style="margin-bottom: 8px">
                   <n-h4 style="margin: 0">已萃取知识 ({{ extractionItems.length }})</n-h4>
                   <n-space size="small">
+                    <n-tag v-if="doc.llm_processing_state === 'stale'" size="tiny" type="warning">对应旧正文 (stale)</n-tag>
                     <n-tag size="tiny" type="success">Fact: {{ kindCounts.fact }}</n-tag>
                     <n-tag size="tiny" type="warning">Conflict: {{ kindCounts.conflict }}</n-tag>
                     <n-tag size="tiny" type="info">Question: {{ kindCounts.open_question }}</n-tag>
                   </n-space>
                 </n-space>
+                <n-alert
+                  v-if="doc.llm_processing_state === 'stale'"
+                  type="warning"
+                  size="small"
+                  :bordered="false"
+                  style="margin-bottom: 8px"
+                >
+                  当前知识卡片对应旧正文（已过期），建议重跑萃取以同步最新内容。
+                </n-alert>
                 <n-collapse>
                   <n-collapse-item v-for="(item, idx) in extractionItems" :key="idx" :name="idx">
                     <template #header>

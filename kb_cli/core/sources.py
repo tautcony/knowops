@@ -199,10 +199,10 @@ def add_source(
     owner: str | None = None,
     glob: str = "**/*",
 ) -> dict[str, Any]:
-    if source_type not in ("git", "local_dir"):
+    if source_type not in ("git", "local_dir", "upload"):
         raise KBError(
             code="INVALID_SOURCE_TYPE",
-            message=f"Unsupported source type '{source_type}'. Must be 'git' or 'local_dir'.",
+            message=f"Unsupported source type '{source_type}'. Must be 'git', 'local_dir', or 'upload'.",
         )
     registry = load_registry(root)
     for existing in registry["sources"]:
@@ -226,6 +226,13 @@ def add_source(
         entry["sync_mode"] = "incremental"
         if sparse_paths:
             entry["sparse_paths"] = sparse_paths
+    elif source_type == "upload":
+        upload_path = path or f"kb/sources/files/{source_id}"
+        entry["path"] = upload_path
+        resolved = Path(upload_path)
+        if not resolved.is_absolute():
+            resolved = root / resolved
+        resolved.mkdir(parents=True, exist_ok=True)
     else:
         if not path:
             raise KBError(code="MISSING_ARGUMENT", message="--path is required for local_dir source.")

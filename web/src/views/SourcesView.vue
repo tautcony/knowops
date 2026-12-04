@@ -96,6 +96,40 @@ async function triggerSync(sourceId: string) {
   }
 }
 
+function triggerUpload(sourceId: string) {
+  const input = document.createElement('input')
+  input.type = 'file'
+  input.onchange = async () => {
+    const file = input.files?.[0]
+    if (!file) return
+    activeSourceId.value = sourceId
+    syncResult.value = null
+    drawerOpen.value = true
+    syncing.value = true
+    try {
+      const form = new FormData()
+      form.append('file', file)
+      const res = await fetch(`/api/sources/${encodeURIComponent(sourceId)}/upload`, {
+        method: 'POST',
+        body: form,
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        const msg = data?.detail?.message || data?.message || `HTTP ${res.status}`
+        throw new Error(msg)
+      }
+      syncResult.value = data
+      message.success(`文件 ${data.filename || file.name} 已上传并完成治理`)
+      await loadSources()
+    } catch (e: any) {
+      message.error(e.message || '上传失败')
+    } finally {
+      syncing.value = false
+    }
+  }
+  input.click()
+}
+
 const columns = [
   { title: 'ID', key: 'id', width: 160 },
   {
@@ -118,13 +152,24 @@ const columns = [
   {
     title: '操作',
     key: 'actions',
-    width: 180,
+    width: 240,
     render: (row: any) =>
-      h(
-        NButton,
-        { size: 'small', type: 'primary', onClick: () => triggerSync(row.id) },
-        { default: () => '拉取并增量治理' },
-      ),
+      h('div', { style: 'display: flex; gap: 8px; flex-wrap: wrap' }, [
+        ...(row.type === 'upload'
+          ? [
+              h(
+                NButton,
+                { size: 'small', onClick: () => triggerUpload(row.id) },
+                { default: () => '上传文件' },
+              ),
+            ]
+          : []),
+        h(
+          NButton,
+          { size: 'small', type: 'primary', onClick: () => triggerSync(row.id) },
+          { default: () => '拉取并增量治理' },
+        ),
+      ]),
   },
 ]
 

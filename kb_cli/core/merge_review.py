@@ -10,6 +10,7 @@ from typing import Any
 
 from kb_cli.core.doc_utils import find_doc_dir, utc_now_iso
 from kb_cli.core.envelope import EXIT_ERROR, KBError
+from kb_cli.core.index import run_index
 from kb_cli.core.sources import load_sync_state, save_sync_state
 
 
@@ -98,6 +99,7 @@ def merge_doc(
                     item["status"] = "done"
                     item["updated_at"] = utc_now_iso()
         save_sync_state(root, state)
+        run_index(root, rebuild=False)
 
         return {
             "doc_id": doc_id,
@@ -128,6 +130,7 @@ def merge_doc(
                 item["status"] = "done"
                 item["updated_at"] = utc_now_iso()
     save_sync_state(root, state)
+    run_index(root, rebuild=False)
 
     return {
         "doc_id": doc_id,
@@ -186,6 +189,7 @@ def review_doc(
 
     gov["revision"] = int(gov.get("revision", 1)) + 1
     _atomic_write_json(meta_path, meta)
+    run_index(root, rebuild=False)
 
     return {
         "doc_id": doc_id,

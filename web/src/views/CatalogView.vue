@@ -84,6 +84,7 @@
             :columns="columns"
             :data="docs"
             :loading="loading"
+            :scroll-x="744"
             :row-key="(r: any) => r.doc_id"
             v-model:checked-row-keys="checkedRowKeys"
           />
@@ -294,23 +295,41 @@ async function submitBatchExtract() {
 }
 
 const columns = [
-  { type: 'selection' as const },
+  { type: 'selection' as const, width: 44 },
   {
     title: '文档标题',
     key: 'title',
+    minWidth: 220,
+    ellipsis: { tooltip: true },
     render: (row: any) =>
       h(
         NButton,
-        { text: true, type: 'primary', onClick: () => router.push(`/docs/${row.doc_id}`) },
+        {
+          text: true,
+          type: 'primary',
+          style: 'max-width: 100%; justify-content: flex-start;',
+          onClick: () => router.push(`/docs/${row.doc_id}`),
+        },
         { default: () => row.title || row.doc_id },
       ),
   },
-  { title: '分类/场景', key: 'cat', render: (row: any) => `${row.category}/${row.scenario}` },
-  { title: '状态', key: 'status', width: 95, render: (row: any) => h(NTag, { size: 'small' }, { default: () => row.status }) },
+  {
+    title: '分类/场景',
+    key: 'cat',
+    width: 210,
+    ellipsis: { tooltip: true },
+    render: (row: any) => {
+      const catObj = taxonomy.value?.categories?.[row.category]
+      const catLabel = catObj?.label || row.category
+      const scnLabel = catObj?.scenarios?.[row.scenario]?.label || row.scenario
+      return `${catLabel} / ${scnLabel}`
+    },
+  },
+  { title: '状态', key: 'status', width: 90, render: (row: any) => h(NTag, { size: 'small' }, { default: () => row.status }) },
   {
     title: '萃取状态',
     key: 'llm_processing_state',
-    width: 130,
+    width: 120,
     render: (row: any) =>
       h(
         NTag,
@@ -321,7 +340,7 @@ const columns = [
         { default: () => row.llm_processing_state || 'not_processed' },
       ),
   },
-  { title: 'Rev', key: 'revision', width: 65 },
+  { title: 'Rev', key: 'revision', width: 60 },
 ]
 
 onMounted(loadCatalog)

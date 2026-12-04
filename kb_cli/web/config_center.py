@@ -26,7 +26,6 @@ CONFIG_FILES = {
 EFFECTIVE_SCOPES = {
     "workspace": {
         "search": "Applies to the next search/browse query.",
-        "llm": "Applies to the next Q&A / analyze call.",
         "extraction": "Applies to newly submitted extraction jobs; queued/running jobs keep their snapshot.",
         "web.port": "Applies on the next 'kb-cli web' startup.",
     },
@@ -195,23 +194,76 @@ def validate_config_draft(
         if port is not None:
             if not isinstance(port, int) or port < 1 or port > 65535:
                 errors.append({"field": "web.port", "message": "web.port must be an integer between 1 and 65535."})
-        llm = proposed_plain.get("llm") or {}
-        if "api_key" in llm and llm["api_key"]:
-            errors.append({"field": "llm.api_key", "message": "Plaintext llm.api_key is forbidden; use llm.api_key_env."})
         enh = proposed_plain.get("extraction") or {}
         mcj = enh.get("max_concurrent_jobs")
         if mcj is not None and (not isinstance(mcj, int) or mcj < 1):
             errors.append({"field": "extraction.max_concurrent_jobs", "message": "max_concurrent_jobs must be >= 1."})
         available_skills = set(_list_available_skills(root))
-        for pid, pval in (enh.get("profiles") or {}).items():
+        profiles = enh.get("profiles") or {}
+        for pid, pval in profiles.items():
             if not isinstance(pval, dict):
                 errors.append({"field": f"extraction.profiles.{pid}", "message": "Profile must be a mapping."})
                 continue
             for sid in pval.get("skills") or []:
                 if available_skills and sid not in available_skills:
                     warnings.append(f"Profile '{pid}' references skill '{sid}' not found in skills/extraction/.")
+        try:
+            tax_cfg = load_taxonomy(root)
+        except Exception:
+            tax_cfg = {}
+        valid_profile_ids = set(profiles.keys())
+        for ck, cv in (tax_cfg.get("categories") or {}).items():
+            if not isinstance(cv, dict):
+                continue
+            for sk, sv in (cv.get("scenarios") or {}).items():
+                if not isinstance(sv, dict):
+                    continue
+                ep = sv.get("extraction_profile")
+                if ep and ep not in valid_profile_ids:
+                    errors.append(
+                        {
+                            "field": "extraction.profiles",
+                            "message": (
+                                f"Cannot remove extraction profile '{ep}' while it is referenced by "
+                                f"'{ck}/{sk}' in rules/taxonomy.yaml; unbind or reassign that doc type first."
+                            ),
+                        }
+                    )
 
     elif config_id == "sources":
+        # Normalize legacy 'id'/'type' keys on CommentedMap before validation & YAML serialization
+        raw_sources = doc.get("sources")
+        if isinstance(raw_sources, list):
+            for idx, raw_src in enumerate(raw_sources):
+                if not isinstance(raw_src, dict):
+                    continue
+                if "id" in raw_src:
+                    if "source_id" in raw_src and raw_src["source_id"] != raw_src["id"]:
+                        errors.append(
+                            {
+                                "field": f"sources[{idx}].source_id",
+                                "message": "Conflicting 'id' and 'source_id' fields; use 'source_id' only.",
+                            }
+                        )
+                    else:
+                        if not raw_src.get("source_id"):
+                            raw_src["source_id"] = raw_src["id"]
+                        del raw_src["id"]
+                if "type" in raw_src:
+                    if "source_type" in raw_src and raw_src["source_type"] != raw_src["type"]:
+                        errors.append(
+                            {
+                                "field": f"sources[{idx}].source_type",
+                                "message": "Conflicting 'type' and 'source_type' fields; use 'source_type' only.",
+                            }
+                        )
+                    else:
+                        if not raw_src.get("source_type"):
+                            raw_src["source_type"] = raw_src["type"]
+                        del raw_src["type"]
+            proposed_plain = _to_plain(doc)
+            proposed_yaml = _dump_yaml_str(y, doc)
+
         try:
             tax_cfg = load_taxonomy(root)
         except Exception:
@@ -227,13 +279,21 @@ def validate_config_draft(
             if not isinstance(src, dict):
                 errors.append({"field": f"sources[{idx}]", "message": "Source entry must be a mapping."})
                 continue
-            sid = src.get("source_id") or src.get("id")
+            sid = src.get("source_id")
             if not sid or not isinstance(sid, str):
                 errors.append({"field": f"sources[{idx}].source_id", "message": "Source 'source_id' is required."})
             elif sid in seen_ids:
                 errors.append({"field": f"sources[{idx}].source_id", "message": f"Duplicate source_id '{sid}'."})
             else:
                 seen_ids.add(sid)
+            stype = src.get("source_type")
+            if not stype or stype not in ("git", "local_dir"):
+                errors.append(
+                    {
+                        "field": f"sources[{idx}].source_type",
+                        "message": "Source 'source_type' is required and must be 'git' or 'local_dir'.",
+                    }
+                )
             for k, v in src.items():
                 if str(k).lower() in FORBIDDEN_SECRET_KEYS and v:
                     errors.append({"field": f"sources[{idx}].{k}", "message": f"Plaintext credential '{k}' is forbidden; use auth_env."})

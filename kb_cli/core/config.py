@@ -15,12 +15,6 @@ DEFAULT_KB_CLI_YAML = """version: "1.1"
 search:
   default_status: "published"
   include_needs_review: true
-llm:
-  provider: "openai_compatible"
-  base_url: "http://127.0.0.1:8000/v1"
-  model: "gpt-4o-mini"
-  api_key_env: "KB_LLM_API_KEY"
-  timeout_sec: 60
 extraction:
   max_concurrent_jobs: 1
   profiles: {}

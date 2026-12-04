@@ -25,15 +25,41 @@
             <strong>#{{ idx + 1 }} {{ src.source_id || '(未命名)' }}</strong>
             <n-button size="tiny" type="error" @click="sourcesDraft.splice(idx, 1)">删除</n-button>
           </n-space>
-          <n-form label-placement="left" label-width="110" size="small">
+          <n-form label-placement="left" label-width="140" size="small">
             <n-form-item label="ID (source_id)"><n-input v-model:value="src.source_id" /></n-form-item>
             <n-form-item label="类型 (source_type)">
-              <n-select v-model:value="src.source_type" :options="['git', 'local_dir', 'export', 'upload'].map((v) => ({ label: v, value: v }))" />
+              <n-select v-model:value="src.source_type" :options="['git', 'local_dir', 'upload'].map((v) => ({ label: v, value: v }))" />
             </n-form-item>
             <n-form-item v-if="src.source_type === 'git'" label="Git URL"><n-input v-model:value="src.url" /></n-form-item>
             <n-form-item v-if="src.source_type === 'git'" label="Branch"><n-input v-model:value="src.branch" /></n-form-item>
-            <n-form-item v-if="src.source_type !== 'git'" label="本地路径"><n-input v-model:value="src.path" /></n-form-item>
+            <n-form-item v-if="src.source_type !== 'git'" :label="src.source_type === 'upload' ? '上传目录' : '本地路径'">
+              <n-input
+                v-model:value="src.path"
+                :placeholder="src.source_type === 'upload' ? `默认 kb/sources/files/${src.source_id || '<source_id>'}` : ''"
+              />
+            </n-form-item>
             <n-form-item label="凭据引用 (auth_env)"><n-input v-model:value="src.auth_env" placeholder="如 KB_GIT_TOKEN" /></n-form-item>
+            <n-form-item label="路径映射">
+              <div style="width: 100%">
+                <div
+                  v-for="(pm, pIdx) in (src.path_mappings || [])"
+                  :key="pIdx"
+                  style="display: flex; gap: 8px; align-items: center; margin-bottom: 6px"
+                >
+                  <n-input v-model:value="pm.glob" placeholder="Glob 模式，如 **/*.md" style="flex: 1; min-width: 160px" />
+                  <n-select
+                    v-model:value="pm.doc_type"
+                    filterable
+                    :consistent-menu-width="false"
+                    placeholder="选择知识类型"
+                    :options="docTypeSelectOptions"
+                    style="flex: 1.4; min-width: 280px"
+                  />
+                  <n-button size="tiny" type="error" @click="src.path_mappings.splice(pIdx, 1)">删除</n-button>
+                </div>
+                <n-button size="tiny" @click="addPathMapping(src)">+ 新增路径映射</n-button>
+              </div>
+            </n-form-item>
           </n-form>
         </n-card>
       </n-tab-pane>
@@ -108,8 +134,8 @@
         </n-card>
       </n-tab-pane>
 
-      <!-- Tab 4: Search / LLM / Web -->
-      <n-tab-pane name="runtime" tab="检索、问答与 Web (kb-cli.yaml)">
+      <!-- Tab 4: Search / Web -->
+      <n-tab-pane name="runtime" tab="检索与 Web (kb-cli.yaml)">
         <n-space justify="space-between" align="center" style="margin-bottom: 10px">
           <span>文件：<code>{{ states.workspace?.file_path }}</code> | Revision: <code>{{ states.workspace?.config_revision?.slice(0, 12) }}</code></span>
           <n-button size="small" type="primary" @click="validateAndPreview('workspace', runtimeDraft)">校验并预览 YAML Diff</n-button>
@@ -126,11 +152,6 @@
           <n-form-item label="包含待审核 (include_needs_review)">
             <n-switch v-model:value="runtimeDraft.search.include_needs_review" />
           </n-form-item>
-          <n-h4>问答模型 (llm)</n-h4>
-          <n-form-item label="Base URL"><n-input v-model:value="runtimeDraft.llm.base_url" /></n-form-item>
-          <n-form-item label="Model"><n-input v-model:value="runtimeDraft.llm.model" /></n-form-item>
-          <n-form-item label="API Key Env"><n-input v-model:value="runtimeDraft.llm.api_key_env" /></n-form-item>
-          <n-form-item label="Timeout (sec)"><n-input-number v-model:value="runtimeDraft.llm.timeout_sec" :min="1" /></n-form-item>
         </n-form>
       </n-tab-pane>
     </n-tabs>
@@ -209,7 +230,6 @@ const extractionDraft = reactive<{ max_concurrent_jobs: number; profiles: Record
 const runtimeDraft = reactive<any>({
   web: { port: 8765 },
   search: { default_status: 'published', include_needs_review: true },
-  llm: { provider: 'openai_compatible', base_url: '', model: '', api_key_env: 'KB_LLM_API_KEY', timeout_sec: 60 },
 })
 
 const previewOpen = ref(false)
@@ -220,6 +240,22 @@ const previewResult = ref<any>(null)
 const profileSelectOptions = computed(() =>
   Object.keys(extractionDraft.profiles || {}).map((p) => ({ label: p, value: p })),
 )
+const docTypeSelectOptions = computed(() => {
+  const groups: Array<{ type: 'group'; label: string; key: string; children: Array<{ label: string; value: string }> }> = []
+  for (const [ck, cv] of Object.entries(taxonomyDraft.value || {})) {
+    const catLabel = (cv as any)?.label || ck
+    const children: Array<{ label: string; value: string }> = []
+    for (const [sk, sv] of Object.entries((cv as any)?.scenarios || {})) {
+      const scnLabel = (sv as any)?.label || sk
+      const val = `${ck}/${sk}`
+      children.push({ label: `${scnLabel} (${val})`, value: val })
+    }
+    if (children.length) {
+      groups.push({ type: 'group', label: `${catLabel} (${ck})`, key: ck, children })
+    }
+  }
+  return groups
+})
 const skillSelectOptions = computed(() =>
   (states.workspace?.options?.skills || []).map((s: string) => ({ label: s, value: s })),
 )
@@ -247,6 +283,9 @@ async function loadAllConfigs() {
         normalized.source_type = normalized.type
         delete normalized.type
       }
+      if (!Array.isArray(normalized.path_mappings)) {
+        normalized.path_mappings = []
+      }
       return normalized
     })
     taxonomyDraft.value = JSON.parse(JSON.stringify(tax.data?.categories || {}))
@@ -264,7 +303,6 @@ async function loadAllConfigs() {
 
     Object.assign(runtimeDraft.web, { port: 8765, ...(ws.data?.web || {}) })
     Object.assign(runtimeDraft.search, { default_status: 'published', include_needs_review: true, ...(ws.data?.search || {}) })
-    Object.assign(runtimeDraft.llm, { provider: 'openai_compatible', base_url: '', model: '', api_key_env: 'KB_LLM_API_KEY', timeout_sec: 60, ...(ws.data?.llm || {}) })
   } catch (e: any) {
     message.error(e.message || '加载配置失败')
   } finally {
@@ -272,8 +310,24 @@ async function loadAllConfigs() {
   }
 }
 
+function firstDefaultDocType(): string {
+  return docTypeSelectOptions.value[0]?.children?.[0]?.value || 'product_doc/requirement_spec'
+}
+
 function addSourceEntry() {
-  sourcesDraft.value.push({ source_id: `source-${sourcesDraft.value.length + 1}`, source_type: 'local_dir', path: '' })
+  sourcesDraft.value.push({
+    source_id: `source-${sourcesDraft.value.length + 1}`,
+    source_type: 'local_dir',
+    path: '',
+    path_mappings: [{ glob: '**/*.md', doc_type: firstDefaultDocType() }],
+  })
+}
+
+function addPathMapping(src: any) {
+  if (!Array.isArray(src.path_mappings)) {
+    src.path_mappings = []
+  }
+  src.path_mappings.push({ glob: '**/*.md', doc_type: firstDefaultDocType() })
 }
 
 const newProfileId = ref('')

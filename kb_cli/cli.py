@@ -775,7 +775,7 @@ def cmd_search(
                 include_needs_review=nr,
                 regex=regex,
             )
-        lines = [f"- {h['doc_id']} ({h['heading']} L{h['matched_lines']}): {h['title']}" for h in data["hits"]]
+        lines = [f"- {h['doc_id']} [{h.get('file', 'doc.md')}] ({h['heading']} L{h['matched_lines']}): {h['title']}" for h in data["hits"]]
         emit_response(
             json_mode=json_mode,
             command="search",
@@ -802,6 +802,7 @@ def cmd_search(
 def cmd_fetch(
     ctx: typer.Context,
     doc_id: str = typer.Argument(..., help="Document ID to fetch."),
+    file: str = typer.Option("doc.md", "--file", help="Target file: doc.md or extraction.md."),
     section: str | None = typer.Option(None, "--section", help="Section anchor or heading."),
     lines: str | None = typer.Option(None, "--lines", help="Line range A-B."),
     revision: int | None = typer.Option(None, "--revision", help="Expected revision for optimistic check."),
@@ -824,6 +825,7 @@ def cmd_fetch(
             data, gen_id = fetch_doc(
                 ws,
                 doc_id=doc_id,
+                file=file,
                 section=section,
                 lines=lines,
                 revision=revision,

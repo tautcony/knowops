@@ -32,12 +32,6 @@ web:
 search:
   default_status: "published"
   include_needs_review: true # keep reviewable
-llm:
-  provider: "openai_compatible"
-  base_url: "http://127.0.0.1:8000/v1"
-  model: "gpt-4o-mini"
-  api_key_env: "KB_LLM_API_KEY"
-  timeout_sec: 60
 extraction:
   max_concurrent_jobs: 1
   profiles:
@@ -531,3 +525,320 @@ def test_git_sync_ref_isolation_and_full_deletion_tracking(tmp_path: Path) -> No
     full_items = load_sync_state(ws)["sources"]["git-src"]["items"]
     b_item = next(v for v in full_items.values() if v.get("rel_path") == "b.md")
     assert b_item["status"] == "deleted"
+
+
+def test_web_save_uses_extract_sections_and_search_succeeds(tmp_path: Path) -> None:
+    ws, doc_id = _setup_workspace(tmp_path)
+    client = TestClient(create_app(ws))
+
+    doc = client.get(f"/api/docs/{doc_id}").json()
+    rev = doc["meta"]["governance"]["revision"]
+
+    put_res = client.put(
+        f"/api/docs/{doc_id}",
+        json={
+            "expected_revision": rev,
+            "content": "# Auth Spec\n\n## Token Rotation\nUniqueMarkerAlpha rotation rule.\n",
+        },
+    )
+    assert put_res.status_code == 200
+    updated_doc = client.get(f"/api/docs/{doc_id}").json()
+    sections = updated_doc["meta"]["sections"]
+    assert sections and "heading" in sections[0] and "anchor" in sections[0]
+
+    search_res = client.get("/api/search", params={"q": "UniqueMarkerAlpha"})
+    assert search_res.status_code == 200
+    hits = search_res.json()["hits"]
+    assert len(hits) == 1
+    assert hits[0]["doc_id"] == doc_id
+    assert hits[0]["heading"] == "Token Rotation"
+    assert hits[0]["file"] == "doc.md"
+
+
+def test_web_merge_rejects_stale_base_fingerprint_and_marks_superseded(tmp_path: Path) -> None:
+    ws, doc_id = _setup_workspace(tmp_path)
+    client = TestClient(create_app(ws))
+
+    doc = client.get(f"/api/docs/{doc_id}").json()
+    rev = doc["meta"]["governance"]["revision"]
+    put_lock = client.put(f"/api/docs/{doc_id}", json={"expected_revision": rev, "lock_human_edits": True})
+    rev = put_lock.json()["revision"]
+
+    sub = client.post(
+        "/api/extraction/jobs",
+        json={"docs": [{"doc_id": doc_id, "expected_revision": rev}], "profile_id": "project-knowledge", "mode": "submit"},
+    )
+    assert sub.status_code == 202
+    job_id = sub.json()["results"][0]["job_id"]
+
+    # Simulate worker producing candidate.validated.json and moving job to pending_merge
+    from kb_cli.web.extraction_store import extraction_job_dir, open_jobs_db
+
+    sdir = extraction_job_dir(ws, job_id)
+    sdir.mkdir(parents=True, exist_ok=True)
+    (sdir / "candidate.validated.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "items": [{"kind": "fact", "title": "Old Rule", "content": "From old base.", "evidences": []}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    conn = open_jobs_db(ws)
+    try:
+        conn.execute("UPDATE extraction_jobs SET status = 'pending_merge', phase = 'publish' WHERE job_id = ?", (job_id,))
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Modify base document after job entered pending_merge
+    latest_doc = client.get(f"/api/docs/{doc_id}").json()
+    latest_rev = latest_doc["meta"]["governance"]["revision"]
+    edit_res = client.put(
+        f"/api/docs/{doc_id}",
+        json={"expected_revision": latest_rev, "content": "# Auth Spec\n\n## Updated\nChanged body.\n"},
+    )
+    assert edit_res.status_code == 200
+    newest_rev = edit_res.json()["revision"]
+
+    # Attempting to merge with latest revision must fail 409 VERSION_CONFLICT
+    merge_res = client.post(
+        f"/api/docs/{doc_id}/merge",
+        json={"expected_revision": newest_rev, "action": "accept_proposed", "job_id": job_id},
+    )
+    assert merge_res.status_code == 409
+    assert merge_res.json()["detail"]["code"] == "VERSION_CONFLICT"
+
+    job_after = client.get(f"/api/extraction/jobs/{job_id}").json()["job"]
+    assert job_after["status"] == "superseded"
+
+
+def test_custom_merge_syncs_extraction_json_and_search_fetch_coordinates_and_staleness(tmp_path: Path) -> None:
+    from kb_cli.core.query import fetch_doc, search_docs
+
+    ws, doc_id = _setup_workspace(tmp_path)
+    client = TestClient(create_app(ws))
+
+    doc = client.get(f"/api/docs/{doc_id}").json()
+    rev = doc["meta"]["governance"]["revision"]
+    put_lock = client.put(f"/api/docs/{doc_id}", json={"expected_revision": rev, "lock_human_edits": True})
+    rev = put_lock.json()["revision"]
+
+    sub = client.post(
+        "/api/extraction/jobs",
+        json={"docs": [{"doc_id": doc_id, "expected_revision": rev}], "profile_id": "project-knowledge", "mode": "submit"},
+    )
+    assert sub.status_code == 202
+    job_id = sub.json()["results"][0]["job_id"]
+
+    from kb_cli.web.extraction_store import extraction_job_dir, open_jobs_db
+
+    sdir = extraction_job_dir(ws, job_id)
+    sdir.mkdir(parents=True, exist_ok=True)
+    (sdir / "candidate.validated.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "items": [
+                    {
+                        "kind": "fact",
+                        "title": "Original Agent Title",
+                        "content": "Original agent content.",
+                        "evidences": [{"input_id": "primary", "start_line": 1, "end_line": 2, "quote": "Auth"}],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    conn = open_jobs_db(ws)
+    try:
+        conn.execute("UPDATE extraction_jobs SET status = 'pending_merge', phase = 'publish' WHERE job_id = ?", (job_id,))
+        conn.commit()
+    finally:
+        conn.close()
+
+    cur_rev = client.get(f"/api/docs/{doc_id}").json()["meta"]["governance"]["revision"]
+    custom_md = (
+        "<!-- kb-cli:extraction:start -->\n"
+        "## Agent 知识提炼\n\n"
+        "### 业务规则与约束\n\n"
+        "- **Human Edited Title**：EditedRuleToken99 content.\n"
+        '  - 依据：`primary` L1-L2 — "Auth"\n'
+        "<!-- kb-cli:extraction:end -->\n"
+    )
+    merge_res = client.post(
+        f"/api/docs/{doc_id}/merge",
+        json={"expected_revision": cur_rev, "action": "custom", "job_id": job_id, "merged_content": custom_md},
+    )
+    assert merge_res.status_code == 200
+
+    after_doc = client.get(f"/api/docs/{doc_id}").json()
+    assert after_doc["llm_processing_state"] == "current"
+    assert after_doc["extraction"]["items"][0]["title"] == "Human Edited Title"
+    assert "EditedRuleToken99" in after_doc["extraction"]["items"][0]["content"]
+
+    # Search hits extraction.md with extraction.md coordinates that fetch_doc can read
+    search_data, _ = search_docs(ws, query="EditedRuleToken99")
+    assert len(search_data["hits"]) == 1
+    hit = search_data["hits"][0]
+    assert hit["file"] == "extraction.md"
+    assert hit["heading"] == "业务规则与约束"
+    line_no = hit["matched_lines"][0]
+    fetched, _ = fetch_doc(ws, doc_id=doc_id, file=hit["file"], lines=f"{line_no}-{line_no}")
+    assert "EditedRuleToken99" in fetched["content"]
+
+    # Updating doc.md makes extraction stale -> excluded from search, but still marked stale in detail
+    cur_rev2 = after_doc["meta"]["governance"]["revision"]
+    upd_res = client.put(
+        f"/api/docs/{doc_id}",
+        json={"expected_revision": cur_rev2, "content": "# Auth Spec\n\n## New Body\nFreshBodyToken.\n"},
+    )
+    assert upd_res.status_code == 200
+    assert upd_res.json()["llm_processing_state"] == "stale"
+
+    stale_search, _ = search_docs(ws, query="EditedRuleToken99")
+    assert stale_search["hits"] == []
+
+
+def test_config_center_blocks_deleting_bound_profile_and_normalizes_legacy_source_fields(tmp_path: Path) -> None:
+    ws, _ = _setup_workspace(tmp_path)
+    client = TestClient(create_app(ws))
+
+    # Bind project-knowledge in taxonomy
+    tax_get = client.get("/api/config/taxonomy").json()
+    cats = json.loads(json.dumps(tax_get["data"]["categories"]))
+    cats["product_doc"]["scenarios"]["requirement_spec"]["extraction_profile"] = "project-knowledge"
+    assert client.patch(
+        "/api/config/taxonomy",
+        json={"expected_config_revision": tax_get["config_revision"], "patch": {"categories": cats}},
+    ).status_code == 200
+
+    # Attempt to delete bound profile from workspace -> 400
+    ws_get = client.get("/api/config/workspace").json()
+    new_enh = json.loads(json.dumps(ws_get["data"]["extraction"]))
+    new_enh["profiles"].pop("project-knowledge", None)
+    del_res = client.patch(
+        "/api/config/workspace",
+        json={"expected_config_revision": ws_get["config_revision"], "patch": {"extraction": new_enh}},
+    )
+    assert del_res.status_code == 400
+    errs = del_res.json()["detail"]["errors"]
+    assert any("project-knowledge" in e["message"] and "product_doc/requirement_spec" in e["message"] for e in errs)
+
+    # Legacy id/type submitted to /api/config/sources is normalized to source_id/source_type
+    src_get = client.get("/api/config/sources").json()
+    patch_src = client.patch(
+        "/api/config/sources",
+        json={
+            "expected_config_revision": src_get["config_revision"],
+            "data": {
+                "sources": [
+                    {
+                        "id": "legacy-src",
+                        "type": "local_dir",
+                        "path": str(ws / "local_src"),
+                        "path_mappings": [{"glob": "**/*.md", "doc_type": "product_doc/requirement_spec"}],
+                    }
+                ]
+            },
+        },
+    )
+    assert patch_src.status_code == 200
+    saved_src = patch_src.json()["data"]["sources"][0]
+    assert saved_src["source_id"] == "legacy-src"
+    assert saved_src["source_type"] == "local_dir"
+    assert "id" not in saved_src
+    assert "type" not in saved_src
+
+    sources_list = client.get("/api/sources")
+    assert sources_list.status_code == 200
+    assert sources_list.json()["sources"][0]["source_id"] == "legacy-src"
+
+
+def test_validation_report_refresh_returns_violations_and_cli_review_updates_index(tmp_path: Path) -> None:
+    from kb_cli.core.doc_utils import find_doc_dir
+    from kb_cli.core.merge_review import review_doc
+    from kb_cli.core.query import fetch_doc, search_docs
+
+    ws, doc_id = _setup_workspace(tmp_path)
+    client = TestClient(create_app(ws))
+
+    # 1. CLI review updates index immediately so search + fetch with returned revision works
+    rev_res = review_doc(ws, doc_id=doc_id, status="published", owner="alice")
+    assert rev_res["status"] == "published"
+    hits = search_docs(ws, query="Expense", status="published")[0]["hits"]
+    assert len(hits) == 1
+    assert hits[0]["revision"] == rev_res["revision"]
+    fetched, _ = fetch_doc(ws, doc_id=doc_id, revision=hits[0]["revision"])
+    assert fetched["status"] == "published"
+
+    # 2. Introduce a validation violation on disk (missing summary) and verify refresh=true returns 200 with violations
+    ddir = find_doc_dir(ws, doc_id)
+    assert ddir is not None
+    meta_path = ddir / "doc.meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["summary"] = ""
+    meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    rep_res = client.get("/api/reports/validation?refresh=true")
+    assert rep_res.status_code == 200
+    val = rep_res.json()["validation"]
+    assert val["passed"] is False
+    assert val["violation_count"] >= 1
+
+
+def test_upload_source_type_sync_and_file_upload(tmp_path: Path) -> None:
+    from kb_cli.core.sources import add_source, list_sources
+    from kb_cli.core.sync import sync_sources
+
+    ws, _ = _setup_workspace(tmp_path)
+    added = add_source(ws, source_id="manual-uploads", source_type="upload")
+    assert added["source_type"] == "upload"
+    assert added["path"] == "kb/sources/files/manual-uploads"
+    assert (ws / "kb/sources/files/manual-uploads").is_dir()
+
+    # Syncing an empty upload source succeeds
+    empty_sync = sync_sources(ws, source_id="manual-uploads")
+    assert empty_sync["sources"][0]["source_id"] == "manual-uploads"
+
+    client = TestClient(create_app(ws))
+
+    # Reject path traversal on upload endpoint
+    bad_upload = client.post(
+        "/api/sources/manual-uploads/upload",
+        files={"file": ("../evil.md", b"# Evil", "text/markdown")},
+    )
+    assert bad_upload.status_code == 400
+    assert bad_upload.json()["detail"]["code"] == "PATH_TRAVERSAL"
+
+    # Valid upload writes into upload dir and runs pipeline
+    good_upload = client.post(
+        "/api/sources/manual-uploads/upload",
+        files={"file": ("uploaded_guide.md", b"# Uploaded Guide\n\nHello upload.", "text/markdown")},
+    )
+    assert good_upload.status_code == 200
+    payload = good_upload.json()
+    assert payload["ok"] is True
+    assert payload["filename"] == "uploaded_guide.md"
+    assert (ws / "kb/sources/files/manual-uploads/uploaded_guide.md").is_file()
+
+    listed = list_sources(ws)
+    upload_entry = next(s for s in listed if s["source_id"] == "manual-uploads")
+    assert upload_entry["source_type"] == "upload"
+    assert upload_entry["path"] == "kb/sources/files/manual-uploads"
+
+
+def test_default_config_excludes_llm(tmp_path: Path) -> None:
+    from kb_cli.core.config import DEFAULT_KB_CLI_YAML, load_config
+
+    assert "llm:" not in DEFAULT_KB_CLI_YAML
+    ws, _ = _setup_workspace(tmp_path)
+    cfg = load_config(ws)
+    assert "llm" not in cfg
+    client = TestClient(create_app(ws))
+    ws_cfg = client.get("/api/config/workspace")
+    assert ws_cfg.status_code == 200
+    assert "llm" not in ws_cfg.json()["data"]
+    assert "llm" not in ws_cfg.json()["effective_scope"]
