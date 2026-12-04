@@ -1,7 +1,7 @@
 <template>
   <n-config-provider>
     <n-message-provider>
-      <n-layout has-sider style="min-height: 100vh">
+      <n-layout has-sider style="height: 100dvh; overflow: hidden">
         <n-layout-sider
           bordered
           collapse-mode="width"
@@ -44,8 +44,14 @@
             </div>
           </nav>
         </n-layout-sider>
-        <n-layout>
-          <n-layout-header bordered style="padding: 10px 20px; display: flex; justify-content: space-between; align-items: center">
+        <n-layout
+          style="height: 100%"
+          content-style="display: flex; flex-direction: column; height: 100%; overflow: hidden"
+        >
+          <n-layout-header
+            bordered
+            style="flex: 0 0 auto; padding: 10px 20px; display: flex; justify-content: space-between; align-items: center"
+          >
             <span style="font-size: 13px; color: #555">
               工作区：<code>{{ wsStore.workspaceRoot || '加载中...' }}</code>
             </span>
@@ -55,7 +61,10 @@
               </n-tag>
             </n-space>
           </n-layout-header>
-          <n-layout-content style="padding: 18px 24px">
+          <n-layout-content
+            style="flex: 1; min-height: 0"
+            content-style="padding: 18px 24px; min-height: 100%; box-sizing: border-box"
+          >
             <router-view />
           </n-layout-content>
         </n-layout>
@@ -118,13 +127,12 @@ body {
 }
 .n-layout-sider.app-sidebar {
   height: 100dvh;
-  position: sticky;
-  top: 0;
 }
 .sidebar-nav {
   display: flex;
   flex-direction: column;
-  min-height: calc(100dvh - 24px);
+  height: 100%;
+  box-sizing: border-box;
   padding: 12px 10px;
 }
 .brand {
