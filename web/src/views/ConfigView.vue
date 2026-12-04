@@ -869,7 +869,7 @@ function buildCleanProfile(p: any) {
   const out: Record<string, any> = {
     agent: p.agent || 'acp',
     model: p.model || '',
-    skills: Array.isArray(p.skills) ? p.skills : [],
+    skills: Array.isArray(p.skills) ? p.skills : ['extract-project-knowledge', 'verify-source-evidence'],
     timeout_sec: p.timeout_sec ?? 1800,
     max_attempts: p.max_attempts ?? 3,
     prompt: p.prompt ?? '',
@@ -936,7 +936,7 @@ function addProfile() {
     tools: '',
     system_prompt: '',
     prompt: '',
-    skills: [],
+    skills: ['extract-project-knowledge', 'verify-source-evidence'],
     timeout_sec: 1800,
     max_attempts: 3,
     max_concurrency: null,

@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 
 from kb_cli.core.config import load_config, load_taxonomy
 from kb_cli.core.doc_utils import find_doc_dir, sha256_text, utc_now_iso
-from kb_cli.core.extraction.profiles import list_extraction_skills, resolve_profile
+from kb_cli.core.extraction.profiles import list_extraction_skills, resolve_profile, resolve_profile_skills
 from kb_cli.core.extraction.queue import _create_job_snapshot
 from kb_cli.core.extraction.state import compute_base_fingerprint, strip_extraction_section
 from kb_cli.core.pricing import calculate_job_cost, load_pricing_state
@@ -327,7 +327,7 @@ def api_submit_jobs(
                 continue
 
             profile = profiles[pid]
-            skill_ids = list(profile.get("skills") or [])
+            skill_ids = resolve_profile_skills(profile.get("skills"))
             skills_contents = {sid: all_skills.get(sid, "") for sid in skill_ids}
             prof_obj = resolve_profile(
                 root,

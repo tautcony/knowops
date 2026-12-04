@@ -32,6 +32,16 @@ class ResolvedProfile:
     profile_version: str = ""
 
 
+DEFAULT_EXTRACTION_SKILLS: tuple[str, ...] = ("extract-project-knowledge", "verify-source-evidence")
+
+
+def resolve_profile_skills(raw_skills: Any) -> list[str]:
+    """Return configured skill IDs, defaulting to built-in extraction + verification skills when omitted."""
+    if raw_skills is None:
+        return list(DEFAULT_EXTRACTION_SKILLS)
+    return [str(s).strip() for s in raw_skills if str(s).strip()]
+
+
 def _builtin_skills_root() -> Path:
     return Path(__file__).resolve().parents[2] / "resources" / "skills" / "extraction"
 
@@ -168,7 +178,7 @@ def resolve_profile(
     system_prompt = str(raw.get("system_prompt") or "").strip()
     prompt = str(raw.get("prompt") or raw.get("startup_prompt") or "").strip()
     tools = str(raw.get("tools") or "").strip()
-    skills = [str(s) for s in (raw.get("skills") or [])]
+    skills = resolve_profile_skills(raw.get("skills"))
     timeout_sec = int(raw.get("timeout_sec") or 1800)
     max_attempts = int(raw.get("max_attempts") or 3)
     max_concurrency = int(raw.get("max_concurrency") or enh.get("max_concurrent_jobs") or 1)

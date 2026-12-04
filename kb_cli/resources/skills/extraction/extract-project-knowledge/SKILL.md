@@ -27,11 +27,14 @@ description: 从 kb-cli 任务快照中的脱敏文档与源代码里，提炼�
 
 ## 交付候选结果
 
-在快照根目录写入 `candidate.json`。如果 Agent 无法写文件，则直接返回该 JSON 对象。使用 `schema_version: "1.0"` 和非空的 `items` 数组。每个条目包含 `kind`、`title`、`content` 和 `evidences`。例如，假设 `primary` 第 7 行存在匹配文本：
+在快照根目录写入 `candidate.json`。如果 Agent 无法写文件，则直接返回该 JSON 对象。使用 `schema_version: "1.0"`、文档级 `suggested_tags`（数组）以及非空的 `items` 数组。每个条目包含 `kind`、`title`、`content` 和 `evidences`（可选 `tags`）。例如，假设 `primary` 第 7 行存在匹配文本：
 
 ```json
 {
   "schema_version": "1.0",
+  "suggested_tags": [
+    "req:business_rule"
+  ],
   "items": [
     {
       "kind": "fact",
@@ -45,6 +48,6 @@ description: 从 kb-cli 任务快照中的脱敏文档与源代码里，提炼�
 }
 ```
 
-结合 `tag_taxonomy.json` 生成文档级的 `suggested_tags` 以及可选的条目级 `tags`。优先使用分类体系中列出的规范小写 `<namespace>:<value>` 标签，例如 `req:interface_contract`。标签可使用字符串，或使用包含 `0` 到 `1` 置信度的 `{"tag": "...", "confidence": 0.0, "reason": "..."}` 对象。仅选择有提炼知识支撑的标签，省略缺乏依据的标签和宽泛的主题标签。
+务必结合 `tag_taxonomy.json` 在顶层输出 `suggested_tags`（如确实没有任何有依据的标签，显式输出 `[]`），也可按需补充条目级 `tags`。优先使用分类体系中列出的规范小写 `<namespace>:<value>` 标签，例如 `req:interface_contract`。标签可使用字符串，或使用包含 `0` 到 `1` 置信度的 `{"tag": "...", "confidence": 0.0, "reason": "..."}` 对象。仅选择有提炼知识支撑的标签，省略缺乏依据的标签和宽泛的主题标签。
 
 交付前，重读所引用的文本片段，核对措辞是否严谨地从片段中推导得出。当任务中包含 `verify-source-evidence` 时，使用它完成最终审查。

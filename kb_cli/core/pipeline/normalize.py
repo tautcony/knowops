@@ -157,17 +157,17 @@ def _render_code_doc(payload: dict[str, Any]) -> str:
             "",
             "## 3. 数据表与外部依赖",
             "",
-            "| 依赖类型 | 目标 | 解析状态 | 位置 |",
-            "|---|---|---|---|",
+            "| 依赖类型 | 目标 | 位置 |",
+            "|---|---|---|",
         ]
     )
     if edges:
         for e in edges[:50]:
             lines.append(
-                f"| `{e['edge_type']}` | `{e['target_name']}` | `{e['resolution_status']}` | `{e['file_path']}:{e['line_no']}` |"
+                f"| `{e['edge_type']}` | `{e['target_name']}` | `{e['file_path']}:{e['line_no']}` |"
             )
     else:
-        lines.append("| 无 | - | - | - |")
+        lines.append("| 无 | - | - |")
 
     lines.extend(
         [

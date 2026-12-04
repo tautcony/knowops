@@ -20,7 +20,7 @@ from kb_cli.core.extraction.agent_adapter import (
     build_pi_cli_command,
     resolve_agent_command,
 )
-from kb_cli.core.extraction.profiles import resolve_skill_dir
+from kb_cli.core.extraction.profiles import resolve_profile_skills, resolve_skill_dir
 
 
 def _parse_pi_list_models(stdout: str) -> list[dict[str, str]]:
@@ -60,7 +60,7 @@ def verify_extraction_profile(
     tools = str(profile.get("tools") or "").strip()
     system_prompt = str(profile.get("system_prompt") or "").strip()
     prompt = str(profile.get("prompt") or profile.get("startup_prompt") or "").strip()
-    skill_ids = [str(s).strip() for s in (profile.get("skills") or []) if str(s).strip()]
+    skill_ids = resolve_profile_skills(profile.get("skills"))
 
     # 1. Agent availability check
     resolved_cmd: list[str] = []
