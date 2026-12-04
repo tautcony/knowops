@@ -189,7 +189,8 @@
           "default": [],
           "items": { "type": "string" }
         },
-        "lock_human_edits": { "type": "boolean" }
+        "lock_human_edits": { "type": "boolean" },
+        "updated_at": { "type": ["string", "null"], "format": "date-time" }
       }
     },
     "curated": {

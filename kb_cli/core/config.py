@@ -87,18 +87,14 @@ def load_taxonomy(root: Path) -> dict[str, Any]:
 
 
 def load_meta_schema(root: Path) -> dict[str, Any]:
-    """Load rules/meta.schema.json (falling back to bundled contract)."""
-    schema_path = root / "rules" / "meta.schema.json"
-    if not schema_path.is_file():
-        schema_path = _resources_dir() / "contracts" / "meta.schema.json"
+    """Load bundled meta.schema.json contract (always matches current kb-cli version)."""
+    schema_path = _resources_dir() / "contracts" / "meta.schema.json"
     return json.loads(schema_path.read_text(encoding="utf-8"))
 
 
 def load_index_schema_sql(root: Path) -> str:
-    """Load rules/index_schema.sql (falling back to bundled contract)."""
-    sql_path = root / "rules" / "index_schema.sql"
-    if not sql_path.is_file():
-        sql_path = _resources_dir() / "contracts" / "index_schema.sql"
+    """Load bundled index_schema.sql contract (always matches current kb-cli version)."""
+    sql_path = _resources_dir() / "contracts" / "index_schema.sql"
     return sql_path.read_text(encoding="utf-8")
 
 

@@ -93,6 +93,10 @@
             "type": "string",
             "pattern": "^[a-z0-9][a-z0-9-]{2,96}$"
           },
+          "status": {
+            "type": "string",
+            "enum": ["confirmed", "draft"]
+          },
           "note": { "type": ["string", "null"] }
         }
       }
@@ -185,7 +189,8 @@
           "default": [],
           "items": { "type": "string" }
         },
-        "lock_human_edits": { "type": "boolean" }
+        "lock_human_edits": { "type": "boolean" },
+        "updated_at": { "type": ["string", "null"], "format": "date-time" }
       }
     },
     "curated": {
