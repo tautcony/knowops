@@ -424,22 +424,22 @@ async def api_upload_source_file(
         raise HTTPException(status_code=400, detail={"code": "PATH_TRAVERSAL", "message": "Invalid upload target path."})
     with workspace_lock(root, exclusive=True):
         target.write_bytes(content)
-        try:
-            result = run_pipeline(root, source_id=source_id, full=full)
-            return {"ok": True, "source_id": source_id, "filename": safe_name, "pending_merge": [], **result}
-        except KBError as exc:
-            if exc.code == "HUMAN_LOCK_CONFLICT":
-                details = exc.details or {}
-                proposed = (details.get("meta") or {}).get("proposed") or []
-                return {
-                    "ok": True,
-                    "source_id": source_id,
-                    "filename": safe_name,
-                    "pending_merge": proposed,
-                    "warning": exc.message,
-                    **details,
-                }
-            raise
+    try:
+        result = run_pipeline(root, source_id=source_id, full=full)
+        return {"ok": True, "source_id": source_id, "filename": safe_name, "pending_merge": [], **result}
+    except KBError as exc:
+        if exc.code == "HUMAN_LOCK_CONFLICT":
+            details = exc.details or {}
+            proposed = (details.get("meta") or {}).get("proposed") or []
+            return {
+                "ok": True,
+                "source_id": source_id,
+                "filename": safe_name,
+                "pending_merge": proposed,
+                "warning": exc.message,
+                **details,
+            }
+        raise
 
 
 @router.get("/catalog")
@@ -903,7 +903,7 @@ def api_add_doc_relation(request: Request, doc_id: str, body: DocRelationRequest
             gov["revision"] = int(gov.get("revision", 1)) + 1
             gov["updated_at"] = utc_now_iso()
             meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-            run_index(root, doc_id=doc_id, rebuild=False)
+            run_index(root, doc_id=doc_id, rebuild=False, materialize_drafts=False)
         return {"ok": True, "relations": meta.get("relations") or [], "revision": meta["governance"]["revision"]}
 
 
@@ -936,7 +936,7 @@ def api_delete_doc_relation(
             gov["revision"] = int(gov.get("revision", 1)) + 1
             gov["updated_at"] = utc_now_iso()
             meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-            run_index(root, doc_id=doc_id, rebuild=False)
+            run_index(root, doc_id=doc_id, rebuild=False, materialize_drafts=False)
         return {"ok": True, "relations": meta.get("relations") or [], "revision": meta["governance"]["revision"]}
 
 
@@ -1440,22 +1440,22 @@ def api_validation_report(request: Request, refresh: bool = False) -> dict[str, 
 @router.post("/governance/run")
 def api_governance_run(request: Request, body: GovernanceRunRequest) -> dict[str, Any]:
     root = _root(request)
-    with workspace_lock(root, exclusive=True):
-        if body.stage == "validate":
-            try:
-                res = validate_docs(root, doc_id=body.doc_id, strict=False)
-                return {"ok": True, "stage": "validate", "validate": res}
-            except KBError as exc:
-                if exc.code == "VALIDATION_FAILED":
-                    return {"ok": False, "stage": "validate", "validate": exc.details or {}}
-                raise
-        if body.stage == "index":
+    if body.stage in ("validate", "index"):
+        with workspace_lock(root, exclusive=True):
+            if body.stage == "validate":
+                try:
+                    res = validate_docs(root, doc_id=body.doc_id, strict=False)
+                    return {"ok": True, "stage": "validate", "validate": res}
+                except KBError as exc:
+                    if exc.code == "VALIDATION_FAILED":
+                        return {"ok": False, "stage": "validate", "validate": exc.details or {}}
+                    raise
             res = run_index(root, rebuild=False)
             return {"ok": True, "stage": "index", "index": res}
-        try:
-            res = run_pipeline(root, source_id=body.source_id, full=False)
-            return {"ok": True, "stage": "all", **res}
-        except KBError as exc:
-            if exc.code == "HUMAN_LOCK_CONFLICT":
-                return {"ok": True, "stage": "all", "warning": exc.message, **(exc.details or {})}
-            raise
+    try:
+        res = run_pipeline(root, source_id=body.source_id, full=False)
+        return {"ok": True, "stage": "all", **res}
+    except KBError as exc:
+        if exc.code == "HUMAN_LOCK_CONFLICT":
+            return {"ok": True, "stage": "all", "warning": exc.message, **(exc.details or {})}
+        raise

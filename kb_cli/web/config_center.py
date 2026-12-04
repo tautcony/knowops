@@ -30,6 +30,7 @@ EFFECTIVE_SCOPES = {
         "search": "Applies to the next search/browse query.",
         "extraction": "Applies to newly submitted extraction jobs; queued/running jobs keep their snapshot.",
         "web.port": "Applies on the next 'kb-cli web' startup.",
+        "pipeline.chunk_size": "Applies to the next source sync / pipeline run.",
     },
     "sources": {
         "sources": "Applies on the next sync or pipeline run.",
@@ -291,6 +292,10 @@ def validate_config_draft(
         if port is not None:
             if not isinstance(port, int) or port < 1 or port > 65535:
                 errors.append({"field": "web.port", "message": "web.port must be an integer between 1 and 65535."})
+        chunk_size = ((proposed_plain.get("pipeline") or {}).get("chunk_size"))
+        if chunk_size is not None:
+            if not isinstance(chunk_size, int) or isinstance(chunk_size, bool) or chunk_size < 1 or chunk_size > 5000:
+                errors.append({"field": "pipeline.chunk_size", "message": "pipeline.chunk_size must be an integer between 1 and 5000."})
         enh = proposed_plain.get("extraction") or {}
         mode = (proposed_plain.get("search") or {}).get("default_tag_mode")
         if mode is not None and str(mode).strip().lower() not in ("all", "any"):

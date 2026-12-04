@@ -8,6 +8,9 @@
       <n-tab-pane name="extraction" tab="知识提炼">
         <ExtractionJobs />
       </n-tab-pane>
+      <n-tab-pane name="workers" tab="Worker 集群">
+        <WorkerGroups />
+      </n-tab-pane>
     </n-tabs>
   </div>
 </template>
@@ -19,9 +22,14 @@ import { NH2, NTabPane, NTabs } from 'naive-ui'
 import SyncJobs from '../components/SyncJobs.vue'
 
 const ExtractionJobs = defineAsyncComponent(() => import('../components/ExtractionJobs.vue'))
+const WorkerGroups = defineAsyncComponent(() => import('../components/WorkerGroups.vue'))
 const route = useRoute()
 const router = useRouter()
-const activeTab = computed(() => route.query.tab === 'sync' ? 'sync' : 'extraction')
+const activeTab = computed(() => {
+  if (route.query.tab === 'sync') return 'sync'
+  if (route.query.tab === 'workers') return 'workers'
+  return 'extraction'
+})
 
 function selectTab(tab: string) {
   router.push({ name: 'jobs', query: { tab } })

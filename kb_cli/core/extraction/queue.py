@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+import socket
 import sqlite3
 import threading
 import uuid
@@ -170,21 +172,159 @@ def upsert_job_event(
         conn.close()
 
 
-def upsert_worker_heartbeat(root: Path, worker_id: str, status: str = "idle") -> None:
+
+def upsert_worker_heartbeat(
+    root: Path,
+    worker_id: str,
+    status: str = "idle",
+    *,
+    active_job_id: str | None = None,
+    meta: dict[str, Any] | None = None,
+) -> None:
     conn = _connect(root)
     try:
-        conn.execute(
-            """
-            INSERT INTO worker_heartbeats (worker_id, last_heartbeat, status)
-            VALUES (?, ?, ?)
-            ON CONFLICT(worker_id) DO UPDATE SET
-                last_heartbeat=excluded.last_heartbeat,
-                status=excluded.status
-            """,
-            (worker_id, utc_now_iso(), status),
-        )
+        if meta is None and active_job_id is None:
+            conn.execute(
+                """
+                INSERT INTO worker_heartbeats (worker_id, last_heartbeat, status)
+                VALUES (?, ?, ?)
+                ON CONFLICT(worker_id) DO UPDATE SET
+                    last_heartbeat=excluded.last_heartbeat,
+                    status=excluded.status
+                """,
+                (worker_id, utc_now_iso(), status),
+            )
+        else:
+            existing = conn.execute(
+                "SELECT active_job_id, meta_json FROM worker_heartbeats WHERE worker_id = ?",
+                (worker_id,),
+            ).fetchone()
+            merged_meta: dict[str, Any] = {}
+            if existing and existing["meta_json"]:
+                try:
+                    merged_meta = json.loads(existing["meta_json"]) or {}
+                except Exception:
+                    merged_meta = {}
+            if meta:
+                merged_meta.update(meta)
+            next_job_id = active_job_id if status == "active" else None
+            conn.execute(
+                """
+                INSERT INTO worker_heartbeats (worker_id, last_heartbeat, status, active_job_id, meta_json)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(worker_id) DO UPDATE SET
+                    last_heartbeat=excluded.last_heartbeat,
+                    status=excluded.status,
+                    active_job_id=excluded.active_job_id,
+                    meta_json=excluded.meta_json
+                """,
+                (
+                    worker_id,
+                    utc_now_iso(),
+                    status,
+                    next_job_id,
+                    json.dumps(merged_meta, ensure_ascii=False),
+                ),
+            )
     finally:
         conn.close()
+
+
+def local_host_slug(host: str | None = None) -> str:
+    """Return a short lowercase slug for the current machine hostname."""
+    raw = (host or socket.gethostname() or "local").split(".", 1)[0].lower()
+    slug = re.sub(r"[^a-z0-9-]+", "-", raw).strip("-")
+    return (slug[:16].strip("-")) or "local"
+
+
+def _is_heartbeat_online(status: str | None, last_heartbeat: str | None, stale_after_sec: int = 45) -> bool:
+    if not status or status == "stopped":
+        return False
+    if not last_heartbeat:
+        return True
+    try:
+        dt = datetime.fromisoformat(str(last_heartbeat).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - dt.astimezone(timezone.utc)).total_seconds() <= stale_after_sec
+    except ValueError:
+        return True
+
+
+def allocate_stable_group_id_from_groups(
+    groups: list[dict[str, Any]],
+    *,
+    host: str | None = None,
+) -> str:
+    """Pick a stable host-scoped group_id, reusing an offline one before creating a suffix."""
+    slug = local_host_slug(host)
+    online_groups = {str(g.get("group_id")) for g in groups if g.get("online")}
+    base = f"grp-{slug}"
+    if base not in online_groups:
+        return base
+    idx = 2
+    while f"{base}-{idx}" in online_groups:
+        idx += 1
+    return f"{base}-{idx}"
+
+
+def allocate_stable_worker_id_from_workers(
+    workers: list[dict[str, Any]],
+    *,
+    host: str | None = None,
+    in_use: set[str] | None = None,
+) -> str:
+    """Pick the lowest offline/unused worker-<host>-<n> ID to reuse prior worker slots."""
+    slug = local_host_slug(host)
+    busy = {str(w.get("worker_id")) for w in workers if w.get("online")}
+    if in_use:
+        busy |= set(in_use)
+    idx = 1
+    while f"worker-{slug}-{idx}" in busy:
+        idx += 1
+    return f"worker-{slug}-{idx}"
+
+
+def allocate_stable_ids_local(
+    root: Path,
+    *,
+    host: str | None = None,
+    stale_after_sec: int = 45,
+) -> tuple[str, str]:
+    """Allocate (group_id, worker_id) from local jobs.sqlite, reusing stopped slots."""
+    conn = _connect(root)
+    try:
+        rows = conn.execute("SELECT worker_id, status, last_heartbeat, meta_json FROM worker_heartbeats").fetchall()
+    finally:
+        conn.close()
+
+    online_groups: set[str] = set()
+    workers: list[dict[str, Any]] = []
+    for row in rows:
+        online = _is_heartbeat_online(row["status"], row["last_heartbeat"], stale_after_sec=stale_after_sec)
+        meta: dict[str, Any] = {}
+        if row["meta_json"]:
+            try:
+                meta = json.loads(row["meta_json"]) or {}
+            except Exception:
+                meta = {}
+        gid = meta.get("group_id")
+        if online and gid:
+            online_groups.add(str(gid))
+        workers.append({"worker_id": str(row["worker_id"]), "online": online})
+
+    gid = allocate_stable_group_id_from_groups(
+        [{"group_id": g, "online": True} for g in online_groups],
+        host=host,
+    )
+    wid = allocate_stable_worker_id_from_workers(workers, host=host)
+    return gid, wid
+
+
+
+def snapshot_dir(root: Path, job_id: str) -> Path:
+    """Return the snapshot directory path for a given extraction job."""
+    return extraction_snapshots_root(root) / job_id
 
 
 def _create_job_snapshot(
@@ -424,6 +564,7 @@ def submit_job(
         conn.close()
 
 
+
 def claim_next_job(
     root: Path,
     *,
@@ -511,6 +652,7 @@ def claim_next_job(
         conn.close()
 
 
+
 def renew_lease(root: Path, *, job_id: str, lease_token: str, lease_sec: int = 120) -> bool:
     conn = _connect(root)
     try:
@@ -529,6 +671,7 @@ def renew_lease(root: Path, *, job_id: str, lease_token: str, lease_sec: int = 1
         conn.close()
 
 
+
 def update_job_phase(root: Path, *, job_id: str, lease_token: str, phase: str) -> None:
     conn = _connect(root)
     try:
@@ -538,6 +681,7 @@ def update_job_phase(root: Path, *, job_id: str, lease_token: str, phase: str) -
         )
     finally:
         conn.close()
+
 
 
 def update_job_usage(
@@ -560,6 +704,7 @@ def update_job_usage(
         )
     finally:
         conn.close()
+
 
 
 def requeue_or_fail_job(
@@ -622,6 +767,7 @@ def requeue_or_fail_job(
         conn.close()
 
 
+
 def finish_job_status(
     root: Path,
     *,
@@ -646,6 +792,7 @@ def finish_job_status(
         )
     finally:
         conn.close()
+
 
 
 def list_jobs(
@@ -679,6 +826,7 @@ def list_jobs(
         conn.close()
 
 
+
 def get_job_status(root: Path, job_id: str, *, after_event: int = 0) -> dict[str, Any]:
     conn = _connect(root)
     try:
@@ -704,6 +852,7 @@ def get_job_status(root: Path, job_id: str, *, after_event: int = 0) -> dict[str
         return d
     finally:
         conn.close()
+
 
 
 def retry_job(root: Path, job_id: str) -> dict[str, Any]:
@@ -785,6 +934,7 @@ def retry_job(root: Path, job_id: str) -> dict[str, Any]:
         conn.close()
 
 
+
 def cancel_job(root: Path, job_id: str) -> dict[str, Any]:
     conn = _connect(root)
     try:
@@ -811,3 +961,176 @@ def cancel_job(root: Path, job_id: str) -> dict[str, Any]:
         return _row_to_dict(updated)
     finally:
         conn.close()
+
+
+def has_online_local_workers(root: Path, *, stale_after_sec: int = 45) -> bool:
+    """Return True if at least one local (127.0.0.1) worker is online."""
+    import os
+
+    conn = _connect(root)
+    try:
+        rows = conn.execute("SELECT worker_id, status, last_heartbeat, meta_json FROM worker_heartbeats").fetchall()
+    finally:
+        conn.close()
+
+    for row in rows:
+        if not _is_heartbeat_online(row["status"], row["last_heartbeat"], stale_after_sec=stale_after_sec):
+            continue
+        meta: dict[str, Any] = {}
+        if row["meta_json"]:
+            try:
+                meta = json.loads(row["meta_json"]) or {}
+            except Exception:
+                meta = {}
+        if str(meta.get("ip") or "127.0.0.1") != "127.0.0.1":
+            continue
+        pid = meta.get("pid")
+        if isinstance(pid, int) and pid > 0:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                continue
+            except OSError:
+                pass
+        return True
+    return False
+
+
+def enqueue_sync_chunks(
+    root: Path,
+    *,
+    sync_job_id: str,
+    source_id: str | None,
+    chunks: list[list[str]],
+) -> list[str]:
+    """Insert chunked sync tasks into sync_chunk_jobs and return their chunk_ids."""
+    conn = _connect(root)
+    now = utc_now_iso()
+    chunk_ids: list[str] = []
+    total = len(chunks)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        for idx, keys in enumerate(chunks, start=1):
+            cid = f"syncchk_{uuid.uuid4().hex[:10]}"
+            chunk_ids.append(cid)
+            conn.execute(
+                """
+                INSERT INTO sync_chunk_jobs (
+                    chunk_id, sync_job_id, source_id, chunk_index, total_chunks,
+                    source_keys_json, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?)
+                """,
+                (cid, sync_job_id, source_id, idx, total, json.dumps(keys, ensure_ascii=False), now),
+            )
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+    return chunk_ids
+
+
+def claim_next_sync_chunk(
+    root: Path,
+    *,
+    worker_id: str,
+    lease_sec: int = 300,
+) -> dict[str, Any] | None:
+    """Atomically claim the next queued or expired sync chunk job."""
+    conn = _connect(root)
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.isoformat().replace("+00:00", "Z")
+    lease_expires = (now_dt + timedelta(seconds=lease_sec)).isoformat().replace("+00:00", "Z")
+    lease_token = uuid.uuid4().hex
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            """
+            SELECT * FROM sync_chunk_jobs
+            WHERE status = 'queued'
+               OR (status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
+            ORDER BY created_at ASC, chunk_index ASC
+            LIMIT 1
+            """,
+            (now,),
+        ).fetchone()
+        if not row:
+            conn.execute("COMMIT")
+            return None
+        conn.execute(
+            """
+            UPDATE sync_chunk_jobs
+            SET status = 'running', worker_id = ?, lease_token = ?, lease_expires_at = ?,
+                started_at = COALESCE(started_at, ?)
+            WHERE chunk_id = ?
+            """,
+            (worker_id, lease_token, lease_expires, now, row["chunk_id"]),
+        )
+        updated = conn.execute("SELECT * FROM sync_chunk_jobs WHERE chunk_id = ?", (row["chunk_id"],)).fetchone()
+        conn.execute("COMMIT")
+        out = dict(updated)
+        out["source_keys"] = json.loads(out["source_keys_json"])
+        return out
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+
+def finish_sync_chunk(
+    root: Path,
+    *,
+    chunk_id: str,
+    lease_token: str,
+    ok: bool,
+    processed_count: int = 0,
+    failed_count: int = 0,
+    result: dict[str, Any] | None = None,
+    error_message: str | None = None,
+) -> None:
+    """Mark a sync chunk job succeeded or failed."""
+    conn = _connect(root)
+    now = utc_now_iso()
+    try:
+        conn.execute(
+            """
+            UPDATE sync_chunk_jobs
+            SET status = ?, processed_count = ?, failed_count = ?,
+                result_json = ?, error_message = ?, finished_at = ?,
+                lease_token = NULL, lease_expires_at = NULL
+            WHERE chunk_id = ? AND lease_token = ?
+            """,
+            (
+                "succeeded" if ok else "failed",
+                processed_count,
+                failed_count,
+                json.dumps(result or {}, ensure_ascii=False),
+                error_message,
+                now,
+                chunk_id,
+                lease_token,
+            ),
+        )
+    finally:
+        conn.close()
+
+
+def get_sync_chunks_status(root: Path, sync_job_id: str) -> list[dict[str, Any]]:
+    """Return all sync_chunk_jobs belonging to `sync_job_id`."""
+    conn = _connect(root)
+    try:
+        rows = conn.execute(
+            "SELECT * FROM sync_chunk_jobs WHERE sync_job_id = ? ORDER BY chunk_index ASC",
+            (sync_job_id,),
+        ).fetchall()
+        out = []
+        for r in rows:
+            item = dict(r)
+            item["result"] = json.loads(item.get("result_json") or "{}")
+            out.append(item)
+        return out
+    finally:
+        conn.close()
+

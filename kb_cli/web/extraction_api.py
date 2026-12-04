@@ -16,7 +16,22 @@ from pydantic import BaseModel, Field
 from kb_cli.core.config import load_config, load_taxonomy
 from kb_cli.core.doc_utils import find_doc_dir, sha256_text, utc_now_iso
 from kb_cli.core.extraction.profiles import list_extraction_skills, resolve_profile, resolve_profile_skills
-from kb_cli.core.extraction.queue import _create_job_snapshot
+from kb_cli.core.extraction.queue import (
+    _create_job_snapshot,
+    claim_next_job,
+    record_job_event,
+    renew_lease,
+    requeue_or_fail_job,
+    snapshot_dir,
+    update_job_phase,
+    update_job_usage,
+    upsert_job_event,
+    upsert_worker_heartbeat,
+)
+from kb_cli.core.extraction.references import prepare_job_references
+from kb_cli.core.extraction.validator import assert_valid_candidate, load_snapshot_inputs
+from kb_cli.core.extraction.worker import apply_validated_candidate
+from kb_cli.core.lock import workspace_lock
 from kb_cli.core.extraction.state import compute_base_fingerprint, strip_extraction_section
 from kb_cli.core.pricing import calculate_job_cost, load_pricing_state
 from kb_cli.core.search.index import _compute_llm_processing_state
@@ -26,6 +41,7 @@ from kb_cli.web.extraction_store import (
     compute_profile_version,
     extraction_job_dir,
     get_latest_worker_heartbeat,
+    get_worker_groups_snapshot,
     new_job_id,
     open_jobs_db,
     row_to_job,
@@ -186,6 +202,220 @@ def api_get_profiles(request: Request) -> dict[str, Any]:
         "available_skills": [{"skill_id": s["skill_id"], "path": s["path"]} for s in skills],
         "available_agents": ["pi"],
     }
+
+
+@router.get("/workers")
+def api_list_workers(request: Request) -> dict[str, Any]:
+    root = _root(request)
+    conn = open_jobs_db(root)
+    try:
+        return get_worker_groups_snapshot(conn)
+    finally:
+        conn.close()
+
+
+class WorkerHeartbeatBody(BaseModel):
+    worker_id: str
+    status: str = "idle"
+    active_job_id: str | None = None
+    meta: dict[str, Any] | None = None
+
+
+class WorkerClaimBody(BaseModel):
+    worker_id: str
+    lease_sec: int = 120
+
+
+class JobLeaseBody(BaseModel):
+    worker_id: str
+    lease_token: str
+    lease_sec: int = 120
+    phase: str | None = None
+    event: dict[str, Any] | None = None
+    upsert_event: bool = False
+
+
+class JobFinishBody(BaseModel):
+    lease_token: str
+    ok: bool
+    candidate: dict[str, Any] | None = None
+    model: str | None = None
+    usage: dict[str, Any] | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+    transient: bool = False
+
+
+@router.post("/workers/heartbeat")
+def api_worker_heartbeat(request: Request, body: WorkerHeartbeatBody) -> dict[str, Any]:
+    root = _root(request)
+    meta = dict(body.meta or {})
+    if not meta.get("ip") and request.client and request.client.host:
+        meta["ip"] = request.client.host
+    upsert_worker_heartbeat(
+        root,
+        body.worker_id,
+        status=body.status,
+        active_job_id=body.active_job_id,
+        meta=meta,
+    )
+    return {"ok": True}
+
+
+@router.post("/workers/claim")
+def api_worker_claim(request: Request, body: WorkerClaimBody) -> dict[str, Any]:
+    root = _root(request)
+    job = claim_next_job(root, worker_id=body.worker_id, lease_sec=body.lease_sec)
+    if job is None:
+        return {"job": None}
+
+    job_id = str(job["job_id"])
+    lease_token = str(job["lease_token"])
+    upsert_worker_heartbeat(root, body.worker_id, status="active", active_job_id=job_id)
+    sdir = snapshot_dir(root, job_id)
+    try:
+        prepare_job_references(root, job, sdir)
+        snap = json.loads((sdir / "snapshot.json").read_text(encoding="utf-8"))
+        profile_meta = snap.get("profile") or {}
+        agent_name = str(profile_meta.get("agent") or "pi")
+        skill_files = sorted(
+            str(p.relative_to(sdir)).replace("\\", "/")
+            for p in (sdir / "skills").rglob("SKILL.md")
+            if p.is_file()
+        )
+        snapshot_files: dict[str, str] = {}
+        for p in sorted(sdir.rglob("*")):
+            if not p.is_file():
+                continue
+            rel = str(p.relative_to(sdir)).replace("\\", "/")
+            try:
+                snapshot_files[rel] = p.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                continue
+        taxonomy = load_taxonomy(root)
+        return {
+            "job": job,
+            "profile": profile_meta,
+            "agent": agent_name,
+            "skill_files": skill_files,
+            "snapshot_files": snapshot_files,
+            "taxonomy": taxonomy,
+        }
+    except Exception as exc:
+        requeue_or_fail_job(
+            root,
+            job_id=job_id,
+            lease_token=lease_token,
+            error_code="CLAIM_PREPARE_ERROR",
+            error_message=str(exc),
+            transient=False,
+        )
+        raise HTTPException(status_code=500, detail={"code": "CLAIM_PREPARE_ERROR", "message": str(exc)})
+
+
+@router.post("/jobs/{job_id}/lease")
+def api_job_lease(request: Request, job_id: str, body: JobLeaseBody) -> dict[str, Any]:
+    root = _root(request)
+    ok = renew_lease(root, job_id=job_id, lease_token=body.lease_token, lease_sec=body.lease_sec)
+    if body.phase:
+        update_job_phase(root, job_id=job_id, lease_token=body.lease_token, phase=body.phase)
+    upsert_worker_heartbeat(root, body.worker_id, status="active", active_job_id=job_id)
+    event_id = None
+    if body.event:
+        ev = body.event
+        if body.upsert_event:
+            event_id = upsert_job_event(
+                root,
+                job_id,
+                phase=str(ev.get("phase") or body.phase or "agent_exec"),
+                event_type=str(ev.get("event_type") or "log"),
+                message=str(ev.get("message") or ""),
+                payload=ev.get("payload"),
+                event_id=ev.get("event_id"),
+            )
+        else:
+            event_id = record_job_event(
+                root,
+                job_id,
+                phase=str(ev.get("phase") or body.phase or "agent_exec"),
+                event_type=str(ev.get("event_type") or "log"),
+                message=str(ev.get("message") or ""),
+                payload=ev.get("payload"),
+            )
+    return {"ok": ok, "event_id": event_id}
+
+
+@router.post("/jobs/{job_id}/finish")
+def api_job_finish(request: Request, job_id: str, body: JobFinishBody) -> dict[str, Any]:
+    root = _root(request)
+    if not body.ok:
+        new_status = requeue_or_fail_job(
+            root,
+            job_id=job_id,
+            lease_token=body.lease_token,
+            error_code=body.error_code or "WORKER_ERROR",
+            error_message=body.error_message or "Remote worker failed.",
+            transient=body.transient,
+        )
+        return {"job_id": job_id, "status": new_status, "error_code": body.error_code, "error": body.error_message}
+
+    if body.model or body.usage:
+        update_job_usage(root, job_id=job_id, model=body.model, usage=body.usage)
+
+    sdir = snapshot_dir(root, job_id)
+    snap_file = sdir / "snapshot.json"
+    if not snap_file.is_file():
+        raise HTTPException(status_code=404, detail={"code": "SNAPSHOT_NOT_FOUND", "message": "Job snapshot missing."})
+    snap = json.loads(snap_file.read_text(encoding="utf-8"))
+    job = snap.get("job") or {"job_id": job_id}
+
+    conn = open_jobs_db(root)
+    try:
+        row = conn.execute("SELECT * FROM extraction_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail={"code": "JOB_NOT_FOUND", "message": f"Job not found: {job_id}"})
+        job = row_to_job(row)
+    finally:
+        conn.close()
+
+    candidate = body.candidate or {}
+    update_job_phase(root, job_id=job_id, lease_token=body.lease_token, phase="validate")
+    inputs_map = load_snapshot_inputs(sdir)
+    taxonomy = load_taxonomy(root)
+    assert_valid_candidate(candidate, inputs_map, taxonomy)
+    (sdir / "candidate.validated.json").write_text(
+        json.dumps(candidate, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    record_job_event(
+        root,
+        job_id,
+        phase="validate",
+        event_type="validated",
+        message=f"Validated {len(candidate.get('items') or [])} extracted item(s).",
+        payload={"items_count": len(candidate.get("items") or [])},
+    )
+    update_job_phase(root, job_id=job_id, lease_token=body.lease_token, phase="publish")
+    if not renew_lease(root, job_id=job_id, lease_token=body.lease_token, lease_sec=120):
+        new_status = requeue_or_fail_job(
+            root,
+            job_id=job_id,
+            lease_token=body.lease_token,
+            error_code="LEASE_LOST",
+            error_message="Worker lost lease before publish.",
+            transient=True,
+        )
+        return {"job_id": job_id, "status": new_status, "error_code": "LEASE_LOST"}
+
+    with workspace_lock(root, exclusive=True):
+        res = apply_validated_candidate(
+            root,
+            doc_id=job["doc_id"],
+            job=job,
+            candidate=candidate,
+            respect_lock=True,
+        )
+    return {"job_id": job_id, **res}
 
 
 @router.get("/jobs")

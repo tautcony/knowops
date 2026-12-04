@@ -223,6 +223,7 @@ function draw(): void {
     }
 
     ctx.beginPath()
+    ctx.setLineDash(edge.status === 'draft' ? [4 / Math.max(k, 0.35), 3 / Math.max(k, 0.35)] : [])
     ctx.moveTo(source.x, source.y)
     if (curved) {
       ctx.quadraticCurveTo(ctrlX, ctrlY, target.x, target.y)
@@ -230,6 +231,7 @@ function draw(): void {
       ctx.lineTo(target.x, target.y)
     }
     ctx.stroke()
+    ctx.setLineDash([])
 
     if (isActive) {
       drawArrow(ctx, curved ? ctrlX : source.x, curved ? ctrlY : source.y, target, colorForEdge(edge.type), k)

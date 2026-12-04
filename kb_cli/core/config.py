@@ -80,6 +80,8 @@ def load_config(root: Path) -> dict[str, Any]:
     search_cfg.setdefault("default_tag_mode", "all")
     web_cfg = data.setdefault("web", {})
     web_cfg.setdefault("port", 8765)
+    pipeline_cfg = data.setdefault("pipeline", {})
+    pipeline_cfg.setdefault("chunk_size", 50)
     return data
 
 

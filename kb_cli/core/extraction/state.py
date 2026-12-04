@@ -62,20 +62,81 @@ def _workspace_root_for_doc_dir(doc_dir: Any) -> Any:
     return parents[4]
 
 
+def _related_doc_ids_for_stale(root: Any, meta: dict[str, Any]) -> list[str]:
+    doc_id = str(meta.get("doc_id") or "")
+    related: set[str] = set()
+    for rel in meta.get("relations") or []:
+        if isinstance(rel, dict) and rel.get("target_doc_id"):
+            related.add(str(rel["target_doc_id"]))
+    if doc_id:
+        from kb_cli.core.db import index_db_file
+        import sqlite3
+
+        db_path = index_db_file(root)
+        if db_path.is_file():
+            try:
+                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+                try:
+                    for row in conn.execute(
+                        "SELECT source_doc_id FROM doc_relations WHERE target_doc_id = ?",
+                        (doc_id,),
+                    ).fetchall():
+                        related.add(str(row[0]))
+                finally:
+                    conn.close()
+            except Exception:
+                pass
+    related.discard(doc_id)
+    return sorted(related)
+
+
 def applied_references_stale(meta: dict[str, Any], doc_dir: Any) -> bool:
-    """Return True when a recorded reference is missing, deprecated, or its base changed."""
+    """Return True when a recorded reference is missing, deprecated, its base changed, or a primary extraction updated."""
     last = (meta.get("extraction") or {}).get("last_applied")
-    if not isinstance(last, dict):
-        return False
-    references = last.get("references")
-    if not isinstance(references, list) or not references or doc_dir is None:
+    if not isinstance(last, dict) or doc_dir is None:
         return False
     root = _workspace_root_for_doc_dir(doc_dir)
     if root is None:
         return False
-    from kb_cli.core.extraction.references import reference_dependency_problems
 
-    return bool(reference_dependency_problems(root, references))
+    references = last.get("references")
+    cited_map: dict[str, dict[str, Any]] = {}
+    if isinstance(references, list) and references:
+        from kb_cli.core.extraction.references import reference_dependency_problems
+
+        if reference_dependency_problems(root, references):
+            return True
+        for ref in references:
+            if isinstance(ref, dict) and ref.get("doc_id"):
+                cited_map[str(ref["doc_id"])] = ref
+
+    # Propagation from primary extractions (cascade_depth == 0) of related docs.
+    # Cascade refreshes (cascade_depth >= 1) never propagate further, preventing ping-pong loops.
+    from kb_cli.core.doc_utils import find_doc_dir
+    import json
+
+    self_applied_at = str(last.get("applied_at") or "")
+    candidate_ids = sorted(set(cited_map.keys()) | set(_related_doc_ids_for_stale(root, meta)))
+    for ref_id in candidate_ids:
+        rdir = find_doc_dir(root, ref_id)
+        if rdir is None or not (rdir / "doc.meta.json").is_file():
+            continue
+        try:
+            rmeta = json.loads((rdir / "doc.meta.json").read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        rlast = (rmeta.get("extraction") or {}).get("last_applied")
+        if not isinstance(rlast, dict) or not rlast.get("output_hash"):
+            continue
+        if int(rlast.get("cascade_depth", 0) or 0) >= 1:
+            continue
+        cited_entry = cited_map.get(ref_id)
+        if cited_entry is not None and "extraction_output_hash" in cited_entry:
+            if rlast.get("output_hash") != cited_entry.get("extraction_output_hash"):
+                return True
+        elif self_applied_at and str(rlast.get("applied_at") or "") > self_applied_at:
+            return True
+    return False
 
 
 def compute_llm_processing_state(

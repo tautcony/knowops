@@ -510,11 +510,18 @@ def _refresh_reference_dependents(
     if not changed_doc_ids:
         return 0
     placeholders = ",".join("?" for _ in changed_doc_ids)
+    changed_list = sorted(changed_doc_ids)
     dependents = [
         str(row[0])
         for row in conn.execute(
-            f"SELECT DISTINCT dependent_doc_id FROM doc_reference_deps WHERE reference_doc_id IN ({placeholders})",
-            sorted(changed_doc_ids),
+            f"""
+            SELECT dependent_doc_id FROM doc_reference_deps WHERE reference_doc_id IN ({placeholders})
+            UNION
+            SELECT source_doc_id FROM doc_relations WHERE target_doc_id IN ({placeholders})
+            UNION
+            SELECT target_doc_id FROM doc_relations WHERE source_doc_id IN ({placeholders})
+            """,
+            changed_list * 3,
         ).fetchall()
     ]
     refreshed = 0
@@ -546,6 +553,7 @@ def run_index(
     *,
     doc_id: str | None = None,
     rebuild: bool = False,
+    materialize_drafts: bool = True,
 ) -> dict[str, Any]:
     """Refresh or rebuild kb/index/index.sqlite and export matching catalog.json."""
     db_path = index_db_path(root)
@@ -730,6 +738,8 @@ def run_index(
                 if current_fingerprints.get(did) != existing_fingerprints.get(did)
             }
             changed_doc_ids |= set(deleted_doc_ids)
+            if doc_id:
+                changed_doc_ids.add(doc_id)
             _refresh_reference_dependents(conn, root, changed_doc_ids)
 
         now = utc_now_iso()
@@ -749,10 +759,10 @@ def run_index(
     finally:
         conn.close()
 
-    if doc_id is None:
-        from kb_cli.core.search.codegraph import materialize_doc2code_draft_relations
+    if materialize_drafts:
+        from kb_cli.core.search.codegraph import materialize_draft_relations
 
-        materialize_doc2code_draft_relations(root)
+        materialize_draft_relations(root, doc_id=doc_id)
 
     return {
         "generation_id": new_gen,

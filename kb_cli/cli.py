@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -17,7 +18,13 @@ from kb_cli.core.extraction.queue import (
     retry_job,
     submit_job,
 )
-from kb_cli.core.extraction.worker import merge_extraction_job, run_worker
+from kb_cli.core.extraction.tui import run_worker_tui
+from kb_cli.core.extraction.worker import (
+    merge_extraction_job,
+    normalize_server_url,
+    run_remote_worker,
+    run_worker,
+)
 from kb_cli.core.envelope import EXIT_ERROR, EXIT_OK, KBError, emit_response
 from kb_cli.core.search.index import get_generation_id, run_index
 from kb_cli.core.pipeline.ingest import ingest_items
@@ -511,8 +518,7 @@ def cmd_pipeline_run(
 
     def _exec() -> tuple[dict[str, Any], str]:
         ws = require_workspace(root)
-        with workspace_lock(ws, exclusive=True):
-            rep = run_pipeline(ws, source_id=target_source, full=full, with_llm=with_llm, profile=profile)
+        rep = run_pipeline(ws, source_id=target_source, full=full, with_llm=with_llm, profile=profile)
         idx = rep["index"]
         return rep, f"Pipeline complete: gen={idx['generation_id']}, docs={idx['indexed_docs']}, symbols={idx['code_symbols']}"
 
@@ -630,6 +636,11 @@ def cmd_extract_cancel(
 @extract_app.command("worker")
 def cmd_extract_worker(
     ctx: typer.Context,
+    workers: int = typer.Option(1, "--workers", "-w", min=1, help="Initial worker count in TUI mode."),
+    tui: bool | None = typer.Option(None, "--tui/--no-tui", help="Launch interactive TUI for scaling and monitoring workers."),
+    server: str | None = typer.Option(None, "--server", help="Remote kb-cli web server IP or URL (e.g. 192.168.1.10:8765)."),
+    worker_id: str | None = typer.Option(None, "--worker-id", hidden=True, help="Explicit worker ID."),
+    group_id: str | None = typer.Option(None, "--group-id", hidden=True, help="Worker group ID."),
     once: bool = typer.Option(False, "--once", help="Process available queued jobs and exit."),
     max_jobs: int | None = typer.Option(None, "--max-jobs", help="Maximum jobs to process before exiting."),
     poll_interval: float = typer.Option(1.0, "--poll-interval", help="Polling interval in seconds."),
@@ -638,13 +649,47 @@ def cmd_extract_worker(
     root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
     json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
 ) -> None:
-    """Run extraction job worker."""
+    """Run extraction job worker (interactive TUI by default in TTY unless --once/--json)."""
     root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
+    use_tui = (
+        not once
+        and max_jobs is None
+        and not json_mode
+        and worker_id is None
+        and (tui is True or (tui is None and sys.stdin.isatty() and sys.stdout.isatty()))
+    )
 
     def _exec() -> tuple[dict[str, Any], str]:
-        ws = require_workspace(root)
+        server_url = normalize_server_url(server) if server else None
+        ws = None if server_url else require_workspace(root)
+        if use_tui:
+            res = run_worker_tui(
+                ws,
+                server_url=server_url,
+                initial_workers=workers,
+                poll_interval=poll_interval,
+                lease_sec=lease_sec,
+                pi_bin=pi_bin,
+            )
+            return res, "Worker TUI exited."
+        if server_url:
+            res = run_remote_worker(
+                server_url,
+                worker_id=worker_id,
+                group_id=group_id,
+                once=once,
+                max_jobs=max_jobs,
+                poll_interval=poll_interval,
+                lease_sec=lease_sec,
+                pi_bin=pi_bin,
+                log_fn=(None if json_mode else typer.echo),
+            )
+            return res, f"Remote worker {res['worker_id']} processed {res['processed_count']} job(s)."
+        assert ws is not None
         res = run_worker(
             ws,
+            worker_id=worker_id,
+            group_id=group_id,
             once=once,
             max_jobs=max_jobs,
             poll_interval=poll_interval,
@@ -1109,11 +1154,12 @@ def cmd_codegraph(
 @app.command("web")
 def cmd_web(
     ctx: typer.Context,
-    port: int | None = typer.Option(None, "--port", help="Port to bind on 127.0.0.1 (defaults to kb-cli.yaml web.port or 8765)."),
+    host: str = typer.Option("127.0.0.1", "--host", help="Host address to bind (default 127.0.0.1; use 0.0.0.0 to accept remote workers)."),
+    port: int | None = typer.Option(None, "--port", help="Port to bind (defaults to kb-cli.yaml web.port or 8765)."),
     open_browser: bool = typer.Option(False, "--open", help="Open the local Web UI in the default browser."),
     root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
 ) -> None:
-    """Start the local loopback-only (127.0.0.1) FastAPI Web management UI."""
+    """Start the FastAPI Web management UI (loopback 127.0.0.1 by default)."""
     import threading
     import webbrowser
     import uvicorn
@@ -1125,10 +1171,15 @@ def cmd_web(
     ws = require_workspace(root)
     cfg = load_config(ws)
     target_port = int(port if port is not None else (cfg.get("web") or {}).get("port", 8765))
-    url = f"http://127.0.0.1:{target_port}"
+    browser_host = "127.0.0.1" if host == "0.0.0.0" else host
+    url = f"http://{browser_host}:{target_port}"
 
     if open_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
 
-    typer.echo(f"Starting kb-cli Web UI at {url} (workspace: {ws})")
-    uvicorn.run(create_app(ws), host="127.0.0.1", port=target_port, log_level="info")
+    typer.echo(f"Starting kb-cli Web UI at http://{host}:{target_port} (workspace: {ws})")
+    uvicorn.run(create_app(ws), host=host, port=target_port, log_level="info")
+
+
+if __name__ == "__main__":
+    app()

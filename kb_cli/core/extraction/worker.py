@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import signal
+import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -12,9 +15,15 @@ from typing import Any, Callable
 from kb_cli.core.doc_utils import find_doc_dir, utc_now_iso
 from kb_cli.core.extraction.agent_adapter import AgentExecutionError, extract_text_from_content, run_agent
 from kb_cli.core.extraction.queue import (
+    allocate_stable_group_id_from_groups,
+    allocate_stable_ids_local,
+    allocate_stable_worker_id_from_workers,
     claim_next_job,
+    claim_next_sync_chunk,
     finish_job_status,
+    finish_sync_chunk,
     get_job_status,
+    local_host_slug,
     record_job_event,
     renew_lease,
     requeue_or_fail_job,
@@ -36,6 +45,7 @@ from kb_cli.core.extraction.references import (
     reference_dependency_problems,
 )
 from kb_cli.core.extraction.validator import (
+    VALID_RELATION_TYPES,
     assert_valid_candidate,
     load_snapshot_inputs,
     render_extraction_section,
@@ -51,6 +61,52 @@ def _atomic_write_text(path: Path, text: str) -> None:
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(text, encoding="utf-8")
     os.replace(tmp, path)
+
+
+def _apply_suggested_relations(
+    root: Path,
+    doc_id: str,
+    meta: dict[str, Any],
+    candidate: dict[str, Any],
+) -> int:
+    """Materialize LLM-suggested document relations into `meta['relations']` with `status='draft'`."""
+    suggestions = candidate.get("suggested_relations")
+    if not isinstance(suggestions, list) or not suggestions:
+        return 0
+    existing_rels = list(meta.get("relations") or [])
+    existing_pairs = {
+        (str(r.get("type") or ""), str(r.get("target_doc_id") or ""))
+        for r in existing_rels
+        if r.get("target_doc_id")
+    }
+    existing_targets = {str(r.get("target_doc_id") or "") for r in existing_rels if r.get("target_doc_id")}
+    added = 0
+    for entry in suggestions:
+        if not isinstance(entry, dict):
+            continue
+        rel_type = str(entry.get("type") or "").strip()
+        target_id = str(entry.get("target_doc_id") or "").strip()
+        if not target_id or target_id == doc_id or rel_type not in VALID_RELATION_TYPES:
+            continue
+        if (rel_type, target_id) in existing_pairs or target_id in existing_targets:
+            continue
+        if not find_doc_dir(root, target_id):
+            continue
+        rel: dict[str, Any] = {
+            "type": rel_type,
+            "target_doc_id": target_id,
+            "status": "draft",
+        }
+        note = str(entry.get("note") or "").strip()
+        if note:
+            rel["note"] = note
+        existing_rels.append(rel)
+        existing_pairs.add((rel_type, target_id))
+        existing_targets.add(target_id)
+        added += 1
+    if added:
+        meta["relations"] = existing_rels
+    return added
 
 
 def apply_validated_candidate(
@@ -195,6 +251,11 @@ def apply_validated_candidate(
         meta["governance"]["update_state"] = "needs_review"
 
     apply_suggested_tags(meta, candidate, load_taxonomy(root))
+    _apply_suggested_relations(root, doc_id, meta, candidate)
+
+    prev_last = (meta.get("extraction") or {}).get("last_applied")
+    prev_fp = prev_last.get("base_fingerprint") if isinstance(prev_last, dict) else None
+    cascade_depth = 1 if prev_fp and prev_fp == cur_fp else 0
 
     meta.setdefault("extraction", {})["last_applied"] = {
         "job_id": job["job_id"],
@@ -206,6 +267,7 @@ def apply_validated_candidate(
         "base_content_hash": (meta.get("source") or {}).get("content_hash"),
         "base_revision": cur_rev + 1,
         "output_hash": out_hash,
+        "cascade_depth": cascade_depth,
         "applied_at": applied_at,
     }
     meta["extraction"]["last_applied"]["references"] = cited
@@ -244,6 +306,7 @@ def process_one_job(
         return None
 
     job_id = job["job_id"]
+    upsert_worker_heartbeat(root, worker_id, status="active", active_job_id=job_id)
     if log_fn is not None:
         log_fn(f"[{worker_id}] Claimed job {job_id} (doc={job['doc_id']}, profile={job['profile_id']}, attempt={job['attempt']}/{job['max_attempts']})")
     lease_token = job["lease_token"]
@@ -403,7 +466,7 @@ def process_one_job(
 
         def _on_ev(ev: dict[str, Any]) -> None:
             renew_lease(root, job_id=job_id, lease_token=lease_token, lease_sec=lease_sec)
-            upsert_worker_heartbeat(root, worker_id, status="active")
+            upsert_worker_heartbeat(root, worker_id, status="active", active_job_id=job_id)
             ev_type = str(ev.get("type") or "event")
 
             if ev_type == "turn_start":
@@ -566,7 +629,7 @@ def process_one_job(
 
         def _on_hb() -> None:
             renew_lease(root, job_id=job_id, lease_token=lease_token, lease_sec=lease_sec)
-            upsert_worker_heartbeat(root, worker_id, status="active")
+            upsert_worker_heartbeat(root, worker_id, status="active", active_job_id=job_id)
 
         inputs_map = load_snapshot_inputs(sdir)
         taxonomy = load_taxonomy(root)
@@ -666,10 +729,62 @@ def process_one_job(
         return {"job_id": job_id, "status": new_status, "error_code": "WORKER_ERROR", "error": str(exc)}
 
 
+def process_one_sync_chunk(
+    root: Path,
+    *,
+    worker_id: str,
+    lease_sec: int = 300,
+    log_fn: Callable[[str], None] | None = None,
+) -> dict[str, Any] | None:
+    """Claim and process one chunked source sync task if queued."""
+    from kb_cli.core.pipeline.runner import process_sync_chunk
+
+    chunk = claim_next_sync_chunk(root, worker_id=worker_id, lease_sec=max(60, lease_sec))
+    if chunk is None:
+        return None
+    chunk_id = str(chunk["chunk_id"])
+    lease_token = str(chunk["lease_token"])
+    upsert_worker_heartbeat(root, worker_id, status="active", active_job_id=chunk_id)
+    if log_fn is not None:
+        log_fn(
+            f"[{worker_id}] Claimed sync chunk {chunk_id} "
+            f"({chunk['chunk_index']}/{chunk['total_chunks']}, {len(chunk['source_keys'])} file(s))"
+        )
+    try:
+        res = process_sync_chunk(
+            root,
+            source_id=chunk.get("source_id"),
+            source_keys=chunk["source_keys"],
+        )
+        ing = res.get("ingest") or {}
+        p_cnt = int(ing.get("processed") or 0)
+        f_cnt = len(ing.get("failed") or [])
+        finish_sync_chunk(
+            root,
+            chunk_id=chunk_id,
+            lease_token=lease_token,
+            ok=True,
+            processed_count=p_cnt,
+            failed_count=f_cnt,
+            result=res,
+        )
+        return {"job_id": chunk_id, "status": "succeeded", "processed_count": p_cnt, "failed_count": f_cnt}
+    except Exception as exc:
+        finish_sync_chunk(
+            root,
+            chunk_id=chunk_id,
+            lease_token=lease_token,
+            ok=False,
+            error_message=str(exc),
+        )
+        return {"job_id": chunk_id, "status": "failed", "error_code": "SYNC_CHUNK_ERROR", "error": str(exc)}
+
+
 def run_worker(
     root: Path,
     *,
     worker_id: str | None = None,
+    group_id: str | None = None,
     once: bool = False,
     max_jobs: int | None = None,
     poll_interval: float = 1.0,
@@ -678,16 +793,66 @@ def run_worker(
     log_fn: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Run extraction worker loop (or single pass when once=True)."""
-    wid = worker_id or f"worker-{uuid.uuid4().hex[:8]}"
+    host_slug = local_host_slug()
+    if worker_id:
+        wid = worker_id
+    else:
+        _, wid = allocate_stable_ids_local(root, host=host_slug)
+    started_at = utc_now_iso()
     processed: list[dict[str, Any]] = []
+    succeeded_count = 0
+    failed_count = 0
+
+    def _meta() -> dict[str, Any]:
+        return {
+            "group_id": group_id or f"standalone-{host_slug}",
+            "group_type": "tui" if group_id else "standalone",
+            "host": host_slug,
+            "ip": "127.0.0.1",
+            "pid": os.getpid(),
+            "started_at": started_at,
+            "processed_count": len(processed),
+            "succeeded_count": succeeded_count,
+            "failed_count": failed_count,
+        }
+
+    upsert_worker_heartbeat(root, wid, status="idle", meta=_meta())
     if log_fn is not None:
         log_fn(f"[{wid}] Started (workspace={root}, poll_interval={poll_interval}s, lease_sec={lease_sec}s)")
 
+    prev_sigterm = None
+    if threading.current_thread() is threading.main_thread():
+        def _on_sigterm(_signum: int, _frame: Any) -> None:
+            raise KeyboardInterrupt
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, _on_sigterm)
+
     try:
         while True:
+            sync_res = process_one_sync_chunk(root, worker_id=wid, lease_sec=lease_sec, log_fn=log_fn)
+            if sync_res is not None:
+                processed.append(sync_res)
+                if sync_res.get("status") == "succeeded":
+                    succeeded_count += 1
+                else:
+                    failed_count += 1
+                upsert_worker_heartbeat(root, wid, status="idle", meta=_meta())
+                if log_fn is not None:
+                    log_fn(f"[{wid}] Finished sync chunk {sync_res['job_id']}: status={sync_res['status']}")
+                if max_jobs is not None and len(processed) >= max_jobs:
+                    break
+                if once:
+                    continue
+                continue
+
             res = process_one_job(root, worker_id=wid, lease_sec=lease_sec, pi_bin=pi_bin, log_fn=log_fn)
             if res is not None:
                 processed.append(res)
+                if res.get("status") in ("succeeded", "pending_merge"):
+                    succeeded_count += 1
+                else:
+                    failed_count += 1
+                upsert_worker_heartbeat(root, wid, status="idle", meta=_meta())
                 if log_fn is not None:
                     if res.get("error_code"):
                         log_fn(f"[{wid}] Finished job {res['job_id']}: status={res['status']} ({res['error_code']}: {res.get('error')})")
@@ -705,9 +870,230 @@ def run_worker(
         if log_fn is not None:
             log_fn(f"[{wid}] Interrupted, shutting down...")
     finally:
-        upsert_worker_heartbeat(root, wid, status="stopped")
+        if prev_sigterm is not None and threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGTERM, prev_sigterm)
+        upsert_worker_heartbeat(root, wid, status="stopped", meta=_meta())
         if log_fn is not None:
             log_fn(f"[{wid}] Stopped (processed {len(processed)} job(s))")
+
+    return {"worker_id": wid, "processed_count": len(processed), "results": processed}
+
+
+def normalize_server_url(raw: str) -> str:
+    """Normalize `--server` input (e.g. `192.168.1.10:8765` or `192.168.1.10`) to an HTTP URL."""
+    val = raw.strip().rstrip("/")
+    if not val:
+        raise KBError("INVALID_SERVER_URL", "Server URL cannot be empty.", exit_code=1)
+    if not val.startswith(("http://", "https://")):
+        val = f"http://{val}"
+    if ":" not in val.split("://", 1)[1]:
+        val = f"{val}:8765"
+    return val
+
+
+def run_remote_worker(
+    server_url: str,
+    *,
+    worker_id: str | None = None,
+    group_id: str | None = None,
+    once: bool = False,
+    max_jobs: int | None = None,
+    poll_interval: float = 1.0,
+    lease_sec: int = 120,
+    pi_bin: str | None = None,
+    log_fn: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Run an extraction worker against a remote `kb-cli web` server over HTTP."""
+    import httpx
+
+    base_url = normalize_server_url(server_url)
+    host_slug = local_host_slug()
+    started_at = utc_now_iso()
+    processed: list[dict[str, Any]] = []
+    succeeded_count = 0
+    failed_count = 0
+
+    with httpx.Client(base_url=base_url, timeout=30.0) as client:
+        if worker_id:
+            wid = worker_id
+        else:
+            try:
+                resp = client.get("/api/extraction/workers")
+                resp.raise_for_status()
+                wdata = resp.json()
+                existing_workers = [w for g in (wdata.get("groups") or []) for w in (g.get("workers") or [])]
+                wid = allocate_stable_worker_id_from_workers(existing_workers, host=host_slug)
+                if not group_id:
+                    group_id_resolved = f"standalone-{host_slug}"
+                else:
+                    group_id_resolved = group_id
+            except Exception:
+                wid = f"worker-{host_slug}-1"
+                group_id_resolved = group_id or f"standalone-{host_slug}"
+        if worker_id:
+            group_id_resolved = group_id or f"standalone-{host_slug}"
+
+        def _meta() -> dict[str, Any]:
+            return {
+                "group_id": group_id_resolved,
+                "group_type": "tui" if group_id else "standalone",
+                "host": host_slug,
+                "pid": os.getpid(),
+                "started_at": started_at,
+                "processed_count": len(processed),
+                "succeeded_count": succeeded_count,
+                "failed_count": failed_count,
+                "server": base_url,
+            }
+
+        def _post_hb(status: str, active_job_id: str | None = None) -> None:
+            try:
+                client.post(
+                    "/api/extraction/workers/heartbeat",
+                    json={
+                        "worker_id": wid,
+                        "status": status,
+                        "active_job_id": active_job_id,
+                        "meta": _meta(),
+                    },
+                )
+            except Exception:
+                pass
+
+        _post_hb("idle")
+        if log_fn is not None:
+            log_fn(f"[{wid}] Started remote worker (server={base_url}, poll_interval={poll_interval}s)")
+
+        try:
+            while True:
+                claim_resp = client.post(
+                    "/api/extraction/workers/claim",
+                    json={"worker_id": wid, "lease_sec": lease_sec},
+                )
+                claim_resp.raise_for_status()
+                payload = claim_resp.json()
+                job = payload.get("job")
+                if not job:
+                    _post_hb("idle")
+                    if once:
+                        break
+                    time.sleep(poll_interval)
+                    continue
+
+                job_id = str(job["job_id"])
+                lease_token = str(job["lease_token"])
+                _post_hb("active", active_job_id=job_id)
+
+                try:
+                    with tempfile.TemporaryDirectory(prefix=f"kb-worker-{job_id}-") as tmpdir:
+                        sdir = Path(tmpdir)
+                        for rel, text in (payload.get("snapshot_files") or {}).items():
+                            dest = (sdir / rel).resolve()
+                            if sdir.resolve() not in dest.parents and dest != sdir.resolve():
+                                continue
+                            dest.parent.mkdir(parents=True, exist_ok=True)
+                            dest.write_text(text, encoding="utf-8")
+
+                        inputs_map = load_snapshot_inputs(sdir)
+                        taxonomy = payload.get("taxonomy") or {}
+                        profile_meta = payload.get("profile") or {}
+                        skill_files = list(payload.get("skill_files") or [])
+                        agent_name = str(payload.get("agent") or "pi")
+                        resolved_bin_override = pi_bin or (str(profile_meta.get("agent_bin") or "").strip() or None)
+                        configured_model = str(profile_meta.get("model") or "openai/gpt-4o-mini")
+                        configured_provider = str(profile_meta.get("provider") or "")
+
+                        def _on_hb() -> None:
+                            try:
+                                client.post(
+                                    f"/api/extraction/jobs/{job_id}/lease",
+                                    json={
+                                        "worker_id": wid,
+                                        "lease_token": lease_token,
+                                        "lease_sec": lease_sec,
+                                    },
+                                )
+                            except Exception:
+                                pass
+
+                        agent_res = run_agent(
+                            snapshot_dir=sdir,
+                            model=configured_model,
+                            prompt=str(profile_meta.get("prompt") or ""),
+                            skill_files=skill_files,
+                            timeout_sec=int(profile_meta.get("timeout_sec") or 1800),
+                            agent_bin=resolved_bin_override,
+                            agent=agent_name,
+                            provider=configured_provider,
+                            thinking=str(profile_meta.get("thinking") or ""),
+                            system_prompt=str(profile_meta.get("system_prompt") or ""),
+                            tools=str(profile_meta.get("tools") or ""),
+                            validate_fn=lambda cand: assert_valid_candidate(cand, inputs_map, taxonomy),
+                            max_repair_turns=2,
+                            on_heartbeat=_on_hb,
+                            heartbeat_interval_sec=max(1.0, min(15.0, lease_sec / 3.0)),
+                        )
+                        assert_valid_candidate(agent_res.candidate, inputs_map, taxonomy)
+
+                        fin_resp = client.post(
+                            f"/api/extraction/jobs/{job_id}/finish",
+                            json={
+                                "lease_token": lease_token,
+                                "ok": True,
+                                "candidate": agent_res.candidate,
+                                "model": (
+                                    f"{configured_provider}/{configured_model}"
+                                    if configured_provider and "/" not in configured_model
+                                    else configured_model
+                                ),
+                            },
+                        )
+                        fin_resp.raise_for_status()
+                        res = fin_resp.json()
+                        processed.append(res)
+                        if res.get("status") in ("succeeded", "pending_merge"):
+                            succeeded_count += 1
+                        else:
+                            failed_count += 1
+                except AgentExecutionError as exc:
+                    client.post(
+                        f"/api/extraction/jobs/{job_id}/finish",
+                        json={
+                            "lease_token": lease_token,
+                            "ok": False,
+                            "error_code": exc.code,
+                            "error_message": exc.message,
+                            "transient": exc.transient,
+                        },
+                    )
+                    failed_count += 1
+                    processed.append({"job_id": job_id, "status": "failed", "error_code": exc.code, "error": exc.message})
+                except Exception as exc:
+                    client.post(
+                        f"/api/extraction/jobs/{job_id}/finish",
+                        json={
+                            "lease_token": lease_token,
+                            "ok": False,
+                            "error_code": "WORKER_ERROR",
+                            "error_message": str(exc),
+                            "transient": False,
+                        },
+                    )
+                    failed_count += 1
+                    processed.append({"job_id": job_id, "status": "failed", "error_code": "WORKER_ERROR", "error": str(exc)})
+
+                _post_hb("idle")
+                if max_jobs is not None and len(processed) >= max_jobs:
+                    break
+                if once:
+                    break
+        except KeyboardInterrupt:
+            if log_fn is not None:
+                log_fn(f"[{wid}] Interrupted, shutting down...")
+        finally:
+            _post_hb("stopped")
+            if log_fn is not None:
+                log_fn(f"[{wid}] Stopped (processed {len(processed)} job(s))")
 
     return {"worker_id": wid, "processed_count": len(processed), "results": processed}
 

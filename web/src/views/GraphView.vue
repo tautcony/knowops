@@ -281,17 +281,41 @@
               <span>{{ edgeLabel(type) }}</span>
               <span class="muted">{{ items.length }}</span>
             </div>
-            <button
+            <div
               v-for="item in visibleNeighbors(type, items)"
               :key="`${item.edge.id}-${item.direction}`"
-              type="button"
-              class="neighbor-item"
-              @click="selectAndPan(item.node.id)"
+              class="neighbor-row"
             >
-              <span class="neighbor-arrow">{{ item.direction === 'out' ? '→' : '←' }}</span>
-              <span class="neighbor-label">{{ item.node.label }}</span>
-              <span class="neighbor-kind">{{ groupLabel(item.node.kind, item.node.group) }}</span>
-            </button>
+              <button
+                type="button"
+                class="neighbor-item"
+                @click="selectAndPan(item.node.id)"
+              >
+                <span class="neighbor-arrow">{{ item.direction === 'out' ? '→' : '←' }}</span>
+                <span class="neighbor-label">{{ item.node.label }}</span>
+                <span v-if="item.edge.status === 'draft'" class="neighbor-draft">draft</span>
+                <span class="neighbor-kind">{{ groupLabel(item.node.kind, item.node.group) }}</span>
+              </button>
+              <div v-if="item.edge.scope === 'doc'" class="neighbor-ops">
+                <button
+                  v-if="item.edge.status === 'draft'"
+                  type="button"
+                  class="neighbor-op is-confirm"
+                  title="确认为正式关联"
+                  @click.stop="confirmEdge(item)"
+                >
+                  确认
+                </button>
+                <button
+                  type="button"
+                  class="neighbor-op is-delete"
+                  title="撤销/删除关联"
+                  @click.stop="deleteEdge(item)"
+                >
+                  删除
+                </button>
+              </div>
+            </div>
             <button
               v-if="items.length > 8"
               type="button"
@@ -330,6 +354,7 @@ import {
   useMessage,
 } from 'naive-ui'
 import GraphCanvas from '../components/GraphCanvas.vue'
+import { apiFetch } from '../api/client'
 import { fetchGraph, type GraphEdge, type GraphNode, type GraphPayload } from '../api/graph'
 import { colorForEdge, colorForGroup, edgeLabel, groupLabel } from '../utils/graphTheme'
 
@@ -622,6 +647,50 @@ function copyText(text?: string): void {
   void navigator.clipboard?.writeText(text).then(() => {
     message.success('已复制到剪贴板')
   })
+}
+
+async function confirmEdge(item: NeighborEntry): Promise<void> {
+  if (!selectedNode.value) return
+  const sourceDocId = item.direction === 'out' ? selectedNode.value.meta.doc_id : item.node.meta.doc_id
+  const targetDocId = item.direction === 'out' ? item.node.meta.doc_id : selectedNode.value.meta.doc_id
+  if (!sourceDocId || !targetDocId) return
+  try {
+    await apiFetch(`/api/docs/${encodeURIComponent(sourceDocId)}/relations`, {
+      method: 'POST',
+      body: JSON.stringify({
+        target_doc_id: targetDocId,
+        relation_type: item.edge.type,
+        note: item.edge.note || undefined,
+        status: 'confirmed',
+      }),
+    })
+    item.edge.status = 'confirmed'
+    message.success('已确认关联')
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : '确认关联失败')
+  }
+}
+
+async function deleteEdge(item: NeighborEntry): Promise<void> {
+  if (!selectedNode.value) return
+  const sourceDocId = item.direction === 'out' ? selectedNode.value.meta.doc_id : item.node.meta.doc_id
+  const targetDocId = item.direction === 'out' ? item.node.meta.doc_id : selectedNode.value.meta.doc_id
+  if (!sourceDocId || !targetDocId) return
+  try {
+    await apiFetch(
+      `/api/docs/${encodeURIComponent(sourceDocId)}/relations?target_doc_id=${encodeURIComponent(targetDocId)}&relation_type=${encodeURIComponent(item.edge.type)}`,
+      { method: 'DELETE' },
+    )
+    if (payload.value) {
+      payload.value = {
+        ...payload.value,
+        edges: payload.value.edges.filter((e) => e.id !== item.edge.id),
+      }
+    }
+    message.success('已删除关联')
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : '删除关联失败')
+  }
 }
 
 function fitView(): void {
@@ -1137,6 +1206,17 @@ onBeforeUnmount(() => {
   margin-bottom: 4px;
 }
 
+.neighbor-row {
+  align-items: center;
+  border-radius: 6px;
+  display: flex;
+  gap: 4px;
+}
+
+.neighbor-row:hover {
+  background: #f2f6f3;
+}
+
 .neighbor-item {
   align-items: center;
   background: transparent;
@@ -1145,15 +1225,53 @@ onBeforeUnmount(() => {
   color: #2c3a32;
   cursor: pointer;
   display: flex;
+  flex: 1;
   font-size: 12px;
   gap: 6px;
+  min-width: 0;
   padding: 4px 6px;
   text-align: left;
-  width: 100%;
 }
 
-.neighbor-item:hover {
-  background: #f2f6f3;
+.neighbor-draft {
+  background: #fef3c7;
+  border-radius: 4px;
+  color: #b45309;
+  flex: 0 0 auto;
+  font-size: 10px;
+  padding: 0 4px;
+}
+
+.neighbor-ops {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 2px;
+  padding-right: 4px;
+}
+
+.neighbor-op {
+  background: transparent;
+  border: 0;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 10px;
+  padding: 2px 5px;
+}
+
+.neighbor-op.is-confirm {
+  color: #17643b;
+}
+
+.neighbor-op.is-confirm:hover {
+  background: #dcfce7;
+}
+
+.neighbor-op.is-delete {
+  color: #b91c1c;
+}
+
+.neighbor-op.is-delete:hover {
+  background: #fee2e2;
 }
 
 .neighbor-arrow {

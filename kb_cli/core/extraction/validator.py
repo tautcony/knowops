@@ -12,6 +12,18 @@ from kb_cli.core.redact import detect_unredacted_secrets
 from kb_cli.core.tags import normalize_tag, validate_tag
 
 _VALID_KINDS = {"fact", "conflict", "open_question"}
+VALID_RELATION_TYPES = {
+    "implements",
+    "depends_on",
+    "references",
+    "uses_config",
+    "reads_table",
+    "writes_table",
+    "tests",
+    "causes",
+    "resolves",
+    "supersedes",
+}
 
 
 def _norm_ws(text: str) -> str:
@@ -91,6 +103,32 @@ def _validate_tag_list(
             errors.append(f"{field}[{idx}]: unredacted secret detected in tag.")
 
 
+def _validate_relation_list(values: Any, field: str, errors: list[str]) -> None:
+    if values is None:
+        return
+    if not isinstance(values, list):
+        errors.append(f"{field}: must be a list.")
+        return
+    for idx, entry in enumerate(values):
+        ep = f"{field}[{idx}]"
+        if not isinstance(entry, dict):
+            errors.append(f"{ep}: must be an object.")
+            continue
+        rel_type = str(entry.get("type") or "").strip()
+        if rel_type not in VALID_RELATION_TYPES:
+            errors.append(f"{ep}.type: invalid relation type '{rel_type}'.")
+        target = str(entry.get("target_doc_id") or "").strip()
+        if not target:
+            errors.append(f"{ep}.target_doc_id: must be a non-empty string.")
+        elif detect_unredacted_secrets(target):
+            errors.append(f"{ep}.target_doc_id: unredacted secret detected.")
+        note = entry.get("note")
+        if note is not None and not isinstance(note, str):
+            errors.append(f"{ep}.note: must be a string or null.")
+        elif isinstance(note, str) and detect_unredacted_secrets(note):
+            errors.append(f"{ep}.note: unredacted secret detected.")
+
+
 def load_snapshot_inputs(snapshot_dir: Path) -> dict[str, list[str]]:
     """Load all snapshot input files (inputs/*.md and entries declared in manifest.json) as 1-based line lists."""
     inputs_dir = snapshot_dir / "inputs"
@@ -137,6 +175,7 @@ def validate_candidate(
         return ["Candidate output must contain a non-empty 'items' list."]
 
     _validate_tag_list(candidate.get("suggested_tags"), "suggested_tags", taxonomy, errors)
+    _validate_relation_list(candidate.get("suggested_relations"), "suggested_relations", errors)
 
     for idx, item in enumerate(items):
         prefix = f"items[{idx}]"

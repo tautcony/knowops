@@ -129,6 +129,30 @@ def migrate_jobs_db(conn: sqlite3.Connection) -> None:
     ensure_column(conn, "job_events", "payload_json", "TEXT NOT NULL DEFAULT '{}'")
     ensure_column(conn, "worker_heartbeats", "active_job_id", "TEXT")
     ensure_column(conn, "worker_heartbeats", "meta_json", "TEXT NOT NULL DEFAULT '{}'")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS sync_chunk_jobs (
+            chunk_id         TEXT PRIMARY KEY,
+            sync_job_id      TEXT NOT NULL,
+            source_id        TEXT,
+            chunk_index      INTEGER NOT NULL,
+            total_chunks     INTEGER NOT NULL,
+            source_keys_json TEXT NOT NULL,
+            status           TEXT NOT NULL DEFAULT 'queued',
+            worker_id        TEXT,
+            lease_token      TEXT,
+            lease_expires_at TEXT,
+            processed_count  INTEGER NOT NULL DEFAULT 0,
+            failed_count     INTEGER NOT NULL DEFAULT 0,
+            result_json      TEXT NOT NULL DEFAULT '{}',
+            error_message    TEXT,
+            created_at       TEXT NOT NULL,
+            started_at       TEXT,
+            finished_at      TEXT
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_sync_chunk_status ON sync_chunk_jobs(status, created_at)")
 
 
 def ensure_index_schema(conn: sqlite3.Connection, root: Path) -> None:

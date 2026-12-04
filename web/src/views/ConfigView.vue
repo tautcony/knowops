@@ -294,6 +294,11 @@
             <template #label><FieldLabel label="包含待审核" yaml-key="search.include_needs_review" /></template>
             <n-switch v-model:value="runtimeDraft.search.include_needs_review" />
           </n-form-item>
+          <n-h4>同步与流水线</n-h4>
+          <n-form-item>
+            <template #label><FieldLabel label="同步分块大小" yaml-key="pipeline.chunk_size" /></template>
+            <n-input-number v-model:value="runtimeDraft.pipeline.chunk_size" :min="1" :max="5000" />
+          </n-form-item>
         </n-form>
       </n-tab-pane>
 
@@ -499,6 +504,7 @@ const extractionDraft = reactive<{ max_concurrent_jobs: number; profiles: Record
 const runtimeDraft = reactive<any>({
   web: { port: 8765 },
   search: { include_needs_review: true },
+  pipeline: { chunk_size: 50 },
 })
 
 const profileSelectOptions = computed(() =>
@@ -681,6 +687,7 @@ async function loadAllConfigs() {
 
     Object.assign(runtimeDraft.web, { port: 8765, ...(ws.data?.web || {}) })
     runtimeDraft.search.include_needs_review = ws.data?.search?.include_needs_review ?? true
+    Object.assign(runtimeDraft.pipeline, { chunk_size: 50, ...(ws.data?.pipeline || {}) })
     configReady.value = true
     syncRouteQuery()
   } catch (e: any) {

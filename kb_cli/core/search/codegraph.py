@@ -351,8 +351,96 @@ def _collect_doc_to_code_matches(
     return matches
 
 
-def materialize_doc2code_draft_relations(root: Path) -> int:
-    """Auto-link non-code docs to referenced code docs as `draft` relations in doc.meta.json & doc_relations."""
+def _collect_code_to_doc_matches(
+    conn: sqlite3.Connection,
+    *,
+    root: Path,
+    doc_id: str,
+    doc_rows: dict[str, dict[str, Any]],
+    existing_targets: set[str],
+    doc_texts: dict[str, str] | None = None,
+) -> dict[str, tuple[str, float, str]]:
+    """Find non-code doc_ids that reference symbols/paths belonging to code `doc_id`."""
+    own_syms = conn.execute(
+        "SELECT symbol_id, file_path, name, kind FROM code_symbols WHERE doc_id = ?",
+        (doc_id,),
+    ).fetchall()
+    if not own_syms:
+        return {}
+    own_paths = {str(s["file_path"] or "") for s in own_syms if s["file_path"]}
+    own_fnames = {Path(p).name for p in own_paths if len(Path(p).name) >= 6}
+    own_names = {
+        str(s["name"] or "")
+        for s in own_syms
+        if s["kind"] in ("class", "interface", "function", "table") and len(str(s["name"] or "")) >= 6
+    }
+
+    matches: dict[str, tuple[str, float, str]] = {}
+    for tid, info in doc_rows.items():
+        if tid in existing_targets or info.get("category") == "code":
+            continue
+        t_text = doc_texts.get(tid) if doc_texts is not None else None
+        if t_text is None:
+            tmd = root / info["path"] / "doc.md"
+            if not tmd.is_file():
+                continue
+            t_text = tmd.read_text(encoding="utf-8", errors="replace")
+            if doc_texts is not None:
+                doc_texts[tid] = t_text
+        t_lower = t_text.lower()
+        matched_path = next((p for p in own_paths if len(p) >= 5 and p.lower() in t_lower), None)
+        if matched_path:
+            matches[tid] = ("implements", 10.0, f"该文档提及本代码路径 `{matched_path}`")
+            continue
+        matched_fn = next((fn for fn in own_fnames if fn.lower() in t_lower), None)
+        if matched_fn:
+            matches[tid] = ("implements", 7.0, f"该文档提及本代码文件 `{matched_fn}`")
+            continue
+        matched_sym = next((sn for sn in own_names if re.search(rf"\b{re.escape(sn)}\b", t_text)), None)
+        if matched_sym:
+            matches[tid] = ("implements", 6.0, f"该文档提及本代码符号 `{matched_sym}`")
+    return matches
+
+
+def _collect_shared_entity_matches(
+    conn: sqlite3.Connection,
+    *,
+    doc_id: str,
+    cur_cat: str | None,
+    doc_rows: dict[str, dict[str, Any]],
+    existing_targets: set[str],
+) -> dict[str, tuple[str, float, str]]:
+    """Find related docs sharing entities with `doc_id` (excluding code <-> code)."""
+    ent_rows = conn.execute(
+        """
+        SELECT e2.doc_id AS other_doc_id, GROUP_CONCAT(DISTINCT e1.entity) AS shared
+        FROM doc_entities e1
+        JOIN doc_entities e2 ON e1.entity_lower = e2.entity_lower AND e1.doc_id != e2.doc_id
+        WHERE e1.doc_id = ? AND LENGTH(e1.entity) >= 4
+        GROUP BY e2.doc_id
+        """,
+        (doc_id,),
+    ).fetchall()
+    matches: dict[str, tuple[str, float, str]] = {}
+    for er in ent_rows:
+        other_id = er["other_doc_id"]
+        if other_id in existing_targets or other_id not in doc_rows:
+            continue
+        other_cat = doc_rows[other_id].get("category")
+        if cur_cat == "code" and other_cat == "code":
+            continue
+        shared_list = [s for s in str(er["shared"] or "").split(",") if s][:3]
+        if shared_list:
+            matches[other_id] = (
+                "references",
+                4.0 + min(3.0, float(len(shared_list))),
+                f"共享实体: {', '.join(shared_list)}",
+            )
+    return matches
+
+
+def materialize_draft_relations(root: Path, doc_id: str | None = None, *, limit_per_doc: int = 15) -> int:
+    """Auto-materialize inferred doc <-> code and doc <-> doc relations as `draft` in doc.meta.json & doc_relations."""
     from kb_cli.core.db import index_db_file, open_index_db
 
     if not index_db_file(root).is_file():
@@ -366,15 +454,16 @@ def materialize_doc2code_draft_relations(root: Path) -> int:
                 "SELECT doc_id, path, title, category, scenario, status FROM docs_meta WHERE status != 'deprecated'"
             ).fetchall()
         }
+        if not doc_rows:
+            return 0
         sym_rows = conn.execute(
             "SELECT doc_id, file_path, name, qualified_name, kind FROM code_symbols"
         ).fetchall()
-        if not sym_rows:
-            return 0
+        doc_texts: dict[str, str] = {}
 
-        for did, info in doc_rows.items():
-            if info.get("category") == "code":
-                continue
+        target_ids = [doc_id] if (doc_id and doc_id in doc_rows) else list(doc_rows.keys())
+        for did in target_ids:
+            info = doc_rows[did]
             ddir = root / info["path"]
             meta_path = ddir / "doc.meta.json"
             if not meta_path.is_file():
@@ -394,23 +483,52 @@ def materialize_doc2code_draft_relations(root: Path) -> int:
                 if fp.is_file():
                     doc_text_parts.append(fp.read_text(encoding="utf-8", errors="replace"))
             doc_text = "\n".join(doc_text_parts)
-            if not doc_text.strip():
-                continue
 
-            matches = _collect_doc_to_code_matches(
+            candidates: dict[str, tuple[str, float, str]] = {}
+
+            def _record(tid: str, rel_type: str, score: float, reason: str) -> None:
+                cur = candidates.get(tid)
+                if cur is None or score > cur[1]:
+                    candidates[tid] = (rel_type, score, reason)
+
+            cur_cat = info.get("category")
+            if cur_cat != "code" and sym_rows and doc_text.strip():
+                for tid, (score, reason) in _collect_doc_to_code_matches(
+                    conn,
+                    doc_text=doc_text,
+                    doc_rows=doc_rows,
+                    existing_targets=existing_targets,
+                    sym_rows=sym_rows,
+                ).items():
+                    _record(tid, "references", score, reason)
+            elif cur_cat == "code" and sym_rows:
+                for tid, (rel_type, score, reason) in _collect_code_to_doc_matches(
+                    conn,
+                    root=root,
+                    doc_id=did,
+                    doc_rows=doc_rows,
+                    existing_targets=existing_targets,
+                    doc_texts=doc_texts,
+                ).items():
+                    _record(tid, rel_type, score, reason)
+
+            for tid, (rel_type, score, reason) in _collect_shared_entity_matches(
                 conn,
-                doc_text=doc_text,
+                doc_id=did,
+                cur_cat=cur_cat,
                 doc_rows=doc_rows,
                 existing_targets=existing_targets,
-                sym_rows=sym_rows,
-            )
-            if not matches:
+            ).items():
+                _record(tid, rel_type, score, reason)
+
+            if not candidates:
                 continue
 
-            for tid, (_, reason) in sorted(matches.items(), key=lambda item: (-item[1][0], item[0])):
+            ranked = sorted(candidates.items(), key=lambda item: (-item[1][1], item[0]))[:limit_per_doc]
+            for tid, (rel_type, _score, reason) in ranked:
                 existing_rels.append(
                     {
-                        "type": "references",
+                        "type": rel_type,
                         "target_doc_id": tid,
                         "status": "draft",
                         "note": reason,
@@ -418,7 +536,7 @@ def materialize_doc2code_draft_relations(root: Path) -> int:
                 )
                 conn.execute(
                     "INSERT OR IGNORE INTO doc_relations (source_doc_id, relation_type, target_doc_id, note, status) VALUES (?, ?, ?, ?, ?)",
-                    (did, "references", tid, reason, "draft"),
+                    (did, rel_type, tid, reason, "draft"),
                 )
                 added += 1
 
@@ -430,6 +548,11 @@ def materialize_doc2code_draft_relations(root: Path) -> int:
     finally:
         conn.close()
     return added
+
+
+def materialize_doc2code_draft_relations(root: Path) -> int:
+    """Auto-link docs to related code/docs as `draft` relations in doc.meta.json & doc_relations."""
+    return materialize_draft_relations(root)
 
 
 def suggest_doc_relations(root: Path, doc_id: str, limit: int = 15) -> list[dict[str, Any]]:
@@ -480,7 +603,6 @@ def suggest_doc_relations(root: Path, doc_id: str, limit: int = 15) -> list[dict
 
         cur_cat = meta.get("category")
         if cur_cat != "code":
-            # Non-code doc -> match code file paths, filenames, and prominent symbols mentioned in doc text
             for tid, (score, reason) in _collect_doc_to_code_matches(
                 conn,
                 doc_text=doc_text,
@@ -489,63 +611,23 @@ def suggest_doc_relations(root: Path, doc_id: str, limit: int = 15) -> list[dict
             ).items():
                 _add_cand(tid, "references", score, reason)
         else:
-            # Code doc -> find non-code docs mentioning this file's path/symbols (code2code is handled by CodeGraph directly)
-            own_syms = conn.execute(
-                "SELECT symbol_id, file_path, name, kind FROM code_symbols WHERE doc_id = ?",
-                (doc_id,),
-            ).fetchall()
-            own_paths = {str(s["file_path"] or "") for s in own_syms if s["file_path"]}
-            own_fnames = {Path(p).name for p in own_paths if len(Path(p).name) >= 6}
-            own_names = {
-                str(s["name"] or "")
-                for s in own_syms
-                if s["kind"] in ("class", "interface", "function", "table") and len(str(s["name"] or "")) >= 6
-            }
-            for tid, info in doc_rows.items():
-                if tid in existing_targets or info["category"] == "code":
-                    continue
-                tdir = root / info["path"]
-                tmd = tdir / "doc.md"
-                if not tmd.is_file():
-                    continue
-                t_text = tmd.read_text(encoding="utf-8", errors="replace")
-                t_lower = t_text.lower()
-                matched_path = next((p for p in own_paths if len(p) >= 5 and p.lower() in t_lower), None)
-                if matched_path:
-                    _add_cand(tid, "implements", 10.0, f"该文档提及本代码路径 `{matched_path}`")
-                    continue
-                matched_fn = next((fn for fn in own_fnames if fn.lower() in t_lower), None)
-                if matched_fn:
-                    _add_cand(tid, "implements", 7.0, f"该文档提及本代码文件 `{matched_fn}`")
-                    continue
-                matched_sym = next((sn for sn in own_names if re.search(rf"\b{re.escape(sn)}\b", t_text)), None)
-                if matched_sym:
-                    _add_cand(tid, "implements", 6.0, f"该文档提及本代码符号 `{matched_sym}`")
+            for tid, (rel_type, score, reason) in _collect_code_to_doc_matches(
+                conn,
+                root=root,
+                doc_id=doc_id,
+                doc_rows=doc_rows,
+                existing_targets=existing_targets,
+            ).items():
+                _add_cand(tid, rel_type, score, reason)
 
-        # Shared entities co-occurrence (exclude code <-> code; CodeGraph handles code2code)
-        ent_rows = conn.execute(
-            """
-            SELECT e2.doc_id AS other_doc_id, GROUP_CONCAT(DISTINCT e1.entity) AS shared
-            FROM doc_entities e1
-            JOIN doc_entities e2 ON e1.entity_lower = e2.entity_lower AND e1.doc_id != e2.doc_id
-            WHERE e1.doc_id = ? AND LENGTH(e1.entity) >= 4
-            GROUP BY e2.doc_id
-            """,
-            (doc_id,),
-        ).fetchall()
-        for er in ent_rows:
-            other_id = er["other_doc_id"]
-            other_cat = (doc_rows.get(other_id) or {}).get("category")
-            if cur_cat == "code" and other_cat == "code":
-                continue
-            shared_list = [s for s in str(er["shared"] or "").split(",") if s][:3]
-            if shared_list:
-                _add_cand(
-                    other_id,
-                    "references",
-                    4.0 + min(3.0, len(shared_list)),
-                    f"共享实体: {', '.join(shared_list)}",
-                )
+        for tid, (rel_type, score, reason) in _collect_shared_entity_matches(
+            conn,
+            doc_id=doc_id,
+            cur_cat=cur_cat,
+            doc_rows=doc_rows,
+            existing_targets=existing_targets,
+        ).items():
+            _add_cand(tid, rel_type, score, reason)
 
         ranked = sorted(candidates.values(), key=lambda c: (-c["score"], c["target_doc_id"]))
         return ranked[:limit]

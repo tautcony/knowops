@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from kb_cli.core.config import init_workspace
 from kb_cli.core.pipeline.runner import run_pipeline
 from kb_cli.core.pipeline.sources import add_source
+from kb_cli.core.search.index import run_index
 from kb_cli.web.app import create_app
 
 
@@ -110,3 +111,75 @@ def test_graph_api_rejects_invalid_scope(tmp_path: Path) -> None:
 
     assert resp.status_code == 400
     assert resp.json()["detail"]["code"] == "INVALID_SCOPE"
+
+
+def test_auto_materializes_shared_entity_draft_relations_and_respects_delete(tmp_path: Path) -> None:
+    ws, doc_ids = _setup_workspace(tmp_path)
+    doc_a, doc_b = doc_ids[0], doc_ids[1]
+    for did in (doc_a, doc_b):
+        ddir = next((ws / "kb" / "docs").glob(f"*/*/{did}"))
+        meta = json.loads((ddir / "doc.meta.json").read_text(encoding="utf-8"))
+        meta["entities"] = ["OrderSettlementEngine"]
+        (ddir / "doc.meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    run_index(ws, rebuild=True)
+    client = _client(ws, tmp_path)
+    payload = client.get("/api/graph", params={"scope": "docs"}).json()
+    assert len(payload["edges"]) >= 1
+    assert all(edge["status"] == "draft" for edge in payload["edges"])
+
+    # Confirm A -> B
+    confirm_resp = client.post(
+        f"/api/docs/{doc_a}/relations",
+        json={"target_doc_id": doc_b, "relation_type": "references", "status": "confirmed"},
+    )
+    assert confirm_resp.status_code == 200
+
+    # Delete B -> A and verify it stays deleted (not resurrected by single-doc index)
+    del_resp = client.delete(
+        f"/api/docs/{doc_b}/relations",
+        params={"target_doc_id": doc_a, "relation_type": "references"},
+    )
+    assert del_resp.status_code == 200
+    after = client.get("/api/graph", params={"scope": "docs"}).json()
+    assert len(after["edges"]) == 1
+    assert after["edges"][0]["source"] == f"doc:{doc_a}"
+    assert after["edges"][0]["status"] == "confirmed"
+
+
+def test_extraction_suggested_relations_validate_and_apply_as_draft(tmp_path: Path) -> None:
+    from kb_cli.core.extraction.validator import validate_candidate
+    from kb_cli.core.extraction.worker import _apply_suggested_relations
+
+    ws, doc_ids = _setup_workspace(tmp_path)
+    candidate = {
+        "schema_version": "1.0",
+        "suggested_tags": [],
+        "suggested_relations": [
+            {"type": "depends_on", "target_doc_id": doc_ids[1], "note": "Requires Beta config"}
+        ],
+        "items": [
+            {
+                "kind": "fact",
+                "title": "Alpha rule",
+                "content": "Alpha depends on Beta.",
+                "evidences": [{"input_id": "primary", "start_line": 1, "end_line": 1, "quote": "Alpha"}],
+            }
+        ],
+    }
+    errors = validate_candidate(candidate, {"primary": ["Alpha"]})
+    assert errors == []
+
+    ddir = next((ws / "kb" / "docs").glob(f"*/*/{doc_ids[0]}"))
+    meta_path = ddir / "doc.meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    added = _apply_suggested_relations(ws, doc_ids[0], meta, candidate)
+    assert added == 1
+    meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    run_index(ws, doc_id=doc_ids[0], rebuild=False)
+
+    client = _client(ws, tmp_path)
+    payload = client.get("/api/graph", params={"scope": "docs"}).json()
+    assert len(payload["edges"]) == 1
+    assert payload["edges"][0]["type"] == "depends_on"
+    assert payload["edges"][0]["status"] == "draft"

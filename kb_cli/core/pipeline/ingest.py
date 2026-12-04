@@ -196,8 +196,10 @@ def ingest_items(
     path: Path | None = None,
     doc_type: str | None = None,
     source_id: str | None = None,
+    source_keys: set[str] | None = None,
     staging_root: Path | None = None,
     defer_deprecation: bool = False,
+    save_state: bool = True,
 ) -> dict[str, Any]:
     """Ingest queued items (or a specific doc/file) into kb/sources/staging/ with redaction."""
     taxonomy = load_taxonomy(root)
@@ -281,6 +283,8 @@ def ingest_items(
             if item.get("parent_source_key"):
                 continue
             if doc_id and item.get("doc_id") != doc_id:
+                continue
+            if source_keys is not None and skey not in source_keys:
                 continue
             if changed and not doc_id and item.get("status") not in ("pending", "committing", "failed"):
                 continue
@@ -430,7 +434,8 @@ def ingest_items(
                 item["updated_at"] = utc_now_iso()
                 failed_docs.append({"doc_id": item.get("doc_id", ""), "source_id": sid, "path": item["rel_path"], "error": str(exc)})
 
-    save_sync_state(root, state)
+    if save_state:
+        save_sync_state(root, state)
     return {
         "processed": len(processed_docs),
         "redactions": total_redactions,

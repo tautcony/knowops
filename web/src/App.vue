@@ -56,9 +56,29 @@
               工作区：<code>{{ wsStore.workspaceRoot || '加载中...' }}</code>
             </span>
             <n-space align="center">
-              <n-tag size="small" :type="wsStore.workerHeartbeat ? 'success' : 'default'">
-                Worker: {{ wsStore.workerHeartbeat ? wsStore.workerHeartbeat.status : '未检测到心跳' }}
-              </n-tag>
+              <n-tooltip trigger="hover" placement="bottom-end">
+                <template #trigger>
+                  <n-tag size="small" :type="workerTagType" style="cursor: default">
+                    {{ workerTagText }}
+                  </n-tag>
+                </template>
+                <div style="font-size: 12px; line-height: 1.5">
+                  <template v-if="wsStore.workerSummary.total > 0">
+                    <div>
+                      在线 Worker：{{ wsStore.workerSummary.total }}（工作中 {{ wsStore.workerSummary.active }} / 空闲 {{ wsStore.workerSummary.idle }}）
+                    </div>
+                    <div v-for="w in wsStore.workerSummary.workers" :key="w.worker_id" style="color: #d1d5db">
+                      <code>{{ w.worker_id }}</code> · {{ w.status }}
+                    </div>
+                  </template>
+                  <template v-else>
+                    <div>当前无在线 Worker</div>
+                    <div v-if="wsStore.workerHeartbeat" style="color: #d1d5db">
+                      最近心跳：<code>{{ wsStore.workerHeartbeat.worker_id }}</code> ({{ wsStore.workerHeartbeat.status }})
+                    </div>
+                  </template>
+                </div>
+              </n-tooltip>
             </n-space>
           </n-layout-header>
           <n-layout-content
@@ -85,6 +105,7 @@ import {
   NMessageProvider,
   NSpace,
   NTag,
+  NTooltip,
 } from 'naive-ui'
 import { useWorkspaceStore } from './stores/workspace'
 import { pageTitles } from './router'
@@ -112,6 +133,19 @@ const navGroups = [
 ]
 
 const activePath = computed(() => route.name === 'document' ? '/catalog' : route.path)
+
+const workerTagType = computed<'default' | 'info' | 'success'>(() => {
+  const s = wsStore.workerSummary
+  if (s.total === 0) return 'default'
+  return s.active > 0 ? 'success' : 'info'
+})
+
+const workerTagText = computed(() => {
+  const s = wsStore.workerSummary
+  if (s.total === 0) return 'Worker: 离线'
+  if (s.active > 0) return `Worker: ${s.active}/${s.total} 工作中`
+  return `Worker: ${s.total} 空闲`
+})
 
 onMounted(() => wsStore.startPolling())
 onBeforeUnmount(() => wsStore.stopPolling())

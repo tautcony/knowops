@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -184,4 +186,241 @@ def get_latest_worker_heartbeat(conn: sqlite3.Connection) -> dict[str, Any] | No
         "active_job_id": row["active_job_id"] if "active_job_id" in keys else None,
         "last_heartbeat_at": row["last_heartbeat"],
         "meta": json.loads((row["meta_json"] if "meta_json" in keys else None) or "{}"),
+    }
+
+
+def _parse_iso_utc(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _is_local_pid_alive(pid: Any) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+
+
+def get_worker_summary(conn: sqlite3.Connection, stale_after_sec: int = 45) -> dict[str, Any]:
+    """Return counts and details of online workers (active/idle) from worker_heartbeats."""
+    rows = conn.execute(
+        "SELECT worker_id, status, last_heartbeat, meta_json FROM worker_heartbeats ORDER BY last_heartbeat DESC"
+    ).fetchall()
+    now = datetime.now(timezone.utc)
+    online: list[dict[str, Any]] = []
+    for row in rows:
+        status = str(row["status"] or "")
+        if status == "stopped":
+            continue
+        hb_dt = _parse_iso_utc(row["last_heartbeat"])
+        if hb_dt is not None and (now - hb_dt).total_seconds() > stale_after_sec:
+            continue
+        meta: dict[str, Any] = {}
+        if row["meta_json"]:
+            try:
+                meta = json.loads(row["meta_json"]) or {}
+            except Exception:
+                meta = {}
+        if str(meta.get("ip") or "127.0.0.1") == "127.0.0.1" and meta.get("pid") and not _is_local_pid_alive(meta.get("pid")):
+            continue
+        online.append(
+            {
+                "worker_id": row["worker_id"],
+                "status": status,
+                "last_heartbeat_at": row["last_heartbeat"],
+            }
+        )
+    active = sum(1 for w in online if w["status"] == "active")
+    idle = sum(1 for w in online if w["status"] != "active")
+    return {
+        "total": len(online),
+        "active": active,
+        "idle": idle,
+        "workers": online,
+    }
+
+
+def get_worker_groups_snapshot(conn: sqlite3.Connection, stale_after_sec: int = 45) -> dict[str, Any]:
+    """Return grouped worker status, active jobs, processed counts, and queue summary."""
+    now = datetime.now(timezone.utc)
+
+    queue_counts = {"queued": 0, "running": 0, "pending_merge": 0, "succeeded": 0, "failed": 0}
+    for row in conn.execute("SELECT status, COUNT(*) AS cnt FROM extraction_jobs GROUP BY status").fetchall():
+        st = str(row["status"])
+        if st in queue_counts:
+            queue_counts[st] = int(row["cnt"])
+
+    running_by_worker: dict[str, dict[str, Any]] = {}
+    running_by_job_id: dict[str, dict[str, Any]] = {}
+    for row in conn.execute(
+        """
+        SELECT job_id, doc_id, profile_id, status, phase, lease_token, started_at, heartbeat_at
+        FROM extraction_jobs
+        WHERE status = 'running'
+        """
+    ).fetchall():
+        item = dict(row)
+        running_by_job_id[str(item["job_id"])] = item
+        if item.get("lease_token"):
+            wid = str(item["lease_token"]).split(":", 1)[0]
+            running_by_worker[wid] = item
+
+    hb_rows = conn.execute(
+        "SELECT * FROM worker_heartbeats ORDER BY last_heartbeat DESC"
+    ).fetchall()
+
+    groups_map: dict[str, dict[str, Any]] = {}
+    online_workers_total = 0
+    active_workers_total = 0
+    idle_workers_total = 0
+    stopped_workers_total = 0
+    online_processed_total = 0
+
+    for row in hb_rows:
+        wid = str(row["worker_id"])
+        raw_status = str(row["status"] or "idle")
+        last_hb = str(row["last_heartbeat"] or "")
+        hb_dt = _parse_iso_utc(last_hb)
+        is_stale = hb_dt is not None and (now - hb_dt).total_seconds() > stale_after_sec
+        is_online = raw_status != "stopped" and not is_stale
+
+        keys = set(row.keys())
+        meta: dict[str, Any] = {}
+        if "meta_json" in keys and row["meta_json"]:
+            try:
+                meta = json.loads(row["meta_json"]) or {}
+            except Exception:
+                meta = {}
+
+        ip_addr = str(meta.get("ip") or "127.0.0.1")
+        local_pid_dead = False
+        if is_online and ip_addr == "127.0.0.1" and meta.get("pid") and not _is_local_pid_alive(meta.get("pid")):
+            is_online = False
+            local_pid_dead = True
+        host_name = str(meta.get("host") or "")
+        worker_mode = str(meta.get("group_type") or "standalone")
+        worker_group = str(meta.get("group_id") or "")
+        processed_cnt = int(meta.get("processed_count") or 0)
+        succeeded_cnt = int(meta.get("succeeded_count") or 0)
+        failed_cnt = int(meta.get("failed_count") or 0)
+
+        active_job_id = row["active_job_id"] if "active_job_id" in keys else None
+        running_job = running_by_worker.get(wid) or (running_by_job_id.get(str(active_job_id)) if active_job_id else None)
+
+        effective_status = raw_status
+        if not is_online:
+            effective_status = "stopped" if (raw_status == "stopped" or local_pid_dead) else "stale"
+        elif running_job:
+            effective_status = "active"
+
+        if is_online:
+            online_workers_total += 1
+            online_processed_total += processed_cnt
+            if effective_status == "active":
+                active_workers_total += 1
+            else:
+                idle_workers_total += 1
+        else:
+            stopped_workers_total += 1
+
+        worker_entry = {
+            "worker_id": wid,
+            "pid": meta.get("pid"),
+            "host": host_name or None,
+            "ip": ip_addr,
+            "mode": worker_mode,
+            "group_id": worker_group or None,
+            "status": effective_status,
+            "online": is_online,
+            "active_job_id": (running_job or {}).get("job_id") or active_job_id,
+            "active_doc_id": (running_job or {}).get("doc_id"),
+            "active_profile_id": (running_job or {}).get("profile_id"),
+            "active_phase": (running_job or {}).get("phase"),
+            "processed_count": processed_cnt,
+            "succeeded_count": succeeded_cnt,
+            "failed_count": failed_cnt,
+            "started_at": meta.get("started_at"),
+            "last_heartbeat_at": last_hb,
+        }
+
+        group_key = worker_group or ip_addr
+        grp = groups_map.setdefault(
+            group_key,
+            {
+                "group_id": group_key,
+                "ip": ip_addr,
+                "hosts": [],
+                "group_type": worker_mode if worker_group else "ip",
+                "online": False,
+                "total": 0,
+                "online_count": 0,
+                "active": 0,
+                "idle": 0,
+                "stopped": 0,
+                "processed_count": 0,
+                "succeeded_count": 0,
+                "failed_count": 0,
+                "started_at": meta.get("started_at"),
+                "last_heartbeat_at": last_hb,
+                "workers": [],
+            },
+        )
+        if host_name and host_name not in grp["hosts"]:
+            grp["hosts"].append(host_name)
+        grp["total"] += 1
+        grp["processed_count"] += processed_cnt
+        grp["succeeded_count"] += succeeded_cnt
+        grp["failed_count"] += failed_cnt
+        if last_hb and (not grp["last_heartbeat_at"] or last_hb > grp["last_heartbeat_at"]):
+            grp["last_heartbeat_at"] = last_hb
+        if meta.get("started_at") and (not grp["started_at"] or str(meta["started_at"]) < str(grp["started_at"])):
+            grp["started_at"] = meta["started_at"]
+        if is_online:
+            grp["online"] = True
+            grp["online_count"] += 1
+            if effective_status == "active":
+                grp["active"] += 1
+            else:
+                grp["idle"] += 1
+        else:
+            grp["stopped"] += 1
+        grp["workers"].append(worker_entry)
+
+    for grp in groups_map.values():
+        grp["workers"].sort(key=lambda w: (0 if w["online"] else 1, w["worker_id"]))
+
+    groups = sorted(
+        groups_map.values(),
+        key=lambda g: (0 if g["online"] else 1, -(1 if g["last_heartbeat_at"] else 0), g["last_heartbeat_at"] or ""),
+    )
+    # Sort online first, then by last_heartbeat_at descending cleanly.
+    groups.sort(key=lambda g: (g["online"], g["last_heartbeat_at"] or ""), reverse=True)
+
+    online_groups_count = sum(1 for g in groups if g["online"])
+    return {
+        "summary": {
+            "online_groups": online_groups_count,
+            "total_groups": len(groups),
+            "online_workers": online_workers_total,
+            "active_workers": active_workers_total,
+            "idle_workers": idle_workers_total,
+            "stopped_workers": stopped_workers_total,
+            "total_processed_by_online": online_processed_total,
+            "queue": queue_counts,
+        },
+        "groups": groups,
     }

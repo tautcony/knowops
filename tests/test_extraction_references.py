@@ -589,6 +589,68 @@ def test_end_to_end_code_job_auto_reference_and_reference_staleness(tmp_path: Pa
     assert repeated.get("reason") == "already_current"
 
 
+def test_mutual_extraction_propagation_without_ping_pong(tmp_path: Path) -> None:
+    ws = tmp_path / "ws-mutual"
+    _setup_workspace(ws)
+    base = tmp_path / "src"
+    base.mkdir()
+    _add_doc(ws, base, "doc-alpha", "# Alpha\n\nAlpha uses PAY-4021.\n")
+    _add_doc(ws, base, "doc-beta", "# Beta\n\nBeta handles PAY-4021.\n")
+
+    # Mutually link Alpha <-> Beta
+    for src, dst in (("doc-alpha", "doc-beta"), ("doc-beta", "doc-alpha")):
+        ddir = _doc_dir(ws, src)
+        meta = json.loads((ddir / "doc.meta.json").read_text(encoding="utf-8"))
+        meta["relations"] = [{"type": "references", "target_doc_id": dst, "status": "confirmed"}]
+        (ddir / "doc.meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    _invoke_json(ws, ["index"])
+
+    mock_pi = _write_mock_pi(tmp_path / "mock_pi_mutual.py")
+
+    # 1. Extract Alpha first (Beta is not_processed yet)
+    submit_job(ws, doc_id="doc-alpha")
+    res_a1 = process_one_job(ws, worker_id="w-m1", lease_sec=60, pi_bin=str(mock_pi))
+    assert res_a1 is not None and res_a1["status"] == "succeeded"
+    assert _doc_meta(ws, "doc-alpha")["extraction"]["last_applied"]["cascade_depth"] == 0
+
+    # 2. Extract Beta second -> Beta gets cascade_depth=0, which must mark Alpha stale!
+    submit_job(ws, doc_id="doc-beta")
+    res_b1 = process_one_job(ws, worker_id="w-m2", lease_sec=60, pi_bin=str(mock_pi))
+    assert res_b1 is not None and res_b1["status"] == "succeeded"
+    assert _doc_meta(ws, "doc-beta")["extraction"]["last_applied"]["cascade_depth"] == 0
+
+    alpha_dir = _doc_dir(ws, "doc-alpha")
+    assert compute_llm_processing_state(
+        _doc_meta(ws, "doc-alpha"),
+        (alpha_dir / "doc.md").read_text(encoding="utf-8"),
+        doc_dir=alpha_dir,
+    ) == "stale"
+    assert _index_rows(ws, "SELECT llm_processing_state FROM docs_meta WHERE doc_id = 'doc-alpha'") == [("stale",)]
+
+    # 3. Re-extract Alpha -> Alpha's snapshot includes Beta's extraction.md, gets cascade_depth=1
+    job_a2 = submit_job(ws, doc_id="doc-alpha", rerun=True)
+    res_a2 = process_one_job(ws, worker_id="w-m3", lease_sec=60, pi_bin=str(mock_pi))
+    assert res_a2 is not None and res_a2["status"] == "succeeded"
+    ref_beta_file = Path(job_a2["snapshot_dir"]) / PENDING_REFERENCE_DIR / "ref_doc-beta.md"
+    assert ref_beta_file.is_file()
+    assert "Agent 知识提炼" in ref_beta_file.read_text(encoding="utf-8")
+    assert _doc_meta(ws, "doc-alpha")["extraction"]["last_applied"]["cascade_depth"] == 1
+
+    # Alpha is now current, AND Beta must remain current (no ping-pong loop!)
+    assert compute_llm_processing_state(
+        _doc_meta(ws, "doc-alpha"),
+        (alpha_dir / "doc.md").read_text(encoding="utf-8"),
+        doc_dir=alpha_dir,
+    ) == "current"
+    beta_dir = _doc_dir(ws, "doc-beta")
+    assert compute_llm_processing_state(
+        _doc_meta(ws, "doc-beta"),
+        (beta_dir / "doc.md").read_text(encoding="utf-8"),
+        doc_dir=beta_dir,
+    ) == "current"
+    assert _index_rows(ws, "SELECT llm_processing_state FROM docs_meta WHERE doc_id = 'doc-beta'") == [("current",)]
+
+
 def _index_rows(ws: Path, sql: str) -> list[tuple]:
     conn = sqlite3.connect(str(index_db_file(ws)))
     try:
