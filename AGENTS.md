@@ -61,7 +61,7 @@ uv build
 | `kb_cli/web/app.py` | FastAPI 工厂、`KBError → HTTP` 映射、SPA fallback | 新 router 在这里挂载 |
 | `kb_cli/web/docs_api.py` / `extraction_api.py` / `config_api.py` | HTTP 接口薄层，复用 `core` | 不要在 Web 层重写业务逻辑 |
 | `web/src/` | Vue 页面、`api/client.ts`、Monaco 封装 | 页面标题在 `router/index.ts`，导航在 `App.vue` |
-| `skills/` | `governance/`、`agent/`、`extraction/` 三组 `SKILL.md` | 只写规则与命令，不放脚本（除 `verify_candidate.py`） |
+| `skills/` | `governance/` 保存治理技能，`agent/` 链接到随包发布的查询技能 | 工作区可在 `extraction/` 添加自定义提炼技能 |
 | `kb_cli/resources/` | 随包发布的 contracts / templates / skills | `init` 与 `skills update` 从这里复制，是发行真源 |
 | `doc/` | 方案设计文档 `00`–`06` + `contracts/` | 契约/协议改动要同步 |
 | `openspec/` | 变更提案（`changes/`）与能力规格（`specs/`） | 较大改动先 proposal |
@@ -96,8 +96,8 @@ uv build
 
 1. 在 `kb_cli/core/` 实现可复用函数，返回 `(data: dict, human_text: str)`。
 2. 在 `cli.py` 定义 Typer 命令，调用 `_run_command(command_name=..., json_mode=..., fn=...)`。
-3. 同步更新：`doc/04_kb-cli命令行与Web管理端设计.md` 的命令树、以及 `skills/*/SKILL.md`
-   中引用该命令的示例。
+3. 同步更新 `doc/04_kb-cli命令行与Web管理端设计.md` 的命令树，以及 `skills/governance/` 和
+   `kb_cli/resources/skills/` 中引用该命令的示例。
 4. 补测试：优先 `tests/test_phase1.py` / `test_phase2.py` / `test_init_and_sources.py` 的风格，
    用 `typer.testing.CliRunner` 断言 `--json` 信封。
 
@@ -131,8 +131,8 @@ uv build
 
 ### 5.5 技能与 AGENTS 区块
 
-- `kb_cli/resources/skills/agent/*` 是随包发布的只读查询技能；
-  `kb_cli/resources/skills/extraction/*` 是提炼技能。
+- `kb_cli/resources/skills/agent/*` 和 `kb_cli/resources/skills/extraction/*` 分别是内置查询和提炼技能的唯一维护位置。
+  `skills/agent/` 是查询技能的路径链接。内置提炼技能的 `verify_candidate.py` 随技能进入任务快照。
 - `kb-cli init` / `kb-cli skills update` 会把 agent 技能释放到 `.agents/skills/`，并维护
   目标工作区 `AGENTS.md` 里的 `<!-- KB-CLI:START -->` / `<!-- KB-CLI:END -->` 区块。
   这段生成逻辑在 `core/skills_release.py`，改文案要改那里，不要手改生成结果。

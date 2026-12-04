@@ -1,32 +1,32 @@
 ---
 name: verify-source-evidence
-description: Verify that every extracted fact or conflict cites exact input_id, line range, and verbatim quote from the task snapshot.
+description: Review a kb-cli extraction candidate against redacted document and code snapshots. Verify that citations resolve and support the claims, then repair unsupported conclusions or evidence.
 ---
 
 # Verify Source Evidence
 
-Before emitting final candidate JSON, verify every item against the snapshot files:
+Review the candidate before returning it to the Worker. A verbatim citation establishes where text occurs. The review also establishes what that text supports.
 
-## Checklist
+## Verify the citation
 
-1. Every `fact` and `conflict` MUST have at least one entry in `evidences`.
-2. Each evidence entry MUST specify:
-   - `input_id`: matching one of the provided snapshot inputs.
-   - `start_line` and `end_line`: 1-based inclusive line numbers within the snapshot file.
-   - `quote`: verbatim text appearing within `start_line..end_line` of that snapshot file.
-3. If a claim cannot be verified with an exact quote and line range, downgrade it to `open_question` or remove it.
-4. Ensure at least one valid item is present in `items`.
+1. Resolve every `input_id` through `inputs/manifest.json`. Open the listed file in the snapshot, including the original-format code snapshot when cited.
+2. Check that `start_line` and `end_line` are 1-based inclusive integers within that file. Count physical snapshot lines, including blank lines and fences. Verify that `quote` is a non-blank verbatim substring of the cited span. Preserve indentation, punctuation, and redaction markers. Split disjoint spans into separate citations.
+3. Check that `items` is non-empty, each item has a valid `kind` and meaningful `title` and `content`, and tags follow `tag_taxonomy.json` when supplied. Verify all provided citations, including context attached to an `open_question`.
 
-## Verification Script (Required)
+## Verify what the citation supports
 
-Do NOT write ad-hoc inline Python scripts to check or fix quotes. Run the bundled verification script from the snapshot directory:
+- For a `fact`, walk from the evidence to the claim. Check that the evidence covers the material scope, threshold, exception, or outcome. For code, read the controlling guard and follow the cited path. A nearby return statement may belong to a different branch. Check default values, effective overrides, and the distinction between a call and its eventual outcome. For documents, verify the relevant heading, table context, and footnote. Preserve the source's status and scope.
+- For a `conflict`, verify each side separately and check that they disagree about the same case. If a version, environment, input, or exception explains the difference, describe the scoped rules. If one source is silent about the disputed case or the relationship is unclear, cite the available context in an `open_question`.
+- For an `open_question`, state the missing evidence and what it would resolve. Assertions about missing implementation require evidence of the relevant scope. Phrase snapshot gaps as questions about behavior outside the available evidence.
+
+Repair an incorrect location by locating the passage that actually supports the claim. When the passage supports a narrower claim, narrow the wording. Turn material unresolved points into concrete questions, or remove redundant or unsupported items. Retain at least one valid item, preserve redaction markers, and omit any exposed secrets.
+
+## Run the bundled check
+
+When file writing and shell execution are available, run the helper from the snapshot root after the review:
 
 ```bash
 python3 .agents/skills/verify-source-evidence/scripts/verify_candidate.py candidate.json
 ```
 
-If you need to normalize `quote` fields to match exact `start_line..end_line` slices, pass `--fix-quotes`:
-
-```bash
-python3 .agents/skills/verify-source-evidence/scripts/verify_candidate.py candidate.json --fix-quotes
-```
+Read reported item and evidence indices, repair the candidate, and rerun until it passes. The helper checks structure, tag syntax, and citation locations, and permits whitespace-normalized quotes. Verify exact quote text and claim support by reading the cited spans. Use `--fix-quotes` only when each cited range has already been checked for relevance and can be quoted in full, because it replaces quotes with the full lines of their existing ranges. If the helper cannot run, complete the checks by reading the snapshot and return the verified JSON through the available output path.

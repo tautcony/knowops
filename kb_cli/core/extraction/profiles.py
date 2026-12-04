@@ -33,10 +33,7 @@ class ResolvedProfile:
 
 
 def _builtin_skills_root() -> Path:
-    packaged = Path(__file__).resolve().parent.parent.parent / "resources" / "skills" / "extraction"
-    if packaged.is_dir():
-        return packaged
-    return Path(__file__).resolve().parent.parent.parent.parent / "skills" / "extraction"
+    return Path(__file__).resolve().parents[2] / "resources" / "skills" / "extraction"
 
 
 def _skill_search_roots(root: Path) -> list[tuple[Path, str, bool]]:

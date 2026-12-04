@@ -17,8 +17,8 @@
 任务优先采用发起时显式选择的配置，其次采用所属知识类型的绑定。一次自动触发包含多种类型时，逐篇解析绑定。类型未绑定且发起时也未选配置时，自动触发报告 `no_profile` 并跳过该文档，手动触发提示先选择配置。
 
 - 启动提示词可直接编辑。平台为每次调用提供文档输入、证据清单及结果契约，配置的提示词定义提炼目标和输出侧重点。
-- 可选 Skill 统一在 `kb-cli` 工作区的 `skills/enhancement/<skill_id>/SKILL.md` 维护。配置按 Skill ID 选择并排序，服务端从该目录解析 ID，将每个 Skill 及其目录内的依赖文件纳入快照。
-- 首批由 `kb-cli` 提供 `extract-project-knowledge` 和 `verify-source-evidence`。前者提取业务规则、适用条件及资料冲突，后者回查证据位置并标注待确认项。工作区可在相同目录维护其他 Skill，按文档用途组合。
+- 内置 Skill 在 `kb_cli/resources/skills/extraction/` 维护。工作区可在 `skills/extraction/<skill_id>/SKILL.md` 自定义技能并覆盖同名内置技能。配置按 Skill ID 选择并排序，服务端将选中的 Skill 及其目录内的依赖文件纳入快照。
+- `extract-project-knowledge` 从文档提取业务规则和接口契约，从任务提供的源码快照提取可追溯的实现行为。`verify-source-evidence` 回查证据位置，检查证据是否支持条目，以及冲突双方是否在描述同一适用情形。任务附带校验脚本时，可以用它检查候选格式和引用位置。
 - 网页的知识提炼表单可新建和编辑命名配置，调整启动提示词、Skill 组合、模型和运行参数，并显示引用它的知识类型。表单读取并写回 `kb-cli.yaml`，类型绑定表单写回 `rules/taxonomy.yaml`。保存校验与生效机制见 [配置中心与生效机制](./04_kb-cli命令行与Web管理端设计.md#5-配置中心与生效机制)。
 - 新任务从磁盘读取已保存的配置，将提示词、Skill 文件与依赖、Agent 配置和输入证据固定为快照，并记录内容指纹 `profile_version`。已经入队或运行的任务继续使用各自的快照。
 

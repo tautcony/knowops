@@ -1,4 +1,4 @@
-"""Unit tests validating all Phase 3 governance and agent SKILL.md files."""
+"""Validate workspace and packaged skills."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+PACKAGED_SKILLS = REPO_ROOT / "kb_cli" / "resources" / "skills"
 
 GOVERNANCE_SKILLS = [
     "gov-sync",
@@ -66,7 +67,8 @@ def _parse_skill(skill_path: Path) -> tuple[dict, str]:
     [("governance", s) for s in GOVERNANCE_SKILLS] + [("agent", s) for s in AGENT_SKILLS],
 )
 def test_skill_frontmatter_and_cli_examples(group: str, name: str) -> None:
-    skill_path = REPO_ROOT / "skills" / group / name / "SKILL.md"
+    skill_root = PACKAGED_SKILLS if group == "agent" else REPO_ROOT / "skills"
+    skill_path = skill_root / group / name / "SKILL.md"
     assert skill_path.is_file(), f"Missing skill file: {skill_path}"
 
     fm, body = _parse_skill(skill_path)
@@ -120,7 +122,7 @@ def test_governance_skills_requirements() -> None:
 
 @pytest.mark.parametrize("name", AGENT_SKILLS)
 def test_agent_skills_readonly_constraints(name: str) -> None:
-    body = (REPO_ROOT / "skills" / "agent" / name / "SKILL.md").read_text(encoding="utf-8")
+    body = (PACKAGED_SKILLS / "agent" / name / "SKILL.md").read_text(encoding="utf-8")
     assert "kb/sources/archive/" in body
     for forbidden_verb in ("sync", "ingest", "normalize", "meta", "index", "merge", "review"):
         assert forbidden_verb in body
@@ -128,7 +130,7 @@ def test_agent_skills_readonly_constraints(name: str) -> None:
 
 @pytest.mark.parametrize("name", ["kb-browse", "kb-search", "kb-analyze"])
 def test_perspective_tag_guidance_in_agent_skills(name: str) -> None:
-    body = (REPO_ROOT / "skills" / "agent" / name / "SKILL.md").read_text(encoding="utf-8")
+    body = (PACKAGED_SKILLS / "agent" / name / "SKILL.md").read_text(encoding="utf-8")
     assert "tags list" in body
     assert "tags facets" in body
     assert "tags retag" in body  # documented as forbidden
@@ -136,19 +138,23 @@ def test_perspective_tag_guidance_in_agent_skills(name: str) -> None:
     assert "--tag-mode" in body
 
 
-def test_packaged_agent_skills_match_workspace_copies() -> None:
-    for name in AGENT_SKILLS:
-        workspace = (REPO_ROOT / "skills" / "agent" / name / "SKILL.md").read_text(encoding="utf-8")
-        packaged = (REPO_ROOT / "kb_cli" / "resources" / "skills" / "agent" / name / "SKILL.md").read_text(encoding="utf-8")
-        assert workspace == packaged, f"{name}/SKILL.md differs between skills/ and kb_cli/resources/skills/"
+def test_agent_skill_path_points_to_packaged_directory() -> None:
+    assert (REPO_ROOT / "skills" / "agent").samefile(PACKAGED_SKILLS / "agent")
+
+
+@pytest.mark.parametrize("name", ["extract-project-knowledge", "verify-source-evidence"])
+def test_extraction_skill_frontmatter(name: str) -> None:
+    frontmatter, _ = _parse_skill(PACKAGED_SKILLS / "extraction" / name / "SKILL.md")
+    assert frontmatter["name"] == name
+    assert isinstance(frontmatter["description"], str) and frontmatter["description"].strip()
 
 
 def test_kb_fetch_and_analyze_disciplines() -> None:
-    fetch_body = (REPO_ROOT / "skills" / "agent" / "kb-fetch" / "SKILL.md").read_text(encoding="utf-8")
+    fetch_body = (PACKAGED_SKILLS / "agent" / "kb-fetch" / "SKILL.md").read_text(encoding="utf-8")
     assert "--revision" in fetch_body
     assert "REVISION_MISMATCH" in fetch_body
 
-    analyze_body = (REPO_ROOT / "skills" / "agent" / "kb-analyze" / "SKILL.md").read_text(encoding="utf-8")
+    analyze_body = (PACKAGED_SKILLS / "agent" / "kb-analyze" / "SKILL.md").read_text(encoding="utf-8")
     # 6 mandatory disciplines & key tokens
     for token in (
         "禁止凭摘要下结论",

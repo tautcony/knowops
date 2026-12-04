@@ -113,7 +113,7 @@ enhancement:
       max_attempts: 3
 ```
 
-示例中的 Skill ID 对应工作区 `skills/enhancement/<skill_id>/SKILL.md`。所有可选 Skill 由该目录提供，Web 与 YAML 可增删、排序配置中的 Skill 组合。修改 Skill 文件后，下次提交使用更新后的内容指纹。Agent 可选项由服务端注册，模型凭据由 Worker 运行环境提供。
+示例中的 Skill ID 对应内置提炼技能。工作区可在 `skills/extraction/<skill_id>/SKILL.md` 自定义技能，同名工作区技能优先。Web 与 YAML 可增删、排序配置中的 Skill 组合。修改 Skill 文件后，下次提交使用更新后的内容指纹。Agent 可选项由服务端注册，模型凭据由 Worker 运行环境提供。
 
 `rules/taxonomy.yaml` 中，需求说明书可绑定 `project-knowledge`，技术方案可绑定 `design-knowledge`。用户手动选择的配置以及命令中的 `--profile` 优先于类型绑定。类型配置与格式路由见[数据治理设计](./03_数据治理与更新机制设计.md#2-知识类型与解析器配置)。
 

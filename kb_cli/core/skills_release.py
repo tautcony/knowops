@@ -13,10 +13,7 @@ DEFAULT_SKILLS_DIR = ".agents/skills"
 
 def builtin_agent_skills_root() -> Path:
     """Return the packaged directory containing read-only Agent query skills."""
-    packaged = Path(__file__).resolve().parent.parent / "resources" / "skills" / "agent"
-    if packaged.is_dir():
-        return packaged
-    return Path(__file__).resolve().parent.parent.parent / "skills" / "agent"
+    return Path(__file__).resolve().parent.parent / "resources" / "skills" / "agent"
 
 
 def list_packaged_agent_skills() -> list[Path]:

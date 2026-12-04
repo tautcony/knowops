@@ -332,7 +332,8 @@ uv run pytest tests/test_phase4_web_ui.py -q
 | `kb_cli/parsers/` | 解析器插件注册表与各语言/文档解析器 |
 | `kb_cli/web/` | FastAPI 后端与 SPA 静态资源托管 |
 | `web/` | Vue 3 前端源码 |
-| `skills/` | 治理 / 问答 / 提炼技能（`SKILL.md`） |
+| `skills/` | 治理技能与查询技能的兼容路径，工作区可在此新增自定义提炼技能 |
+| `kb_cli/resources/skills/` | 内置查询和提炼技能的维护源 |
 | `kb_cli/resources/` | 随包发布的契约、模板与技能（`init` 从这里复制） |
 | `doc/` | 方案设计文档（契约、治理、CLI/Web、技能、提炼） |
 | `openspec/` | 变更提案与能力规格 |

@@ -1,6 +1,6 @@
 # 05. 提问分析 Agent 与 Skill 组规范
 
-> 所有确定性脚本已统一收口至 **`kb-cli`**，因此 `skills/` 下的每个 Skill 都保持为极简、清晰的规则与编排层（`SKILL.md`），可直接被 Antigravity、Claude Code、Codex 或自定义 CLI Agent 加载使用。
+> 治理和查询 Skill 通过 `SKILL.md` 编排 `kb-cli` 命令，可由 Antigravity、Claude Code、Codex 或自定义 CLI Agent 加载。内置查询和提炼 Skill 统一在 `kb_cli/resources/skills/` 维护。
 
 ---
 
@@ -15,11 +15,13 @@
 | **`gov-validate`** | 执行质量门禁（Schema、taxonomy 组合、断链、脱敏漏检），对报错项给出修复建议 | `kb-cli validate --strict --json` |
 | **`gov-index`** | 校验通过后在 SQLite 单事务内刷新索引与 CodeGraph 并导出 `catalog.json` | `kb-cli index --json` |
 
-文档知识提炼按所属类型绑定的配置或发起时显式选择的配置，从工作区的 `skills/enhancement/` 选取 Skill 组合，由 Worker 随启动提示词注入 CLI Agent。治理命令默认做确定性入库，用户可通过 `kb-cli enhance submit` 发起提炼。`kb-cli pipeline run --with-llm` 会在入库后自动发起这项功能。详见[知识提炼配置与执行契约](./06_文档Agent知识提炼与任务队列设计.md#2-提炼配置与-cli-agent)。
+文档知识提炼按所属类型绑定的配置或发起时显式选择的配置加载 Skill 组合。工作区可在 `skills/extraction/` 自定义提炼 Skill，Worker 将选中的 Skill 随启动提示词注入 CLI Agent。治理命令默认做确定性入库，用户可通过 `kb-cli extract submit` 发起提炼。`kb-cli pipeline run --with-llm` 会在入库后自动发起这项功能。详见[知识提炼配置与执行契约](./06_文档Agent知识提炼与任务队列设计.md#2-提炼配置与-cli-agent)。
 
 ---
 
 ## 2. Part 2：提问分析 Agent Skill 组（`skills/agent/`）
+
+`skills/agent/` 链接到 `kb_cli/resources/skills/agent/`。`kb-cli init` 和 `kb-cli skills update` 从该内置目录发布技能。
 
 > **只读权限边界**：Part 2 问答 Skill 仅允许调用只读命令（`browse`、`search`、`codegraph`、`fetch`、`expand` 以及只读状态查询 `source status`），严禁读取 `sources/archive/` 原始未脱敏件或调用任何治理写入命令。（注：`SKILL.md` 属于 Agent 行为规范；若宿主环境开放了通用 Shell/文件工具，硬权限隔离需由宿主工具/路径白名单配合。）
 
