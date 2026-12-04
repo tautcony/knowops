@@ -147,21 +147,38 @@ def _fetch_acp_models(
         if not val or val in seen_values:
             return
         seen_values.add(val)
-        if "/" in val:
+        prov = ""
+        mod = val
+        if val.startswith("[") and val.endswith("]"):
+            try:
+                arr = json.loads(val)
+                if isinstance(arr, list) and len(arr) >= 2:
+                    prov = str(arr[0] or "").strip()
+                    mod = str(arr[1] or "").strip()
+            except Exception:
+                pass
+        elif "/" in val:
             prov, mod = val.split("/", 1)
-        else:
-            prov, mod = "", val
-        models.append({"provider": prov, "model": mod, "value": val, "name": name or val})
+        models.append({"provider": prov, "model": mod, "value": val, "name": name or mod})
 
-    # 1. ACP configOptions (e.g. pi-acp)
+    # 1. ACP configOptions (flat options e.g. pi-acp, or grouped options e.g. dsh --profile acp)
     for opt in sess_result.get("configOptions") or []:
         if not isinstance(opt, dict):
             continue
         if opt.get("id") != "model" and opt.get("category") != "model":
             continue
-        for ch in opt.get("options") or []:
-            if isinstance(ch, dict):
-                _add_model(str(ch.get("value") or ""), str(ch.get("name") or ""))
+        for entry in opt.get("options") or []:
+            if not isinstance(entry, dict):
+                continue
+            if isinstance(entry.get("options"), list):
+                group_name = str(entry.get("group") or "").strip()
+                for sub in entry["options"]:
+                    if isinstance(sub, dict):
+                        sub_val = str(sub.get("value") or "")
+                        sub_name = str(sub.get("name") or "")
+                        _add_model(sub_val, f"{group_name}: {sub_name}" if group_name and sub_name else sub_name)
+            else:
+                _add_model(str(entry.get("value") or ""), str(entry.get("name") or ""))
 
     # 2. ACP models.availableModels (e.g. codex-acp)
     raw_models = sess_result.get("models")

@@ -208,20 +208,63 @@ def _build_acp_skill_section(skill_files: list[Path]) -> str:
     return "\n\n".join(blocks)
 
 
+def _iter_acp_config_choices(opt: dict[str, Any]) -> list[dict[str, Any]]:
+    choices: list[dict[str, Any]] = []
+    for entry in opt.get("options") or []:
+        if not isinstance(entry, dict):
+            continue
+        if isinstance(entry.get("options"), list):
+            for sub in entry["options"]:
+                if isinstance(sub, dict):
+                    choices.append(sub)
+        else:
+            choices.append(entry)
+    return choices
+
+
+def _parse_acp_model_value(val: str) -> tuple[str, str]:
+    if val.startswith("[") and val.endswith("]"):
+        try:
+            arr = json.loads(val)
+            if isinstance(arr, list) and len(arr) >= 2:
+                return str(arr[0] or "").strip(), str(arr[1] or "").strip()
+        except Exception:
+            pass
+    if "/" in val:
+        prov, mod = val.split("/", 1)
+        return prov, mod
+    return "", val
+
+
 def _match_acp_model_option(config_options: Any, model: str, provider: str = "") -> str | None:
     if not isinstance(config_options, list) or not model:
         return None
     for opt in config_options:
-        if not isinstance(opt, dict) or opt.get("id") != "model":
+        if not isinstance(opt, dict) or (opt.get("id") != "model" and opt.get("category") != "model"):
             continue
-        choices = opt.get("options") or []
         target_with_prov = f"{provider}/{model}" if provider and "/" not in model else model
-        for ch in choices:
-            val = str((ch or {}).get("value") or "")
+        for ch in _iter_acp_config_choices(opt):
+            val = str(ch.get("value") or "")
             if not val:
                 continue
-            if val == target_with_prov or val == model or val.endswith(f"/{model}"):
+            ch_prov, ch_mod = _parse_acp_model_value(val)
+            ch_full = f"{ch_prov}/{ch_mod}" if ch_prov else ch_mod
+            if provider:
+                if ch_prov == provider and (ch_mod == model or ch_full == target_with_prov or val == model):
+                    return val
+            elif val == target_with_prov or val == model or ch_mod == model or ch_full == model:
                 return val
+    return None
+
+
+def _find_acp_thought_option_id(config_options: Any) -> str | None:
+    if not isinstance(config_options, list):
+        return None
+    for opt in config_options:
+        if not isinstance(opt, dict):
+            continue
+        if opt.get("category") == "thought_level" or opt.get("id") in ("thought_level", "reasoning_effort"):
+            return str(opt.get("id") or "")
     return None
 
 
@@ -398,11 +441,12 @@ def run_acp_agent(
                 pass
             next_id += 1
         if thinking.strip():
+            thought_opt_id = _find_acp_thought_option_id(sess_res.get("configOptions")) or "thought_level"
             try:
                 _rpc_call(
                     next_id,
                     "session/set_config_option",
-                    {"sessionId": session_id, "configId": "thought_level", "value": thinking.strip()},
+                    {"sessionId": session_id, "configId": thought_opt_id, "value": thinking.strip()},
                     min(15.0, float(timeout_sec)),
                 )
             except PiExecutionError:

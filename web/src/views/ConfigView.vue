@@ -112,86 +112,100 @@
         <n-alert v-if="Object.keys(extractionDraft.profiles).length === 0" type="info" style="margin-bottom: 12px">
           当前尚未定义任何知识萃取 Profile。请在上方输入 Profile ID 并点击「新增 Profile」。
         </n-alert>
-        <n-card v-for="(prof, pid) in extractionDraft.profiles" :key="pid" size="small" style="margin-bottom: 12px">
-          <template #header>
-            <n-space align="center" justify="space-between">
-              <span>Profile: <code>{{ pid }}</code></span>
-              <n-space size="small">
-                <n-button
-                  size="tiny"
-                  type="info"
-                  :loading="Boolean(verifyingPid[String(pid)])"
-                  @click="verifyProfile(String(pid))"
-                >
-                  可用性检查
-                </n-button>
-                <n-button size="tiny" type="error" @click="deleteProfile(String(pid))">删除</n-button>
-              </n-space>
-            </n-space>
-          </template>
-          <n-form label-placement="left" label-width="160" size="small">
-            <n-form-item label="Agent 类型">
-              <n-select
-                v-model:value="prof.agent"
-                :options="[{ label: 'pi (Pi CLI)', value: 'pi' }, { label: 'acp (ACP JSON-RPC)', value: 'acp' }]"
-              />
-            </n-form-item>
-            <n-form-item label="Agent 启动命令 (可选)">
-              <n-input
-                v-model:value="prof.agent_bin"
-                :placeholder="prof.agent === 'acp' ? '如 pi-acp 或 npx -y @agentclientprotocol/codex-acp' : '留空默认使用 KB_PI_BIN 或 pi'"
-              />
-            </n-form-item>
-            <n-form-item label="Provider (可选)">
-              <n-input v-model:value="prof.provider" placeholder="如 deepseek / openai（留空则由 Model 自动匹配）" />
-            </n-form-item>
-            <n-form-item label="Model">
-              <div style="width: 100%">
-                <n-input v-model:value="prof.model" placeholder="如 deepseek-flash 或 openai/gpt-4o-mini" />
-                <n-space
-                  v-if="verifyResults[String(pid)]?.available_models?.length"
-                  size="small"
-                  style="margin-top: 6px"
-                >
-                  <span style="font-size: 12px; opacity: 0.75">已检测到模型：</span>
-                  <n-tag
-                    v-for="m in verifyResults[String(pid)].available_models"
-                    :key="`${m.provider}/${m.model}`"
-                    size="small"
-                    style="cursor: pointer"
-                    @click="applyDetectedModel(prof, m)"
-                  >
-                    {{ m.provider ? `${m.provider}/${m.model}` : m.model }}
-                  </n-tag>
+        <n-tabs
+          v-else
+          v-model:value="activeProfileTab"
+          type="card"
+          animated
+        >
+          <n-tab-pane
+            v-for="(prof, pid) in extractionDraft.profiles"
+            :key="pid"
+            :name="String(pid)"
+            :tab="String(pid)"
+          >
+            <n-card size="small">
+              <template #header>
+                <n-space align="center" justify="space-between">
+                  <span>Profile: <code>{{ pid }}</code></span>
+                  <n-space size="small">
+                    <n-button
+                      size="tiny"
+                      type="info"
+                      :loading="Boolean(verifyingPid[String(pid)])"
+                      @click="verifyProfile(String(pid))"
+                    >
+                      可用性检查
+                    </n-button>
+                    <n-button size="tiny" type="error" @click="deleteProfile(String(pid))">删除</n-button>
+                  </n-space>
                 </n-space>
-              </div>
-            </n-form-item>
-            <n-form-item label="Thinking 级别">
-              <n-select
-                v-model:value="prof.thinking"
-                :options="thinkingOptions"
-                placeholder="默认（不传 --thinking）"
-              />
-            </n-form-item>
-            <n-form-item label="Skills">
-              <n-select v-model:value="prof.skills" multiple :options="skillSelectOptions" />
-            </n-form-item>
-            <n-form-item label="工具白名单 (可选)">
-              <n-input v-model:value="prof.tools" placeholder="如 read,bash,edit,write（留空使用 Agent 默认工具）" />
-            </n-form-item>
-            <n-form-item label="Timeout (sec)"><n-input-number v-model:value="prof.timeout_sec" :min="30" /></n-form-item>
-            <n-form-item label="Max Attempts"><n-input-number v-model:value="prof.max_attempts" :min="1" /></n-form-item>
-            <n-form-item label="单 Profile 并发 (可选)">
-              <n-input-number v-model:value="prof.max_concurrency" :min="1" clearable placeholder="继承全局最大并发" />
-            </n-form-item>
-            <n-form-item label="系统提示词 (system_prompt)">
-              <MonacoEditor v-model="prof.system_prompt" language="markdown" height="140px" />
-            </n-form-item>
-            <n-form-item label="任务启动提示词 (prompt)">
-              <MonacoEditor v-model="prof.prompt" language="markdown" height="160px" />
-            </n-form-item>
-          </n-form>
-        </n-card>
+              </template>
+              <n-form label-placement="left" label-width="160" size="small">
+                <n-form-item label="Agent 类型">
+                  <n-select
+                    v-model:value="prof.agent"
+                    :options="[{ label: 'pi (Pi CLI)', value: 'pi' }, { label: 'acp (ACP JSON-RPC)', value: 'acp' }]"
+                  />
+                </n-form-item>
+                <n-form-item label="Agent 启动命令 (可选)">
+                  <n-input
+                    v-model:value="prof.agent_bin"
+                    :placeholder="prof.agent === 'acp' ? '如 pi-acp 或 npx -y @agentclientprotocol/codex-acp' : '留空默认使用 KB_PI_BIN 或 pi'"
+                  />
+                </n-form-item>
+                <n-form-item label="Provider (可选)">
+                  <n-input v-model:value="prof.provider" placeholder="如 deepseek / openai（留空则由 Model 自动匹配）" />
+                </n-form-item>
+                <n-form-item label="Model">
+                  <div style="width: 100%">
+                    <n-input v-model:value="prof.model" placeholder="如 deepseek-flash 或 openai/gpt-4o-mini" />
+                    <n-space
+                      v-if="verifyResults[String(pid)]?.available_models?.length"
+                      size="small"
+                      style="margin-top: 6px"
+                    >
+                      <span style="font-size: 12px; opacity: 0.75">已检测到模型：</span>
+                      <n-tag
+                        v-for="m in verifyResults[String(pid)].available_models"
+                        :key="`${m.provider}/${m.model}`"
+                        size="small"
+                        style="cursor: pointer"
+                        @click="applyDetectedModel(prof, m)"
+                      >
+                        {{ m.provider ? `${m.provider}/${m.model}` : m.model }}
+                      </n-tag>
+                    </n-space>
+                  </div>
+                </n-form-item>
+                <n-form-item label="Thinking 级别">
+                  <n-select
+                    v-model:value="prof.thinking"
+                    :options="thinkingOptions"
+                    placeholder="默认（不传 --thinking）"
+                  />
+                </n-form-item>
+                <n-form-item label="Skills">
+                  <n-select v-model:value="prof.skills" multiple :options="skillSelectOptions" />
+                </n-form-item>
+                <n-form-item label="工具白名单 (可选)">
+                  <n-input v-model:value="prof.tools" placeholder="如 read,bash,edit,write（留空使用 Agent 默认工具）" />
+                </n-form-item>
+                <n-form-item label="Timeout (sec)"><n-input-number v-model:value="prof.timeout_sec" :min="30" /></n-form-item>
+                <n-form-item label="Max Attempts"><n-input-number v-model:value="prof.max_attempts" :min="1" /></n-form-item>
+                <n-form-item label="单 Profile 并发 (可选)">
+                  <n-input-number v-model:value="prof.max_concurrency" :min="1" clearable placeholder="继承全局最大并发" />
+                </n-form-item>
+                <n-form-item label="系统提示词 (system_prompt)">
+                  <MonacoEditor v-model="prof.system_prompt" language="markdown" height="140px" />
+                </n-form-item>
+                <n-form-item label="任务启动提示词 (prompt)">
+                  <MonacoEditor v-model="prof.prompt" language="markdown" height="160px" />
+                </n-form-item>
+              </n-form>
+            </n-card>
+          </n-tab-pane>
+        </n-tabs>
       </n-tab-pane>
 
       <!-- Tab 4: Search / Web -->
@@ -421,6 +435,10 @@ async function loadAllConfigs() {
       rawProfiles[pid] = p
     }
     extractionDraft.profiles = rawProfiles
+    const profileIds = Object.keys(rawProfiles)
+    if (!activeProfileTab.value || !rawProfiles[activeProfileTab.value]) {
+      activeProfileTab.value = profileIds[0] || ''
+    }
 
     Object.assign(runtimeDraft.web, { port: 8765, ...(ws.data?.web || {}) })
     Object.assign(runtimeDraft.search, { default_status: 'published', include_needs_review: true, ...(ws.data?.search || {}) })
@@ -452,6 +470,7 @@ function addPathMapping(src: any) {
 }
 
 const newProfileId = ref('')
+const activeProfileTab = ref('')
 const verifyResults = reactive<Record<string, any>>({})
 const verifyingPid = reactive<Record<string, boolean>>({})
 const verifyModalOpen = ref(false)
@@ -564,12 +583,16 @@ function addProfile() {
     max_attempts: 3,
     max_concurrency: null,
   }
+  activeProfileTab.value = candidate
   newProfileId.value = ''
 }
 
 function deleteProfile(pid: string) {
   delete extractionDraft.profiles[pid]
   delete verifyResults[pid]
+  if (activeProfileTab.value === pid) {
+    activeProfileTab.value = Object.keys(extractionDraft.profiles)[0] || ''
+  }
 }
 
 async function validateAndPreview(configId: 'workspace' | 'sources' | 'taxonomy', patch: any) {

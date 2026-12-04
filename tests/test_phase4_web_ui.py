@@ -1021,6 +1021,13 @@ for line in sys.stdin:
                     "category": "model",
                     "options": [
                         {"value": "deepseek/deepseek-flash", "name": "deepseek-flash"},
+                        {
+                            "group": "deepseek-official",
+                            "name": "DeepSeek",
+                            "options": [
+                                {"value": '["deepseek-official","deepseek-v4-pro"]', "name": "DeepSeek-V4-Pro"},
+                            ],
+                        },
                     ],
                 }],
                 "models": {
@@ -1051,8 +1058,10 @@ for line in sys.stdin:
     acp_models_body = acp_models_res.json()
     assert acp_models_body["ok"] is True
     assert acp_models_body["checks"]["model"]["status"] == "ok"
-    assert len(acp_models_body["available_models"]) == 2
+    assert len(acp_models_body["available_models"]) == 3
     assert acp_models_body["available_models"][0]["provider"] == "deepseek"
     assert acp_models_body["available_models"][0]["model"] == "deepseek-flash"
-    assert acp_models_body["available_models"][1]["provider"] == ""
-    assert acp_models_body["available_models"][1]["model"] == "gpt-6.2-sol[medium]"
+    assert acp_models_body["available_models"][1]["provider"] == "deepseek-official"
+    assert acp_models_body["available_models"][1]["model"] == "deepseek-v4-pro"
+    assert acp_models_body["available_models"][2]["provider"] == ""
+    assert acp_models_body["available_models"][2]["model"] == "gpt-6.2-sol[medium]"
