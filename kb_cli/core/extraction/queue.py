@@ -147,12 +147,12 @@ def upsert_job_event(
         if event_id is not None:
             conn.execute(
                 "UPDATE job_events SET phase = ?, event_type = ?, message = ?, created_at = ? WHERE event_id = ?",
-                (phase, event_type, redacted_msg[:4000], utc_now_iso(), event_id),
+                (phase, event_type, redacted_msg[:100000], utc_now_iso(), event_id),
             )
             return event_id
         cur = conn.execute(
             "INSERT INTO job_events (job_id, phase, event_type, message, created_at) VALUES (?, ?, ?, ?, ?)",
-            (job_id, phase, event_type, redacted_msg[:4000], utc_now_iso()),
+            (job_id, phase, event_type, redacted_msg[:100000], utc_now_iso()),
         )
         return int(cur.lastrowid)
     finally:

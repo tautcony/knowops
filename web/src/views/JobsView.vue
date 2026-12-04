@@ -431,6 +431,9 @@ onBeforeUnmount(() => {
   border: 1px solid #eee;
   border-radius: 6px;
   padding: 8px 10px;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: auto;
 }
 .detail-label {
   font-size: 11px;

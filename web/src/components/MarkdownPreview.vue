@@ -50,12 +50,18 @@ watch(sanitizedHtml, renderMermaidBlocks)
   line-height: 1.65;
   word-break: break-word;
   padding: 8px 4px;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: auto;
 }
 .kb-markdown-body :deep(pre.hljs) {
   background: #f6f8fa;
   padding: 12px;
   border-radius: 6px;
   overflow-x: auto;
+  max-width: 100%;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 .kb-markdown-body :deep(table) {
   border-collapse: collapse;
