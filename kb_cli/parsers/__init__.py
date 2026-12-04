@@ -9,7 +9,7 @@ from kb_cli.parsers.base import (
     list_registered_parsers,
     register_parser,
 )
-from kb_cli.core.doc_utils import GENERIC_CODE_EXTENSIONS, JS_TS_EXTENSIONS
+from kb_cli.core.doc_utils import GENERIC_CODE_EXTENSIONS, JS_TS_EXTENSIONS, VUE_EXTENSIONS
 from kb_cli.parsers.code.generic import parse_generic_code
 from kb_cli.parsers.code.java import parse_java
 from kb_cli.parsers.code.js_ts import parse_js_ts
@@ -43,7 +43,7 @@ def ensure_builtin_parsers_registered() -> None:
 
     register_parser(TextFunctionParserAdapter("code_java", parse_java, (".java",), mode="code"))
     register_parser(TextFunctionParserAdapter("code_python", parse_python, (".py",), mode="code"))
-    register_parser(TextFunctionParserAdapter("code_js_ts", parse_js_ts, JS_TS_EXTENSIONS, mode="code"))
+    register_parser(TextFunctionParserAdapter("code_js_ts", parse_js_ts, (*JS_TS_EXTENSIONS, *VUE_EXTENSIONS), mode="code"))
     register_parser(TextFunctionParserAdapter("code_sql", parse_sql, (".sql",), mode="code"))
     register_parser(TextFunctionParserAdapter("code_shell", parse_shell, (".sh", ".bash"), mode="code"))
     register_parser(TextFunctionParserAdapter("code_pkg_prc", parse_pkg_prc, (".pkg", ".prc"), mode="code"))

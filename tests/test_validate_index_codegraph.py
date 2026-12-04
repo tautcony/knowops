@@ -252,6 +252,18 @@ def test_code_auto_mapping_python_and_generic_codegraph(tmp_path: Path) -> None:
         ),
         encoding="utf-8",
     )
+    (repo / "app" / "Panel.vue").write_text(
+        (
+            "<template><div /></template>\n"
+            "<script setup lang=\"ts\">\n"
+            "import { fetchOrder } from './client'\n"
+            "function loadPanel() {\n"
+            "  return fetchOrder('1')\n"
+            "}\n"
+            "</script>\n"
+        ),
+        encoding="utf-8",
+    )
     (repo / "README.md").write_text("# Polyglot Repo\n\nOverview.\n", encoding="utf-8")
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "init")
@@ -277,9 +289,10 @@ def test_code_auto_mapping_python_and_generic_codegraph(tmp_path: Path) -> None:
     run_res = runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all"])
     assert run_res.exit_code == 0, run_res.output
 
-    # Verify auto mapping routed .py -> code/python, .ts -> code/js_ts, .go -> code/general, .md -> product_doc/requirement_spec
+    # Verify auto mapping routed .py -> code/python, .ts -> code/js_ts, .vue -> code/vue, .go -> code/general, .md -> product_doc/requirement_spec
     assert len(list((ws / "kb" / "docs" / "code" / "python").glob("*/doc.meta.json"))) == 2
     assert len(list((ws / "kb" / "docs" / "code" / "js_ts").glob("*/doc.meta.json"))) == 1
+    assert len(list((ws / "kb" / "docs" / "code" / "vue").glob("*/doc.meta.json"))) == 1
     assert len(list((ws / "kb" / "docs" / "code" / "general").glob("*/doc.meta.json"))) == 1
     assert len(list((ws / "kb" / "docs" / "product_doc" / "requirement_spec").glob("*/doc.meta.json"))) == 1
 

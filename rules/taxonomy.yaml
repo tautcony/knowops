@@ -9,50 +9,74 @@ categories:
         label: "JAVA"
         parser: "code_java"
         parsers:
-          - formats:
-              - .java
-            parser: code_java
+          - formats: [".java"]
+            parser: "code_java"
         codegraph_enabled: true
         template: "templates/doc_code.md"
-        default_source_types:
-          - git
-      sql:
-        label: "SQL"
-        parser: "code_sql"
+        default_source_types: ["git"]
+      js_ts:
+        label: "JavaScript / TypeScript"
+        parser: "code_js_ts"
         parsers:
-          - formats:
-              - .sql
-            parser: code_sql
+          - formats: [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]
+            parser: "code_js_ts"
         codegraph_enabled: true
         template: "templates/doc_code.md"
-        default_source_types:
-          - git
-          - local_dir
+        default_source_types: ["git", "local_dir"]
+      vue:
+        label: "Vue"
+        parser: "code_js_ts"
+        parsers:
+          - formats: [".vue"]
+            parser: "code_js_ts"
+        codegraph_enabled: true
+        template: "templates/doc_code.md"
+        default_source_types: ["git", "local_dir"]
+      python:
+        label: "Python"
+        parser: "code_python"
+        parsers:
+          - formats: [".py"]
+            parser: "code_python"
+        codegraph_enabled: true
+        template: "templates/doc_code.md"
+        default_source_types: ["git", "local_dir"]
       shell:
         label: "SHELL"
         parser: "code_shell"
         parsers:
-          - formats:
-              - .sh
-            parser: code_shell
+          - formats: [".sh", ".bash"]
+            parser: "code_shell"
         codegraph_enabled: true
         template: "templates/doc_code.md"
-        default_source_types:
-          - git
-          - local_dir
+        default_source_types: ["git", "local_dir"]
+      sql:
+        label: "SQL"
+        parser: "code_sql"
+        parsers:
+          - formats: [".sql"]
+            parser: "code_sql"
+        codegraph_enabled: true
+        template: "templates/doc_code.md"
+        default_source_types: ["git", "local_dir"]
       db_pkg_prc:
         label: "数据库存储过程PKG\\PRC"
         parser: "code_pkg_prc"
         parsers:
-          - formats:
-              - .pkg
-              - .prc
-            parser: code_pkg_prc
+          - formats: [".pkg", ".prc"]
+            parser: "code_pkg_prc"
         codegraph_enabled: true
         template: "templates/doc_code.md"
-        default_source_types:
-          - git
-          - export
+        default_source_types: ["git", "export"]
+      general:
+        label: "通用代码 (兜底)"
+        parser: "code_generic"
+        parsers:
+          - formats: [".go", ".rs", ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".kt", ".kts", ".scala", ".rb", ".php", ".cs", ".swift", ".lua", ".r", ".groovy"]
+            parser: "code_generic"
+        codegraph_enabled: true
+        template: "templates/doc_code.md"
+        default_source_types: ["git", "local_dir"]
 
   product_doc:
     label: "产品类文档"

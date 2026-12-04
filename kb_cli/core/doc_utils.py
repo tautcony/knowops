@@ -8,17 +8,30 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-JS_TS_EXTENSIONS: tuple[str, ...] = (
-    ".ts",
-    ".tsx",
-    ".mts",
-    ".cts",
-    ".js",
-    ".jsx",
-    ".mjs",
-    ".cjs",
-    ".vue",
-)
+CODE_LANGUAGE_SPECS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "java": ("code_java", (".java",)),
+    "js_ts": ("code_js_ts", (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")),
+    "vue": ("code_js_ts", (".vue",)),
+    "python": ("code_python", (".py",)),
+    "shell": ("code_shell", (".sh", ".bash")),
+    "sql": ("code_sql", (".sql",)),
+    "db_pkg_prc": ("code_pkg_prc", (".pkg", ".prc")),
+}
+
+CODE_EXT_TO_SCENARIO: dict[str, str] = {
+    ext: scenario
+    for scenario, (_, exts) in CODE_LANGUAGE_SPECS.items()
+    for ext in exts
+}
+
+CODE_EXT_TO_PARSER: dict[str, str] = {
+    ext: parser_name
+    for _, (parser_name, exts) in CODE_LANGUAGE_SPECS.items()
+    for ext in exts
+}
+
+JS_TS_EXTENSIONS: tuple[str, ...] = CODE_LANGUAGE_SPECS["js_ts"][1]
+VUE_EXTENSIONS: tuple[str, ...] = CODE_LANGUAGE_SPECS["vue"][1]
 
 GENERIC_CODE_EXT_LANG: dict[str, str] = {
     ".go": "go",
@@ -44,29 +57,13 @@ GENERIC_CODE_EXT_LANG: dict[str, str] = {
 
 GENERIC_CODE_EXTENSIONS: tuple[str, ...] = tuple(sorted(GENERIC_CODE_EXT_LANG.keys()))
 
-CODE_SPECIFIC_EXTENSIONS = {
-    ".java",
-    ".py",
-    ".sql",
-    ".pkg",
-    ".prc",
-    ".sh",
-    ".bash",
-    *JS_TS_EXTENSIONS,
-}
+CODE_SPECIFIC_EXTENSIONS = set(CODE_EXT_TO_SCENARIO.keys())
 
 ALL_CODE_EXTENSIONS = CODE_SPECIFIC_EXTENSIONS | set(GENERIC_CODE_EXTENSIONS)
 
 ALLOWED_PLAIN_EXTENSIONS = {
     ".md",
     ".txt",
-    ".java",
-    ".py",
-    ".sql",
-    ".pkg",
-    ".prc",
-    ".sh",
-    ".bash",
     ".yaml",
     ".yml",
     ".json",
@@ -74,8 +71,7 @@ ALLOWED_PLAIN_EXTENSIONS = {
     ".xml",
     ".csv",
     ".log",
-    *JS_TS_EXTENSIONS,
-    *GENERIC_CODE_EXTENSIONS,
+    *ALL_CODE_EXTENSIONS,
 }
 
 ALLOWED_RICH_EXTENSIONS = ALLOWED_PLAIN_EXTENSIONS | {
@@ -224,20 +220,9 @@ def resolve_code_scenario_by_ext(
                 return scn_key
 
     # 2. Built-in specific extension -> scenario fallback
-    builtin_map = {
-        ".java": "java",
-        ".py": "python",
-        ".sql": "sql",
-        ".sh": "shell",
-        ".bash": "shell",
-        ".pkg": "db_pkg_prc",
-        ".prc": "db_pkg_prc",
-        **{ext_item: "js_ts" for ext_item in JS_TS_EXTENSIONS},
-    }
-    if ext in builtin_map:
-        scn = builtin_map[ext]
-        if not code_scenarios or scn in code_scenarios:
-            return scn
+    scn = CODE_EXT_TO_SCENARIO.get(ext)
+    if scn and (not code_scenarios or scn in code_scenarios):
+        return scn
 
     # 3. Fallback general code scenario for other recognized code extensions
     if ext in ALL_CODE_EXTENSIONS:
@@ -362,18 +347,8 @@ def resolve_parser_name(
         return str(scn_cfg["parser"])
     # Fallback by extension for code category
     if category == "code":
-        ext_map = {
-            ".java": "code_java",
-            ".py": "code_python",
-            ".sql": "code_sql",
-            ".sh": "code_shell",
-            ".bash": "code_shell",
-            ".pkg": "code_pkg_prc",
-            ".prc": "code_pkg_prc",
-            **{ext_item: "code_js_ts" for ext_item in JS_TS_EXTENSIONS},
-        }
-        if ext in ext_map:
-            return ext_map[ext]
+        if ext in CODE_EXT_TO_PARSER:
+            return CODE_EXT_TO_PARSER[ext]
         if ext in GENERIC_CODE_EXT_LANG:
             return "code_generic"
     return "text"

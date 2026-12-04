@@ -14,12 +14,30 @@ categories:
         codegraph_enabled: true
         template: "templates/doc_code.md"
         default_source_types: ["git"]
-      sql:
-        label: "SQL"
-        parser: "code_sql"
+      js_ts:
+        label: "JavaScript / TypeScript"
+        parser: "code_js_ts"
         parsers:
-          - formats: [".sql"]
-            parser: "code_sql"
+          - formats: [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]
+            parser: "code_js_ts"
+        codegraph_enabled: true
+        template: "templates/doc_code.md"
+        default_source_types: ["git", "local_dir"]
+      vue:
+        label: "Vue"
+        parser: "code_js_ts"
+        parsers:
+          - formats: [".vue"]
+            parser: "code_js_ts"
+        codegraph_enabled: true
+        template: "templates/doc_code.md"
+        default_source_types: ["git", "local_dir"]
+      python:
+        label: "Python"
+        parser: "code_python"
+        parsers:
+          - formats: [".py"]
+            parser: "code_python"
         codegraph_enabled: true
         template: "templates/doc_code.md"
         default_source_types: ["git", "local_dir"]
@@ -27,8 +45,17 @@ categories:
         label: "SHELL"
         parser: "code_shell"
         parsers:
-          - formats: [".sh"]
+          - formats: [".sh", ".bash"]
             parser: "code_shell"
+        codegraph_enabled: true
+        template: "templates/doc_code.md"
+        default_source_types: ["git", "local_dir"]
+      sql:
+        label: "SQL"
+        parser: "code_sql"
+        parsers:
+          - formats: [".sql"]
+            parser: "code_sql"
         codegraph_enabled: true
         template: "templates/doc_code.md"
         default_source_types: ["git", "local_dir"]
@@ -41,24 +68,6 @@ categories:
         codegraph_enabled: true
         template: "templates/doc_code.md"
         default_source_types: ["git", "export"]
-      python:
-        label: "Python"
-        parser: "code_python"
-        parsers:
-          - formats: [".py"]
-            parser: "code_python"
-        codegraph_enabled: true
-        template: "templates/doc_code.md"
-        default_source_types: ["git", "local_dir"]
-      js_ts:
-        label: "JavaScript / TypeScript"
-        parser: "code_js_ts"
-        parsers:
-          - formats: [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".vue"]
-            parser: "code_js_ts"
-        codegraph_enabled: true
-        template: "templates/doc_code.md"
-        default_source_types: ["git", "local_dir"]
       general:
         label: "通用代码 (兜底)"
         parser: "code_generic"
