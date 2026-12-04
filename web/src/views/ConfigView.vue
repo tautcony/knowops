@@ -196,38 +196,6 @@
               <MonacoEditor v-model="prof.prompt" language="markdown" height="160px" />
             </n-form-item>
           </n-form>
-
-          <n-alert
-            v-if="verifyResults[String(pid)]"
-            :type="verifyResults[String(pid)].ok ? 'success' : 'error'"
-            style="margin-top: 10px"
-          >
-            <template #header>
-              <span>可用性校验结果</span>
-            </template>
-            <n-space vertical size="small">
-              <div v-for="(label, key) in { agent: 'Agent 可用性', model: '模型可用性', skills: 'Skill 加载', prompts: '提示词注入' }" :key="key">
-                <n-tag size="small" :type="checkTagType(verifyResults[String(pid)].checks?.[key]?.status)">
-                  {{ label }}: {{ verifyResults[String(pid)].checks?.[key]?.status }}
-                </n-tag>
-                <span style="margin-left: 8px; font-size: 13px">{{ verifyResults[String(pid)].checks?.[key]?.message }}</span>
-              </div>
-              <n-collapse v-if="verifyResults[String(pid)].checks?.prompts?.command_preview || verifyResults[String(pid)].checks?.skills?.loaded?.length" style="margin-top: 4px">
-                <n-collapse-item title="查看注入详情与执行命令预览" name="details">
-                  <div v-if="verifyResults[String(pid)].checks?.skills?.loaded?.length" style="margin-bottom: 8px">
-                    <div style="font-weight: 600; font-size: 12px; margin-bottom: 4px">已加载 Skills：</div>
-                    <div v-for="sk in verifyResults[String(pid)].checks.skills.loaded" :key="sk.skill_id" style="font-size: 12px">
-                      <code>{{ sk.skill_id }}</code> [{{ sk.source }}] → <code>{{ sk.path }}</code> ({{ sk.lines }} 行)
-                    </div>
-                  </div>
-                  <div style="font-weight: 600; font-size: 12px; margin-bottom: 4px">命令预览：</div>
-                  <pre style="margin: 0 0 8px 0; padding: 8px; background: rgba(0, 0, 0, 0.05); border-radius: 4px; font-size: 12px; white-space: pre-wrap; word-break: break-all">{{ verifyResults[String(pid)].checks?.prompts?.command_preview }}</pre>
-                  <div style="font-weight: 600; font-size: 12px; margin-bottom: 4px">任务提示词预览：</div>
-                  <pre style="margin: 0; padding: 8px; background: rgba(0, 0, 0, 0.05); border-radius: 4px; font-size: 12px; white-space: pre-wrap; word-break: break-word">{{ verifyResults[String(pid)].checks?.prompts?.rendered_prompt_preview }}</pre>
-                </n-collapse-item>
-              </n-collapse>
-            </n-space>
-          </n-alert>
         </n-card>
       </n-tab-pane>
 
@@ -252,6 +220,59 @@
         </n-form>
       </n-tab-pane>
     </n-tabs>
+
+    <n-modal v-model:show="verifyModalOpen" preset="card" :title="`可用性校验结果 (${verifyModalPid})`" style="width: 90vw; max-width: 860px">
+      <div v-if="activeVerifyResult" style="max-height: 70vh; overflow-y: auto">
+        <n-alert :type="activeVerifyResult.ok ? 'success' : 'error'" style="margin-bottom: 12px">
+          <n-space vertical size="small">
+            <div v-for="(label, key) in { agent: 'Agent 可用性', model: '模型可用性', skills: 'Skill 加载', prompts: '提示词注入' }" :key="key">
+              <n-tag size="small" :type="checkTagType(activeVerifyResult.checks?.[key]?.status)">
+                {{ label }}: {{ activeVerifyResult.checks?.[key]?.status }}
+              </n-tag>
+              <span style="margin-left: 8px; font-size: 13px">{{ activeVerifyResult.checks?.[key]?.message }}</span>
+            </div>
+          </n-space>
+        </n-alert>
+
+        <div v-if="activeVerifyResult.available_models?.length" style="margin-bottom: 12px">
+          <div style="font-weight: 600; font-size: 13px; margin-bottom: 6px">检测到可选模型（点击回填到当前 Profile）：</div>
+          <n-space size="small">
+            <n-tag
+              v-for="m in activeVerifyResult.available_models"
+              :key="`modal-${m.provider}/${m.model}`"
+              size="small"
+              type="info"
+              style="cursor: pointer"
+              @click="applyDetectedModelAndNotify(verifyModalPid, m)"
+            >
+              {{ m.provider ? `${m.provider}/${m.model}` : m.model }}
+            </n-tag>
+          </n-space>
+        </div>
+
+        <div v-if="activeVerifyResult.checks?.skills?.loaded?.length" style="margin-bottom: 12px">
+          <div style="font-weight: 600; font-size: 13px; margin-bottom: 6px">已加载 Skills：</div>
+          <div v-for="sk in activeVerifyResult.checks.skills.loaded" :key="sk.skill_id" style="font-size: 12px; margin-bottom: 4px">
+            <code>{{ sk.skill_id }}</code> [{{ sk.source }}] → <code>{{ sk.path }}</code> ({{ sk.lines }} 行)
+          </div>
+        </div>
+
+        <div v-if="activeVerifyResult.checks?.prompts?.command_preview" style="margin-bottom: 12px">
+          <div style="font-weight: 600; font-size: 13px; margin-bottom: 6px">命令预览：</div>
+          <pre style="margin: 0; padding: 10px; background: rgba(0, 0, 0, 0.05); border-radius: 4px; font-size: 12px; white-space: pre-wrap; word-break: break-all">{{ activeVerifyResult.checks?.prompts?.command_preview }}</pre>
+        </div>
+
+        <div v-if="activeVerifyResult.checks?.prompts?.rendered_prompt_preview">
+          <div style="font-weight: 600; font-size: 13px; margin-bottom: 6px">任务提示词预览：</div>
+          <pre style="margin: 0; padding: 10px; background: rgba(0, 0, 0, 0.05); border-radius: 4px; font-size: 12px; white-space: pre-wrap; word-break: break-word">{{ activeVerifyResult.checks?.prompts?.rendered_prompt_preview }}</pre>
+        </div>
+      </div>
+      <template #footer>
+        <n-space justify="end">
+          <n-button type="primary" @click="verifyModalOpen = false">关闭</n-button>
+        </n-space>
+      </template>
+    </n-modal>
 
     <n-modal v-model:show="previewOpen" preset="card" :title="`YAML 变更预览 (${previewConfigId})`" style="width: 90vw; max-width: 1180px">
       <n-alert v-if="previewResult?.errors?.length" type="error" style="margin-bottom: 10px">
@@ -292,8 +313,6 @@ import {
   NAlert,
   NButton,
   NCard,
-  NCollapse,
-  NCollapseItem,
   NForm,
   NFormItem,
   NH2,
@@ -440,6 +459,9 @@ function addPathMapping(src: any) {
 const newProfileId = ref('')
 const verifyResults = reactive<Record<string, any>>({})
 const verifyingPid = reactive<Record<string, boolean>>({})
+const verifyModalOpen = ref(false)
+const verifyModalPid = ref('')
+const activeVerifyResult = computed(() => (verifyModalPid.value ? verifyResults[verifyModalPid.value] || null : null))
 const thinkingOptions = [
   { label: '默认（不指定）', value: '' },
   { label: 'off', value: 'off' },
@@ -461,6 +483,14 @@ function checkTagType(status: string): 'success' | 'warning' | 'error' | 'info' 
 function applyDetectedModel(prof: any, m: { provider: string; model: string }) {
   prof.provider = m.provider
   prof.model = m.model
+}
+
+function applyDetectedModelAndNotify(pid: string, m: { provider: string; model: string }) {
+  const prof = extractionDraft.profiles[pid]
+  if (!prof) return
+  applyDetectedModel(prof, m)
+  const label = m.provider ? `${m.provider}/${m.model}` : m.model
+  message.success(`已将模型设置为 ${label}`)
 }
 
 function buildCleanProfile(p: any) {
@@ -505,6 +535,8 @@ async function verifyProfile(pid: string) {
       }),
     })
     verifyResults[pid] = res
+    verifyModalPid.value = pid
+    verifyModalOpen.value = true
     if (res.ok) {
       message.success(`Profile "${pid}" 可用性检查通过`)
     } else {
