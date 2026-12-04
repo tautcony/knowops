@@ -21,7 +21,11 @@ from kb_cli.core.doc_utils import (
     staging_dir,
     utc_now_iso,
 )
-from kb_cli.core.extraction.state import compute_llm_processing_state
+from kb_cli.core.extraction.state import (
+    compute_base_fingerprint,
+    compute_llm_processing_state,
+    strip_extraction_section,
+)
 from kb_cli.core.envelope import EXIT_ERROR, KBError
 from kb_cli.core.tags import dedupe, effective_tags, normalize_tag, tag_namespace
 from kb_cli.parsers import ensure_builtin_parsers_registered
@@ -84,6 +88,19 @@ def _upsert_doc_in_tx(
     md_path = ddir / "doc.md"
     md_text = md_path.read_text(encoding="utf-8") if md_path.is_file() else None
     llm_state = _compute_llm_processing_state(meta, md_text, doc_dir=ddir)
+    base_md = None
+    if md_text is not None:
+        base_md, _inline = strip_extraction_section(md_text)
+    base_fingerprint = (
+        compute_base_fingerprint(
+            category=str(meta.get("category") or ""),
+            scenario=str(meta.get("scenario") or ""),
+            source_content_hash=str(src.get("content_hash") or ""),
+            base_md=base_md,
+        )
+        if base_md is not None
+        else None
+    )
 
     conn.execute(
         """
@@ -91,8 +108,8 @@ def _upsert_doc_in_tx(
             doc_id, path, title, category, scenario, summary, tag_type,
             tags_json, entities_json, owner, status, revision, update_state,
             source_id, source_type, source_key, content_hash, curated_notes,
-            llm_processing_state, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            llm_processing_state, base_fingerprint, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(doc_id) DO UPDATE SET
             path=excluded.path,
             title=excluded.title,
@@ -112,6 +129,7 @@ def _upsert_doc_in_tx(
             content_hash=excluded.content_hash,
             curated_notes=excluded.curated_notes,
             llm_processing_state=excluded.llm_processing_state,
+            base_fingerprint=excluded.base_fingerprint,
             updated_at=excluded.updated_at
         """,
         (
@@ -134,9 +152,25 @@ def _upsert_doc_in_tx(
             src["content_hash"],
             curated.get("notes"),
             llm_state,
+            base_fingerprint,
             src.get("ingested_at") or utc_now_iso(),
         ),
     )
+
+    conn.execute("DELETE FROM doc_reference_deps WHERE dependent_doc_id = ?", (did,))
+    for reference in ((meta.get("extraction") or {}).get("last_applied") or {}).get("references") or []:
+        if not isinstance(reference, dict):
+            continue
+        ref_doc_id = str(reference.get("doc_id") or "")
+        if not ref_doc_id:
+            continue
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO doc_reference_deps (dependent_doc_id, reference_doc_id, base_fingerprint)
+            VALUES (?, ?, ?)
+            """,
+            (did, ref_doc_id, str(reference.get("base_fingerprint") or "")),
+        )
 
     conn.execute("DELETE FROM doc_tags WHERE doc_id = ?", (did,))
     for item in effective:
@@ -336,6 +370,7 @@ def _delete_doc_from_meta_in_tx(conn: sqlite3.Connection, did: str) -> None:
     conn.execute("DELETE FROM doc_relations WHERE source_doc_id = ?", (did,))
     conn.execute("DELETE FROM doc_entities WHERE doc_id = ?", (did,))
     conn.execute("DELETE FROM doc_tags WHERE doc_id = ?", (did,))
+    conn.execute("DELETE FROM doc_reference_deps WHERE dependent_doc_id = ?", (did,))
     conn.execute(
         "DELETE FROM symbol_tags WHERE symbol_id IN (SELECT symbol_id FROM code_symbols WHERE doc_id = ?)",
         (did,),
@@ -466,6 +501,46 @@ def _export_catalog(conn: sqlite3.Connection, root: Path, generation_id: int) ->
     os.replace(tmp, cat_path)
 
 
+def _refresh_reference_dependents(
+    conn: sqlite3.Connection,
+    root: Path,
+    changed_doc_ids: set[str],
+) -> int:
+    """Recompute derived extraction state for documents citing a changed/removed reference."""
+    if not changed_doc_ids:
+        return 0
+    placeholders = ",".join("?" for _ in changed_doc_ids)
+    dependents = [
+        str(row[0])
+        for row in conn.execute(
+            f"SELECT DISTINCT dependent_doc_id FROM doc_reference_deps WHERE reference_doc_id IN ({placeholders})",
+            sorted(changed_doc_ids),
+        ).fetchall()
+    ]
+    refreshed = 0
+    for dependent_id in sorted(set(dependents)):
+        row = conn.execute("SELECT path FROM docs_meta WHERE doc_id = ?", (dependent_id,)).fetchone()
+        if not row:
+            continue
+        ddir = root / str(row[0])
+        meta_path = ddir / "doc.meta.json"
+        if not meta_path.is_file():
+            continue
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            md_path = ddir / "doc.md"
+            md_text = md_path.read_text(encoding="utf-8") if md_path.is_file() else None
+            state = compute_llm_processing_state(meta, md_text, doc_dir=ddir)
+        except Exception:
+            continue
+        conn.execute(
+            "UPDATE docs_meta SET llm_processing_state = ? WHERE doc_id = ?",
+            (state, dependent_id),
+        )
+        refreshed += 1
+    return refreshed
+
+
 def run_index(
     root: Path,
     *,
@@ -504,6 +579,7 @@ def run_index(
             conn.execute(
                 "INSERT OR REPLACE INTO index_meta (key, value) VALUES ('rebuild_state', 'in_progress')"
             )
+            conn.execute("DELETE FROM doc_reference_deps")
             conn.execute("DELETE FROM doc_relations")
             conn.execute("DELETE FROM doc_entities")
             conn.execute("DELETE FROM doc_tags")
@@ -536,10 +612,18 @@ def run_index(
                     ast_tags=ast_tags_by_doc.get(ddir.name),
                 )
                 indexed_docs_count += 1
+
+            # Second pass: reference freshness is judged only after every committed
+            # fingerprint is known, so traversal order cannot change the exported state.
+            _refresh_reference_dependents(conn, root, {ddir.name for ddir in doc_dirs})
         else:
             existing_versions = {
                 row[0]: tuple(row[1:])
                 for row in conn.execute("SELECT doc_id, content_hash, status, source_key FROM docs_meta")
+            }
+            existing_fingerprints = {
+                row[0]: (row[1], row[2])
+                for row in conn.execute("SELECT doc_id, base_fingerprint, status FROM docs_meta")
             }
             disk_doc_ids = {ddir.name for ddir in doc_dirs}
             deleted_doc_ids = (
@@ -635,6 +719,18 @@ def run_index(
                     ast_tags = _symbol_tags_for_doc(conn, did)
                 _upsert_doc_in_tx(conn, ddir, taxonomy=taxonomy, ast_tags=ast_tags)
                 indexed_docs_count += 1
+
+            current_fingerprints = {
+                row[0]: (row[1], row[2])
+                for row in conn.execute("SELECT doc_id, base_fingerprint, status FROM docs_meta")
+            }
+            changed_doc_ids = {
+                did
+                for did in disk_doc_ids
+                if current_fingerprints.get(did) != existing_fingerprints.get(did)
+            }
+            changed_doc_ids |= set(deleted_doc_ids)
+            _refresh_reference_dependents(conn, root, changed_doc_ids)
 
         now = utc_now_iso()
         conn.execute("INSERT OR REPLACE INTO index_meta (key, value) VALUES ('generation_id', ?)", (str(new_gen),))

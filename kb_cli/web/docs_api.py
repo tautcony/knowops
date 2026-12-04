@@ -27,6 +27,7 @@ from kb_cli.core.extraction.tagging import apply_suggested_tags
 from kb_cli.core.extraction.validator import render_extraction_section
 from kb_cli.core.envelope import KBError
 from kb_cli.core.db import index_db_file, open_index_db
+from kb_cli.core.extraction.references import cited_references, reference_dependency_problems
 from kb_cli.core.search.index import _compute_llm_processing_state, run_index
 from kb_cli.core.lock import workspace_lock
 from kb_cli.core.pipeline.merge_review import merge_doc, set_review_status
@@ -1206,6 +1207,49 @@ def api_merge_doc(request: Request, doc_id: str, body: DocMergeRequest) -> dict[
                 _, extracted_part = strip_extraction_section(merged_md)
                 ext_only_md = (extracted_part or merged_md).rstrip() + "\n"
 
+                sdir = Path(row["snapshot_dir"]) if row["snapshot_dir"] else extraction_job_dir(root, body.job_id)
+                cand_json = sdir / "candidate.validated.json"
+                c_data = json.loads(cand_json.read_text(encoding="utf-8")) if cand_json.is_file() else {}
+                cited = cited_references(root, sdir, c_data) if c_data else []
+                if cited:
+                    ref_problems = reference_dependency_problems(root, cited)
+                    if ref_problems:
+                        affected = sorted({str(item["doc_id"]) for item in ref_problems})
+                        conn.execute(
+                            """
+                            UPDATE extraction_jobs
+                            SET status = 'superseded', phase = 'publish', error_code = 'REFERENCE_VERSION_CONFLICT',
+                                error_message = ?, finished_at = ?
+                            WHERE job_id = ?
+                            """,
+                            (
+                                f"Cited reference document(s) changed or unavailable: {', '.join(affected)}.",
+                                utc_now_iso(),
+                                body.job_id,
+                            ),
+                        )
+                        append_job_event(
+                            conn,
+                            body.job_id,
+                            phase="publish",
+                            event_type="superseded",
+                            message=f"Cited reference version changed; marked superseded ({', '.join(affected)}).",
+                            payload={"references": ref_problems},
+                        )
+                        conn.commit()
+                        raise HTTPException(
+                            status_code=409,
+                            detail={
+                                "code": "REFERENCE_VERSION_CONFLICT",
+                                "message": f"Extraction job '{body.job_id}' cites reference document(s) that changed: {', '.join(affected)}.",
+                                "job_id": body.job_id,
+                                "references": ref_problems,
+                            },
+                        )
+
+                previous_refs = ((meta.get("extraction") or {}).get("last_applied") or {}).get("references")
+                stored_refs = cited if (c_data or not isinstance(previous_refs, list)) else previous_refs
+
                 new_rev = current_rev + 1
                 meta.setdefault("governance", {})["revision"] = new_rev
                 meta["governance"]["update_state"] = "needs_review" if meta["governance"].get("status") == "published" else meta["governance"].get("update_state", "synced")
@@ -1221,13 +1265,11 @@ def api_merge_doc(request: Request, doc_id: str, body: DocMergeRequest) -> dict[
                     "base_content_hash": (meta.get("source") or {}).get("content_hash"),
                     "output_hash": compute_extraction_output_hash(ext_only_md),
                     "applied_at": applied_at,
+                    "references": stored_refs,
                 }
                 if clean_base != base_md:
                     _atomic_write_text(md_path, clean_base)
                 _atomic_write_text(ddir / "extraction.md", ext_only_md.rstrip() + "\n")
-                sdir = Path(row["snapshot_dir"]) if row["snapshot_dir"] else extraction_job_dir(root, body.job_id)
-                cand_json = sdir / "candidate.validated.json"
-                c_data = json.loads(cand_json.read_text(encoding="utf-8")) if cand_json.is_file() else {}
                 if body.action == "custom" and body.merged_content is not None:
                     merged_items = _parse_extraction_markdown_items(ext_only_md)
                 else:

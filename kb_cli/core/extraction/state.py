@@ -54,6 +54,30 @@ def compute_extraction_output_hash(md_text: str) -> str | None:
     return None
 
 
+def _workspace_root_for_doc_dir(doc_dir: Any) -> Any:
+    """Derive the workspace root from <root>/kb/docs/<cat>/<scn>/<doc_id>."""
+    parents = getattr(doc_dir, "parents", None)
+    if parents is None or len(parents) < 5:
+        return None
+    return parents[4]
+
+
+def applied_references_stale(meta: dict[str, Any], doc_dir: Any) -> bool:
+    """Return True when a recorded reference is missing, deprecated, or its base changed."""
+    last = (meta.get("extraction") or {}).get("last_applied")
+    if not isinstance(last, dict):
+        return False
+    references = last.get("references")
+    if not isinstance(references, list) or not references or doc_dir is None:
+        return False
+    root = _workspace_root_for_doc_dir(doc_dir)
+    if root is None:
+        return False
+    from kb_cli.core.extraction.references import reference_dependency_problems
+
+    return bool(reference_dependency_problems(root, references))
+
+
 def compute_llm_processing_state(
     meta: dict[str, Any],
     md_text: str | None = None,
@@ -89,16 +113,16 @@ def compute_llm_processing_state(
         else:
             cur_out = None
         if cur_out is not None and cur_fp == last.get("base_fingerprint") and cur_out == last.get("output_hash"):
-            return "current"
+            return "stale" if applied_references_stale(meta, doc_dir) else "current"
         return "stale"
 
     # Fallback when md_text is not supplied
     base_hash = last.get("base_content_hash")
     cur_hash = (meta.get("source") or {}).get("content_hash")
     if base_hash and cur_hash and base_hash == cur_hash:
-        return "current"
+        return "stale" if applied_references_stale(meta, doc_dir) else "current"
     base_rev = last.get("base_revision")
     cur_rev = (meta.get("governance") or {}).get("revision")
     if not base_hash and base_rev is not None and cur_rev is not None and int(base_rev) == int(cur_rev):
-        return "current"
+        return "stale" if applied_references_stale(meta, doc_dir) else "current"
     return "stale"

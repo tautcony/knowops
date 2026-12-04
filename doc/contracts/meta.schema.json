@@ -201,7 +201,20 @@
             "agent": { "type": "string", "minLength": 1 },
             "base_fingerprint": { "$ref": "#/$defs/sha256" },
             "output_hash": { "$ref": "#/$defs/sha256" },
-            "applied_at": { "type": "string", "format": "date-time" }
+            "applied_at": { "type": "string", "format": "date-time" },
+            "references": {
+              "type": "array",
+              "description": "本次采用的提炼结果实际引用的参考文档及其基础内容指纹",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["doc_id", "base_fingerprint"],
+                "properties": {
+                  "doc_id": { "type": "string", "minLength": 1 },
+                  "base_fingerprint": { "$ref": "#/$defs/sha256" }
+                }
+              }
+            }
           }
         }
       }

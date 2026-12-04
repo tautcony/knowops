@@ -29,6 +29,12 @@ from kb_cli.core.extraction.state import (
     strip_extraction_section,
 )
 from kb_cli.core.extraction.tagging import apply_suggested_tags
+from kb_cli.core.extraction.references import (
+    LeaseLostError,
+    cited_references,
+    prepare_job_references,
+    reference_dependency_problems,
+)
 from kb_cli.core.extraction.validator import (
     assert_valid_candidate,
     load_snapshot_inputs,
@@ -109,6 +115,27 @@ def apply_validated_candidate(
     has_upstream_proposed = (ddir / "doc.md.proposed").is_file() or (ddir / "doc.meta.proposed.json").is_file()
     is_locked = bool((meta.get("governance") or {}).get("lock_human_edits"))
 
+    cited = cited_references(root, Path(str(job["snapshot_dir"])), candidate)
+    reference_problems = reference_dependency_problems(root, cited)
+    if reference_problems:
+        affected = sorted({str(item["doc_id"]) for item in reference_problems})
+        finish_job_status(
+            root,
+            job_id=job["job_id"],
+            status="superseded",
+            error_code="REFERENCE_VERSION_CONFLICT",
+            error_message=f"Cited reference document(s) changed or unavailable: {', '.join(affected)}.",
+        )
+        record_job_event(
+            root,
+            job["job_id"],
+            phase="publish",
+            event_type="superseded",
+            message=f"Cited reference version changed; marked superseded ({', '.join(affected)}).",
+            payload={"references": reference_problems},
+        )
+        return {"status": "superseded", "reason": "reference_version_mismatch", "references": affected}
+
     if respect_lock and (is_locked or has_upstream_proposed):
         sdir = Path(job["snapshot_dir"])
         (sdir / "candidate.validated.json").write_text(
@@ -181,6 +208,7 @@ def apply_validated_candidate(
         "output_hash": out_hash,
         "applied_at": applied_at,
     }
+    meta["extraction"]["last_applied"]["references"] = cited
 
     _atomic_write_text(meta_path, json.dumps(meta, ensure_ascii=False, indent=2))
     if base_md != cur_md:
@@ -224,6 +252,41 @@ def process_one_job(
     try:
         profile_meta = json.loads((sdir / "profile.json").read_text(encoding="utf-8"))
         skill_files = [sdir / ".agents" / "skills" / sid / "SKILL.md" for sid in (profile_meta.get("skills") or [])]
+
+        try:
+            ref_prep = prepare_job_references(
+                root,
+                job=job,
+                lease_check=lambda: renew_lease(
+                    root, job_id=job_id, lease_token=lease_token, lease_sec=lease_sec
+                ),
+            )
+        except LeaseLostError as exc:
+            raise AgentExecutionError("LEASE_LOST", str(exc), transient=True)
+
+        ref_payload: dict[str, Any] = {
+            "mode": ref_prep["mode"],
+            "prepared": bool(ref_prep["prepared"]),
+            "reused": bool(ref_prep.get("reused")),
+            "reference_doc_ids": ref_prep["reference_doc_ids"],
+        }
+        if ref_prep.get("selection"):
+            ref_payload["selection"] = ref_prep["selection"]
+        ref_count = len(ref_prep["reference_doc_ids"])
+        if ref_prep["mode"] == "legacy":
+            ref_message = "Snapshot predates reference tracking; keeping its existing inputs."
+        elif ref_prep.get("reused"):
+            ref_message = f"Reused {ref_count} frozen reference(s)."
+        else:
+            ref_message = f"Froze {ref_count} reference(s) ({ref_prep['mode']})."
+        record_job_event(
+            root,
+            job_id,
+            phase="prepare",
+            event_type="references_prepared",
+            message=ref_message,
+            payload=ref_payload,
+        )
 
         agent_name = str(profile_meta.get("agent") or "acp")
         update_job_phase(root, job_id=job_id, lease_token=lease_token, phase="agent_exec")
@@ -694,9 +757,16 @@ def merge_extraction_job(
         respect_lock=False,
     )
     if res.get("status") == "superseded":
+        if res.get("reason") == "reference_version_mismatch":
+            message = (
+                f"Extraction job '{job_id}' is superseded because cited reference document(s) "
+                f"{', '.join(res.get('references') or [])} changed, were deprecated, or were deleted."
+            )
+        else:
+            message = f"Extraction job '{job_id}' is superseded because base document '{doc_id}' changed."
         raise KBError(
             code="VERSION_CONFLICT",
-            message=f"Extraction job '{job_id}' is superseded because base document '{doc_id}' changed.",
+            message=message,
             exit_code=EXIT_MERGE_CONFLICT,
             details=res,
         )

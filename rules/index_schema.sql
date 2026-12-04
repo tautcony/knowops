@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS docs_meta (
     content_hash    TEXT NOT NULL,
     curated_notes   TEXT,
     llm_processing_state TEXT NOT NULL DEFAULT 'not_processed',
+    base_fingerprint TEXT,                        -- 提交版基础内容指纹（由 doc.md 除去提炼章节后计算）
     updated_at      TEXT NOT NULL
 );
 
@@ -94,6 +95,17 @@ CREATE TABLE IF NOT EXISTS doc_relations (
 );
 
 CREATE INDEX IF NOT EXISTS idx_rel_target ON doc_relations(target_doc_id);
+
+-- 4.1 提炼引用反向依赖表（支撑参考文档变化时刷新直接依赖文档的提炼状态）
+--     期望指纹来自 doc.meta.json 的 extraction.last_applied.references；行键为 (依赖方, 参考方)。
+CREATE TABLE IF NOT EXISTS doc_reference_deps (
+    dependent_doc_id TEXT NOT NULL,
+    reference_doc_id TEXT NOT NULL,
+    base_fingerprint TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (dependent_doc_id, reference_doc_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_doc_reference_deps_ref ON doc_reference_deps(reference_doc_id);
 
 -- 5. CodeGraph：代码符号节点表（面向 code 类：Java / SQL / Shell / DB PKG\PRC）
 CREATE TABLE IF NOT EXISTS code_symbols (

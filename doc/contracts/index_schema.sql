@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS docs_meta (
     update_state    TEXT NOT NULL DEFAULT 'synced', -- synced | needs_review（pending_merge 由本地 .proposed 判定）
     llm_processing_state TEXT NOT NULL DEFAULT 'not_processed'
                         CHECK (llm_processing_state IN ('not_processed', 'current', 'stale')),
+    base_fingerprint TEXT,                        -- 提交版基础内容指纹（doc.md 除去提炼章节后计算）
     source_id       TEXT NOT NULL,
     source_type     TEXT NOT NULL,
     source_key      TEXT NOT NULL,
@@ -78,6 +79,16 @@ CREATE TABLE IF NOT EXISTS doc_relations (
 );
 
 CREATE INDEX IF NOT EXISTS idx_rel_target ON doc_relations(target_doc_id);
+
+-- 4.1 提炼引用反向依赖表（参考文档变化时刷新直接依赖文档的提炼状态）
+CREATE TABLE IF NOT EXISTS doc_reference_deps (
+    dependent_doc_id TEXT NOT NULL,
+    reference_doc_id TEXT NOT NULL,
+    base_fingerprint TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (dependent_doc_id, reference_doc_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_doc_reference_deps_ref ON doc_reference_deps(reference_doc_id);
 
 -- 5. CodeGraph：代码符号节点表（面向 code 类：Java / SQL / Shell / DB PKG\PRC）
 CREATE TABLE IF NOT EXISTS code_symbols (

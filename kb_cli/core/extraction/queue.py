@@ -14,6 +14,7 @@ from kb_cli.core.config import load_taxonomy
 from kb_cli.core.db import migrate_jobs_db
 from kb_cli.core.doc_utils import find_doc_dir, read_source_code_for_meta, sha256_text, utc_now_iso
 from kb_cli.core.extraction.profiles import resolve_profile, snapshot_profile_to_dir
+from kb_cli.core.extraction.references import REFERENCE_MODE_AUTO, REFERENCE_MODE_EXPLICIT
 from kb_cli.core.extraction.state import (
     compute_base_fingerprint,
     compute_llm_processing_state,
@@ -252,11 +253,29 @@ def _create_job_snapshot(
                 "content_hash": (r_meta.get("source") or {}).get("content_hash"),
                 "revision": (r_meta.get("governance") or {}).get("revision"),
                 "file": f"inputs/{input_id}.md",
+                "base_fingerprint": compute_base_fingerprint(
+                    category=str(r_meta.get("category") or ""),
+                    scenario=str(r_meta.get("scenario") or ""),
+                    source_content_hash=str((r_meta.get("source") or {}).get("content_hash") or ""),
+                    base_md=r_base,
+                ),
+                "selection": {"priority": 0, "anchors": [], "reason": "explicit"},
             }
         )
 
+    reference_mode = REFERENCE_MODE_EXPLICIT if ref_doc_ids else REFERENCE_MODE_AUTO
     (inputs_dir / "manifest.json").write_text(
-        json.dumps({"doc_id": doc_id, "inputs": manifest}, ensure_ascii=False, indent=2),
+        json.dumps(
+            {
+                "doc_id": doc_id,
+                "reference_mode": reference_mode,
+                "references_prepared": reference_mode == REFERENCE_MODE_EXPLICIT,
+                "reference_selection": None,
+                "inputs": manifest,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
         encoding="utf-8",
     )
     snapshot_profile_to_dir(profile, sdir)

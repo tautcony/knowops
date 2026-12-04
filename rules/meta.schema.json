@@ -253,7 +253,20 @@
             "profile": { "type": ["string", "null"] },
             "base_content_hash": { "type": ["string", "null"] },
             "base_revision": { "type": ["integer", "null"] },
-            "applied_at": { "type": ["string", "null"], "format": "date-time" }
+            "applied_at": { "type": ["string", "null"], "format": "date-time" },
+            "references": {
+              "type": ["array", "null"],
+              "description": "本次采用的提炼结果实际引用的参考文档及其基础内容指纹",
+              "items": {
+                "type": "object",
+                "additionalProperties": true,
+                "required": ["doc_id"],
+                "properties": {
+                  "doc_id": { "type": "string", "minLength": 1 },
+                  "base_fingerprint": { "type": ["string", "null"] }
+                }
+              }
+            }
           }
         }
       }

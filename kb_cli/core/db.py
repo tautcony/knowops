@@ -8,7 +8,11 @@ from pathlib import Path
 
 from kb_cli.core.config import load_index_schema_sql
 from kb_cli.core.envelope import EXIT_ERROR, KBError
-from kb_cli.core.extraction.state import compute_llm_processing_state
+from kb_cli.core.extraction.state import (
+    compute_base_fingerprint,
+    compute_llm_processing_state,
+    strip_extraction_section,
+)
 
 
 def index_db_file(root: Path) -> Path:
@@ -32,6 +36,16 @@ CREATE TABLE IF NOT EXISTS symbol_tags (
     namespace       TEXT NOT NULL DEFAULT 'topic',
     origin          TEXT NOT NULL DEFAULT 'ast',
     PRIMARY KEY (symbol_id, tag_lower)
+)
+"""
+
+
+_DOC_REFERENCE_DEPS_DDL = """
+CREATE TABLE IF NOT EXISTS doc_reference_deps (
+    dependent_doc_id TEXT NOT NULL,
+    reference_doc_id TEXT NOT NULL,
+    base_fingerprint TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (dependent_doc_id, reference_doc_id)
 )
 """
 
@@ -61,6 +75,34 @@ def migrate_index_db_in_tx(conn: sqlite3.Connection, root: Path) -> None:
                 conn.execute("UPDATE docs_meta SET llm_processing_state = ? WHERE doc_id = ?", (state, did))
 
     ensure_column(conn, "doc_relations", "status", "TEXT NOT NULL DEFAULT 'confirmed'")
+
+    # Extraction reference projection: base fingerprints plus reverse dependency edges.
+    if ensure_column(conn, "docs_meta", "base_fingerprint", "TEXT"):
+        rows = conn.execute("SELECT doc_id, path FROM docs_meta").fetchall()
+        for did, rel_path in rows:
+            meta_path = root / rel_path / "doc.meta.json"
+            md_path = root / rel_path / "doc.md"
+            if not meta_path.is_file() or not md_path.is_file():
+                continue
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                base_md, _inline = strip_extraction_section(md_path.read_text(encoding="utf-8"))
+                fingerprint = compute_base_fingerprint(
+                    category=str(meta.get("category") or ""),
+                    scenario=str(meta.get("scenario") or ""),
+                    source_content_hash=str((meta.get("source") or {}).get("content_hash") or ""),
+                    base_md=base_md,
+                )
+            except Exception:
+                continue
+            conn.execute("UPDATE docs_meta SET base_fingerprint = ? WHERE doc_id = ?", (fingerprint, did))
+    conn.execute(_DOC_REFERENCE_DEPS_DDL)
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_doc_reference_deps_ref
+        ON doc_reference_deps(reference_doc_id)
+        """
+    )
 
     # Tags: ALTER TABLE must run before any index on the new columns is created.
     added_namespace = ensure_column(conn, "doc_tags", "namespace", "TEXT NOT NULL DEFAULT 'topic'")
@@ -125,11 +167,19 @@ def open_index_db(
                 conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'symbol_tags'").fetchone()
                 is not None
             )
+            has_reference_deps = (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'doc_reference_deps'"
+                ).fetchone()
+                is not None
+            )
             if (
                 "llm_processing_state" not in docs_cols
+                or "base_fingerprint" not in docs_cols
                 or "status" not in rel_cols
                 or not {"namespace", "origin", "confidence"} <= tag_cols
                 or not has_symbol_tags
+                or not has_reference_deps
             ):
                 ensure_index_schema(conn, root)
                 conn.execute("BEGIN IMMEDIATE")
