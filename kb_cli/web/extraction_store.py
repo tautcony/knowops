@@ -37,6 +37,8 @@ CREATE TABLE IF NOT EXISTS extraction_jobs (
     error_message   TEXT,
     snapshot_dir    TEXT NOT NULL,
     candidate_path  TEXT,
+    model           TEXT,
+    usage_json      TEXT,
     idempotency_key TEXT,
     parent_job_id   TEXT,
     ref_doc_ids_json TEXT NOT NULL DEFAULT '[]'
@@ -90,7 +92,7 @@ def extraction_job_dir(root: Path, job_id: str) -> Path:
     return root / ".kb-cli" / "extract" / job_id
 
 
-from kb_cli.core.db import ensure_column as _ensure_column
+from kb_cli.core.db import migrate_jobs_db
 
 
 def open_jobs_db(root: Path) -> sqlite3.Connection:
@@ -100,16 +102,13 @@ def open_jobs_db(root: Path) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout = 30000;")
     conn.executescript(EXTRACTION_JOBS_DDL)
-    _ensure_column(conn, "extraction_jobs", "mode", "TEXT NOT NULL DEFAULT 'submit'")
-    _ensure_column(conn, "extraction_jobs", "candidate_path", "TEXT")
-    _ensure_column(conn, "job_events", "payload_json", "TEXT NOT NULL DEFAULT '{}'")
-    _ensure_column(conn, "worker_heartbeats", "active_job_id", "TEXT")
-    _ensure_column(conn, "worker_heartbeats", "meta_json", "TEXT NOT NULL DEFAULT '{}'")
+    migrate_jobs_db(conn)
     return conn
 
 
 def row_to_job(row: sqlite3.Row) -> dict[str, Any]:
     keys = set(row.keys())
+    raw_usage = row["usage_json"] if "usage_json" in keys else None
     return {
         "job_id": row["job_id"],
         "doc_id": row["doc_id"],
@@ -125,6 +124,8 @@ def row_to_job(row: sqlite3.Row) -> dict[str, Any]:
         "reference_doc_ids": json.loads((row["ref_doc_ids_json"] if "ref_doc_ids_json" in keys else "[]") or "[]"),
         "snapshot_dir": row["snapshot_dir"],
         "candidate_path": row["candidate_path"] if "candidate_path" in keys else None,
+        "model": row["model"] if "model" in keys else None,
+        "usage": json.loads(raw_usage) if raw_usage else None,
         "error_code": row["error_code"],
         "error_message": row["error_message"],
         "parent_job_id": row["parent_job_id"],

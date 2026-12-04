@@ -27,7 +27,9 @@
             </n-descriptions-item>
             <n-descriptions-item label="状态">{{ activeJob.status }} ({{ activeJob.phase }})</n-descriptions-item>
             <n-descriptions-item label="Attempt">{{ activeJob.attempt }} / {{ activeJob.max_attempts }}</n-descriptions-item>
-            <n-descriptions-item label="Profile" :span="2">{{ activeJob.profile_id }}</n-descriptions-item>
+            <n-descriptions-item label="Profile">{{ activeJob.profile_id }}</n-descriptions-item>
+            <n-descriptions-item label="模型">{{ activeJob.model || '-' }}</n-descriptions-item>
+            <n-descriptions-item label="Token 消耗" :span="2">{{ formatJobUsage(activeJob.usage) }}</n-descriptions-item>
           </n-descriptions>
           <n-alert v-if="activeJob.error_message" type="error" style="margin-bottom: 12px">
             {{ activeJob.error_code }}: {{ activeJob.error_message }}
@@ -391,6 +393,19 @@ async function cancelJob(jobId: string) {
   }
 }
 
+function formatJobUsage(usage: any): string {
+  if (!usage) return '-'
+  const total = Number(usage.total_tokens || 0)
+  const inp = Number(usage.input_tokens || 0)
+  const out = Number(usage.output_tokens || 0)
+  const cr = Number(usage.cache_read_tokens || 0)
+  const cw = Number(usage.cache_write_tokens || 0)
+  const parts = [`总计 ${total.toLocaleString()} (输入 ${inp.toLocaleString()} / 输出 ${out.toLocaleString()})`]
+  if (cr > 0 || cw > 0) parts.push(`缓存读 ${cr.toLocaleString()} / 写 ${cw.toLocaleString()}`)
+  if (usage.cost && Number(usage.cost) > 0) parts.push(`$${Number(usage.cost).toFixed(4)}`)
+  return parts.join(' · ')
+}
+
 const columns = [
   {
     title: 'Job ID',
@@ -405,6 +420,16 @@ const columns = [
       h(NButton, { text: true, onClick: () => router.push(`/docs/${r.doc_id}`) }, { default: () => r.doc_id }),
   },
   { title: 'Profile', key: 'profile_id' },
+  {
+    title: '模型',
+    key: 'model',
+    render: (r: any) => r.model || '-',
+  },
+  {
+    title: 'Token 消耗',
+    key: 'usage',
+    render: (r: any) => (r.usage?.total_tokens != null ? Number(r.usage.total_tokens).toLocaleString() : '-'),
+  },
   {
     title: '状态',
     key: 'status',

@@ -104,12 +104,9 @@ def _dump_yaml_str(y: YAML, doc: Any) -> str:
 
 
 def _list_available_skills(root: Path) -> list[str]:
-    skills_dir = root / "skills" / "extraction"
-    if not skills_dir.is_dir():
-        return []
-    return sorted(
-        d.name for d in skills_dir.iterdir() if d.is_dir() and (d / "SKILL.md").is_file()
-    )
+    from kb_cli.core.extraction.profiles import list_extraction_skills
+
+    return sorted(s["skill_id"] for s in list_extraction_skills(root))
 
 
 def get_config_state(root: Path, config_id: str) -> dict[str, Any]:

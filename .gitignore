@@ -43,3 +43,7 @@ node_modules/
 kb/sources/staging/
 kb/docs/**/doc.meta.proposed.json
 .env*
+
+# kb-cli configuration and workspace
+kb/
+kb-cli.yaml

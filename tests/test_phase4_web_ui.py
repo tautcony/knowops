@@ -438,6 +438,16 @@ payload = {
         }
     ],
 }
+print(json.dumps({
+    "type": "message_end",
+    "message": {
+        "role": "assistant",
+        "provider": "anthropic",
+        "model": "claude-sonnet-4-20250514",
+        "content": [{"type": "text", "text": "Extraction complete."}],
+        "usage": {"input": 120, "output": 45, "totalTokens": 165, "cost": {"total": 0.0012}},
+    },
+}), flush=True)
 print(json.dumps({"type": "result", "candidate": payload}), flush=True)
 """,
         encoding="utf-8",
@@ -454,6 +464,12 @@ print(json.dumps({"type": "result", "candidate": payload}), flush=True)
     w_res = process_one_job(ws, worker_id="w-e2e", lease_sec=60, pi_bin=str(mock_pi))
     assert w_res is not None
     assert w_res["status"] == "pending_merge"
+
+    job_detail = client.get(f"/api/extraction/jobs/{job_id}").json()["job"]
+    assert job_detail["model"] == "anthropic/claude-sonnet-4-20250514"
+    assert job_detail["usage"]["input_tokens"] == 120
+    assert job_detail["usage"]["output_tokens"] == 45
+    assert job_detail["usage"]["total_tokens"] == 165
 
     # Web GET /api/docs/{doc_id} must render candidate.validated.json into candidate_content
     doc_pending = client.get(f"/api/docs/{doc_id}").json()
@@ -1180,3 +1196,39 @@ def test_local_git_repo_source_sync_and_config_validation(tmp_path: Path) -> Non
     assert val_bad.status_code == 200
     assert val_bad.json()["valid"] is False
     assert any("url" in e["field"] for e in val_bad.json()["errors"])
+
+
+def test_extraction_skills_crud_and_inherited_readonly(tmp_path: Path) -> None:
+    ws, _ = _setup_workspace(tmp_path)
+    proj_skill = ws / ".agents" / "skills" / "proj-domain-guide"
+    proj_skill.mkdir(parents=True, exist_ok=True)
+    (proj_skill / "SKILL.md").write_text(
+        "---\nname: proj-domain-guide\ndescription: Inherited project skill\n---\n\n# Guide\n",
+        encoding="utf-8",
+    )
+
+    client = TestClient(create_app(ws))
+    lst = client.get("/api/extraction/skills")
+    assert lst.status_code == 200
+    by_id = {s["skill_id"]: s for s in lst.json()["skills"]}
+    assert "extract-project-knowledge" in by_id
+    assert by_id["extract-project-knowledge"]["editable"] is False
+    assert by_id["proj-domain-guide"]["editable"] is False
+    assert by_id["proj-domain-guide"]["origin"] == "project"
+
+    # Editing or deleting inherited skill -> 403
+    assert client.put("/api/extraction/skills/proj-domain-guide", json={"content": "hack"}).status_code == 403
+    assert client.delete("/api/extraction/skills/proj-domain-guide").status_code == 403
+
+    # Creating, updating, and deleting workspace skill -> 200
+    create_res = client.put(
+        "/api/extraction/skills/product-custom-rule",
+        json={"content": "---\nname: product-custom-rule\ndescription: Custom rule\n---\n\n# Rule v1\n"},
+    )
+    assert create_res.status_code == 200
+    assert create_res.json()["skill"]["editable"] is True
+    assert create_res.json()["skill"]["origin"] == "workspace"
+
+    del_res = client.delete("/api/extraction/skills/product-custom-rule")
+    assert del_res.status_code == 200
+    assert not (ws / "skills" / "extraction" / "product-custom-rule").exists()

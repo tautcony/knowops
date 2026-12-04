@@ -435,6 +435,102 @@
           </n-form-item>
         </n-form>
       </n-tab-pane>
+
+      <!-- Tab 5: Extraction Skills -->
+      <n-tab-pane name="skills" tab="萃取 Skills">
+        <n-space justify="space-between" align="center" style="margin-bottom: 10px">
+          <span style="font-size: 13px; color: #6b7280">
+            工作区自定义 <code>skills/extraction/*/SKILL.md</code> 可按产品情况新增与编辑；继承自当前项目或内置合约的 Skills 为只读。
+          </span>
+          <n-space size="small">
+            <n-input
+              v-model:value="newSkillId"
+              size="small"
+              placeholder="新 Skill ID (如 product-domain-rules)"
+              style="width: 240px"
+            />
+            <n-button size="small" type="primary" @click="createSkill">+ 新建 Skill</n-button>
+            <n-button size="small" @click="loadSkills" :loading="skillsLoading">刷新</n-button>
+          </n-space>
+        </n-space>
+
+        <div style="display: grid; grid-template-columns: 300px minmax(0, 1fr); gap: 14px; align-items: start">
+          <n-card size="small" title="Skills 列表" style="max-height: 620px; overflow-y: auto; min-width: 0">
+            <n-list v-if="skillsList.length > 0" size="small" hoverable clickable>
+              <n-list-item
+                v-for="sk in skillsList"
+                :key="sk.skill_id"
+                :style="selectedSkillId === sk.skill_id ? 'background: rgba(24, 160, 88, 0.08); border-radius: 4px' : ''"
+                @click="selectSkill(sk)"
+              >
+                <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 6px">
+                  <span style="font-weight: 500; font-size: 13px; min-width: 0; word-break: break-all">{{ sk.skill_id }}</span>
+                  <n-tag
+                    size="tiny"
+                    style="flex-shrink: 0"
+                    :type="sk.editable ? 'success' : sk.origin === 'builtin' ? 'info' : 'default'"
+                  >
+                    {{ sk.editable ? '工作区' : sk.origin === 'builtin' ? '内置只读' : '项目只读' }}
+                  </n-tag>
+                </div>
+                <div v-if="sk.description" style="font-size: 12px; color: #6b7280; margin-top: 2px">
+                  {{ sk.description }}
+                </div>
+              </n-list-item>
+            </n-list>
+            <div v-else style="font-size: 12px; color: #9ca3af">暂无可用 Skills</div>
+          </n-card>
+
+          <n-card v-if="selectedSkill" size="small" style="min-width: 0; overflow: hidden">
+            <template #header>
+              <n-space justify="space-between" align="center">
+                <span>
+                  <code>{{ selectedSkill.skill_id }}</code>
+                  <span style="font-size: 12px; color: #6b7280; margin-left: 8px">{{ selectedSkill.path }}</span>
+                </span>
+                <n-space size="small">
+                  <n-tag
+                    size="small"
+                    :type="selectedSkill.editable ? 'success' : 'warning'"
+                  >
+                    {{ selectedSkill.editable ? '可编辑 (工作区)' : '继承只读' }}
+                  </n-tag>
+                  <n-button
+                    v-if="selectedSkill.editable"
+                    size="small"
+                    type="primary"
+                    :loading="skillSaving"
+                    @click="saveSelectedSkill"
+                  >
+                    保存 Skill
+                  </n-button>
+                  <n-button
+                    v-if="selectedSkill.editable"
+                    size="small"
+                    type="error"
+                    :loading="skillSaving"
+                    @click="deleteSelectedSkill"
+                  >
+                    删除
+                  </n-button>
+                </n-space>
+              </n-space>
+            </template>
+            <n-alert v-if="!selectedSkill.editable" type="info" style="margin-bottom: 10px">
+              该 Skill 继承自{{ selectedSkill.origin === 'builtin' ? '内置默认合约' : '当前打开的项目 (.agents/skills 或 .claude/skills)' }}，为只读状态，不可在此编辑或删除。
+            </n-alert>
+            <MonacoEditor
+              v-model="skillDraftContent"
+              language="markdown"
+              :read-only="!selectedSkill.editable"
+              height="520px"
+            />
+          </n-card>
+          <n-card v-else size="small">
+            <div style="font-size: 13px; color: #9ca3af">请从左侧选择一个 Skill 查看或编辑</div>
+          </n-card>
+        </div>
+      </n-tab-pane>
     </n-tabs>
 
     <n-modal v-model:show="verifyModalOpen" preset="card" :title="`可用性校验结果 (${verifyModalPid})`" style="width: 90vw; max-width: 860px">
@@ -536,6 +632,8 @@ import {
   NH4,
   NInput,
   NInputNumber,
+  NList,
+  NListItem,
   NModal,
   NRadioButton,
   NRadioGroup,
@@ -601,9 +699,104 @@ const docTypeSelectOptions = computed(() => {
   }
   return groups
 })
-const skillSelectOptions = computed(() =>
-  (states.workspace?.options?.skills || []).map((s: string) => ({ label: s, value: s })),
-)
+const skillSelectOptions = computed(() => {
+  const merged = new Set<string>(states.workspace?.options?.skills || [])
+  for (const sk of skillsList.value) {
+    merged.add(sk.skill_id)
+  }
+  return Array.from(merged)
+    .sort()
+    .map((s) => ({ label: s, value: s }))
+})
+
+const skillsList = ref<any[]>([])
+const skillsLoading = ref(false)
+const skillSaving = ref(false)
+const selectedSkillId = ref('')
+const skillDraftContent = ref('')
+const newSkillId = ref('')
+const selectedSkill = computed(() => skillsList.value.find((s) => s.skill_id === selectedSkillId.value) || null)
+
+function selectSkill(sk: any) {
+  selectedSkillId.value = sk.skill_id
+  skillDraftContent.value = sk.content || ''
+}
+
+async function loadSkills() {
+  skillsLoading.value = true
+  try {
+    const res = await apiFetch('/api/extraction/skills')
+    skillsList.value = res.skills || []
+    if (skillsList.value.length > 0) {
+      const cur = skillsList.value.find((s) => s.skill_id === selectedSkillId.value) || skillsList.value[0]
+      selectSkill(cur)
+    } else {
+      selectedSkillId.value = ''
+      skillDraftContent.value = ''
+    }
+  } catch (e: any) {
+    message.error(e.message || '加载 Skills 失败')
+  } finally {
+    skillsLoading.value = false
+  }
+}
+
+async function createSkill() {
+  const sid = newSkillId.value.trim()
+  if (!sid) {
+    message.warning('请输入新 Skill ID')
+    return
+  }
+  const template = `---\nname: ${sid}\ndescription: 产品定制萃取规则说明\n---\n\n# ${sid}\n\n在此编写适用于当前产品/领域的知识萃取规范与输出要求。\n`
+  skillSaving.value = true
+  try {
+    await apiFetch(`/api/extraction/skills/${encodeURIComponent(sid)}`, {
+      method: 'PUT',
+      body: JSON.stringify({ content: template }),
+    })
+    newSkillId.value = ''
+    message.success(`已创建 Skill: ${sid}`)
+    selectedSkillId.value = sid
+    await loadSkills()
+  } catch (e: any) {
+    message.error(e.message || '创建 Skill 失败')
+  } finally {
+    skillSaving.value = false
+  }
+}
+
+async function saveSelectedSkill() {
+  if (!selectedSkill.value || !selectedSkill.value.editable) return
+  skillSaving.value = true
+  try {
+    await apiFetch(`/api/extraction/skills/${encodeURIComponent(selectedSkill.value.skill_id)}`, {
+      method: 'PUT',
+      body: JSON.stringify({ content: skillDraftContent.value }),
+    })
+    message.success(`已保存 Skill: ${selectedSkill.value.skill_id}`)
+    await loadSkills()
+  } catch (e: any) {
+    message.error(e.message || '保存 Skill 失败')
+  } finally {
+    skillSaving.value = false
+  }
+}
+
+async function deleteSelectedSkill() {
+  if (!selectedSkill.value || !selectedSkill.value.editable) return
+  const sid = selectedSkill.value.skill_id
+  skillSaving.value = true
+  try {
+    await apiFetch(`/api/extraction/skills/${encodeURIComponent(sid)}`, { method: 'DELETE' })
+    message.success(`已删除 Skill: ${sid}`)
+    selectedSkillId.value = ''
+    await loadSkills()
+  } catch (e: any) {
+    message.error(e.message || '删除 Skill 失败')
+  } finally {
+    skillSaving.value = false
+  }
+}
 const parserSelectOptions = computed(() => {
   const fromApi: string[] = states.taxonomy?.options?.parsers || states.workspace?.options?.parsers || []
   const defaults = [
@@ -1118,5 +1311,8 @@ async function confirmSaveConfig() {
   }
 }
 
-onMounted(loadAllConfigs)
+onMounted(() => {
+  loadAllConfigs()
+  loadSkills()
+})
 </script>

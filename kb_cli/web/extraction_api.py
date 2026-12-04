@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +15,7 @@ from pydantic import BaseModel, Field
 
 from kb_cli.core.config import load_config, load_taxonomy
 from kb_cli.core.doc_utils import find_doc_dir, sha256_text, utc_now_iso
-from kb_cli.core.extraction.profiles import resolve_profile
+from kb_cli.core.extraction.profiles import list_extraction_skills, resolve_profile
 from kb_cli.core.extraction.queue import _create_job_snapshot
 from kb_cli.core.extraction.state import compute_base_fingerprint, strip_extraction_section
 from kb_cli.core.search.index import _compute_llm_processing_state
@@ -48,21 +50,71 @@ def _root(request: Request) -> Path:
 
 
 def _list_available_skills(root: Path) -> list[dict[str, Any]]:
-    skills_dir = root / "skills" / "extraction"
-    if not skills_dir.is_dir():
-        return []
-    items: list[dict[str, Any]] = []
-    for child in sorted(skills_dir.iterdir()):
-        skill_md = child / "SKILL.md"
-        if child.is_dir() and skill_md.is_file():
-            items.append(
-                {
-                    "skill_id": child.name,
-                    "path": f"skills/extraction/{child.name}/SKILL.md",
-                    "content": skill_md.read_text(encoding="utf-8"),
-                }
-            )
-    return items
+    return list_extraction_skills(root)
+
+
+_SKILL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-_]{1,64}$")
+
+
+class SkillUpsertRequest(BaseModel):
+    content: str = Field(..., min_length=1)
+
+
+@router.get("/skills")
+def api_list_skills(request: Request) -> dict[str, Any]:
+    root = _root(request)
+    return {"skills": list_extraction_skills(root)}
+
+
+@router.put("/skills/{skill_id}")
+def api_upsert_skill(request: Request, skill_id: str, body: SkillUpsertRequest) -> dict[str, Any]:
+    if not _SKILL_ID_RE.match(skill_id):
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "INVALID_SKILL_ID", "message": "skill_id must match ^[a-z0-9][a-z0-9-_]{1,64}$."},
+        )
+    root = _root(request)
+    existing = next((s for s in list_extraction_skills(root) if s["skill_id"] == skill_id), None)
+    if existing is not None and not existing["editable"]:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "SKILL_READONLY",
+                "message": f"Inherited skill '{skill_id}' ({existing['origin']}) is read-only and cannot be edited.",
+            },
+        )
+    skill_dir = root / "skills" / "extraction" / skill_id
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    skill_file = skill_dir / "SKILL.md"
+    skill_file.write_text(body.content, encoding="utf-8")
+    updated = next((s for s in list_extraction_skills(root) if s["skill_id"] == skill_id), None)
+    return {"ok": True, "skill": updated}
+
+
+@router.delete("/skills/{skill_id}")
+def api_delete_skill(request: Request, skill_id: str) -> dict[str, Any]:
+    root = _root(request)
+    existing = next((s for s in list_extraction_skills(root) if s["skill_id"] == skill_id), None)
+    if existing is None:
+        raise HTTPException(status_code=404, detail={"code": "SKILL_NOT_FOUND", "message": f"Skill '{skill_id}' not found."})
+    if not existing["editable"]:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "SKILL_READONLY",
+                "message": f"Inherited skill '{skill_id}' ({existing['origin']}) is read-only and cannot be deleted.",
+            },
+        )
+    cfg = load_config(root)
+    profiles = (cfg.get("extraction") or {}).get("profiles") or {}
+    used_by = [pid for pid, p in profiles.items() if skill_id in (p.get("skills") or [])]
+    if used_by:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "SKILL_IN_USE", "message": f"Skill '{skill_id}' is referenced by profile(s): {', '.join(used_by)}."},
+        )
+    shutil.rmtree(root / "skills" / "extraction" / skill_id)
+    return {"ok": True, "skill_id": skill_id}
 
 
 def _resolve_profile_id(

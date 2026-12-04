@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from kb_cli.core.db import migrate_jobs_db
 from kb_cli.core.doc_utils import find_doc_dir, read_source_code_for_meta, sha256_text, utc_now_iso
 from kb_cli.core.extraction.profiles import resolve_profile, snapshot_profile_to_dir
 from kb_cli.core.extraction.state import (
@@ -102,9 +103,7 @@ def _connect(root: Path) -> sqlite3.Connection:
         ).fetchone()
         if row is None:
             conn.executescript(_JOBS_DDL)
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(job_events)").fetchall()}
-        if "payload_json" not in cols:
-            conn.execute("ALTER TABLE job_events ADD COLUMN payload_json TEXT NOT NULL DEFAULT '{}'")
+        migrate_jobs_db(conn)
     return conn
 
 
@@ -115,6 +114,8 @@ def _iso_after(seconds: int) -> str:
 def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     d = dict(row)
     d["ref_doc_ids"] = json.loads(d.pop("ref_doc_ids_json", "[]") or "[]")
+    raw_usage = d.pop("usage_json", None)
+    d["usage"] = json.loads(raw_usage) if raw_usage else None
     return d
 
 
@@ -499,6 +500,28 @@ def update_job_phase(root: Path, *, job_id: str, lease_token: str, phase: str) -
         conn.execute(
             "UPDATE extraction_jobs SET phase = ?, heartbeat_at = ? WHERE job_id = ? AND lease_token = ?",
             (phase, utc_now_iso(), job_id, lease_token),
+        )
+    finally:
+        conn.close()
+
+
+def update_job_usage(
+    root: Path,
+    *,
+    job_id: str,
+    model: str | None = None,
+    usage: dict[str, Any] | None = None,
+) -> None:
+    """Persist resolved model name and token usage JSON onto extraction_jobs."""
+    conn = _connect(root)
+    try:
+        conn.execute(
+            "UPDATE extraction_jobs SET model = ?, usage_json = ? WHERE job_id = ?",
+            (
+                model,
+                json.dumps(usage, ensure_ascii=False) if usage is not None else None,
+                job_id,
+            ),
         )
     finally:
         conn.close()

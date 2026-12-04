@@ -43,6 +43,17 @@ def migrate_index_db_in_tx(conn: sqlite3.Connection, root: Path) -> None:
     ensure_column(conn, "doc_relations", "status", "TEXT NOT NULL DEFAULT 'confirmed'")
 
 
+def migrate_jobs_db(conn: sqlite3.Connection) -> None:
+    """Ensure jobs.sqlite schema columns are up-to-date."""
+    ensure_column(conn, "extraction_jobs", "mode", "TEXT NOT NULL DEFAULT 'submit'")
+    ensure_column(conn, "extraction_jobs", "candidate_path", "TEXT")
+    ensure_column(conn, "extraction_jobs", "model", "TEXT")
+    ensure_column(conn, "extraction_jobs", "usage_json", "TEXT")
+    ensure_column(conn, "job_events", "payload_json", "TEXT NOT NULL DEFAULT '{}'")
+    ensure_column(conn, "worker_heartbeats", "active_job_id", "TEXT")
+    ensure_column(conn, "worker_heartbeats", "meta_json", "TEXT NOT NULL DEFAULT '{}'")
+
+
 def ensure_index_schema(conn: sqlite3.Connection, root: Path) -> None:
     """Ensure base index DDL is applied."""
     conn.executescript(load_index_schema_sql(root))

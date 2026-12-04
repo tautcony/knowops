@@ -78,6 +78,8 @@ onBeforeUnmount(() => {
 <style scoped>
 .kb-monaco-box {
   width: 100%;
+  min-width: 0;
+  overflow: hidden;
   border: 1px solid #e5e7eb;
   border-radius: 4px;
 }

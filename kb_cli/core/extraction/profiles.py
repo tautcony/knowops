@@ -39,14 +39,68 @@ def _builtin_skills_root() -> Path:
     return Path(__file__).resolve().parent.parent.parent.parent / "skills" / "extraction"
 
 
+def _skill_search_roots(root: Path) -> list[tuple[Path, str, bool]]:
+    """Return (dir_path, origin, editable) in precedence order."""
+    return [
+        (root / "skills" / "extraction", "workspace", True),
+        (_builtin_skills_root(), "builtin", False),
+        (root / ".agents" / "skills", "project", False),
+        (root / ".claude" / "skills", "project", False),
+    ]
+
+
+def _parse_skill_description(content: str) -> str:
+    if not content.startswith("---"):
+        return ""
+    end = content.find("\n---", 3)
+    if end == -1:
+        return ""
+    for line in content[3:end].splitlines():
+        s = line.strip()
+        if s.startswith("description:"):
+            return s.split(":", 1)[1].strip().strip('"').strip("'")
+    return ""
+
+
+def list_extraction_skills(root: Path) -> list[dict[str, Any]]:
+    """List workspace-editable and inherited (builtin/project) extraction skills."""
+    seen: set[str] = set()
+    items: list[dict[str, Any]] = []
+    for base_dir, origin, editable in _skill_search_roots(root):
+        if not base_dir.is_dir():
+            continue
+        for child in sorted(base_dir.iterdir()):
+            skill_md = child / "SKILL.md"
+            if not child.is_dir() or not skill_md.is_file():
+                continue
+            sid = child.name
+            if sid in seen:
+                continue
+            seen.add(sid)
+            content = skill_md.read_text(encoding="utf-8", errors="replace")
+            try:
+                rel_path = skill_md.relative_to(root).as_posix()
+            except ValueError:
+                rel_path = f"builtin:skills/extraction/{sid}/SKILL.md"
+            items.append(
+                {
+                    "skill_id": sid,
+                    "origin": origin,
+                    "editable": editable,
+                    "path": rel_path,
+                    "description": _parse_skill_description(content),
+                    "content": content,
+                }
+            )
+    return items
+
+
 def resolve_skill_dir(root: Path, skill_id: str) -> Path:
-    """Resolve skills/extraction/<skill_id>/ from workspace first, then repo built-in skills."""
-    ws_dir = root / "skills" / "extraction" / skill_id
-    if (ws_dir / "SKILL.md").is_file():
-        return ws_dir
-    builtin_dir = _builtin_skills_root() / skill_id
-    if (builtin_dir / "SKILL.md").is_file():
-        return builtin_dir
+    """Resolve skill directory from workspace first, then builtin and opened project skills."""
+    for base_dir, _, _ in _skill_search_roots(root):
+        candidate = base_dir / skill_id
+        if (candidate / "SKILL.md").is_file():
+            return candidate
     raise KBError(
         code="SKILL_NOT_FOUND",
         message=f"Extraction skill '{skill_id}' not found in skills/extraction/{skill_id}/SKILL.md.",
