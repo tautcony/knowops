@@ -40,13 +40,33 @@ def _save_jobs_unlocked(root: Path, jobs: list[dict[str, Any]]) -> None:
     path.write_text(json.dumps(jobs[:_MAX_JOBS], ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def _extract_job_counts(job: dict[str, Any]) -> dict[str, int] | None:
+    res = job.get("result")
+    if not isinstance(res, dict):
+        return None
+    ingested = len((res.get("ingest") or {}).get("ingested") or [])
+    failed_ingest = len((res.get("ingest") or {}).get("failed") or [])
+    succeeded = len((res.get("meta") or {}).get("updated") or [])
+    pending_merge = len(res.get("pending_merge") or [])
+    unsupported = int((res.get("sync") or {}).get("unsupported_count") or 0)
+    processed = ingested + failed_ingest + unsupported
+    if processed == 0 and (succeeded > 0 or pending_merge > 0):
+        processed = succeeded + pending_merge
+    return {
+        "processed_count": processed,
+        "succeeded_count": succeeded,
+        "pending_merge_count": pending_merge,
+        "unsupported_count": unsupported,
+    }
+
+
 def list_sync_jobs(root: Path, source_id: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
     with _STORE_LOCK:
         jobs = _load_jobs_unlocked(root)
     if source_id:
         jobs = [j for j in jobs if j.get("source_id") == source_id]
     return [
-        {k: v for k, v in j.items() if k != "result"}
+        {**{k: v for k, v in j.items() if k != "result"}, "counts": _extract_job_counts(j)}
         for j in jobs[:limit]
     ]
 

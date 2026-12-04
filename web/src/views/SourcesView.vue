@@ -358,6 +358,13 @@ const jobColumns = [
       }),
   },
   { title: '当前阶段', key: 'current_stage', width: 110 },
+  {
+    title: '加工 / 成功',
+    key: 'counts',
+    width: 110,
+    render: (row: any) =>
+      row.counts ? `${row.counts.processed_count} / ${row.counts.succeeded_count}` : '-',
+  },
   { title: '创建时间', key: 'created_at' },
   {
     title: '操作',

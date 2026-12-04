@@ -1,0 +1,3 @@
+# Exclude compiled frontend assets and local workspace data from ripgrep searches
+kb_cli/web/static/
+kb/
