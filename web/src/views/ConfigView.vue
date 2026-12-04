@@ -121,17 +121,9 @@
                   size="tiny"
                   type="info"
                   :loading="Boolean(verifyingPid[String(pid)])"
-                  @click="verifyProfile(String(pid), false)"
+                  @click="verifyProfile(String(pid))"
                 >
                   可用性检查
-                </n-button>
-                <n-button
-                  size="tiny"
-                  type="warning"
-                  :loading="Boolean(verifyingPid[String(pid)])"
-                  @click="verifyProfile(String(pid), true)"
-                >
-                  实弹探测 (Live)
                 </n-button>
                 <n-button size="tiny" type="error" @click="deleteProfile(String(pid))">删除</n-button>
               </n-space>
@@ -211,9 +203,7 @@
             style="margin-top: 10px"
           >
             <template #header>
-              <span>
-                可用性校验结果（{{ verifyResults[String(pid)].probe_live ? '含实弹探测' : '配置与环境检查' }}）
-              </span>
+              <span>可用性校验结果</span>
             </template>
             <n-space vertical size="small">
               <div v-for="(label, key) in { agent: 'Agent 可用性', model: '模型可用性', skills: 'Skill 加载', prompts: '提示词注入' }" :key="key">
@@ -502,7 +492,7 @@ function buildExtractionPatch() {
   }
 }
 
-async function verifyProfile(pid: string, probeLive: boolean) {
+async function verifyProfile(pid: string) {
   const prof = extractionDraft.profiles[pid]
   if (!prof) return
   verifyingPid[pid] = true
@@ -512,7 +502,6 @@ async function verifyProfile(pid: string, probeLive: boolean) {
       body: JSON.stringify({
         profile_id: pid,
         profile: buildCleanProfile(prof),
-        probe_live: probeLive,
       }),
     })
     verifyResults[pid] = res

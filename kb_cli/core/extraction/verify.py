@@ -37,83 +37,11 @@ def _parse_pi_list_models(stdout: str) -> list[dict[str, str]]:
     return models
 
 
-def _probe_acp_live(resolved_bin: str, cwd: Path, prompt_text: str, timeout_sec: int = 20) -> tuple[bool, str]:
-    proc = subprocess.Popen(
-        [resolved_bin],
-        cwd=str(cwd),
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    try:
-        assert proc.stdin is not None and proc.stdout is not None
-        reqs = [
-            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}}},
-            {"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": str(cwd), "mcpServers": []}},
-        ]
-        for req in reqs:
-            proc.stdin.write(json.dumps(req) + "\n")
-        proc.stdin.flush()
-
-        session_id = ""
-        seen_ids: set[int] = set()
-        while len(seen_ids) < 2:
-            line = proc.stdout.readline()
-            if not line:
-                break
-            try:
-                msg = json.loads(line)
-            except Exception:
-                continue
-            if isinstance(msg, dict) and msg.get("id") in (1, 2):
-                if "error" in msg:
-                    return False, str(msg["error"])
-                seen_ids.add(int(msg["id"]))
-                if msg["id"] == 2:
-                    session_id = str((msg.get("result") or {}).get("sessionId") or "")
-
-        if not session_id:
-            return False, "ACP session/new did not return a sessionId."
-
-        proc.stdin.write(
-            json.dumps(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 3,
-                    "method": "session/prompt",
-                    "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt_text}]},
-                }
-            )
-            + "\n"
-        )
-        proc.stdin.flush()
-        proc.stdin.close()
-        out, err = proc.communicate(timeout=timeout_sec)
-        for line in out.splitlines():
-            try:
-                msg = json.loads(line)
-            except Exception:
-                continue
-            if isinstance(msg, dict) and msg.get("id") == 3:
-                if "error" in msg:
-                    return False, str(msg["error"])
-                return True, "ACP initialize + session/prompt probe succeeded."
-        return False, (err or out or "ACP probe exited without session/prompt response.").strip()[:300]
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        return False, f"ACP live probe timed out after {timeout_sec}s."
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-
-
 def verify_extraction_profile(
     root: Path,
     *,
     profile_id: str,
     profile: dict[str, Any],
-    probe_live: bool = False,
 ) -> dict[str, Any]:
     """Verify agent binary, model availability, skill loading, and prompt injection for an extraction profile."""
     agent = str(profile.get("agent") or "pi").strip().lower()
@@ -216,9 +144,8 @@ def verify_extraction_profile(
             "message": f"已解析并可加载 {len(loaded_skills)} 个 Skill。",
         }
 
-    # 3. Model availability check (+ optional live probe)
+    # 3. Model availability check
     available_models: list[dict[str, str]] = []
-    live_probe_res: dict[str, Any] | None = None
     if not model:
         model_check: dict[str, Any] = {
             "status": "error",
@@ -275,31 +202,6 @@ def verify_extraction_profile(
                 "provider": provider,
                 "message": f"未在 pi --list-models 中精确匹配 '{model}'（{hint}）。",
             }
-
-        if probe_live and agent_found:
-            probe_cmd = build_pi_command(
-                resolved_bin=resolved_bin,
-                model=model,
-                skill_files=skill_files,
-                full_prompt='Reply with exact JSON only: {"ok": true}',
-                provider=provider,
-                thinking=thinking,
-                system_prompt=system_prompt,
-                no_tools=True,
-            )
-            try:
-                p_run = subprocess.run(probe_cmd, cwd=str(root), capture_output=True, text=True, timeout=30)
-                if p_run.returncode == 0:
-                    live_probe_res = {"status": "ok", "message": "实弹探测成功：模型、系统提示词与 Skill 参数均被 Pi 正常接受并返回响应。"}
-                else:
-                    err_txt = (p_run.stderr or p_run.stdout or f"exit {p_run.returncode}").strip()[:300]
-                    live_probe_res = {"status": "error", "message": f"实弹探测失败：{err_txt}"}
-                    model_check["status"] = "error"
-                    model_check["message"] = live_probe_res["message"]
-            except subprocess.TimeoutExpired:
-                live_probe_res = {"status": "error", "message": "实弹探测超时（30s）。"}
-                model_check["status"] = "error"
-                model_check["message"] = live_probe_res["message"]
     else:
         model_check = {
             "status": "ok",
@@ -307,16 +209,6 @@ def verify_extraction_profile(
             "provider": provider,
             "message": f"ACP 模式已配置模型提示 '{model}'（由 ACP 服务端路由）。",
         }
-        if probe_live and agent_found:
-            sys_prefix = f"[System Prompt]\n{system_prompt}\n\n" if system_prompt else ""
-            ok_acp, msg_acp = _probe_acp_live(resolved_bin, root, sys_prefix + "Reply with OK.")
-            live_probe_res = {"status": "ok" if ok_acp else "error", "message": msg_acp}
-            if not ok_acp:
-                model_check["status"] = "error"
-                model_check["message"] = msg_acp
-
-    if live_probe_res is not None:
-        model_check["live_probe"] = live_probe_res
 
     # 4. System prompt & startup prompt injection preview
     rendered_prompt = build_pi_prompt(root / "<snapshot_dir>", prompt)
@@ -366,7 +258,6 @@ def verify_extraction_profile(
     return {
         "profile_id": profile_id,
         "ok": overall_ok,
-        "probe_live": probe_live,
         "checks": checks,
         "available_models": available_models,
     }

@@ -874,12 +874,11 @@ print('{"ok": true}')
 
     client = TestClient(create_app(ws))
 
-    # 1. Valid profile with mock pi + live probe
+    # 1. Valid profile with mock pi
     ok_res = client.post(
         "/api/config/extraction/verify",
         json={
             "profile_id": "project-knowledge",
-            "probe_live": True,
             "profile": {
                 "agent": "pi",
                 "agent_bin": str(mock_pi),
@@ -902,7 +901,6 @@ print('{"ok": true}')
     assert body["checks"]["agent"]["status"] == "ok"
     assert body["checks"]["agent"]["version"] == "1.7.0"
     assert body["checks"]["model"]["status"] == "ok"
-    assert body["checks"]["model"]["live_probe"]["status"] == "ok"
     assert body["checks"]["skills"]["status"] == "ok"
     assert body["checks"]["skills"]["loaded"][0]["source"] == "workspace"
     assert body["checks"]["prompts"]["system_prompt_injected"] is True
@@ -916,7 +914,6 @@ print('{"ok": true}')
         "/api/config/extraction/verify",
         json={
             "profile_id": "broken",
-            "probe_live": False,
             "profile": {
                 "agent": "pi",
                 "agent_bin": str(tmp_path / "nonexistent-pi"),

@@ -35,7 +35,6 @@ class ConfigPatchRequest(BaseModel):
 class ExtractionVerifyRequest(BaseModel):
     profile_id: str
     profile: dict[str, Any]
-    probe_live: bool = False
 
 
 def _root(request: Request) -> Path:
@@ -56,7 +55,6 @@ def api_verify_extraction_profile(request: Request, body: ExtractionVerifyReques
         _root(request),
         profile_id=body.profile_id,
         profile=body.profile,
-        probe_live=body.probe_live,
     )
 
 
