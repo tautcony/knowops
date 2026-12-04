@@ -185,12 +185,7 @@
               <n-input-number v-model:value="prof.max_concurrency" :min="1" clearable placeholder="继承全局最大并发" />
             </n-form-item>
             <n-form-item label="系统提示词 (system_prompt)">
-              <div style="width: 100%">
-                <div style="font-size: 12px; opacity: 0.72; margin-bottom: 4px">
-                  Pi 模式通过 <code>--append-system-prompt</code> 注入；ACP 模式前置注入到 session/prompt。
-                </div>
-                <MonacoEditor v-model="prof.system_prompt" language="markdown" height="140px" />
-              </div>
+              <MonacoEditor v-model="prof.system_prompt" language="markdown" height="140px" />
             </n-form-item>
             <n-form-item label="任务启动提示词 (prompt)">
               <MonacoEditor v-model="prof.prompt" language="markdown" height="160px" />
