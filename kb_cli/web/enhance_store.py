@@ -106,9 +106,35 @@ def open_jobs_db(root: Path) -> sqlite3.Connection:
     _ensure_column(conn, "enhancement_jobs", "mode", "TEXT NOT NULL DEFAULT 'submit'")
     _ensure_column(conn, "enhancement_jobs", "candidate_path", "TEXT")
     _ensure_column(conn, "job_events", "payload_json", "TEXT NOT NULL DEFAULT '{}'")
-    _ensure_column(conn, "worker_heartbeats", "last_heartbeat", "TEXT NOT NULL DEFAULT ''")
-    _ensure_column(conn, "worker_heartbeats", "active_job_id", "TEXT")
-    _ensure_column(conn, "worker_heartbeats", "meta_json", "TEXT NOT NULL DEFAULT '{}'")
+
+    hb_cols = {r[1] for r in conn.execute("PRAGMA table_info(worker_heartbeats)").fetchall()}
+    if "last_heartbeat_at" in hb_cols:
+        hb_expr = "COALESCE(NULLIF(last_heartbeat, ''), last_heartbeat_at, '')" if "last_heartbeat" in hb_cols else "COALESCE(last_heartbeat_at, '')"
+        conn.executescript(
+            f"""
+            CREATE TABLE IF NOT EXISTS worker_heartbeats_new (
+                worker_id       TEXT PRIMARY KEY,
+                last_heartbeat  TEXT NOT NULL,
+                status          TEXT NOT NULL DEFAULT 'idle',
+                active_job_id   TEXT,
+                meta_json       TEXT NOT NULL DEFAULT '{{}}'
+            );
+            INSERT OR REPLACE INTO worker_heartbeats_new (worker_id, last_heartbeat, status, active_job_id, meta_json)
+            SELECT
+                worker_id,
+                {hb_expr},
+                COALESCE(status, 'idle'),
+                active_job_id,
+                COALESCE(meta_json, '{{}}')
+            FROM worker_heartbeats;
+            DROP TABLE worker_heartbeats;
+            ALTER TABLE worker_heartbeats_new RENAME TO worker_heartbeats;
+            """
+        )
+    else:
+        _ensure_column(conn, "worker_heartbeats", "last_heartbeat", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "worker_heartbeats", "active_job_id", "TEXT")
+        _ensure_column(conn, "worker_heartbeats", "meta_json", "TEXT NOT NULL DEFAULT '{}'")
 
     # Migrate any legacy `jobs` table rows into `enhancement_jobs`
     legacy = conn.execute(

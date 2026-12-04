@@ -17,6 +17,11 @@ from pydantic import BaseModel, Field
 from kb_cli.core.codegraph import query_codegraph
 from kb_cli.core.config import load_config, load_taxonomy
 from kb_cli.core.doc_utils import find_doc_dir, sha256_text, utc_now_iso
+from kb_cli.core.enhance.state import (
+    compute_enhancement_output_hash,
+    strip_enhancement_section,
+)
+from kb_cli.core.enhance.validator import render_enhancement_section
 from kb_cli.core.envelope import KBError
 from kb_cli.core.index import _compute_llm_processing_state, index_db_path, run_index
 from kb_cli.core.lock import workspace_lock
@@ -344,6 +349,38 @@ def api_search(
     return {"generation_id": gen_id, **data}
 
 
+def _resolve_job_candidate_markdown(
+    root: Path,
+    *,
+    doc_id: str,
+    job: dict[str, Any],
+    base_md: str,
+) -> str | None:
+    cpath_val = job.get("candidate_path")
+    if cpath_val:
+        cpath = Path(cpath_val)
+        if cpath.is_file():
+            return cpath.read_text(encoding="utf-8")
+    sdir = Path(job["snapshot_dir"]) if job.get("snapshot_dir") else enhance_job_dir(root, job["job_id"])
+    md_cand = sdir / "candidate.md"
+    if md_cand.is_file():
+        return md_cand.read_text(encoding="utf-8")
+    json_cand = sdir / "candidate.validated.json"
+    if json_cand.is_file():
+        candidate = json.loads(json_cand.read_text(encoding="utf-8"))
+        clean_base, _ = strip_enhancement_section(base_md)
+        enh_block = render_enhancement_section(
+            candidate,
+            job_id=job["job_id"],
+            profile_id=job["profile_id"],
+            profile_version=job["profile_version"],
+            doc_id=doc_id,
+            base_fingerprint=job["base_fingerprint"],
+        )
+        return f"{clean_base.rstrip()}\n\n{enh_block}\n"
+    return None
+
+
 @router.get("/docs/{doc_id}")
 def api_get_doc(request: Request, doc_id: str) -> dict[str, Any]:
     root = _root(request)
@@ -390,10 +427,10 @@ def api_get_doc(request: Request, doc_id: str) -> dict[str, Any]:
         ).fetchall()
         recent_jobs = [row_to_job(r) for r in job_rows]
         pending_job = next((j for j in recent_jobs if j["status"] == "pending_merge"), None)
-        if pending_job and pending_job.get("candidate_path"):
-            cpath = Path(pending_job["candidate_path"])
-            if cpath.is_file():
-                pending_job["candidate_content"] = cpath.read_text(encoding="utf-8")
+        if pending_job:
+            cand_md = _resolve_job_candidate_markdown(root, doc_id=doc_id, job=pending_job, base_md=content)
+            if cand_md is not None:
+                pending_job["candidate_content"] = cand_md
     finally:
         jobs_conn.close()
 
@@ -591,13 +628,18 @@ def api_merge_doc(request: Request, doc_id: str, body: DocMergeRequest) -> dict[
                     conn.commit()
                     return {"ok": True, "doc_id": doc_id, "job_id": body.job_id, "action": "reject_candidate", "revision": current_rev}
 
-                cand_path = Path(row["candidate_path"]) if row["candidate_path"] else enhance_job_dir(root, body.job_id) / "candidate.md"
                 if body.action == "custom" and body.merged_content is not None:
                     merged_md = body.merged_content
-                elif cand_path.is_file():
-                    merged_md = cand_path.read_text(encoding="utf-8")
                 else:
-                    raise HTTPException(status_code=404, detail={"code": "CANDIDATE_NOT_FOUND", "message": "Enhancement candidate file not found."})
+                    resolved = _resolve_job_candidate_markdown(
+                        root,
+                        doc_id=doc_id,
+                        job=row_to_job(row),
+                        base_md=md_path.read_text(encoding="utf-8") if md_path.is_file() else "",
+                    )
+                    if resolved is None:
+                        raise HTTPException(status_code=404, detail={"code": "CANDIDATE_NOT_FOUND", "message": "Enhancement candidate file not found."})
+                    merged_md = resolved
 
                 _assert_no_secrets(merged_md)
                 new_rev = current_rev + 1
@@ -610,8 +652,10 @@ def api_merge_doc(request: Request, doc_id: str, body: DocMergeRequest) -> dict[
                     "job_id": body.job_id,
                     "profile_id": row["profile_id"],
                     "profile_version": row["profile_version"],
-                    "base_revision": current_rev,
+                    "base_fingerprint": row["base_fingerprint"],
+                    "base_revision": new_rev,
                     "base_content_hash": (meta.get("source") or {}).get("content_hash"),
+                    "output_hash": compute_enhancement_output_hash(merged_md),
                     "applied_at": utc_now_iso(),
                 }
                 _atomic_write_text(md_path, merged_md)
@@ -735,7 +779,7 @@ def api_validation_report(request: Request, refresh: bool = False) -> dict[str, 
                     "merge_kind": "enhancement_candidate",
                     "job_id": r["job_id"],
                     "profile_id": r["profile_id"],
-                    "updated_at": r["created_at"],
+                    "updated_at": row_to_job(r)["created_at"],
                 }
             )
     finally:

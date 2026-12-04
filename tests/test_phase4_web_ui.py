@@ -378,3 +378,193 @@ def test_web_submitted_job_claimed_by_worker_and_heartbeat_visible(tmp_path: Pat
     assert health["worker_heartbeat"] is not None
     assert health["worker_heartbeat"]["worker_id"] == "worker-test-1"
     assert health["worker_heartbeat"]["last_heartbeat_at"]
+
+
+def test_web_enqueue_worker_mock_pi_validate_and_web_merge_e2e(tmp_path: Path) -> None:
+    from kb_cli.core.enhance.worker import process_one_job
+
+    ws, doc_id = _setup_workspace(tmp_path)
+    client = TestClient(create_app(ws))
+
+    # Lock human edits so worker produces pending_merge with candidate.validated.json
+    doc_before = client.get(f"/api/docs/{doc_id}").json()
+    rev = doc_before["meta"]["governance"]["revision"]
+    put_res = client.put(
+        f"/api/docs/{doc_id}",
+        json={"expected_revision": rev, "content": doc_before["content"], "lock_human_edits": True},
+    )
+    assert put_res.status_code == 200
+    rev = put_res.json()["revision"]
+
+    # Create mock Pi executable that writes valid candidate JSON citing primary.md
+    mock_pi = tmp_path / "mock_pi.py"
+    mock_pi.write_text(
+        """#!/usr/bin/env python3
+import json
+from pathlib import Path
+
+snap = Path.cwd()
+primary_lines = (snap / "inputs" / "primary.md").read_text(encoding="utf-8").splitlines()
+snippet = next((ln for ln in primary_lines if ln.strip()), "Overview")
+line_no = next((i + 1 for i, ln in enumerate(primary_lines) if ln == snippet), 1)
+payload = {
+    "schema_version": "1.0",
+    "items": [
+        {
+            "kind": "fact",
+            "title": "Extracted Rule",
+            "content": f"Verified: {snippet}",
+            "evidences": [
+                {"input_id": "primary", "start_line": line_no, "end_line": line_no, "quote": snippet}
+            ],
+        }
+    ],
+}
+print(json.dumps({"type": "result", "candidate": payload}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    mock_pi.chmod(0o755)
+
+    sub = client.post(
+        "/api/enhancement/jobs",
+        json={"docs": [{"doc_id": doc_id, "expected_revision": rev}], "profile_id": "project-knowledge"},
+    )
+    assert sub.status_code == 202
+    job_id = sub.json()["results"][0]["job_id"]
+
+    w_res = process_one_job(ws, worker_id="w-e2e", lease_sec=60, pi_bin=str(mock_pi))
+    assert w_res is not None
+    assert w_res["status"] == "pending_merge"
+
+    # Web GET /api/docs/{doc_id} must render candidate.validated.json into candidate_content
+    doc_pending = client.get(f"/api/docs/{doc_id}").json()
+    assert doc_pending["pending_enhancement_job"]["job_id"] == job_id
+    assert "Extracted Rule" in doc_pending["pending_enhancement_job"]["candidate_content"]
+
+    # Web GET /api/reports/validation must include pending_merge without KeyError
+    rep = client.get("/api/reports/validation")
+    assert rep.status_code == 200
+    assert any(p["job_id"] == job_id for p in rep.json()["pending_merge"])
+
+    # Web POST /api/docs/{doc_id}/merge must accept worker's candidate.validated.json
+    merge_res = client.post(
+        f"/api/docs/{doc_id}/merge",
+        json={"expected_revision": rev, "action": "accept_candidate", "job_id": job_id},
+    )
+    assert merge_res.status_code == 200
+    doc_after = client.get(f"/api/docs/{doc_id}").json()
+    assert doc_after["llm_processing_state"] == "current"
+    assert "<!-- kb-cli:enhancement:start -->" in doc_after["content"]
+
+
+def test_legacy_jobs_db_upgrade_allows_worker_heartbeat(tmp_path: Path) -> None:
+    import sqlite3
+    from kb_cli.core.enhance.queue import upsert_worker_heartbeat
+    from kb_cli.web.enhance_store import jobs_db_path, open_jobs_db
+
+    ws, _ = _setup_workspace(tmp_path)
+    dbp = jobs_db_path(ws)
+    dbp.parent.mkdir(parents=True, exist_ok=True)
+    legacy = sqlite3.connect(str(dbp))
+    legacy.executescript(
+        """
+        CREATE TABLE jobs (
+            job_id TEXT PRIMARY KEY, doc_id TEXT NOT NULL, base_revision INTEGER NOT NULL,
+            base_fingerprint TEXT NOT NULL, profile_id TEXT NOT NULL, profile_version TEXT NOT NULL,
+            mode TEXT NOT NULL DEFAULT 'submit', status TEXT NOT NULL, phase TEXT NOT NULL DEFAULT 'queued',
+            attempt INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 3,
+            reference_doc_ids_json TEXT NOT NULL DEFAULT '[]', snapshot_dir TEXT NOT NULL,
+            candidate_path TEXT, error_code TEXT, error_message TEXT, parent_job_id TEXT,
+            created_at TEXT NOT NULL, started_at TEXT, finished_at TEXT, last_heartbeat_at TEXT
+        );
+        CREATE TABLE worker_heartbeats (
+            worker_id TEXT PRIMARY KEY, status TEXT NOT NULL, active_job_id TEXT,
+            last_heartbeat_at TEXT NOT NULL, meta_json TEXT NOT NULL DEFAULT '{}'
+        );
+        INSERT INTO worker_heartbeats (worker_id, status, last_heartbeat_at) VALUES ('old-w', 'idle', '2026-01-01T00:00:00Z');
+        """
+    )
+    legacy.commit()
+    legacy.close()
+
+    conn = open_jobs_db(ws)
+    conn.close()
+
+    # Must not raise NOT NULL constraint failed on last_heartbeat_at
+    upsert_worker_heartbeat(ws, "new-worker", status="active")
+    client = TestClient(create_app(ws))
+    health = client.get("/api/health").json()
+    assert health["worker_heartbeat"]["worker_id"] == "new-worker"
+
+
+def test_config_center_profile_deletion_and_source_id_validation(tmp_path: Path) -> None:
+    ws, _ = _setup_workspace(tmp_path)
+    client = TestClient(create_app(ws))
+
+    # Delete profile via PATCH /api/config/workspace
+    ws_get = client.get("/api/config/workspace").json()
+    rev = ws_get["config_revision"]
+    assert "project-knowledge" in ws_get["data"]["enhancement"]["profiles"]
+    patch_res = client.patch(
+        "/api/config/workspace",
+        json={"expected_config_revision": rev, "patch": {"enhancement": {"max_concurrent_jobs": 1, "profiles": {}}}},
+    )
+    assert patch_res.status_code == 200
+    assert patch_res.json()["data"]["enhancement"]["profiles"] == {}
+
+    # Validate sources using canonical source_id / source_type
+    src_get = client.get("/api/config/sources").json()
+    val_res = client.post(
+        "/api/config/sources/validate",
+        json={"expected_config_revision": src_get["config_revision"], "patch": {"sources": src_get["data"]["sources"]}},
+    )
+    assert val_res.status_code == 200
+    assert val_res.json()["valid"] is True
+
+
+def test_git_sync_ref_isolation_and_full_deletion_tracking(tmp_path: Path) -> None:
+    import subprocess
+    from kb_cli.core.sources import load_sync_state
+    from kb_cli.core.sync import sync_sources
+
+    repo = tmp_path / "upstream"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Tester"], cwd=repo, check=True, capture_output=True)
+    (repo / "a.md").write_text("# A\n", encoding="utf-8")
+    (repo / "b.md").write_text("# B\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "v1"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "tag", "v1.0"], cwd=repo, check=True, capture_output=True)
+
+    ws = tmp_path / "ws"
+    from kb_cli.cli import app as cli_app
+    from typer.testing import CliRunner
+
+    runner = CliRunner()
+    assert runner.invoke(cli_app, ["init", "--dir", str(ws)]).exit_code == 0
+    assert runner.invoke(
+        cli_app,
+        ["source", "add", "--id", "git-src", "--type", "git", "--url", str(repo), "--branch", "main", "--category", "product_doc", "--scenario", "tech_design", "--root", str(ws)],
+    ).exit_code == 0
+
+    sync_sources(ws, source_id="git-src")
+    before_items = dict(load_sync_state(ws)["sources"]["git-src"]["items"])
+    assert len(before_items) == 2
+
+    # --ref snapshot must not mutate default branch items
+    sync_sources(ws, source_id="git-src", ref="v1.0")
+    after_ref_items = load_sync_state(ws)["sources"]["git-src"]["items"]
+    assert after_ref_items == before_items
+
+    # Delete b.md upstream and run --full; b.md must be marked deleted
+    (repo / "b.md").unlink()
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "del b"], cwd=repo, check=True, capture_output=True)
+    res_full = sync_sources(ws, source_id="git-src", full=True)
+    assert res_full["sources"][0]["deprecated"] >= 0
+    full_items = load_sync_state(ws)["sources"]["git-src"]["items"]
+    b_item = next(v for v in full_items.values() if v.get("rel_path") == "b.md")
+    assert b_item["status"] == "deleted"

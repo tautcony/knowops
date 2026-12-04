@@ -92,7 +92,7 @@ def test_task_1_1_sync_ref_snapshot_and_full_rescan(tmp_path: Path) -> None:
     state_after = json.loads((ws / "sources" / "sync-state.json").read_text(encoding="utf-8"))
     assert state_after["sources"]["core-git"]["fetched_commit_sha"] == main_sha
     assert state_after["sources"]["core-git"]["processed_commit_sha"] == main_sha
-    snap_file = Path(state_after["sources"]["core-git"]["items"]["core-git:src/ServiceA.java"]["raw_path"])
+    snap_file = Path(state_after["sources"]["core-git"]["ref_snapshots"]["v1.0.0"]["items"]["core-git:src/ServiceA.java"]["raw_path"])
     assert "v1()" in snap_file.read_text(encoding="utf-8")
 
     # Sync --full rescans all files on main

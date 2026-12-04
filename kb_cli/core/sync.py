@@ -277,9 +277,20 @@ def _sync_git_source(
                 deleted_files.append(parts[1])
     elif not prev_sha:
         ls_out = _run_git(["ls-tree", "-r", "--name-only", head_sha], cwd=repo_dir)
+        seen_skeys: set[str] = set()
         for rel in ls_out.splitlines():
-            if rel.strip():
-                changed_files.append(("A", rel.strip()))
+            rel_s = rel.strip()
+            if rel_s:
+                changed_files.append(("A", rel_s))
+                seen_skeys.add(normalize_source_key(source_id, rel_s, "git", normalize_patterns))
+        if full and not ref:
+            for skey, existing_item in (src_state.get("items") or {}).items():
+                if existing_item.get("parent_source_key"):
+                    continue
+                if existing_item.get("status") != "deleted" and skey not in seen_skeys:
+                    rel_p = existing_item.get("rel_path")
+                    if rel_p:
+                        deleted_files.append(rel_p)
 
     queued = 0
     skipped = 0
@@ -288,7 +299,12 @@ def _sync_git_source(
     unsupported_list: list[dict[str, Any]] = []
     snapshot_root = (root / "sources" / "staging" / "_snapshots" / source_id / head_sha) if ref else None
 
-    items = src_state.setdefault("items", {})
+    target_state = (
+        src_state.setdefault("ref_snapshots", {}).setdefault(ref, {"items": {}})
+        if ref
+        else src_state
+    )
+    items = target_state.setdefault("items", {})
 
     # Handle Git R (rename) entries first: preserve doc_id & curated, update source_key & source.git.file_path
     for old_rel, new_rel in renamed_files:
@@ -332,7 +348,7 @@ def _sync_git_source(
             renamed_count += 1
 
         action = _queue_file_item(
-            src_state=src_state,
+            src_state=target_state,
             source_id=source_id,
             source_type="git",
             rel_path=new_rel,
@@ -361,7 +377,7 @@ def _sync_git_source(
             if not abs_path.is_file():
                 continue
         action = _queue_file_item(
-            src_state=src_state,
+            src_state=target_state,
             source_id=source_id,
             source_type="git",
             rel_path=rel_path,

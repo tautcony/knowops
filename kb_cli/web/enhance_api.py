@@ -13,6 +13,9 @@ from pydantic import BaseModel, Field
 
 from kb_cli.core.config import load_config, load_taxonomy
 from kb_cli.core.doc_utils import find_doc_dir, sha256_text, utc_now_iso
+from kb_cli.core.enhance.profiles import resolve_profile
+from kb_cli.core.enhance.queue import _create_job_snapshot
+from kb_cli.core.enhance.state import compute_base_fingerprint, strip_enhancement_section
 from kb_cli.core.index import _compute_llm_processing_state
 from kb_cli.web.enhance_store import (
     ACTIVE_JOB_STATUSES,
@@ -264,22 +267,44 @@ def api_submit_jobs(
             profile = profiles[pid]
             skill_ids = list(profile.get("skills") or [])
             skills_contents = {sid: all_skills.get(sid, "") for sid in skill_ids}
-            prof_ver = compute_profile_version(profile, skills_contents)
-            base_fp = (meta.get("source") or {}).get("content_hash") or sha256_text(
-                (ddir / "doc.md").read_text(encoding="utf-8") if (ddir / "doc.md").is_file() else ""
+            prof_obj = resolve_profile(
+                root,
+                category=str(meta.get("category") or ""),
+                scenario=str(meta.get("scenario") or ""),
+                explicit_profile=pid,
+            )
+            prof_ver = prof_obj.profile_version if prof_obj is not None else compute_profile_version(profile, skills_contents)
+            raw_md = (ddir / "doc.md").read_text(encoding="utf-8") if (ddir / "doc.md").is_file() else ""
+            base_md, _ = strip_enhancement_section(raw_md)
+            base_fp = compute_base_fingerprint(
+                category=str(meta.get("category") or ""),
+                scenario=str(meta.get("scenario") or ""),
+                source_content_hash=str((meta.get("source") or {}).get("content_hash") or ""),
+                base_md=base_md,
             )
 
             job_id = new_job_id()
-            snap_dir = _snapshot_job_inputs(
-                root,
-                job_id=job_id,
-                ddir=ddir,
-                meta=meta,
-                profile_id=pid,
-                profile=profile,
-                skills_contents=skills_contents,
-                reference_doc_ids=body.reference_doc_ids,
-            )
+            if prof_obj is not None:
+                snap_dir = _create_job_snapshot(
+                    root,
+                    job_id=job_id,
+                    doc_id=ref.doc_id,
+                    meta=meta,
+                    base_md=base_md,
+                    ref_doc_ids=body.reference_doc_ids,
+                    profile=prof_obj,
+                )
+            else:
+                snap_dir = _snapshot_job_inputs(
+                    root,
+                    job_id=job_id,
+                    ddir=ddir,
+                    meta=meta,
+                    profile_id=pid,
+                    profile=profile,
+                    skills_contents=skills_contents,
+                    reference_doc_ids=body.reference_doc_ids,
+                )
             now = utc_now_iso()
             max_attempts = int(profile.get("max_attempts", 3))
             conn.execute(

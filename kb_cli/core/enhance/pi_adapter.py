@@ -8,6 +8,7 @@ import re
 import shutil
 import signal
 import subprocess
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -70,6 +71,8 @@ def run_pi_agent(
     timeout_sec: int = 1800,
     pi_bin: str | None = None,
     on_event: Callable[[dict[str, Any]], None] | None = None,
+    on_heartbeat: Callable[[], None] | None = None,
+    heartbeat_interval_sec: float = 15.0,
 ) -> PiRunResult:
     """Invoke Pi CLI in isolated snapshot cwd, parse JSON event stream, and kill process tree on timeout."""
     resolved_bin = pi_bin or os.environ.get("KB_PI_BIN") or "pi"
@@ -100,51 +103,99 @@ def run_pi_agent(
         start_new_session=True,
     )
 
+    events: list[dict[str, Any]] = []
+    candidate: dict[str, Any] | None = None
+    stdout_lines: list[str] = []
+    stderr_lines: list[str] = []
+
+    def _read_stdout() -> None:
+        nonlocal candidate
+        if proc.stdout is None:
+            return
+        for line in proc.stdout:
+            stdout_lines.append(line)
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                ev = json.loads(s)
+            except Exception:
+                continue
+            if isinstance(ev, dict):
+                events.append(ev)
+                if on_event is not None:
+                    on_event(ev)
+                if "items" in ev and "schema_version" in ev:
+                    candidate = ev
+                elif isinstance(ev.get("candidate"), dict) and "items" in ev["candidate"]:
+                    candidate = ev["candidate"]
+                elif ev.get("type") in ("message_end", "agent_end", "result"):
+                    for key in ("content", "text", "output"):
+                        val = ev.get(key)
+                        if isinstance(val, str):
+                            parsed = _extract_json_from_text(val)
+                            if parsed is not None:
+                                candidate = parsed
+                    msg = ev.get("message")
+                    if isinstance(msg, dict) and isinstance(msg.get("content"), str):
+                        parsed = _extract_json_from_text(msg["content"])
+                        if parsed is not None:
+                            candidate = parsed
+
+    def _read_stderr() -> None:
+        if proc.stderr is None:
+            return
+        for line in proc.stderr:
+            stderr_lines.append(line)
+
+    stop_hb = threading.Event()
+
+    def _heartbeat_loop() -> None:
+        interval = max(0.1, float(heartbeat_interval_sec))
+        while not stop_hb.wait(interval):
+            if on_heartbeat is not None:
+                try:
+                    on_heartbeat()
+                except Exception:
+                    pass
+
+    t_out = threading.Thread(target=_read_stdout, daemon=True)
+    t_err = threading.Thread(target=_read_stderr, daemon=True)
+    t_out.start()
+    t_err.start()
+    t_hb: threading.Thread | None = None
+    if on_heartbeat is not None:
+        t_hb = threading.Thread(target=_heartbeat_loop, daemon=True)
+        t_hb.start()
+
     try:
-        stdout_data, stderr_data = proc.communicate(timeout=timeout_sec)
+        proc.wait(timeout=timeout_sec)
     except subprocess.TimeoutExpired:
         try:
             os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
         except ProcessLookupError:
             pass
         proc.wait()
+        stop_hb.set()
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+        if t_hb is not None:
+            t_hb.join(timeout=1.0)
         raise PiExecutionError(
             "AGENT_TIMEOUT",
             f"Pi agent timed out after {timeout_sec}s; process tree terminated.",
             transient=True,
         )
+    finally:
+        stop_hb.set()
 
-    events: list[dict[str, Any]] = []
-    candidate: dict[str, Any] | None = None
+    t_out.join(timeout=5.0)
+    t_err.join(timeout=5.0)
+    if t_hb is not None:
+        t_hb.join(timeout=1.0)
 
-    for line in (stdout_data or "").splitlines():
-        s = line.strip()
-        if not s:
-            continue
-        try:
-            ev = json.loads(s)
-        except Exception:
-            continue
-        if isinstance(ev, dict):
-            events.append(ev)
-            if on_event is not None:
-                on_event(ev)
-            if "items" in ev and "schema_version" in ev:
-                candidate = ev
-            elif isinstance(ev.get("candidate"), dict) and "items" in ev["candidate"]:
-                candidate = ev["candidate"]
-            elif ev.get("type") in ("message_end", "agent_end", "result"):
-                for key in ("content", "text", "output"):
-                    val = ev.get(key)
-                    if isinstance(val, str):
-                        parsed = _extract_json_from_text(val)
-                        if parsed is not None:
-                            candidate = parsed
-                msg = ev.get("message")
-                if isinstance(msg, dict) and isinstance(msg.get("content"), str):
-                    parsed = _extract_json_from_text(msg["content"])
-                    if parsed is not None:
-                        candidate = parsed
+    stdout_data = "".join(stdout_lines)
+    stderr_data = "".join(stderr_lines)
 
     if proc.returncode != 0:
         err_msg = (stderr_data or stdout_data or f"Pi exited with code {proc.returncode}").strip()

@@ -204,8 +204,13 @@ def process_one_job(
 
         def _on_ev(ev: dict[str, Any]) -> None:
             renew_lease(root, job_id=job_id, lease_token=lease_token, lease_sec=lease_sec)
+            upsert_worker_heartbeat(root, worker_id, status="active")
             ev_type = str(ev.get("type") or "event")
             record_job_event(root, job_id, phase="agent_exec", event_type=ev_type, message=json.dumps(ev, ensure_ascii=False)[:300])
+
+        def _on_hb() -> None:
+            renew_lease(root, job_id=job_id, lease_token=lease_token, lease_sec=lease_sec)
+            upsert_worker_heartbeat(root, worker_id, status="active")
 
         pi_res = run_pi_agent(
             snapshot_dir=sdir,
@@ -215,6 +220,8 @@ def process_one_job(
             timeout_sec=int(profile_meta.get("timeout_sec") or 1800),
             pi_bin=pi_bin,
             on_event=_on_ev,
+            on_heartbeat=_on_hb,
+            heartbeat_interval_sec=max(1.0, min(15.0, lease_sec / 3.0)),
         )
 
         update_job_phase(root, job_id=job_id, lease_token=lease_token, phase="validate")

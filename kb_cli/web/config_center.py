@@ -66,14 +66,22 @@ def _to_plain(obj: Any) -> Any:
     return obj
 
 
-def _merge_commented_map(target: CommentedMap, patch: dict[str, Any]) -> CommentedMap:
+def _merge_commented_map(
+    target: CommentedMap,
+    patch: dict[str, Any],
+    *,
+    _path: tuple[str, ...] = (),
+) -> CommentedMap:
     """Recursively update a ruamel.yaml CommentedMap in-place to preserve comments on untouched/existing keys."""
     for k, v in patch.items():
+        next_path = (*_path, str(k))
         if isinstance(v, dict) and isinstance(target.get(k), CommentedMap):
-            _merge_commented_map(target[k], v)
+            if next_path == ("enhancement", "profiles"):
+                _replace_commented_map(target[k], v)
+            else:
+                _merge_commented_map(target[k], v, _path=next_path)
         else:
             target[k] = v
-    # Remove keys deleted in full-data replacement? Only when replace_keys is explicit; here patch merges or replaces top-level sections.
     return target
 
 
@@ -219,11 +227,11 @@ def validate_config_draft(
             if not isinstance(src, dict):
                 errors.append({"field": f"sources[{idx}]", "message": "Source entry must be a mapping."})
                 continue
-            sid = src.get("id")
+            sid = src.get("source_id") or src.get("id")
             if not sid or not isinstance(sid, str):
-                errors.append({"field": f"sources[{idx}].id", "message": "Source 'id' is required."})
+                errors.append({"field": f"sources[{idx}].source_id", "message": "Source 'source_id' is required."})
             elif sid in seen_ids:
-                errors.append({"field": f"sources[{idx}].id", "message": f"Duplicate source id '{sid}'."})
+                errors.append({"field": f"sources[{idx}].source_id", "message": f"Duplicate source_id '{sid}'."})
             else:
                 seen_ids.add(sid)
             for k, v in src.items():

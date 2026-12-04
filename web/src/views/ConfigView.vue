@@ -22,17 +22,17 @@
         </n-space>
         <n-card v-for="(src, idx) in sourcesDraft" :key="idx" size="small" style="margin-bottom: 10px">
           <n-space justify="space-between" align="center" style="margin-bottom: 8px">
-            <strong>#{{ idx + 1 }} {{ src.id || '(未命名)' }}</strong>
+            <strong>#{{ idx + 1 }} {{ src.source_id || '(未命名)' }}</strong>
             <n-button size="tiny" type="error" @click="sourcesDraft.splice(idx, 1)">删除</n-button>
           </n-space>
           <n-form label-placement="left" label-width="110" size="small">
-            <n-form-item label="ID"><n-input v-model:value="src.id" /></n-form-item>
-            <n-form-item label="类型">
-              <n-select v-model:value="src.type" :options="['git', 'local_dir', 'export', 'upload'].map((v) => ({ label: v, value: v }))" />
+            <n-form-item label="ID (source_id)"><n-input v-model:value="src.source_id" /></n-form-item>
+            <n-form-item label="类型 (source_type)">
+              <n-select v-model:value="src.source_type" :options="['git', 'local_dir', 'export', 'upload'].map((v) => ({ label: v, value: v }))" />
             </n-form-item>
-            <n-form-item v-if="src.type === 'git'" label="Git URL"><n-input v-model:value="src.url" /></n-form-item>
-            <n-form-item v-if="src.type === 'git'" label="Branch"><n-input v-model:value="src.branch" /></n-form-item>
-            <n-form-item v-if="src.type !== 'git'" label="本地路径"><n-input v-model:value="src.path" /></n-form-item>
+            <n-form-item v-if="src.source_type === 'git'" label="Git URL"><n-input v-model:value="src.url" /></n-form-item>
+            <n-form-item v-if="src.source_type === 'git'" label="Branch"><n-input v-model:value="src.branch" /></n-form-item>
+            <n-form-item v-if="src.source_type !== 'git'" label="本地路径"><n-input v-model:value="src.path" /></n-form-item>
             <n-form-item label="凭据引用 (auth_env)"><n-input v-model:value="src.auth_env" placeholder="如 KB_GIT_TOKEN" /></n-form-item>
           </n-form>
         </n-card>
@@ -102,7 +102,7 @@
             <n-form-item label="Timeout (sec)"><n-input-number v-model:value="prof.timeout_sec" :min="30" /></n-form-item>
             <n-form-item label="Max Attempts"><n-input-number v-model:value="prof.max_attempts" :min="1" /></n-form-item>
             <n-form-item label="启动提示词">
-              <MonacoEditor v-model="prof.startup_prompt" language="markdown" height="180px" />
+              <MonacoEditor v-model="prof.prompt" language="markdown" height="180px" />
             </n-form-item>
           </n-form>
         </n-card>
@@ -237,12 +237,30 @@ async function loadAllConfigs() {
     states.sources = src
     states.taxonomy = tax
 
-    sourcesDraft.value = JSON.parse(JSON.stringify(src.data?.sources || []))
+    sourcesDraft.value = JSON.parse(JSON.stringify(src.data?.sources || [])).map((item: any) => {
+      const normalized = { ...item }
+      if (!normalized.source_id && normalized.id) {
+        normalized.source_id = normalized.id
+        delete normalized.id
+      }
+      if (!normalized.source_type && normalized.type) {
+        normalized.source_type = normalized.type
+        delete normalized.type
+      }
+      return normalized
+    })
     taxonomyDraft.value = JSON.parse(JSON.stringify(tax.data?.categories || {}))
 
     const enh = ws.data?.enhancement || {}
     enhancementDraft.max_concurrent_jobs = enh.max_concurrent_jobs || 1
-    enhancementDraft.profiles = JSON.parse(JSON.stringify(enh.profiles || {}))
+    const rawProfiles = JSON.parse(JSON.stringify(enh.profiles || {}))
+    for (const pid of Object.keys(rawProfiles)) {
+      const p = rawProfiles[pid] || {}
+      p.prompt = p.prompt ?? p.startup_prompt ?? ''
+      delete p.startup_prompt
+      rawProfiles[pid] = p
+    }
+    enhancementDraft.profiles = rawProfiles
 
     Object.assign(runtimeDraft.web, { port: 8765, ...(ws.data?.web || {}) })
     Object.assign(runtimeDraft.search, { default_status: 'published', include_needs_review: true, ...(ws.data?.search || {}) })
@@ -255,7 +273,7 @@ async function loadAllConfigs() {
 }
 
 function addSourceEntry() {
-  sourcesDraft.value.push({ id: `source-${sourcesDraft.value.length + 1}`, type: 'local_dir', path: '' })
+  sourcesDraft.value.push({ source_id: `source-${sourcesDraft.value.length + 1}`, source_type: 'local_dir', path: '' })
 }
 
 const newProfileId = ref('')
@@ -269,7 +287,7 @@ function addProfile() {
   enhancementDraft.profiles[candidate] = {
     agent: 'pi',
     model: 'openai/gpt-4o-mini',
-    startup_prompt: '',
+    prompt: '',
     skills: [],
     timeout_sec: 1800,
     max_attempts: 3,
