@@ -300,13 +300,21 @@ def process_one_job(
                     entry["tool"] = str(ev.get("toolName") or ev.get("title"))
                 if ev.get("args") is not None:
                     entry["args"] = ev.get("args")
-                if ev_type in ("tool_execution_end",):
+                if ev_type == "tool_execution_end":
                     entry["status"] = "error" if ev.get("isError") else "done"
                     res_obj = ev.get("result")
                     if isinstance(res_obj, dict):
                         entry["result"] = _extract_text_from_content(res_obj.get("content")).strip()
                     elif isinstance(res_obj, str):
                         entry["result"] = res_obj.strip()
+                elif ev_type == "tool_execution_update":
+                    pres_obj = ev.get("partialResult")
+                    if isinstance(pres_obj, dict):
+                        ptxt = _extract_text_from_content(pres_obj.get("content")).strip()
+                        if ptxt:
+                            entry["result"] = ptxt
+                    elif isinstance(pres_obj, str) and pres_obj.strip():
+                        entry["result"] = pres_obj.strip()
                 elif ev_type == "tool_call_update":
                     if ev.get("status"):
                         entry["status"] = str(ev.get("status"))

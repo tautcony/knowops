@@ -166,7 +166,13 @@ function eventTimelineType(ev: any): 'default' | 'info' | 'success' | 'warning' 
 
 function isToolEvent(ev: any): boolean {
   const t = String(ev?.event_type || '')
-  return t === 'tool_call' || t === 'tool_execution_start' || t === 'tool_execution_end' || t === 'tool_call_update'
+  return (
+    t === 'tool_call' ||
+    t === 'tool_execution_start' ||
+    t === 'tool_execution_update' ||
+    t === 'tool_execution_end' ||
+    t === 'tool_call_update'
+  )
 }
 
 function toolStatusTagType(st: string): 'success' | 'error' | 'warning' | 'info' {
@@ -196,22 +202,31 @@ function parseToolEvent(ev: any): { toolName: string; status: string; summary: s
     }
     return { toolName, status, summary: String(summary).slice(0, 80), argsText, resultText }
   }
-  // 2. Fallback for legacy raw JSON tool events
+  // 2. Fallback for legacy raw JSON tool events (including truncated 300-char JSON)
   try {
     const raw = JSON.parse(msg)
     const toolName = String(raw.toolName || raw.title || 'tool')
     const status = raw.type === 'tool_execution_end' ? (raw.isError ? 'error' : 'done') : 'running'
     const argsText = raw.args ? JSON.stringify(raw.args, null, 2) : ''
     let resultText = ''
-    if (raw.result && Array.isArray(raw.result.content)) {
-      resultText = raw.result.content.map((c: any) => c.text || '').join('\n')
-    } else if (typeof raw.result === 'string') {
-      resultText = raw.result
+    const resObj = raw.result || raw.partialResult
+    if (resObj && Array.isArray(resObj.content)) {
+      resultText = resObj.content.map((c: any) => c.text || '').join('\n')
+    } else if (typeof resObj === 'string') {
+      resultText = resObj
     }
     const summary = String(raw.args?.path || raw.args?.command || resultText || '').replace(/\s+/g, ' ').slice(0, 80)
     return { toolName, status, summary, argsText, resultText }
   } catch {
-    return { toolName: 'tool', status: 'info', summary: msg.slice(0, 80), argsText: '', resultText: msg }
+    const tName = msg.match(/"toolName"\s*:\s*"([^"]+)"/)?.[1] || 'tool'
+    const evT = String(ev?.event_type || '')
+    const isErr = /"isError"\s*:\s*true/.test(msg)
+    const status = evT === 'tool_execution_end' ? (isErr ? 'error' : 'done') : 'running'
+    const summary =
+      msg.match(/"path"\s*:\s*"([^"]+)"/)?.[1] ||
+      msg.match(/"command"\s*:\s*"([^"]+)"/)?.[1] ||
+      msg.slice(0, 80)
+    return { toolName: tName, status, summary: summary.slice(0, 80), argsText: '', resultText: msg }
   }
 }
 
