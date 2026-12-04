@@ -1,0 +1,365 @@
+# kb-cli · KnowOps Lite
+
+> **File-First Knowledge Base CLI with CodeGraph and Scoped Ripgrep Search.**
+
+`kb-cli` 把散落在 Git 仓库、本地目录、导出文件里的代码、产品文档、日志、测试与发布记录，
+治理成**可直接用 Git 管理**的 Markdown 知识库，并提供一个 CLI、一个本地 Web 管理端，
+以及一组供 AI Agent 只读查询的技能。
+
+- 知识真源就是磁盘上的 `docs/<...>/doc.md` + `doc.meta.json`，天然支持 Diff、PR 评审与回滚。
+- 只用 Python + SQLite + [ripgrep](https://github.com/BurntSushi/ripgrep)，不需要向量库、消息队列或外部数据库。
+- 检索走「**结构化缩圈 → 定向 `rg`**」：先用分类/标签/实体/关联缩小候选文档，再在候选 `doc.md` 上直接搜索，
+  因此任意长度的中文词（含 2 字词）、错误码、配置键都能精确命中，且永远读磁盘上的最新原文。
+- 代码类内容（Java / SQL / Shell / PKG\PRC / Python / JS-TS / Vue …）额外构建 **CodeGraph**：
+  符号定义、调用链、表读写、配置引用，用于追查实现链路而不是靠文本切片猜。
+
+---
+
+## 1. 安装
+
+要求 **Python ≥ 3.10**、Python 包管理器 [uv](https://docs.astral.sh/uv/)（或 pip）。
+仅在**从源码构建带前端的 wheel** 时需要 **Node.js ≥ 20 + npm**。
+
+```bash
+git clone <this-repo> kb-cli && cd kb-cli
+
+# 开发式安装（可编辑）
+uv venv
+uv pip install -e .
+uv run kb-cli --help
+
+# 或者直接用 pip
+pip install -e .
+```
+
+打包发布（会把 `web/` 前端编译进 wheel 的 `kb_cli/web/static/`）：
+
+```bash
+uv build          # 构建过程中自动执行 npm ci + vite build，需要 npm 可用
+```
+
+> 可编辑安装（editable）**不会**编译前端。此时 `kb-cli web` 只提供 API，页面需要用 Vite 开发服务器访问，
+> 见 [第 7 节](#7-本地-web-管理端)。
+
+---
+
+## 2. 五分钟快速开始
+
+在任意一个空目录里初始化工作区（`kb-cli init` 会生成目录骨架、`kb-cli.yaml`、`rules/`、
+`.gitignore`、`.agents/skills/` 与 `AGENTS.md`）：
+
+```bash
+mkdir my-kb && cd my-kb
+kb-cli init
+```
+
+注册数据源（`git` / `local_dir` / `upload` 三种类型）：
+
+```bash
+# 本地文档目录
+kb-cli source add --id docs --type local_dir --path ../product-docs \
+  --category product_doc --scenario requirement_spec
+
+# Git 代码仓（凭据只写环境变量名，不要写明文）
+kb-cli source add --id core --type git --url git@git.example.com:team/core.git \
+  --branch main --category code
+```
+
+一条命令跑完确定性治理链路（同步 → 解析脱敏 → 标准化 → 元数据 → 校验 → 建索引）：
+
+```bash
+kb-cli pipeline run --all
+```
+
+然后就可以检索、阅读、起 Web 管理端：
+
+```bash
+kb-cli browse --category product_doc,code
+kb-cli search "限流" --top-k 5 --json
+kb-cli fetch <doc_id> --with-meta
+kb-cli web --open
+```
+
+---
+
+## 3. 治理流水线
+
+`pipeline run` 只是把下面这些步骤按顺序串起来；每一步都可以单独执行、单独重跑。
+
+| 阶段 | 命令 | 作用 |
+|---|---|---|
+| 同步 | `kb-cli sync [--source <id> \| --all] [--ref <tag/sha>] [--full]` | Git clone/fetch/diff 与本地目录哈希扫描，把变更写入待处理队列 |
+| 解析 | `kb-cli ingest [--doc <id> \| --path <file> --type code/java]` | 按 `rules/taxonomy.yaml` 的格式路由分发解析器，**落盘前完成脱敏**，并抽取 CodeGraph |
+| 标准化 | `kb-cli normalize [--doc <id> \| --reprocess] [--category c1,c2]` | 用确定性规则把解析结果规整为统一 `doc.md` 排版 |
+| 元数据 | `kb-cli meta [--doc <id>]` | 生成/刷新 `doc.meta.json`（保留 `curated` 人工区，人工锁时落到 `.proposed`） |
+| 校验 | `kb-cli validate [--doc <id>] [--strict]` | Schema、taxonomy 组合、章节行号、断链、脱敏漏检 |
+| 建索引 | `kb-cli index [--doc <id> \| --rebuild]` | 单事务内刷新 SQLite 索引与 CodeGraph，导出 `catalog.json` |
+| 编排 | `kb-cli pipeline run [--source <id> \| --all] [--full] [--with-llm [--profile <id>]]` | 串起以上步骤；`--with-llm` 在入库后再自动发起知识提炼任务 |
+
+失败语义：解析失败会记录 `last_error` 并返回 `INGEST_FAILED`；存在人工锁冲突时返回退出码 `3`，
+提示你执行 `kb-cli merge <doc_id>` 处理 `.proposed` 候选稿。
+
+---
+
+## 4. 命令总览
+
+```text
+kb-cli [--root <workspace>] [--json] <command>
+
+初始化与技能
+  init [--dir <path>] [--no-skills]        初始化工作区（幂等，不覆盖已有文件）
+  skills update                            更新 .agents/skills/ 与 AGENTS.md 的 kb-cli 区块
+
+数据源
+  source list                              列出数据源与待处理/失败计数
+  source add --id <id> --type git|local_dir|upload ...
+  source status [--source <id>]            查看 fetched/processed commit 双水位
+
+治理
+  sync / ingest / update / normalize / meta / validate / index
+  update <doc_id> --file <new_file> [--force]   显式替换单篇文档（归档旧原件）
+  merge <doc_id> [--diff | --accept-proposed | --keep-human | --job <job_id>]
+  review <doc_id> [--status ...] [--owner ...] [--lock | --unlock]
+  pipeline run [...]
+
+知识提炼（异步队列 + CLI Agent）
+  extract submit <doc_id> [--profile <id>] [--ref <doc_id>] [--rerun]
+  extract list [--doc <id>] [--status <status>]
+  extract status <job_id> [--after-event <n>]
+  extract retry <job_id>
+  extract cancel <job_id>
+  extract worker [--once] [--max-jobs <n>] [--lease-sec <n>]
+
+只读查询（Agent 与人都用这一组）
+  browse   按分类/场景/标签/负责人/状态筛选
+  search   缩圈后定向 rg；支持 --regex、--entity、--related-to、--top-k
+  codegraph <symbol> --mode symbol|callers|callees|refs|tables|config
+  fetch <doc_id> [--section <anchor> | --lines A-B] [--revision <n>] [--with-meta]
+  expand <doc_id> [--depth 1] [--direction both|out|in] [--include-entity-candidates]
+
+本地管理端
+  web [--port <port>] [--open]             仅监听 127.0.0.1
+```
+
+### 输出协议与退出码
+
+所有命令加 `--json` 都会输出统一信封，便于 Agent 与脚本消费：
+
+```json
+{
+  "ok": true,
+  "command": "search",
+  "generation_id": 42,
+  "degraded_sources": [],
+  "data": { "hits": [] },
+  "warnings": [],
+  "errors": []
+}
+```
+
+| 退出码 | 含义 |
+|---|---|
+| `0` | 成功 |
+| `1` | 参数错误或运行时异常（缺配置、Git 认证失败等） |
+| `2` | 质量门禁未通过（`validate --strict`），可用于 CI 阻塞合入 |
+| `3` | 存在人工锁待合并冲突（`pending_merge`） |
+
+`degraded_sources` 会出现在所有只读查询里，用于区分「知识库确实没有匹配」和「某个数据源同步/解析失败」。
+
+---
+
+## 5. 工作区目录
+
+```text
+my-kb/
+├── kb-cli.yaml                  # 检索默认值、Web 端口、提炼 profile
+├── .gitignore
+├── .kb-cli/                     # 任务库 jobs.sqlite、输入快照、候选产物（不入 Git）
+├── kb/
+│   ├── sources/
+│   │   ├── registry.yaml        # 数据源注册表（入 Git，禁止明文密钥）
+│   │   ├── sync-state.json      # 同步水位与待处理队列（不入 Git）
+│   │   ├── git/<repo_id>/       # Git 工作副本
+│   │   ├── files/<category>/    # 本地文件副本
+│   │   └── archive/<doc_id>/    # 覆盖更新时的历史原件（允许未脱敏，不入 Git、不进索引）
+│   ├── docs/<category>/<scenario>/<doc_id>/
+│   │   ├── doc.md               # 标准化正文（已脱敏，入 Git）
+│   │   ├── doc.meta.json        # 元数据（机生字段 + curated 人工区，入 Git）
+│   │   ├── doc.md.proposed      # 人工锁冲突时的候选正文（不入 Git）
+│   │   └── assets/              # 架构图/截图等本地资源
+│   └── index/                   # 派生索引，可随时重建（不入 Git）
+│       ├── index.sqlite         # 元数据/标签/实体/关联/CodeGraph
+│       └── catalog.json         # 带 generation_id 的目录快照
+├── rules/                       # meta.schema.json、taxonomy.yaml、templates/
+├── reports/                     # 同步与校验报告（不入 Git）
+├── .agents/skills/              # init 释放的只读查询技能（kb-browse / kb-search / ...）
+└── AGENTS.md                    # 给工作区内的 Agent 的查询指令
+```
+
+`kb/docs/` 与 `rules/` 是要提交到 Git 的资产；`kb/sources/git|files|archive`、`kb/index/`、
+`.kb-cli/`、`reports/`、`*.proposed` 全部被 `.gitignore` 隔离。
+新克隆一个知识库后，`kb-cli index --rebuild` 可以仅凭 `kb/docs/` 重建文档索引；
+CodeGraph 依赖源码，需要先 `kb-cli sync`。
+
+---
+
+## 6. 数据契约
+
+### `doc.md`
+
+1. 唯一一级标题，且与 `doc.meta.json` 的 `title` 一致。
+2. 章节用 `##` / `###`，不跳级，便于脚本计算 `sections` 行号区间。
+3. 图片放同级 `assets/`，用相对路径引用，并在图下补一段可检索的文字说明。
+4. 所有代码块标注语言。
+5. 日志/配置类文档落盘前必须脱敏，敏感值替换为 `<REDACTED:TYPE>`。
+
+### `doc.meta.json`
+
+按字段分层授权，**`curated` 区只能人工改，任何自动流程都不会覆盖**：
+
+- 标识与分类：`doc_id`、`title`、`category`、`scenario`
+- 机生语义：`summary`、`tag_type`、`tags`、`entities`、`relations`、`sections`
+- 来源溯源：`source.git.commit_sha`、`content_hash`、`raw_path` 等
+- 治理状态：`governance.status / revision / update_state / lock_human_edits`
+- 人工区：`curated.notes / extra_tags / reviewer / reviewed_at`
+
+`doc_id` 由 `^[a-z0-9][a-z0-9-]{2,96}$` 约束，一旦分配即作为稳定主键，不随源文件改名变化。
+
+### `index.sqlite`
+
+派生数据，**不要手改**。包含 `index_meta`（`generation_id` / `rebuild_state`）、`docs_meta`、
+`doc_tags`、`doc_entities`、`doc_relations`、`code_symbols`、`code_edges` 七张表。
+索引中**不保存正文**，这是「缩圈 + 定向 rg」能始终读到最新原文的前提。
+
+---
+
+## 7. 本地 Web 管理端
+
+```bash
+kb-cli web --open            # 默认 http://127.0.0.1:8765，端口读 kb-cli.yaml
+```
+
+固定只监听 `127.0.0.1`，单机单用户，无登录与鉴权，不要暴露到公网或局域网。
+
+| 页面 | 路径 | 用途 |
+|---|---|---|
+| 文档 | `/catalog` | 分类树 + 组合筛选 + rg 检索，多选后批量发起提炼 |
+| 文档详情 | `/docs/:docId` | Markdown 预览 / Monaco 编辑、元数据与人工锁、提炼状态、关联与 CodeGraph |
+| 审核与质量 | `/quality` | 校验报错、待复核、待合并（内置 Diff 合并） |
+| 数据源 | `/sources` | 数据源列表、同步进度与日志、上传新版本 |
+| 处理任务 | `/jobs` | 提炼任务队列、阶段事件、重试/取消 |
+| 工作区设置 | `/config` | 表单化编辑三份 YAML，保存前校验并预览 Diff |
+
+前端源码在 `web/`（Vite + Vue 3 + TypeScript + Naive UI + Monaco）。开发模式：
+
+```bash
+# 终端 1：后端 API
+uv run kb-cli web --port 8765
+
+# 终端 2：Vite 热更新，/api 自动代理到 8765
+npm --prefix web ci
+npm --prefix web run dev -- --open
+```
+
+写接口（保存文档、合并候选、保存配置）都要求 `expected_revision`，磁盘 revision 已变化时返回 `409`。
+
+---
+
+## 8. Agent 集成
+
+### 只读查询技能
+
+`kb-cli init` 会把打包好的技能释放到 `.agents/skills/`，并在 `AGENTS.md` 中维护一个
+`<!-- KB-CLI:START -->` … `<!-- KB-CLI:END -->` 区块，告诉工作区里的 Agent：回答架构/代码/排障问题时
+必须走只读链路，且禁止读 `kb/sources/archive/` 或调用任何写命令。
+
+```text
+kb-analyze  →  kb-browse  →  kb-search / kb-codegraph  →  kb-fetch  →  kb-expand  →  带引用的结论
+```
+
+`kb-analyze` 是编排入口：先摸清分类范围，再缩圈检索 / 查代码图谱，然后带 `revision` 拉原文核验，
+必要时跨类扩展，最后输出「结论 + 证据片段 + 文件/符号/行号引用 + 缺口说明」。
+
+升级技能：`kb-cli skills update`。
+
+### 文档知识提炼
+
+确定性治理入库后，可选地把文档交给 CLI Agent 提炼业务规则、约束、冲突与待确认项。
+
+```yaml
+# kb-cli.yaml
+extraction:
+  max_concurrent_jobs: 1
+  profiles:
+    project-knowledge:
+      agent: acp                 # acp | pi
+      model: gpt-6-luna
+      skills: [extract-project-knowledge, verify-source-evidence]
+      timeout_sec: 1800
+      max_attempts: 3
+      prompt: ''
+      agent_bin: npx -y @agentclientprotocol/codex-acp
+```
+
+```bash
+kb-cli pipeline run --source docs --with-llm --profile project-knowledge
+kb-cli extract worker              # 独立进程消费队列，可长期运行
+kb-cli extract list --status pending_merge
+kb-cli merge <doc_id> --job <job_id> --accept-proposed
+```
+
+任务库是 `.kb-cli/jobs.sqlite`，与可重建的 `kb/index/index.sqlite` 分离；
+Agent 结果先作为候选保存，通过证据回查与脱敏校验后才渲染进 `doc.md` 末尾的
+`<!-- kb-cli:enhancement:start/end -->` 章节。任务状态：
+`queued` / `running` / `pending_merge` / `succeeded` / `failed` / `cancelled` / `superseded`。
+
+---
+
+## 9. 开发
+
+```bash
+uv sync --extra dev
+uv run pytest -q                   # 67 个用例，含 M0 端到端与 Web API 测试
+uv run pytest tests/test_phase4_web_ui.py -q
+```
+
+仓库结构：
+
+| 路径 | 内容 |
+|---|---|
+| `kb_cli/cli.py` | 全部 Typer 命令与统一输出封装 |
+| `kb_cli/core/` | 配置、锁、数据库、流水线、检索、提炼队列 |
+| `kb_cli/parsers/` | 解析器插件注册表与各语言/文档解析器 |
+| `kb_cli/web/` | FastAPI 后端与 SPA 静态资源托管 |
+| `web/` | Vue 3 前端源码 |
+| `skills/` | 治理 / 问答 / 提炼技能（`SKILL.md`） |
+| `kb_cli/resources/` | 随包发布的契约、模板与技能（`init` 从这里复制） |
+| `doc/` | 方案设计文档（契约、治理、CLI/Web、技能、提炼） |
+| `openspec/` | 变更提案与能力规格 |
+
+更细的架构与约定见 [AGENTS.md](./AGENTS.md) 与 [`doc/00_索引与总览.md`](./doc/00_索引与总览.md)。
+
+---
+
+## 10. 安全与边界
+
+- **单机运行**：Web 只绑回环地址，无鉴权，不面向多用户部署。
+- **凭据只走环境变量**：`registry.yaml` 中禁止 `password` / `token` 等明文字段，
+  Git 凭据用 `auth_env` 指定环境变量名，写入时会被校验拒绝。
+- **先脱敏再落盘**：`ingest` 阶段完成确定性脱敏，进入 `kb/`、模型或 Agent 的都是脱敏后的内容。
+- **归档不参与检索**：`kb/sources/archive/` 保留未脱敏原件供人工核对，但绝不入 Git、不进索引、不给问答 Agent 读。
+- **人工区不可覆盖**：`curated` 与人工锁语义保证机器治理不会抹掉人的修订。
+
+---
+
+## 11. 延伸阅读
+
+| 文档 | 内容 |
+|---|---|
+| [`doc/00_索引与总览.md`](./doc/00_索引与总览.md) | 文档导航与实施路线 |
+| [`doc/01_总体方案设计.md`](./doc/01_总体方案设计.md) | 架构、原则、目录与 Git 管理规范 |
+| [`doc/02_核心数据契约与目录规范.md`](./doc/02_核心数据契约与目录规范.md) | `doc.md` / `doc.meta.json` / 索引契约 |
+| [`doc/03_数据治理与更新机制设计.md`](./doc/03_数据治理与更新机制设计.md) | 类型、解析路由、增量更新与人工锁 |
+| [`doc/04_kb-cli命令行与Web管理端设计.md`](./doc/04_kb-cli命令行与Web管理端设计.md) | 命令、JSON 协议、Web API 与配置中心 |
+| [`doc/05_提问分析Agent与Skill规范.md`](./doc/05_提问分析Agent与Skill规范.md) | 只读技能编排与分析纪律 |
+| [`doc/06_文档Agent知识提炼与任务队列设计.md`](./doc/06_文档Agent知识提炼与任务队列设计.md) | 提炼 profile、队列语义与发布流程 |
