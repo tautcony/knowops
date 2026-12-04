@@ -11,16 +11,23 @@
 
     <n-data-table :columns="columns" :data="jobs" :loading="loading" :row-key="(r: any) => r.job_id" />
 
-    <n-drawer v-model:show="drawerOpen" :width="580" placement="right" @after-leave="stopEventPolling">
+    <n-drawer v-model:show="drawerOpen" :width="640" placement="right" @after-leave="stopEventPolling">
       <n-drawer-content :title="`任务详情：${activeJob?.job_id || ''}`">
         <template v-if="activeJob">
-          <n-descriptions bordered :column="2" size="small" style="margin-bottom: 12px">
-            <n-descriptions-item label="Doc ID">
-              <n-button text type="primary" @click="router.push(`/docs/${activeJob.doc_id}`)">{{ activeJob.doc_id }}</n-button>
+          <n-descriptions bordered :column="2" label-placement="left" size="small" style="margin-bottom: 12px">
+            <n-descriptions-item label="Doc ID" :span="2">
+              <n-button
+                text
+                type="primary"
+                style="white-space: normal; word-break: break-all; text-align: left; height: auto"
+                @click="router.push(`/docs/${activeJob.doc_id}`)"
+              >
+                {{ activeJob.doc_id }}
+              </n-button>
             </n-descriptions-item>
             <n-descriptions-item label="状态">{{ activeJob.status }} ({{ activeJob.phase }})</n-descriptions-item>
-            <n-descriptions-item label="Profile">{{ activeJob.profile_id }}</n-descriptions-item>
             <n-descriptions-item label="Attempt">{{ activeJob.attempt }} / {{ activeJob.max_attempts }}</n-descriptions-item>
+            <n-descriptions-item label="Profile" :span="2">{{ activeJob.profile_id }}</n-descriptions-item>
           </n-descriptions>
           <n-alert v-if="activeJob.error_message" type="error" style="margin-bottom: 12px">
             {{ activeJob.error_code }}: {{ activeJob.error_message }}
