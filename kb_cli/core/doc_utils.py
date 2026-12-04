@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import re
+import shutil
+import subprocess
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -233,14 +235,137 @@ def resolve_code_scenario_by_ext(
     return None
 
 
+def matches_any_glob(rel_path: str, patterns: list[str] | tuple[str, ...] | None) -> bool:
+    """Return True if rel_path matches any glob pattern in patterns."""
+    if not patterns:
+        return False
+    for pat in patterns:
+        p = str(pat or "").strip()
+        if p and match_glob(rel_path, p):
+            return True
+    return False
+
+
+def _gitignore_line_to_globs(line: str) -> list[str]:
+    """Convert a single .gitignore pattern into match_glob-compatible POSIX patterns."""
+    raw = line.strip()
+    if not raw or raw.startswith("#") or raw.startswith("!"):
+        return []
+    anchored = raw.startswith("/")
+    is_dir = raw.endswith("/")
+    pat = raw.strip("/")
+    if not pat:
+        return []
+    out: list[str] = []
+    if anchored or "/" in pat:
+        out.append(f"{pat}/**" if is_dir else pat)
+        if is_dir:
+            out.append(pat)
+    else:
+        out.append(pat)
+        out.append(f"**/{pat}")
+        out.append(f"{pat}/**")
+        out.append(f"**/{pat}/**")
+    return out
+
+
+def find_gitignored_paths(base_dir: Path, rel_paths: list[str]) -> set[str]:
+    """Return subset of rel_paths ignored by .gitignore (via git check-ignore or .gitignore fallback)."""
+    if not rel_paths or not base_dir.is_dir():
+        return set()
+    if shutil.which("git") is not None:
+        check_repo = subprocess.run(
+            ["git", "rev-parse", "--git-dir"],
+            cwd=str(base_dir),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if check_repo.returncode == 0:
+            proc = subprocess.run(
+                ["git", "check-ignore", "--stdin"],
+                cwd=str(base_dir),
+                input="\n".join(rel_paths) + "\n",
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode in (0, 1):
+                return {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+
+    gitignore_path = base_dir / ".gitignore"
+    if not gitignore_path.is_file():
+        return set()
+    globs: list[str] = []
+    for line in gitignore_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        globs.extend(_gitignore_line_to_globs(line))
+    if not globs:
+        return set()
+    return {rp for rp in rel_paths if matches_any_glob(rp, globs)}
+
+
+def read_source_code_for_meta(root: Path, meta: dict[str, Any]) -> tuple[str | None, str]:
+    """Read exact source code for a document, preferring git show <commit_sha>:./<file_path> over raw_path.
+
+    Returns (source_text_or_None, origin_label).
+    """
+    src = meta.get("source") or {}
+    git_info = src.get("git") or {}
+    raw_path_str = str(src.get("raw_path") or "").strip()
+    commit_sha = str(git_info.get("commit_sha") or "").strip()
+    file_path = str(git_info.get("file_path") or "").strip().lstrip("/")
+    repo_url = str(git_info.get("repo_url") or "").strip()
+    source_id = str(src.get("source_id") or "").strip()
+
+    if src.get("source_type") == "git" and commit_sha and file_path and shutil.which("git"):
+        candidate_repos: list[Path] = []
+        if repo_url:
+            rp = Path(repo_url)
+            if rp.is_dir():
+                candidate_repos.append(rp)
+        if source_id:
+            cloned = root / "kb" / "sources" / "git" / source_id
+            if cloned.is_dir():
+                candidate_repos.append(cloned)
+        if raw_path_str:
+            p = Path(raw_path_str)
+            if p.parent.is_dir():
+                candidate_repos.append(p.parent)
+
+        for repo_cand in candidate_repos:
+            for git_spec in (f"{commit_sha}:./{file_path}", f"{commit_sha}:{file_path}"):
+                proc = subprocess.run(
+                    ["git", "show", git_spec],
+                    cwd=str(repo_cand),
+                    capture_output=True,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    return proc.stdout.decode("utf-8", errors="replace"), f"git:{commit_sha[:10]}:{file_path}"
+
+    if raw_path_str:
+        raw_p = Path(raw_path_str)
+        if not raw_p.is_absolute():
+            raw_p = root / raw_p
+        if raw_p.is_file():
+            return raw_p.read_text(encoding="utf-8", errors="replace"), str(raw_p)
+
+    return None, raw_path_str or ""
+
+
 def match_path_mapping(
     rel_path: str,
     path_mappings: list[dict[str, Any]],
     taxonomy: dict[str, Any] | None = None,
+    exclude: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any] | None:
+    if matches_any_glob(rel_path, exclude):
+        return None
     for mapping in path_mappings:
         glob_pat = mapping.get("glob")
         if not glob_pat or not match_glob(rel_path, glob_pat):
+            continue
+        if matches_any_glob(rel_path, mapping.get("exclude")):
             continue
         doc_type = str(mapping.get("doc_type") or "").strip()
         cat = mapping.get("category")

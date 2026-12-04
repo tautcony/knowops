@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -17,14 +18,27 @@ def _norm_ws(text: str) -> str:
 
 
 def load_snapshot_inputs(snapshot_dir: Path) -> dict[str, list[str]]:
-    """Load all snapshot input files (inputs/<input_id>.md) as 1-based line lists."""
+    """Load all snapshot input files (inputs/*.md and entries declared in manifest.json) as 1-based line lists."""
     inputs_dir = snapshot_dir / "inputs"
     result: dict[str, list[str]] = {}
     if not inputs_dir.is_dir():
         return result
+    manifest_path = inputs_dir / "manifest.json"
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            for item in manifest.get("inputs") or []:
+                iid = str(item.get("input_id") or "").strip()
+                rel = str(item.get("file") or "").strip()
+                if iid and rel:
+                    fpath = snapshot_dir / rel
+                    if fpath.is_file():
+                        result[iid] = fpath.read_text(encoding="utf-8").splitlines()
+        except Exception:
+            pass
     for fpath in sorted(inputs_dir.glob("*.md")):
         input_id = fpath.stem
-        result[input_id] = fpath.read_text(encoding="utf-8").splitlines()
+        result.setdefault(input_id, fpath.read_text(encoding="utf-8").splitlines())
     return result
 
 

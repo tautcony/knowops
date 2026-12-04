@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from kb_cli.core.doc_utils import find_doc_dir, sha256_text, utc_now_iso
+from kb_cli.core.doc_utils import find_doc_dir, read_source_code_for_meta, sha256_text, utc_now_iso
 from kb_cli.core.extraction.profiles import resolve_profile, snapshot_profile_to_dir
 from kb_cli.core.extraction.state import (
     compute_base_fingerprint,
@@ -208,9 +208,31 @@ def _create_job_snapshot(
             "role": "primary",
             "content_hash": (meta.get("source") or {}).get("content_hash"),
             "revision": (meta.get("governance") or {}).get("revision"),
+            "raw_path": (meta.get("source") or {}).get("raw_path"),
+            "git": (meta.get("source") or {}).get("git"),
             "file": "inputs/primary.md",
         }
     ]
+    if meta.get("category") == "code":
+        raw_text, origin = read_source_code_for_meta(root, meta)
+        if raw_text is not None:
+            redacted_raw, _ = redact_text(raw_text)
+            src_meta = meta.get("source") or {}
+            git_meta = src_meta.get("git") or {}
+            raw_ext = Path(str(git_meta.get("file_path") or src_meta.get("raw_path") or ".txt")).suffix or ".txt"
+            raw_fname = f"source_raw{raw_ext}"
+            (inputs_dir / raw_fname).write_text(redacted_raw, encoding="utf-8")
+            manifest.append(
+                {
+                    "input_id": "source_raw",
+                    "doc_id": doc_id,
+                    "role": "source_raw",
+                    "raw_path": src_meta.get("raw_path"),
+                    "origin": origin,
+                    "git": git_meta,
+                    "file": f"inputs/{raw_fname}",
+                }
+            )
     for r_did in ref_doc_ids:
         r_dir = find_doc_dir(root, r_did)
         if not r_dir or not (r_dir / "doc.md").is_file() or not (r_dir / "doc.meta.json").is_file():

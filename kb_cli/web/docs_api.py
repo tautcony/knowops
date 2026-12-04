@@ -14,7 +14,7 @@ from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from kb_cli.core.search.codegraph import query_codegraph
+from kb_cli.core.search.codegraph import get_doc_codegraph, query_codegraph
 from kb_cli.core.config import load_config, load_taxonomy
 from kb_cli.core.doc_utils import find_doc_dir, sha256_text, utc_now_iso
 from kb_cli.core.extraction.state import (
@@ -29,10 +29,17 @@ from kb_cli.core.lock import workspace_lock
 from kb_cli.core.pipeline.merge_review import merge_doc
 from kb_cli.core.pipeline.meta import extract_sections
 from kb_cli.core.pipeline.runner import run_pipeline
-from kb_cli.core.search.query import resolve_include_needs_review, search_docs
+from kb_cli.core.search.query import fetch_doc, resolve_include_needs_review, search_docs
 from kb_cli.core.redact import detect_unredacted_secrets
 from kb_cli.core.pipeline.sources import compute_degraded_sources, get_source_status, list_sources, load_sync_state
 from kb_cli.core.pipeline.update import update_document
+from kb_cli.web.sync_jobs import (
+    create_sync_job,
+    get_sync_job,
+    list_sync_jobs,
+    run_sync_job_sync,
+    start_sync_job_background,
+)
 from kb_cli.core.pipeline.validate import validate_docs
 from kb_cli.web.extraction_store import append_job_event, extraction_job_dir, open_jobs_db, row_to_job
 
@@ -246,22 +253,40 @@ def api_get_sources(request: Request) -> dict[str, Any]:
 @router.post("/sources/{source_id}/sync")
 def api_sync_source(request: Request, source_id: str, full: bool = False) -> dict[str, Any]:
     root = _root(request)
-    with workspace_lock(root, exclusive=True):
-        try:
-            result = run_pipeline(root, source_id=source_id, full=full)
-            return {"ok": True, "source_id": source_id, "pending_merge": [], **result}
-        except KBError as exc:
-            if exc.code == "HUMAN_LOCK_CONFLICT":
-                details = exc.details or {}
-                proposed = (details.get("meta") or {}).get("proposed") or []
-                return {
-                    "ok": True,
-                    "source_id": source_id,
-                    "pending_merge": proposed,
-                    "warning": exc.message,
-                    **details,
-                }
-            raise
+    job = create_sync_job(root, source_id=source_id, full=full)
+    payload = run_sync_job_sync(root, job_id=job["job_id"], source_id=source_id, full=full)
+    return {**payload, "job_id": job["job_id"]}
+
+
+@router.post("/sources/{source_id}/sync/jobs", status_code=202)
+def api_enqueue_sync_job(request: Request, source_id: str, full: bool = False) -> dict[str, Any]:
+    root = _root(request)
+    sources = list_sources(root)
+    if not any(s.get("source_id") == source_id for s in sources):
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "SOURCE_NOT_FOUND", "message": f"Source '{source_id}' not found."},
+        )
+    job = start_sync_job_background(root, source_id=source_id, full=full)
+    return {"ok": True, "job": job}
+
+
+@router.get("/sources/sync/jobs")
+def api_list_sync_jobs(request: Request, source_id: str | None = None, limit: int = 30) -> dict[str, Any]:
+    root = _root(request)
+    return {"jobs": list_sync_jobs(root, source_id=source_id, limit=limit)}
+
+
+@router.get("/sources/sync/jobs/{job_id}")
+def api_get_sync_job(request: Request, job_id: str) -> dict[str, Any]:
+    root = _root(request)
+    job = get_sync_job(root, job_id)
+    if not job:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "SYNC_JOB_NOT_FOUND", "message": f"Sync job '{job_id}' not found."},
+        )
+    return {"job": job}
 
 
 @router.post("/sources/{source_id}/upload")
@@ -341,6 +366,8 @@ def api_get_catalog(
     llm_processing_state: str | None = None,
     source_id: str | None = None,
     include_needs_review: bool | None = None,
+    page: int | None = None,
+    page_size: int | None = None,
 ) -> dict[str, Any]:
     root = _root(request)
     taxonomy = load_taxonomy(root)
@@ -426,7 +453,12 @@ def api_get_catalog(
                     "updated_at": r["updated_at"],
                 }
             )
-        return {"total": len(docs), "docs": docs, "taxonomy": taxonomy, "index_ready": True}
+        total = len(docs)
+        if page is not None and page_size is not None and page_size > 0:
+            p = max(1, page)
+            start = (p - 1) * page_size
+            docs = docs[start : start + page_size]
+        return {"total": total, "docs": docs, "taxonomy": taxonomy, "index_ready": True}
     finally:
         conn.close()
 
@@ -569,6 +601,20 @@ def api_get_doc(request: Request, doc_id: str) -> dict[str, Any]:
         "last_applied": (meta.get("extraction") or {}).get("last_applied"),
         "recent_jobs": recent_jobs,
     }
+
+
+@router.get("/docs/{doc_id}/codegraph")
+def api_get_doc_codegraph(request: Request, doc_id: str) -> dict[str, Any]:
+    root = _root(request)
+    data, gen_id = get_doc_codegraph(root, doc_id)
+    return {"generation_id": gen_id, **data}
+
+
+@router.get("/docs/{doc_id}/raw")
+def api_get_doc_raw(request: Request, doc_id: str, lines: str | None = None) -> dict[str, Any]:
+    root = _root(request)
+    data, gen_id = fetch_doc(root, doc_id=doc_id, file="raw", lines=lines, include_needs_review=True)
+    return {"ok": True, "generation_id": gen_id, **data}
 
 
 @router.get("/docs/{doc_id}/assets/{asset_path:path}")

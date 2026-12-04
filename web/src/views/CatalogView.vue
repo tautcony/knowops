@@ -31,7 +31,7 @@
           clearable
           style="width: 120px"
           :options="statusOptions"
-          @update:value="loadCatalog"
+          @update:value="onFilterChange"
         />
         <n-select
           v-model:value="filters.llm_processing_state"
@@ -39,10 +39,10 @@
           clearable
           style="width: 140px"
           :options="llmStateOptions"
-          @update:value="loadCatalog"
+          @update:value="onFilterChange"
         />
-        <n-input v-model:value="filters.owner" placeholder="Owner" clearable style="width: 120px" @change="loadCatalog" />
-        <n-input v-model:value="filters.tags" placeholder="Tags (逗号分隔)" clearable style="width: 150px" @change="loadCatalog" />
+        <n-input v-model:value="filters.owner" placeholder="Owner" clearable style="width: 120px" @change="onFilterChange" />
+        <n-input v-model:value="filters.tags" placeholder="Tags (逗号分隔)" clearable style="width: 150px" @change="onFilterChange" />
       </n-space>
     </n-card>
 
@@ -66,24 +66,38 @@
               <n-button text size="small" @click="clearSearch">返回目录列表</n-button>
             </n-space>
             <n-list bordered>
-              <n-list-item v-for="hit in searchHits" :key="hit.doc_id">
+              <n-list-item v-for="hit in pagedSearchHits" :key="hit.doc_id">
                 <n-space justify="space-between" align="center">
                   <n-button text type="primary" @click="router.push(`/docs/${hit.doc_id}`)">
                     {{ hit.title || hit.doc_id }}
                   </n-button>
                   <n-tag size="small">{{ hit.category }}/{{ hit.scenario }}</n-tag>
                 </n-space>
+                <div v-if="hit.snippet" style="font-family: monospace; font-size: 12px; color: #555; margin-top: 4px; white-space: pre-wrap">
+                  {{ hit.snippet }}
+                </div>
                 <div v-for="m in (hit.matches || []).slice(0, 3)" :key="m.line_no" style="font-family: monospace; font-size: 12px; color: #555; margin-top: 4px">
                   L{{ m.line_no }}: {{ m.line }}
                 </div>
               </n-list-item>
             </n-list>
+            <n-space v-if="searchHits.length > 0" justify="end" style="margin-top: 12px">
+              <n-pagination
+                v-model:page="searchPage"
+                v-model:page-size="searchPageSize"
+                :item-count="searchHits.length"
+                show-size-picker
+                :page-sizes="[10, 20, 50]"
+              />
+            </n-space>
           </template>
           <n-data-table
             v-else
+            remote
             :columns="columns"
             :data="docs"
             :loading="loading"
+            :pagination="pagination"
             :scroll-x="744"
             :row-key="(r: any) => r.doc_id"
             v-model:checked-row-keys="checkedRowKeys"
@@ -139,6 +153,7 @@ import {
   NList,
   NListItem,
   NModal,
+  NPagination,
   NSelect,
   NSpace,
   NSplit,
@@ -157,6 +172,31 @@ const taxonomy = ref<any>({ categories: {} })
 const checkedRowKeys = ref<string[]>([])
 const searchQuery = ref('')
 const searchHits = ref<any[] | null>(null)
+const searchPage = ref(1)
+const searchPageSize = ref(10)
+const pagedSearchHits = computed(() => {
+  if (!searchHits.value) return []
+  const start = (searchPage.value - 1) * searchPageSize.value
+  return searchHits.value.slice(start, start + searchPageSize.value)
+})
+
+const pagination = reactive({
+  page: 1,
+  pageSize: 20,
+  itemCount: 0,
+  showSizePicker: true,
+  pageSizes: [10, 20, 50, 100],
+  prefix: ({ itemCount }: { itemCount?: number }) => `共 ${itemCount ?? 0} 篇`,
+  onChange: (page: number) => {
+    pagination.page = page
+    loadCatalog()
+  },
+  onUpdatePageSize: (pageSize: number) => {
+    pagination.pageSize = pageSize
+    pagination.page = 1
+    loadCatalog()
+  },
+})
 
 const filters = reactive({
   category: '' as string,
@@ -198,6 +238,11 @@ const treeData = computed(() => {
   }))
 })
 
+function onFilterChange() {
+  pagination.page = 1
+  loadCatalog()
+}
+
 function selectTreeNode(key: string | null) {
   if (!key) {
     filters.category = ''
@@ -210,6 +255,7 @@ function selectTreeNode(key: string | null) {
     filters.category = c
     filters.scenario = s
   }
+  pagination.page = 1
   loadCatalog()
 }
 
@@ -227,8 +273,11 @@ async function loadCatalog() {
     if (filters.llm_processing_state) params.set('llm_processing_state', filters.llm_processing_state)
     if (filters.owner.trim()) params.set('owner', filters.owner.trim())
     if (filters.tags.trim()) params.set('tags', filters.tags.trim())
+    params.set('page', String(pagination.page))
+    params.set('page_size', String(pagination.pageSize))
     const res = await apiFetch(`/api/catalog?${params.toString()}`)
     docs.value = res.docs || []
+    pagination.itemCount = res.total ?? docs.value.length
     taxonomy.value = res.taxonomy || { categories: {} }
   } catch (e: any) {
     message.error(e.message || '加载目录失败')
@@ -241,12 +290,13 @@ async function runSearch() {
   if (!searchQuery.value.trim()) return
   loading.value = true
   try {
-    const params = new URLSearchParams({ q: searchQuery.value.trim() })
+    const params = new URLSearchParams({ q: searchQuery.value.trim(), limit: '200' })
     if (filters.category) params.set('category', filters.category)
     if (filters.scenario) params.set('scenario', filters.scenario)
     if (filters.status) params.set('status', filters.status)
     const res = await apiFetch(`/api/search?${params.toString()}`)
     searchHits.value = res.hits || res.results || []
+    searchPage.value = 1
   } catch (e: any) {
     message.error(e.message || '检索失败')
   } finally {

@@ -332,3 +332,135 @@ def test_code_auto_mapping_python_and_generic_codegraph(tmp_path: Path) -> None:
     go_cfg = runner.invoke(app, ["--root", str(ws), "codegraph", "WORKER_QUEUE", "--mode", "config", "--json"])
     assert go_cfg.exit_code == 0, go_cfg.output
     assert len(json.loads(go_cfg.output)["data"]["edges"]) >= 1
+
+
+def test_source_exclude_and_gitignore_filtering(tmp_path: Path) -> None:
+    src_dir = tmp_path / "app_src"
+    src_dir.mkdir()
+    (src_dir / ".gitignore").write_text("dist/\n*.generated.py\n", encoding="utf-8")
+    (src_dir / "main.py").write_text("def main():\n    return 1\n", encoding="utf-8")
+    (src_dir / "schema.generated.py").write_text("GEN = True\n", encoding="utf-8")
+    (src_dir / "dist").mkdir()
+    (src_dir / "dist" / "bundle.js").write_text("function bundled(){}\n", encoding="utf-8")
+    (src_dir / "static").mkdir()
+    (src_dir / "static" / "chunk.js").write_text("function chunk(){}\n", encoding="utf-8")
+
+    ws = tmp_path / "ws"
+    assert runner.invoke(app, ["init", "--dir", str(ws)]).exit_code == 0
+    reg = {
+        "version": "1.1",
+        "sources": [
+            {
+                "source_id": "app-src",
+                "source_type": "local_dir",
+                "path": str(src_dir),
+                "exclude": ["static/**"],
+                "respect_gitignore": True,
+                "path_mappings": [{"glob": "**/*", "doc_type": "code/auto"}],
+            }
+        ],
+    }
+    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
+
+    res = runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all"])
+    assert res.exit_code == 0, res.output
+
+    # Only main.py should be ingested; .gitignore (dist/bundle.js, schema.generated.py) and exclude (static/chunk.js) are skipped
+    py_metas = list((ws / "kb" / "docs" / "code" / "python").glob("*/doc.meta.json"))
+    js_metas = list((ws / "kb" / "docs" / "code" / "js_ts").glob("*/doc.meta.json"))
+    assert len(py_metas) == 1
+    assert len(js_metas) == 0
+
+
+def test_code_doc_git_commit_fetch_branch_mismatch_and_extraction_raw(tmp_path: Path) -> None:
+    from kb_cli.core.extraction.profiles import ResolvedProfile
+    from kb_cli.core.extraction.queue import _create_job_snapshot
+    from kb_cli.core.extraction.validator import load_snapshot_inputs
+    from kb_cli.core.pipeline.sync import sync_sources
+
+    repo = tmp_path / "branch_repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "config", "user.name", "T")
+    (repo / "service.py").write_text(
+        "ERR_MAIN_ONLY = 'E_MAIN_100'\n\ndef run_service():\n    return ERR_MAIN_ONLY\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "main v1")
+    main_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(repo), text=True).strip()
+
+    # Switch local repo to another branch and change service.py
+    _git(repo, "checkout", "-b", "feature/wip")
+    (repo / "service.py").write_text(
+        "ERR_WIP_ONLY = 'E_WIP_200'\n\ndef run_service():\n    return ERR_WIP_200\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "wip v1")
+
+    ws = tmp_path / "ws"
+    assert runner.invoke(app, ["init", "--dir", str(ws)]).exit_code == 0
+    reg = {
+        "version": "1.1",
+        "sources": [
+            {
+                "source_id": "svc",
+                "source_type": "git",
+                "path": str(repo),
+                "branch": "main",
+                "path_mappings": [{"glob": "**/*", "doc_type": "code/auto"}],
+            }
+        ],
+    }
+    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
+
+    sync_rep = sync_sources(ws, source_id="svc")
+    assert any("feature/wip" in w and "main" in w for w in sync_rep["warnings"])
+
+    assert runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all"]).exit_code == 0
+
+    meta_files = list((ws / "kb" / "docs" / "code" / "python").glob("*/doc.meta.json"))
+    assert len(meta_files) == 1
+    meta = json.loads(meta_files[0].read_text(encoding="utf-8"))
+    did = meta["doc_id"]
+    assert meta["source"]["git"]["branch"] == "main"
+    assert meta["source"]["git"]["commit_sha"] == main_sha
+
+    doc_md = (meta_files[0].parent / "doc.md").read_text(encoding="utf-8")
+    assert "### 2.1 源码内容" not in doc_md
+    assert "### 2.1 关键标识与注释摘要" in doc_md
+
+    # fetch --file raw must return the exact 'main' commit code even though worktree is on 'feature/wip'
+    fres = runner.invoke(app, ["--root", str(ws), "fetch", did, "--file", "raw", "--json"])
+    assert fres.exit_code == 0, fres.output
+    fdata = json.loads(fres.output)["data"]
+    assert "ERR_MAIN_ONLY" in fdata["content"]
+    assert "ERR_WIP_ONLY" not in fdata["content"]
+    assert fdata["origin"].startswith(f"git:{main_sha[:10]}")
+
+    # Extraction snapshot includes inputs/source_raw.py from exact 'main' commit
+    prof = ResolvedProfile(
+        profile_id="test",
+        profile_version="v1",
+        agent="acp",
+        model="test-model",
+        prompt="Extract",
+        skills=[],
+        timeout_sec=120,
+        max_attempts=1,
+        max_concurrency=1,
+    )
+    sdir = _create_job_snapshot(
+        ws,
+        job_id="enh_test_raw",
+        doc_id=did,
+        meta=meta,
+        base_md=doc_md,
+        ref_doc_ids=[],
+        profile=prof,
+    )
+    inputs_map = load_snapshot_inputs(sdir)
+    assert "source_raw" in inputs_map
+    assert any("ERR_MAIN_ONLY" in ln for ln in inputs_map["source_raw"])

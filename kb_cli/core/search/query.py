@@ -11,9 +11,10 @@ from pathlib import Path
 from typing import Any
 
 from kb_cli.core.config import load_config
-from kb_cli.core.doc_utils import find_doc_dir
+from kb_cli.core.doc_utils import find_doc_dir, read_source_code_for_meta
 from kb_cli.core.envelope import EXIT_ERROR, KBError
 from kb_cli.core.extraction.state import compute_llm_processing_state
+from kb_cli.core.redact import redact_text
 from kb_cli.core.search.index import index_db_path
 from kb_cli.core.pipeline.meta import extract_sections
 
@@ -267,6 +268,8 @@ def search_docs(
                 file_map[str(ext_file)] = r
                 candidate_files.append(ext_file)
 
+    code_rows = [r for r in rows if r["category"] == "code"]
+
     terms = [query] if regex else [t for t in query.split() if t]
     if not terms:
         terms = [query]
@@ -333,6 +336,63 @@ def search_docs(
             }
         )
 
+    hit_doc_ids = {h["doc_id"] for h in hits}
+    for r in code_rows:
+        if r["doc_id"] in hit_doc_ids:
+            continue
+        ddir = root / r["path"]
+        meta_path = ddir / "doc.meta.json"
+        if not meta_path.is_file():
+            continue
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        raw_text, origin = read_source_code_for_meta(root, meta)
+        if not raw_text:
+            continue
+        redacted_raw, _ = redact_text(raw_text)
+        raw_lines = redacted_raw.splitlines()
+        matched_raw: list[tuple[int, str]] = []
+        all_terms_ok = True
+        for term in terms:
+            if regex:
+                pat = re.compile(term)
+                term_hits = [(idx, ln) for idx, ln in enumerate(raw_lines, start=1) if pat.search(ln)]
+            else:
+                term_hits = [(idx, ln) for idx, ln in enumerate(raw_lines, start=1) if term in ln]
+            if not term_hits:
+                all_terms_ok = False
+                break
+            matched_raw.extend(term_hits)
+        if not all_terms_ok or not matched_raw:
+            continue
+        matched_lines = sorted({lno for lno, _ in matched_raw})
+        tags_list = json.loads(r["tags_json"])
+        snippet = "\n".join(text for _, text in matched_raw[:5])
+        title_bonus = 5.0 if query.lower() in r["title"].lower() else 0.0
+        tag_bonus = 2.0 if any(query.lower() in t.lower() for t in tags_list) else 0.0
+        score = round(len(matched_lines) + title_bonus + tag_bonus, 2)
+        hits.append(
+            {
+                "doc_id": r["doc_id"],
+                "title": r["title"],
+                "category": r["category"],
+                "scenario": r["scenario"],
+                "tags": tags_list,
+                "revision": r["revision"],
+                "content_hash": r["content_hash"],
+                "status": r["status"],
+                "update_state": r["update_state"],
+                "match_type": "git_source" if origin.startswith("git:") else "raw_source",
+                "file": origin or "raw",
+                "heading": r["title"],
+                "anchor": "#source",
+                "start_line": matched_lines[0],
+                "end_line": matched_lines[-1],
+                "matched_lines": matched_lines,
+                "snippet": snippet,
+                "score": score,
+            }
+        )
+
     hits.sort(key=lambda h: (-h["score"], h["doc_id"]))
     hits = hits[:top_k]
 
@@ -356,10 +416,10 @@ def fetch_doc(
     with_meta: bool = False,
     include_needs_review: bool | None = None,
 ) -> tuple[dict[str, Any], int | None]:
-    if file not in ("doc.md", "extraction.md"):
+    if file not in ("doc.md", "extraction.md", "raw"):
         raise KBError(
             code="INVALID_FILE",
-            message=f"Unsupported file '{file}'. Expected 'doc.md' or 'extraction.md'.",
+            message=f"Unsupported file '{file}'. Expected 'doc.md', 'extraction.md', or 'raw'.",
             exit_code=EXIT_ERROR,
         )
     inc_nr = resolve_include_needs_review(root, include_needs_review)
@@ -385,10 +445,17 @@ def fetch_doc(
             details={"doc_id": doc_id, "expected_revision": revision, "current_revision": current_rev},
         )
 
-    target_path = ddir / file
-    if not target_path.is_file():
-        raise KBError(code="FILE_NOT_FOUND", message=f"File '{file}' not found for '{doc_id}'.", exit_code=EXIT_ERROR)
-    target_text = target_path.read_text(encoding="utf-8")
+    origin_label = file
+    if file == "raw":
+        raw_text, origin_label = read_source_code_for_meta(root, meta)
+        if raw_text is None:
+            raise KBError(code="FILE_NOT_FOUND", message=f"Original source code not found for '{doc_id}'.", exit_code=EXIT_ERROR)
+        target_text, _ = redact_text(raw_text)
+    else:
+        target_path = ddir / file
+        if not target_path.is_file():
+            raise KBError(code="FILE_NOT_FOUND", message=f"File '{file}' not found for '{doc_id}'.", exit_code=EXIT_ERROR)
+        target_text = target_path.read_text(encoding="utf-8")
     md_lines = target_text.splitlines()
     total_lines = max(1, len(md_lines))
     start_line = 1
@@ -432,6 +499,9 @@ def fetch_doc(
     data: dict[str, Any] = {
         "doc_id": doc_id,
         "file": file,
+        "origin": origin_label,
+        "raw_path": (meta.get("source") or {}).get("raw_path"),
+        "git": (meta.get("source") or {}).get("git"),
         "path": ddir.relative_to(root).as_posix(),
         "revision": current_rev,
         "content_hash": (meta.get("source") or {}).get("content_hash"),

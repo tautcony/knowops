@@ -341,6 +341,12 @@ def validate_config_draft(
                     )
             if isinstance(url, str) and URL_CREDENTIAL_RE.match(url):
                 errors.append({"field": f"sources[{idx}].url", "message": "Git URL must not embed plaintext credentials."})
+            if "respect_gitignore" in src and not isinstance(src.get("respect_gitignore"), bool):
+                errors.append({"field": f"sources[{idx}].respect_gitignore", "message": "'respect_gitignore' must be a boolean."})
+            if "exclude" in src:
+                excl = src.get("exclude")
+                if not isinstance(excl, list) or any(not isinstance(x, str) for x in excl):
+                    errors.append({"field": f"sources[{idx}].exclude", "message": "'exclude' must be a list of glob strings."})
             for m_idx, pm in enumerate(src.get("path_mappings") or []):
                 dt = (pm or {}).get("doc_type")
                 if dt and valid_doc_types and dt not in valid_doc_types:
@@ -348,6 +354,14 @@ def validate_config_draft(
                         {
                             "field": f"sources[{idx}].path_mappings[{m_idx}].doc_type",
                             "message": f"Unknown doc_type '{dt}' (not in rules/taxonomy.yaml).",
+                        }
+                    )
+                pm_excl = (pm or {}).get("exclude")
+                if pm_excl is not None and (not isinstance(pm_excl, list) or any(not isinstance(x, str) for x in pm_excl)):
+                    errors.append(
+                        {
+                            "field": f"sources[{idx}].path_mappings[{m_idx}].exclude",
+                            "message": "Mapping 'exclude' must be a list of glob strings.",
                         }
                     )
 

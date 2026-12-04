@@ -100,6 +100,19 @@
                   />
                 </n-form-item>
                 <n-form-item>
+                  <template #label><FieldLabel label="遵循 .gitignore" yaml-key="respect_gitignore" /></template>
+                  <n-switch v-model:value="src.respect_gitignore" />
+                </n-form-item>
+                <n-form-item>
+                  <template #label><FieldLabel label="排除规则" yaml-key="exclude" /></template>
+                  <div style="width: 100%">
+                    <n-dynamic-tags v-model:value="src.exclude" />
+                    <div style="font-size: 12px; color: #9ca3af; margin-top: 4px">
+                      支持 Glob 模式，如 <code>web/static/**</code>、<code>dist/**</code>、<code>**/__pycache__/**</code>
+                    </div>
+                  </div>
+                </n-form-item>
+                <n-form-item>
                   <template #label><FieldLabel label="路径映射" yaml-key="path_mappings" /></template>
                   <div style="width: 100%">
                     <div
@@ -516,6 +529,7 @@ import {
   NAlert,
   NButton,
   NCard,
+  NDynamicTags,
   NForm,
   NFormItem,
   NH2,
@@ -636,6 +650,10 @@ async function loadAllConfigs() {
       if (!Array.isArray(normalized.path_mappings)) {
         normalized.path_mappings = []
       }
+      if (!Array.isArray(normalized.exclude)) {
+        normalized.exclude = []
+      }
+      normalized.respect_gitignore = normalized.respect_gitignore !== false
       normalized._git_mode = normalized.source_type === 'git' && normalized.path && !normalized.url ? 'local' : 'remote'
       return normalized
     })
@@ -717,6 +735,8 @@ function addSourceEntry() {
     path: '',
     url: '',
     branch: '',
+    respect_gitignore: true,
+    exclude: [],
     path_mappings: [{ glob: '**/*', doc_type: firstDefaultDocType() }],
   })
   activeSourceTab.value = String(sourcesDraft.value.length - 1)
@@ -765,6 +785,15 @@ function buildCleanSources() {
       if (clean.source_type === 'upload' && !clean.path && clean.source_id) {
         clean.path = `kb/sources/files/${clean.source_id}`
       }
+    }
+    if (clean.respect_gitignore !== false) {
+      delete clean.respect_gitignore
+    }
+    if (!Array.isArray(clean.exclude) || clean.exclude.length === 0) {
+      delete clean.exclude
+    } else {
+      clean.exclude = clean.exclude.map((s: string) => String(s).trim()).filter(Boolean)
+      if (clean.exclude.length === 0) delete clean.exclude
     }
     return clean
   })

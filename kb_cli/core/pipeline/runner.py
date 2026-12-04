@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from kb_cli.core.doc_utils import utc_now_iso
 from kb_cli.core.envelope import EXIT_MERGE_CONFLICT, KBError
@@ -23,18 +23,55 @@ def run_pipeline(
     full: bool = False,
     with_llm: bool = False,
     profile: str | None = None,
+    on_stage: Callable[[str, int, str, dict[str, Any] | None], None] | None = None,
 ) -> dict[str, Any]:
     """Execute sync -> ingest -> normalize -> meta -> validate -> index (and optional --with-llm enqueue)."""
+    def _emit(stage: str, progress: int, message: str, detail: dict[str, Any] | None = None) -> None:
+        if on_stage is not None:
+            on_stage(stage, progress, message, detail)
+
+    _emit("sync", 5, f"开始同步数据源 ({'全量' if full else '增量'})...", None)
     sync_rep = sync_sources(root, source_id=source_id, full=full)
+    _emit(
+        "sync",
+        20,
+        f"数据源同步完成：入队 {sync_rep.get('total_queued', 0)} 个文件，不支持 {len(sync_rep.get('unsupported') or [])} 个",
+        sync_rep,
+    )
+
+    _emit("ingest", 25, "开始解析文档与代码符号...", None)
     ingest_rep = ingest_items(root, changed=True)
+    _emit(
+        "ingest",
+        45,
+        f"文档解析完成：处理 {len(ingest_rep.get('ingested') or [])} 个文档",
+        ingest_rep,
+    )
+
+    _emit("normalize", 50, "开始内容标准化...", None)
     norm_rep = normalize_items(root, changed=True)
+    _emit("normalize", 60, "内容标准化完成", norm_rep)
+
+    _emit("meta", 65, "开始写入元数据与发布...", None)
     meta_rep = apply_meta_items(root, changed=True, mark_committing=True)
+    _emit(
+        "meta",
+        78,
+        f"元数据发布完成：更新 {len(meta_rep.get('updated') or [])} 个，待合并 {len(meta_rep.get('proposed') or [])} 个",
+        meta_rep,
+    )
 
     # Validate all documents in read-only mode
+    _emit("validate", 82, "开始质量门禁校验...", None)
     validate_rep = validate_docs(root, strict=True)
+    v_count = validate_rep.get("violation_count", 0)
+    v_msg = "质量校验完成：通过" if validate_rep.get("passed", True) else f"质量校验完成：发现 {v_count} 项问题"
+    _emit("validate", 90, v_msg, validate_rep)
 
     # Index and export catalog.json
+    _emit("index", 92, "开始更新检索索引与 CodeGraph...", None)
     index_rep = run_index(root, rebuild=False)
+    _emit("index", 100, "索引与目录更新完成", index_rep)
 
     # Mark committed items done & advance processed_commit_sha if no failed items
     state = load_sync_state(root)

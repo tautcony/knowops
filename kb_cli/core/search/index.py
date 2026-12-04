@@ -6,19 +6,24 @@ import json
 import os
 import re
 import sqlite3
+import sys
 from pathlib import Path
 from typing import Any
 
 from dataclasses import asdict
 
 from kb_cli.core.config import load_index_schema_sql, load_taxonomy
-from kb_cli.core.doc_utils import find_doc_dir, resolve_parser_name, staging_dir, utc_now_iso
+from kb_cli.core.doc_utils import (
+    find_doc_dir,
+    read_source_code_for_meta,
+    resolve_parser_name,
+    staging_dir,
+    utc_now_iso,
+)
 from kb_cli.core.extraction.state import compute_llm_processing_state
 from kb_cli.core.envelope import EXIT_ERROR, KBError
-from kb_cli.parsers.code.java import parse_java
-from kb_cli.parsers.code.pkg_prc import parse_pkg_prc
-from kb_cli.parsers.code.shell import parse_shell
-from kb_cli.parsers.code.sql import parse_sql
+from kb_cli.parsers import ensure_builtin_parsers_registered
+from kb_cli.parsers.base import get_parser
 
 
 def index_db_path(root: Path) -> Path:
@@ -203,10 +208,8 @@ def _extract_code_from_doc_or_staging(root: Path, ddir: Path) -> tuple[list[dict
     git_info = src.get("git") or {}
     commit_sha = git_info.get("commit_sha") or "local"
     file_path = git_info.get("file_path") or Path(src.get("raw_path", did)).name
-    raw_path = Path(src.get("raw_path", ""))
-    if raw_path.is_file():
-        code_text = raw_path.read_text(encoding="utf-8", errors="replace")
-    else:
+    code_text, _origin = read_source_code_for_meta(root, meta)
+    if code_text is None:
         # Fallback: extract fenced code block from doc.md
         md_text = (ddir / "doc.md").read_text(encoding="utf-8")
         m = re.search(r"```[a-zA-Z0-9_-]*\n([\s\S]*?)\n```", md_text)
@@ -214,21 +217,22 @@ def _extract_code_from_doc_or_staging(root: Path, ddir: Path) -> tuple[list[dict
 
     taxonomy = load_taxonomy(root)
     parser_name = resolve_parser_name(taxonomy, meta.get("category", ""), meta.get("scenario", ""), file_path)
-    if parser_name == "code_java":
-        pr = parse_java(code_text, doc_id=did, repo_id=repo_id, commit_sha=commit_sha, file_path=file_path)
-    elif parser_name == "code_sql":
-        pr = parse_sql(code_text, doc_id=did, repo_id=repo_id, commit_sha=commit_sha, file_path=file_path)
-    elif parser_name == "code_shell":
-        pr = parse_shell(code_text, doc_id=did, repo_id=repo_id, commit_sha=commit_sha, file_path=file_path)
-    elif parser_name == "code_pkg_prc":
-        pr = parse_pkg_prc(code_text, doc_id=did, repo_id=repo_id, commit_sha=commit_sha, file_path=file_path)
-    else:
+    ensure_builtin_parsers_registered()
+    parser = get_parser(parser_name)
+    if parser is None or not hasattr(parser, "_fn") or getattr(parser, "_mode", None) != "code":
         return [], [], repo_id
 
+    pr = parser._fn(
+        code_text,
+        doc_id=did,
+        repo_id=repo_id,
+        commit_sha=commit_sha,
+        file_path=file_path,
+    )
     return [asdict(s) for s in pr.symbols], [asdict(e) for e in pr.edges], repo_id
 
 
-_RESOLVABLE_EDGE_TYPES = ("calls", "extends", "implements", "reads_table", "writes_table")
+_RESOLVABLE_EDGE_TYPES = ("calls", "imports", "extends", "implements", "reads_table", "writes_table")
 
 
 def _build_symbol_lookup(conn: sqlite3.Connection) -> tuple[dict[str, str], dict[str, list[str]]]:
@@ -253,17 +257,25 @@ def _resolve_edge_target(
     if edge_type not in _RESOLVABLE_EDGE_TYPES:
         return None, "unresolved"
 
+    if edge_type == "imports":
+        top_pkg = tname.split(".", 1)[0].strip()
+        if top_pkg in sys.stdlib_module_names or tname.startswith("node:"):
+            return None, "external"
+
     norm_path = tname.lstrip("./")
     for cand in (tname, tname.upper(), norm_path, norm_path.upper()):
         if cand in by_qname:
             return by_qname[cand], "resolved"
 
-    # Suffix match for qualified names (e.g. Target.ping -> p.Target.ping, scripts/notify.sh -> a/scripts/notify.sh)
-    upper_dot = "." + tname.upper()
+    # Suffix match for qualified names (e.g. Target.ping -> p.Target.ping, kb_cli.core.config <-> core.config)
+    upper_tname = tname.upper()
+    upper_dot = "." + upper_tname
     upper_slash = "/" + norm_path.upper()
     for qk, sym_id in by_qname.items():
         qu = qk.upper()
         if qu.endswith(upper_dot) or qu.endswith(upper_slash):
+            return sym_id, "resolved"
+        if edge_type == "imports" and upper_tname.endswith("." + qu):
             return sym_id, "resolved"
 
     short_name = norm_path.rsplit("/", 1)[-1] if "/" in norm_path else tname.split(".")[-1]

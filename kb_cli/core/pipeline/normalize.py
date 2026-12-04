@@ -74,17 +74,45 @@ def normalize_markdown_body(raw_md: str, title: str) -> str:
     return "\n".join(out).rstrip() + "\n"
 
 
+_CODE_CONST_RE = re.compile(r"\b([A-Z][A-Z0-9_]{3,})\b")
+
+
+def _extract_code_highlights(raw_text: str) -> tuple[list[str], list[str]]:
+    """Extract notable constants/error codes and leading doc/comment lines without dumping full source."""
+    constants: list[str] = []
+    seen_const: set[str] = set()
+    for m in _CODE_CONST_RE.finditer(raw_text):
+        tok = m.group(1)
+        if tok not in seen_const:
+            seen_const.add(tok)
+            constants.append(tok)
+            if len(constants) >= 30:
+                break
+
+    comments: list[str] = []
+    for line in raw_text.splitlines()[:80]:
+        s = line.strip()
+        if s.startswith(("# ", "// ", "* ", "/* ", '"""', "'''")):
+            cleaned = s.lstrip("#/* ").strip().strip('"').strip("'").strip()
+            if cleaned and len(cleaned) > 2:
+                comments.append(cleaned)
+                if len(comments) >= 12:
+                    break
+    return constants, comments
+
+
 def _render_code_doc(payload: dict[str, Any]) -> str:
     pr = payload["parse_result"]
     title = pr["title"]
     rel_path = payload["rel_path"]
     source_id = payload["source_id"]
     scenario = payload["scenario"]
-    ext = Path(rel_path).suffix.lower()
-    lang = _EXT_LANG_MAP.get(ext, "text")
+    raw_path = payload.get("raw_path") or f"{source_id}/{rel_path}"
+    commit_sha = payload.get("commit_sha")
 
     symbols = pr.get("symbols") or []
     edges = pr.get("edges") or []
+    constants, comments = _extract_code_highlights(payload.get("redacted_text") or "")
 
     lines: list[str] = [
         f"# {title}",
@@ -93,24 +121,39 @@ def _render_code_doc(payload: dict[str, Any]) -> str:
         "",
         f"- **所属分类**：`code / {scenario}`",
         f"- **源文件路径**：`{source_id}/{rel_path}`",
-        f"- **核心功能**：{pr['summary']}",
-        "",
-        "## 2. 关键逻辑与核心方法",
-        "",
+        f"- **原始代码路径**：`{raw_path}`",
     ]
+    if commit_sha:
+        lines.append(f"- **Git Commit**：`{commit_sha}`")
+    lines.extend(
+        [
+            f"- **核心功能**：{pr['summary']}",
+            "",
+            "## 2. 关键逻辑与核心方法",
+            "",
+        ]
+    )
     if symbols:
-        for sym in symbols[:20]:
+        for sym in symbols[:50]:
             sig = sym.get("signature") or sym.get("qualified_name") or sym.get("name")
             lines.append(f"- `{sym['kind']}` `{sig}` (L{sym['start_line']}-L{sym['end_line']})")
+        if len(symbols) > 50:
+            lines.append(f"- ... 共 {len(symbols)} 个符号")
         lines.append("")
+    else:
+        lines.extend(["- 未提取到显式符号。", ""])
+
+    lines.extend(["### 2.1 关键标识与注释摘要", ""])
+    if comments:
+        for c in comments:
+            lines.append(f"- {c}")
+    if constants:
+        lines.append(f"- **关键常量/错误码**：{', '.join(f'`{c}`' for c in constants)}")
+    if not comments and not constants:
+        lines.append("- 无额外常量或注释摘录。")
 
     lines.extend(
         [
-            "### 2.1 源码内容",
-            "",
-            f"```{lang}",
-            payload["redacted_text"].rstrip(),
-            "```",
             "",
             "## 3. 数据表与外部依赖",
             "",
@@ -131,7 +174,7 @@ def _render_code_doc(payload: dict[str, Any]) -> str:
             "",
             "## 4. 异常处理与常见排查点",
             "",
-            "- 详见源码内异常定义与关联错误码。",
+            f"- 需要查看完整源码时，请直接访问 `{raw_path}` 或执行 `kb-cli fetch <doc_id> --file raw`。",
             "",
         ]
     )

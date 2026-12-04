@@ -347,6 +347,29 @@ def test_sources_list_and_sync_endpoint(tmp_path: Path) -> None:
     sync_res = client.post("/api/sources/local-prod/sync")
     assert sync_res.status_code == 200
     assert sync_res.json()["ok"] is True
+    assert sync_res.json().get("job_id")
+
+    # Background sync job queue & stage event logs
+    enqueue_res = client.post("/api/sources/local-prod/sync/jobs?full=true")
+    assert enqueue_res.status_code == 202
+    job_id = enqueue_res.json()["job"]["job_id"]
+
+    jobs_res = client.get("/api/sources/sync/jobs")
+    assert jobs_res.status_code == 200
+    assert any(j["job_id"] == job_id for j in jobs_res.json()["jobs"])
+
+    import time
+    for _ in range(40):
+        detail_res = client.get(f"/api/sources/sync/jobs/{job_id}")
+        assert detail_res.status_code == 200
+        job_detail = detail_res.json()["job"]
+        if job_detail["status"] in ("succeeded", "failed"):
+            break
+        time.sleep(0.05)
+    assert job_detail["status"] == "succeeded"
+    assert job_detail["progress"] == 100
+    stages = [ev["stage"] for ev in job_detail["events"]]
+    assert "sync" in stages and "index" in stages and "done" in stages
 
 
 def test_web_submitted_job_claimed_by_worker_and_heartbeat_visible(tmp_path: Path) -> None:
