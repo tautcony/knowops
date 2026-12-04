@@ -973,3 +973,23 @@ print('{"ok": true}')
     assert "<skill path=" in acp_body["checks"]["prompts"]["rendered_prompt_preview"]
     assert "name: extract-project-knowledge" in acp_body["checks"]["prompts"]["rendered_prompt_preview"]
     assert "session/set_config_option" in acp_body["checks"]["prompts"]["command_preview"]
+
+    # 5. Verify multi-token npx-style agent_bin command resolution (e.g. "python3 -u <script>")
+    npx_like_verify = client.post(
+        "/api/config/extraction/verify",
+        json={
+            "profile_id": "acp-npx",
+            "profile": {
+                "agent": "acp",
+                "agent_bin": f"python3 -u {mock_pi}",
+                "model": "gpt-5",
+                "skills": ["extract-project-knowledge"],
+            },
+        },
+    )
+    assert npx_like_verify.status_code == 200
+    npx_body = npx_like_verify.json()
+    assert npx_body["ok"] is True
+    assert npx_body["checks"]["agent"]["status"] == "ok"
+    assert npx_body["checks"]["agent"]["command"][0] == "python3"
+    assert npx_body["checks"]["agent"]["command"][1:] == ["-u", str(mock_pi)]

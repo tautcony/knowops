@@ -136,10 +136,10 @@
                 :options="[{ label: 'pi (Pi CLI)', value: 'pi' }, { label: 'acp (ACP JSON-RPC)', value: 'acp' }]"
               />
             </n-form-item>
-            <n-form-item label="Agent 二进制 (可选)">
+            <n-form-item label="Agent 启动命令 (可选)">
               <n-input
                 v-model:value="prof.agent_bin"
-                :placeholder="prof.agent === 'acp' ? '留空默认使用 KB_ACP_BIN 或 pi-acp' : '留空默认使用 KB_PI_BIN 或 pi'"
+                :placeholder="prof.agent === 'acp' ? '如 pi-acp 或 npx -y @agentclientprotocol/codex-acp' : '留空默认使用 KB_PI_BIN 或 pi'"
               />
             </n-form-item>
             <n-form-item label="Provider (可选)">

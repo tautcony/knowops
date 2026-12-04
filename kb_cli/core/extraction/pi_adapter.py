@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -114,9 +115,39 @@ def build_pi_prompt(snapshot_dir: Path, profile_prompt: str) -> str:
     ).strip()
 
 
+def resolve_agent_command(raw_cmd: str) -> tuple[list[str], str] | None:
+    """Parse a binary path or multi-token command (e.g. 'npx -y @agentclientprotocol/codex-acp').
+
+    Returns (argv_prefix, resolved_executable_path) or None if executable is not found.
+    """
+    text = raw_cmd.strip()
+    if not text:
+        return None
+    if Path(text).is_file():
+        resolved = str(Path(text).resolve())
+        return [resolved], resolved
+    direct_which = shutil.which(text)
+    if direct_which:
+        return [text], direct_which
+    try:
+        tokens = shlex.split(text)
+    except ValueError:
+        return None
+    if not tokens:
+        return None
+    exe = tokens[0]
+    if Path(exe).is_file():
+        resolved = str(Path(exe).resolve())
+        return [resolved, *tokens[1:]], resolved
+    exe_which = shutil.which(exe)
+    if exe_which:
+        return [exe, *tokens[1:]], exe_which
+    return None
+
+
 def build_pi_command(
     *,
-    resolved_bin: str,
+    resolved_bin: str | list[str],
     model: str,
     skill_files: list[Path],
     full_prompt: str,
@@ -127,7 +158,8 @@ def build_pi_command(
     no_tools: bool = False,
 ) -> list[str]:
     """Build Pi CLI command list with optional provider, thinking, tools, system prompt, and skills."""
-    cmd: list[str] = [resolved_bin, "-p", "--mode", "json", "--no-session"]
+    prefix = [resolved_bin] if isinstance(resolved_bin, str) else list(resolved_bin)
+    cmd: list[str] = [*prefix, "-p", "--mode", "json", "--no-session"]
     if provider.strip():
         cmd.extend(["--provider", provider.strip()])
     cmd.extend(["--model", model])
@@ -194,20 +226,22 @@ def run_acp_agent(
     heartbeat_interval_sec: float = 15.0,
 ) -> PiRunResult:
     """Invoke an ACP-compatible agent over stdio JSON-RPC 2.0 (initialize -> session/new -> session/prompt)."""
-    resolved_bin = acp_bin or os.environ.get("KB_ACP_BIN") or "pi-acp"
-    if not Path(resolved_bin).is_file() and shutil.which(resolved_bin) is None:
+    raw_bin = acp_bin or os.environ.get("KB_ACP_BIN") or "pi-acp"
+    resolved = resolve_agent_command(raw_bin)
+    if resolved is None:
         raise PiExecutionError(
             "ACP_BINARY_NOT_FOUND",
-            f"ACP binary '{resolved_bin}' not found in PATH.",
+            f"ACP binary '{raw_bin}' not found in PATH.",
             transient=False,
         )
+    acp_cmd, _ = resolved
 
     env = os.environ.copy()
     env["KB_EXTRACT_SNAPSHOT_DIR"] = str(snapshot_dir)
     env.pop("PI_NO_PROJECT_CONFIG", None)
 
     proc = subprocess.Popen(
-        [resolved_bin],
+        acp_cmd,
         cwd=str(snapshot_dir),
         env=env,
         stdin=subprocess.PIPE,
@@ -295,7 +329,7 @@ def run_acp_agent(
         proc.stdin.flush()
         with resp_cond:
             if not resp_cond.wait_for(lambda: req_id in responses or proc.poll() is not None, timeout=wait_sec):
-                raise subprocess.TimeoutExpired(cmd=[resolved_bin], timeout=wait_sec)
+                raise subprocess.TimeoutExpired(cmd=acp_cmd, timeout=wait_sec)
             if req_id not in responses:
                 raise PiExecutionError("AGENT_FAILED", f"ACP process exited before responding to '{method}'.", transient=True)
             resp = responses[req_id]
@@ -420,17 +454,19 @@ def run_pi_agent(
             on_heartbeat=on_heartbeat,
             heartbeat_interval_sec=heartbeat_interval_sec,
         )
-    resolved_bin = pi_bin or os.environ.get("KB_PI_BIN") or "pi"
-    if not Path(resolved_bin).is_file() and shutil.which(resolved_bin) is None:
+    raw_bin = pi_bin or os.environ.get("KB_PI_BIN") or "pi"
+    resolved = resolve_agent_command(raw_bin)
+    if resolved is None:
         raise PiExecutionError(
             "PI_BINARY_NOT_FOUND",
-            f"Pi CLI binary '{resolved_bin}' not found in PATH.",
+            f"Pi CLI binary '{raw_bin}' not found in PATH.",
             transient=False,
         )
+    pi_cmd, _ = resolved
 
     full_prompt = build_pi_prompt(snapshot_dir, prompt)
     cmd = build_pi_command(
-        resolved_bin=resolved_bin,
+        resolved_bin=pi_cmd,
         model=model,
         skill_files=skill_files,
         full_prompt=full_prompt,

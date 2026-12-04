@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
-import json
 import os
 import shlex
-import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
 
 from kb_cli.core.envelope import KBError
-from kb_cli.core.extraction.pi_adapter import _build_acp_skill_section, build_pi_command, build_pi_prompt
+from kb_cli.core.extraction.pi_adapter import (
+    _build_acp_skill_section,
+    build_pi_command,
+    build_pi_prompt,
+    resolve_agent_command,
+)
 from kb_cli.core.extraction.profiles import resolve_skill_dir
 
 
@@ -55,6 +58,7 @@ def verify_extraction_profile(
     skill_ids = [str(s).strip() for s in (profile.get("skills") or []) if str(s).strip()]
 
     # 1. Agent availability check
+    resolved_cmd: list[str] = []
     resolved_bin = ""
     agent_found = False
     agent_version = ""
@@ -68,12 +72,9 @@ def verify_extraction_profile(
         default_env = "KB_ACP_BIN" if agent == "acp" else "KB_PI_BIN"
         default_cmd = "pi-acp" if agent == "acp" else "pi"
         candidate_bin = agent_bin or os.environ.get(default_env) or default_cmd
-        which_path = shutil.which(candidate_bin)
-        if Path(candidate_bin).is_file():
-            resolved_bin = str(Path(candidate_bin).resolve())
-            agent_found = True
-        elif which_path:
-            resolved_bin = which_path
+        resolved = resolve_agent_command(candidate_bin)
+        if resolved is not None:
+            resolved_cmd, resolved_bin = resolved
             agent_found = True
 
         if not agent_found:
@@ -81,21 +82,23 @@ def verify_extraction_profile(
                 "status": "error",
                 "agent": agent,
                 "binary": candidate_bin,
-                "message": f"未找到可执行文件 '{candidate_bin}'（请检查 PATH、{default_env} 或填写 Agent 二进制路径）。",
+                "message": f"未找到可执行文件 '{candidate_bin}'（请检查 PATH、{default_env} 或填写 Agent 启动命令）。",
             }
         else:
             if agent == "pi":
                 try:
-                    ver_proc = subprocess.run([resolved_bin, "--version"], capture_output=True, text=True, timeout=5)
+                    ver_proc = subprocess.run([*resolved_cmd, "--version"], capture_output=True, text=True, timeout=5)
                     agent_version = (ver_proc.stdout or ver_proc.stderr or "").strip().splitlines()[0] if (ver_proc.stdout or ver_proc.stderr) else ""
                 except Exception:
                     agent_version = ""
+            cmd_display = " ".join(shlex.quote(c) for c in resolved_cmd)
             agent_check = {
                 "status": "ok",
                 "agent": agent,
                 "binary": resolved_bin,
+                "command": resolved_cmd,
                 "version": agent_version,
-                "message": f"Agent '{agent}' 可用：{resolved_bin}" + (f" (v{agent_version})" if agent_version else ""),
+                "message": f"Agent '{agent}' 可用：{cmd_display}" + (f" (v{agent_version})" if agent_version else ""),
             }
 
     # 2. Skill loading check (needed before live probe so --skill can be verified)
@@ -158,7 +161,7 @@ def verify_extraction_profile(
         list_err = ""
         if agent_found:
             try:
-                lm = subprocess.run([resolved_bin, "--list-models"], capture_output=True, text=True, timeout=10)
+                lm = subprocess.run([*resolved_cmd, "--list-models"], capture_output=True, text=True, timeout=10)
                 if lm.returncode == 0:
                     available_models = _parse_pi_list_models(lm.stdout or "")
                     for item in available_models:
@@ -217,14 +220,14 @@ def verify_extraction_profile(
         skill_section = _build_acp_skill_section(skill_files)
         skill_block = f"\n\n{skill_section}" if skill_section else ""
         preview_cmd = [
-            resolved_bin or "pi-acp",
+            *(resolved_cmd or ["pi-acp"]),
             "(stdio JSON-RPC: initialize -> session/new -> session/set_config_option[model/thought_level] -> session/prompt)",
         ]
         rendered_full = sys_prefix + rendered_prompt + f"\nModel hint: {model}{skill_block}"
         injection_mode = "ACP session/prompt 内联注入（快照写入 .agents/skills）"
     else:
         preview_cmd = build_pi_command(
-            resolved_bin=resolved_bin or "pi",
+            resolved_bin=resolved_cmd or "pi",
             model=model or "<model>",
             skill_files=skill_files,
             full_prompt=rendered_prompt,
