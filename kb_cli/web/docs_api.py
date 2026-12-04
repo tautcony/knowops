@@ -273,9 +273,24 @@ def api_enqueue_sync_job(request: Request, source_id: str, full: bool = False) -
 
 
 @router.get("/sources/sync/jobs")
-def api_list_sync_jobs(request: Request, source_id: str | None = None, limit: int = 30) -> dict[str, Any]:
+def api_list_sync_jobs(
+    request: Request,
+    source_id: str | None = None,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=10, ge=1, le=100),
+    limit: int | None = Query(default=None, ge=1, le=100),
+    offset: int | None = Query(default=None, ge=0),
+) -> dict[str, Any]:
     root = _root(request)
-    return {"jobs": list_sync_jobs(root, source_id=source_id, limit=limit)}
+    eff_limit = limit if limit is not None else page_size
+    eff_offset = offset if offset is not None else (page - 1) * eff_limit
+    items, total = list_sync_jobs(root, source_id=source_id, limit=eff_limit, offset=eff_offset)
+    return {
+        "total": total,
+        "page": page,
+        "page_size": eff_limit,
+        "jobs": items,
+    }
 
 
 @router.get("/sources/sync/jobs/{job_id}")
@@ -444,6 +459,7 @@ def api_get_catalog(
                     "update_state": r["update_state"],
                     "source_id": r["source_id"],
                     "source_type": r["source_type"],
+                    "source_path": r["source_key"],
                     "llm_processing_state": llm_state,
                     "updated_at": r["updated_at"],
                 }

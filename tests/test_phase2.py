@@ -468,6 +468,33 @@ def test_task_2_1_profiles_taxonomy_binding_and_skills(tmp_path: Path) -> None:
     assert p_changed is not None
     assert p_changed.profile_version != p_bound.profile_version
 
+    # Built-in verify-source-evidence skill includes scripts/verify_candidate.py and runs standalone
+    import subprocess
+    import sys
+
+    from kb_cli.core.extraction.profiles import snapshot_profile_to_dir
+    snap = tmp_path / "snap"
+    (snap / "inputs").mkdir(parents=True)
+    (snap / "inputs" / "primary.md").write_text("Line 1\nRule A applies\nLine 3\n", encoding="utf-8")
+    (snap / "inputs" / "manifest.json").write_text(
+        json.dumps({"inputs": [{"input_id": "primary", "file": "inputs/primary.md"}]}),
+        encoding="utf-8",
+    )
+    snapshot_profile_to_dir(p_bound, snap)
+    script = snap / ".agents" / "skills" / "verify-source-evidence" / "scripts" / "verify_candidate.py"
+    assert script.is_file()
+    cand_file = snap / "candidate.json"
+    cand_file.write_text(
+        json.dumps({
+            "schema_version": "1.0",
+            "items": [{"kind": "fact", "title": "Rule A", "content": "Rule A applies", "evidences": [{"input_id": "primary", "start_line": 2, "end_line": 2, "quote": "WRONG"}]}],
+        }),
+        encoding="utf-8",
+    )
+    assert subprocess.run([sys.executable, str(script), "candidate.json"], cwd=str(snap)).returncode == 1
+    assert subprocess.run([sys.executable, str(script), "candidate.json", "--fix-quotes"], cwd=str(snap)).returncode == 0
+    assert subprocess.run([sys.executable, str(script), "candidate.json"], cwd=str(snap)).returncode == 0
+
 
 def test_task_2_2_queue_uniqueness_lease_retry_cancel(tmp_path: Path) -> None:
     ws = tmp_path / "ws"

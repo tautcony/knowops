@@ -230,13 +230,13 @@ def process_one_job(
                 return None
             inp = int(raw_u.get("input") or raw_u.get("inputTokens") or raw_u.get("input_tokens") or raw_u.get("prompt_tokens") or 0)
             out = int(raw_u.get("output") or raw_u.get("outputTokens") or raw_u.get("output_tokens") or raw_u.get("completion_tokens") or 0)
-            cr = int(raw_u.get("cacheRead") or raw_u.get("cache_read_tokens") or 0)
-            cw = int(raw_u.get("cacheWrite") or raw_u.get("cache_write_tokens") or 0)
+            cr = int(raw_u.get("cacheRead") or raw_u.get("cachedReadTokens") or raw_u.get("cache_read_tokens") or 0)
+            cw = int(raw_u.get("cacheWrite") or raw_u.get("cachedWriteTokens") or raw_u.get("cache_write_tokens") or 0)
             tot = int(raw_u.get("totalTokens") or raw_u.get("total_tokens") or (inp + out + cr + cw))
             cost_val = raw_u.get("cost")
             cost_num = 0.0
             if isinstance(cost_val, dict):
-                cost_num = float(cost_val.get("total") or 0.0)
+                cost_num = float(cost_val.get("total") or cost_val.get("amount") or 0.0)
             elif isinstance(cost_val, (int, float)):
                 cost_num = float(cost_val)
             if tot == 0 and inp == 0 and out == 0:
@@ -282,11 +282,15 @@ def process_one_job(
             if not norm:
                 return
             usage_totals["has_usage"] = True
-            usage_totals["input_tokens"] += norm["input_tokens"]
-            usage_totals["output_tokens"] += norm["output_tokens"]
-            usage_totals["cache_read_tokens"] += norm["cache_read_tokens"]
-            usage_totals["cache_write_tokens"] += norm["cache_write_tokens"]
-            usage_totals["total_tokens"] += norm["total_tokens"]
+            if norm["input_tokens"] == 0 and norm["output_tokens"] == 0:
+                # Context-occupancy-only usage_update (pi-acp / dsh-acp `used` tokens)
+                usage_totals["total_tokens"] = max(int(usage_totals["total_tokens"]), norm["total_tokens"])
+            else:
+                usage_totals["input_tokens"] += norm["input_tokens"]
+                usage_totals["output_tokens"] += norm["output_tokens"]
+                usage_totals["cache_read_tokens"] += norm["cache_read_tokens"]
+                usage_totals["cache_write_tokens"] += norm["cache_write_tokens"]
+                usage_totals["total_tokens"] += norm["total_tokens"]
             usage_totals["cost"] = round(float(usage_totals["cost"]) + float(norm["cost"]), 6)
 
         turn_state: dict[str, Any] = {
@@ -341,6 +345,14 @@ def process_one_job(
                 turn_state["event_id"] = None
                 turn_state["text_chunks"] = []
                 turn_state["thinking_chars"] = 0
+                return
+
+            if ev_type == "usage_update":
+                ev_model = _extract_model_name(ev)
+                if ev_model:
+                    usage_totals["model"] = ev_model
+                if isinstance(ev.get("usage"), dict):
+                    turn_state["usage"] = ev["usage"]
                 return
 
             if ev_type == "message_update":

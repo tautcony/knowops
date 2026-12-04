@@ -280,6 +280,23 @@ class _AcpJsonRpcTransport:
                         self.events.append(norm_ev)
                         if self._on_event is not None:
                             self._on_event(norm_ev)
+                    elif s_upd == "usage_update":
+                        u_meta = upd.get("_meta") if isinstance(upd.get("_meta"), dict) else {}
+                        raw_u = upd.get("usage") or u_meta.get("usage")
+                        if not isinstance(raw_u, dict) and (upd.get("used") is not None or upd.get("cost") is not None):
+                            raw_u = {
+                                "totalTokens": upd.get("used") or 0,
+                                "cost": upd.get("cost"),
+                            }
+                        if isinstance(raw_u, dict):
+                            norm_ev = {
+                                "type": "usage_update",
+                                "usage": raw_u,
+                                "model": upd.get("model") or u_meta.get("model"),
+                            }
+                            self.events.append(norm_ev)
+                            if self._on_event is not None:
+                                self._on_event(norm_ev)
         finally:
             with self._cond:
                 self._cond.notify_all()
@@ -646,14 +663,31 @@ def run_acp_session(
                     cand = load_candidate_from_snapshot(snapshot_dir)
             return cand
 
+        def _emit_acp_message_end(res_obj: Any) -> None:
+            if on_event is None:
+                return
+            msg_payload: dict[str, Any] = {
+                "role": "assistant",
+                "content": "".join(transport.chunks),
+            }
+            ev_payload: dict[str, Any] = {"type": "message_end", "message": msg_payload}
+            if isinstance(res_obj, dict):
+                meta_obj = res_obj.get("_meta") if isinstance(res_obj.get("_meta"), dict) else {}
+                usage_obj = res_obj.get("usage") or meta_obj.get("usage")
+                if isinstance(usage_obj, dict):
+                    msg_payload["usage"] = usage_obj
+                model_val = res_obj.get("model") or meta_obj.get("model")
+                if isinstance(model_val, str) and model_val.strip():
+                    msg_payload["model"] = model_val.strip()
+            on_event(ev_payload)
+
         prev_mtime = _snapshot_candidate_mtime(snapshot_dir)
         prompt_res = transport.call(
             "session/prompt",
             {"sessionId": caps.session_id, "prompt": [{"type": "text", "text": full_prompt}]},
             float(timeout_sec),
         )
-        if on_event is not None:
-            on_event({"type": "message_end", "message": {"role": "assistant", "content": "".join(transport.chunks)}})
+        _emit_acp_message_end(prompt_res)
 
         candidate = _extract_turn_candidate(prompt_res, prev_mtime)
         repairs_left = max(0, int(max_repair_turns))
@@ -687,8 +721,7 @@ def run_acp_session(
                 {"sessionId": caps.session_id, "prompt": [{"type": "text", "text": repair_prompt}]},
                 float(timeout_sec),
             )
-            if on_event is not None:
-                on_event({"type": "message_end", "message": {"role": "assistant", "content": "".join(transport.chunks)}})
+            _emit_acp_message_end(prompt_res)
             candidate = _extract_turn_candidate(prompt_res, prev_mtime)
 
         transport.close()

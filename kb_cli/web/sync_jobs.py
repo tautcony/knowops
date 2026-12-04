@@ -60,15 +60,23 @@ def _extract_job_counts(job: dict[str, Any]) -> dict[str, int] | None:
     }
 
 
-def list_sync_jobs(root: Path, source_id: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
+def list_sync_jobs(
+    root: Path,
+    source_id: str | None = None,
+    limit: int = 30,
+    offset: int = 0,
+) -> tuple[list[dict[str, Any]], int]:
     with _STORE_LOCK:
         jobs = _load_jobs_unlocked(root)
     if source_id:
         jobs = [j for j in jobs if j.get("source_id") == source_id]
-    return [
+    total = len(jobs)
+    sliced = jobs[offset : offset + limit] if limit > 0 else jobs[offset:]
+    items = [
         {**{k: v for k, v in j.items() if k != "result"}, "counts": _extract_job_counts(j)}
-        for j in jobs[:limit]
+        for j in sliced
     ]
+    return items, total
 
 
 def get_sync_job(root: Path, job_id: str) -> dict[str, Any] | None:

@@ -3,13 +3,24 @@
     <n-space justify="space-between" align="center" style="margin-bottom: 12px">
       <n-h2 style="margin: 0">Agent 萃取任务队列</n-h2>
       <n-space>
-        <n-input v-model:value="filterDocId" placeholder="按 doc_id 筛选" clearable style="width: 180px" @change="loadJobs" />
-        <n-select v-model:value="filterStatus" placeholder="按状态筛选" clearable style="width: 150px" :options="statusOptions" @update:value="loadJobs" />
+        <n-input v-model:value="filterDocId" placeholder="按 doc_id 筛选" clearable style="width: 180px" @change="onFilterChange" />
+        <n-select v-model:value="filterStatus" placeholder="按状态筛选" clearable style="width: 150px" :options="statusOptions" @update:value="onFilterChange" />
         <n-button @click="loadJobs" :loading="loading">刷新</n-button>
       </n-space>
     </n-space>
 
-    <n-data-table :columns="columns" :data="jobs" :loading="loading" :row-key="(r: any) => r.job_id" />
+    <n-data-table :columns="columns" :data="jobs" :loading="loading" :row-key="(r: any) => r.job_id" :scroll-x="1050" />
+    <n-space justify="end" style="margin-top: 12px">
+      <n-pagination
+        v-model:page="page"
+        v-model:page-size="pageSize"
+        :item-count="totalJobs"
+        :page-sizes="[10, 20, 50, 100]"
+        show-size-picker
+        @update:page="loadJobs"
+        @update:page-size="onPageSizeChange"
+      />
+    </n-space>
 
     <n-drawer v-model:show="drawerOpen" :width="640" placement="right" @after-leave="stopEventPolling">
       <n-drawer-content :title="`任务详情：${activeJob?.job_id || ''}`">
@@ -136,6 +147,7 @@ import {
   NH2,
   NH4,
   NInput,
+  NPagination,
   NSelect,
   NSpace,
   NTag,
@@ -150,6 +162,9 @@ const router = useRouter()
 const message = useMessage()
 const loading = ref(false)
 const jobs = ref<any[]>([])
+const totalJobs = ref(0)
+const page = ref(1)
+const pageSize = ref(20)
 const filterDocId = ref('')
 const filterStatus = ref<string | null>(null)
 
@@ -323,14 +338,28 @@ const statusOptions = [
   'superseded',
 ].map((s) => ({ label: s, value: s }))
 
+function onFilterChange() {
+  page.value = 1
+  loadJobs()
+}
+
+function onPageSizeChange(size: number) {
+  pageSize.value = size
+  page.value = 1
+  loadJobs()
+}
+
 async function loadJobs() {
   loading.value = true
   try {
     const params = new URLSearchParams()
     if (filterDocId.value.trim()) params.set('doc_id', filterDocId.value.trim())
     if (filterStatus.value) params.set('status', filterStatus.value)
+    params.set('limit', String(pageSize.value))
+    params.set('offset', String((page.value - 1) * pageSize.value))
     const res = await apiFetch(`/api/extraction/jobs?${params.toString()}`)
     jobs.value = res.jobs || []
+    totalJobs.value = Number(res.total || 0)
   } catch (e: any) {
     message.error(e.message || '加载任务失败')
   } finally {
@@ -410,29 +439,49 @@ const columns = [
   {
     title: 'Job ID',
     key: 'job_id',
+    width: 155,
     render: (r: any) =>
-      h(NButton, { text: true, type: 'primary', onClick: () => openJobDrawer(r) }, { default: () => r.job_id }),
+      h(
+        NButton,
+        { text: true, type: 'primary', style: 'white-space: nowrap', onClick: () => openJobDrawer(r) },
+        { default: () => r.job_id },
+      ),
   },
   {
     title: 'Doc ID',
     key: 'doc_id',
+    minWidth: 200,
+    ellipsis: { tooltip: true },
     render: (r: any) =>
-      h(NButton, { text: true, onClick: () => router.push(`/docs/${r.doc_id}`) }, { default: () => r.doc_id }),
+      h(
+        NButton,
+        {
+          text: true,
+          title: r.doc_id,
+          style: 'max-width: 100%; display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left',
+          onClick: () => router.push(`/docs/${r.doc_id}`),
+        },
+        { default: () => r.doc_id },
+      ),
   },
-  { title: 'Profile', key: 'profile_id' },
+  { title: 'Profile', key: 'profile_id', width: 120, ellipsis: { tooltip: true } },
   {
     title: '模型',
     key: 'model',
+    width: 140,
+    ellipsis: { tooltip: true },
     render: (r: any) => r.model || '-',
   },
   {
     title: 'Token 消耗',
     key: 'usage',
+    width: 110,
     render: (r: any) => (r.usage?.total_tokens != null ? Number(r.usage.total_tokens).toLocaleString() : '-'),
   },
   {
     title: '状态',
     key: 'status',
+    width: 115,
     render: (r: any) =>
       h(
         NTag,
@@ -443,8 +492,8 @@ const columns = [
         { default: () => r.status },
       ),
   },
-  { title: '阶段', key: 'phase' },
-  { title: '提交时间', key: 'created_at' },
+  { title: '阶段', key: 'phase', width: 100 },
+  { title: '提交时间', key: 'created_at', width: 190 },
 ]
 
 onMounted(() => {

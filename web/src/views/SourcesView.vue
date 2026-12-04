@@ -25,6 +25,18 @@
       :row-key="(r: any) => r.job_id"
       size="small"
     />
+    <n-space justify="end" style="margin-top: 10px">
+      <n-pagination
+        v-model:page="jobsPage"
+        v-model:page-size="jobsPageSize"
+        :item-count="jobsTotal"
+        :page-sizes="[10, 20, 50]"
+        size="small"
+        show-size-picker
+        @update:page="() => loadSyncJobs()"
+        @update:page-size="onJobsPageSizeChange"
+      />
+    </n-space>
 
     <n-drawer v-model:show="drawerOpen" :width="580" placement="right">
       <n-drawer-content :title="activeJob ? `同步任务：${activeJob.source_id} (${activeJob.job_id})` : `同步结果：${activeSourceId}`">
@@ -118,6 +130,7 @@ import {
   NH2,
   NH3,
   NH4,
+  NPagination,
   NProgress,
   NSpace,
   NSpin,
@@ -136,6 +149,9 @@ const jobDetailLoading = ref(false)
 const sources = ref<any[]>([])
 const degradedSources = ref<any[]>([])
 const syncJobs = ref<any[]>([])
+const jobsTotal = ref(0)
+const jobsPage = ref(1)
+const jobsPageSize = ref(10)
 const drawerOpen = ref(false)
 const syncing = ref(false)
 const activeSourceId = ref('')
@@ -185,11 +201,18 @@ async function loadSources() {
   }
 }
 
+function onJobsPageSizeChange(size: number) {
+  jobsPageSize.value = size
+  jobsPage.value = 1
+  loadSyncJobs()
+}
+
 async function loadSyncJobs(silent = false) {
   if (!silent) jobsLoading.value = true
   try {
-    const res = await apiFetch('/api/sources/sync/jobs?limit=30')
+    const res = await apiFetch(`/api/sources/sync/jobs?page=${jobsPage.value}&page_size=${jobsPageSize.value}`)
     syncJobs.value = res.jobs || []
+    jobsTotal.value = Number(res.total || 0)
     if (syncJobs.value.some((j: any) => j.status === 'queued' || j.status === 'running')) {
       ensurePolling()
     }

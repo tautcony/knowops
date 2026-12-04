@@ -68,9 +68,12 @@
             <n-list bordered>
               <n-list-item v-for="hit in pagedSearchHits" :key="hit.doc_id">
                 <n-space justify="space-between" align="center">
-                  <n-button text type="primary" @click="router.push(`/docs/${hit.doc_id}`)">
-                    {{ hit.title || hit.doc_id }}
-                  </n-button>
+                  <n-space align="center" size="small">
+                    <n-button text type="primary" @click="router.push(`/docs/${hit.doc_id}`)">
+                      {{ hit.title || hit.doc_id }}
+                    </n-button>
+                    <code v-if="hit.source_path" style="font-size: 12px; color: #6b7280">{{ hit.source_path }}</code>
+                  </n-space>
                   <n-tag size="small">{{ hit.category }}/{{ hit.scenario }}</n-tag>
                 </n-space>
                 <div v-if="hit.snippet" style="font-family: monospace; font-size: 12px; color: #555; margin-top: 4px; white-space: pre-wrap">
@@ -98,7 +101,7 @@
             :data="docs"
             :loading="loading"
             :pagination="pagination"
-            :scroll-x="744"
+            :scroll-x="960"
             :row-key="(r: any) => r.doc_id"
             v-model:checked-row-keys="checkedRowKeys"
           />
@@ -362,6 +365,13 @@ const columns = [
         },
         { default: () => row.title || row.doc_id },
       ),
+  },
+  {
+    title: '原始路径',
+    key: 'source_path',
+    minWidth: 200,
+    ellipsis: { tooltip: true },
+    render: (row: any) => h('code', { style: 'font-size: 12px; color: #4b5563' }, row.source_path || '-'),
   },
   {
     title: '分类/场景',

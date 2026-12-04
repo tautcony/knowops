@@ -130,6 +130,7 @@ def browse_docs(
             {
                 "doc_id": r["doc_id"],
                 "title": r["title"],
+                "source_path": r["source_key"],
                 "category": r["category"],
                 "scenario": r["scenario"],
                 "summary": r["summary"],
@@ -302,6 +303,7 @@ def search_docs(
             {
                 "doc_id": row["doc_id"],
                 "title": row["title"],
+                "source_path": row["source_key"],
                 "category": row["category"],
                 "scenario": row["scenario"],
                 "tags": tags_list,
@@ -359,6 +361,7 @@ def search_docs(
             {
                 "doc_id": r["doc_id"],
                 "title": r["title"],
+                "source_path": r["source_key"],
                 "category": r["category"],
                 "scenario": r["scenario"],
                 "tags": tags_list,
