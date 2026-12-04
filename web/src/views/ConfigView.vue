@@ -391,6 +391,10 @@
           </n-card>
         </div>
       </n-tab-pane>
+
+      <n-tab-pane name="pricing" tab="模型定价">
+        <ModelPricingSettings />
+      </n-tab-pane>
     </n-tabs>
 
     <n-modal v-model:show="verifyModalOpen" preset="card" :title="`可用性校验结果 (${verifyModalPid})`" style="width: 90vw; max-width: 860px">
@@ -476,6 +480,7 @@ import {
 import { apiFetch } from '../api/client'
 import FieldLabel from '../components/FieldLabel.vue'
 import ConfigSaveDialog from '../components/ConfigSaveDialog.vue'
+import ModelPricingSettings from '../components/ModelPricingSettings.vue'
 import MonacoEditor from '../components/MonacoEditor.vue'
 
 const route = useRoute()

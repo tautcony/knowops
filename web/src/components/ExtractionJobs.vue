@@ -6,7 +6,7 @@
       <n-button @click="loadJobs" :loading="loading">刷新</n-button>
     </n-space>
 
-    <n-data-table :columns="columns" :data="jobs" :loading="loading" :row-key="(r: any) => r.job_id" :scroll-x="1050" />
+    <n-data-table :columns="columns" :data="jobs" :loading="loading" :row-key="(r: any) => r.job_id" :scroll-x="1150" />
     <n-space justify="end" style="margin-top: 12px">
       <n-pagination
         v-model:page="page"
@@ -38,6 +38,7 @@
             <n-descriptions-item label="Profile">{{ activeJob.profile_id }}</n-descriptions-item>
             <n-descriptions-item label="模型">{{ activeJob.model || '-' }}</n-descriptions-item>
             <n-descriptions-item label="Token 消耗" :span="2">{{ formatJobUsage(activeJob.usage) }}</n-descriptions-item>
+            <n-descriptions-item label="成本" :span="2">{{ formatJobCost(activeJob.cost, activeJob.cost_source) }}</n-descriptions-item>
           </n-descriptions>
           <n-alert v-if="activeJob.error_message" type="error" style="margin-bottom: 12px">
             {{ activeJob.error_code }}: {{ activeJob.error_message }}
@@ -437,8 +438,17 @@ function formatJobUsage(usage: any): string {
   const cw = Number(usage.cache_write_tokens || 0)
   const parts = [`总计 ${total.toLocaleString()} (输入 ${inp.toLocaleString()} / 输出 ${out.toLocaleString()})`]
   if (cr > 0 || cw > 0) parts.push(`缓存读 ${cr.toLocaleString()} / 写 ${cw.toLocaleString()}`)
-  if (usage.cost && Number(usage.cost) > 0) parts.push(`$${Number(usage.cost).toFixed(4)}`)
   return parts.join(' · ')
+}
+
+function formatJobCost(cost: any, source?: string | null): string {
+  if (cost === null || cost === undefined) return '-'
+  const num = Number(cost)
+  if (!Number.isFinite(num)) return '-'
+  const formatted = num > 0 && num < 0.0001 ? `$${num.toFixed(6)}` : `$${num.toFixed(4)}`
+  if (source === 'pricing') return `${formatted} (按定价估算)`
+  if (source === 'reported') return `${formatted} (Agent 上报)`
+  return formatted
 }
 
 const columns = [
@@ -449,7 +459,12 @@ const columns = [
     render: (r: any) =>
       h(
         NButton,
-        { text: true, type: 'primary', style: 'white-space: nowrap', onClick: () => openJobDrawer(r) },
+        {
+          text: true,
+          type: 'primary',
+          style: 'white-space: nowrap; line-height: 1.6; vertical-align: middle',
+          onClick: () => openJobDrawer(r),
+        },
         { default: () => r.job_id },
       ),
   },
@@ -460,14 +475,17 @@ const columns = [
     ellipsis: { tooltip: true },
     render: (r: any) =>
       h(
-        NButton,
+        'a',
         {
-          text: true,
+          href: 'javascript:void(0)',
           title: r.doc_id,
-          style: 'max-width: 100%; display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left',
-          onClick: () => router.push(`/docs/${r.doc_id}`),
+          class: 'doc-id-link',
+          onClick: (e: Event) => {
+            e.preventDefault()
+            router.push(`/docs/${r.doc_id}`)
+          },
         },
-        { default: () => r.doc_id },
+        r.doc_id,
       ),
   },
   { title: 'Profile', key: 'profile_id', width: 120, ellipsis: { tooltip: true } },
@@ -483,6 +501,12 @@ const columns = [
     key: 'usage',
     width: 110,
     render: (r: any) => (r.usage?.total_tokens != null ? Number(r.usage.total_tokens).toLocaleString() : '-'),
+  },
+  {
+    title: '成本',
+    key: 'cost',
+    width: 105,
+    render: (r: any) => formatJobCost(r.cost),
   },
   {
     title: '状态',
@@ -546,5 +570,20 @@ onBeforeUnmount(() => {
   white-space: pre-wrap;
   word-break: break-word;
   margin-top: 2px;
+}
+:deep(.doc-id-link) {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: inherit;
+  text-decoration: none;
+  line-height: 1.6;
+  vertical-align: middle;
+  cursor: pointer;
+}
+:deep(.doc-id-link:hover) {
+  color: #18a058;
 }
 </style>

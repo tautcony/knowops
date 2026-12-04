@@ -18,6 +18,7 @@ from kb_cli.core.doc_utils import find_doc_dir, sha256_text, utc_now_iso
 from kb_cli.core.extraction.profiles import list_extraction_skills, resolve_profile
 from kb_cli.core.extraction.queue import _create_job_snapshot
 from kb_cli.core.extraction.state import compute_base_fingerprint, strip_extraction_section
+from kb_cli.core.pricing import calculate_job_cost, load_pricing_state
 from kb_cli.core.search.index import _compute_llm_processing_state
 from kb_cli.web.extraction_store import (
     ACTIVE_JOB_STATUSES,
@@ -47,6 +48,13 @@ class ExtractionSubmitRequest(BaseModel):
 
 def _root(request: Request) -> Path:
     return Path(request.app.state.workspace_root)
+
+
+def _enrich_job_cost(job: dict[str, Any], models_map: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    cost, cost_source = calculate_job_cost(job.get("model"), job.get("usage"), models_map)
+    job["cost"] = cost
+    job["cost_source"] = cost_source
+    return job
 
 
 def _list_available_skills(root: Path) -> list[dict[str, Any]]:
@@ -206,9 +214,10 @@ def api_list_jobs(
             [*params, limit, offset],
         ).fetchall()
         heartbeat = get_latest_worker_heartbeat(conn)
+        pricing_models = load_pricing_state(root).get("models") or {}
         return {
             "total": total,
-            "jobs": [row_to_job(r) for r in rows],
+            "jobs": [_enrich_job_cost(row_to_job(r), pricing_models) for r in rows],
             "worker_heartbeat": heartbeat,
         }
     finally:
@@ -423,7 +432,8 @@ def api_get_job(request: Request, job_id: str, after_event: int = 0) -> dict[str
         row = conn.execute("SELECT * FROM extraction_jobs WHERE job_id = ?", (job_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail={"code": "JOB_NOT_FOUND", "message": f"Job '{job_id}' not found."})
-        job = row_to_job(row)
+        pricing_models = load_pricing_state(root).get("models") or {}
+        job = _enrich_job_cost(row_to_job(row), pricing_models)
         event_rows = conn.execute(
             "SELECT * FROM job_events WHERE job_id = ? AND event_id > ? ORDER BY event_id ASC",
             (job_id, after_event),
