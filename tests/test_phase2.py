@@ -638,18 +638,22 @@ def test_task_3_2_pipeline_with_llm_merge_job_stale_and_superseded(tmp_path: Pat
 
     doc_dir = ws / "kb" / "docs" / "product_doc" / "requirement_spec" / did
     md_after = (doc_dir / "doc.md").read_text(encoding="utf-8")
+    ext_md_after = (doc_dir / "extraction.md").read_text(encoding="utf-8")
+    ext_json_after = json.loads((doc_dir / "extraction.json").read_text(encoding="utf-8"))
     meta_after = json.loads((doc_dir / "doc.meta.json").read_text(encoding="utf-8"))
-    assert ENH_START in md_after and ENH_END in md_after
-    assert compute_llm_processing_state(meta_after, md_after) == "current"
+    assert ENH_START not in md_after
+    assert ENH_START in ext_md_after and ENH_END in ext_md_after
+    assert len(ext_json_after["items"]) >= 1
+    assert compute_llm_processing_state(meta_after, md_after, doc_dir=doc_dir) == "current"
 
-    # 3. Upstream base doc update clears old extraction section and sets state to stale
+    # 3. Upstream base doc update leaves doc.md pure and sets state to stale
     req_file.write_text("# Reimbursement\n\nApproval threshold is now 1000 RMB.\n", encoding="utf-8")
     _invoke_json(ws, ["pipeline", "run", "--all"])
     md_updated = (doc_dir / "doc.md").read_text(encoding="utf-8")
     meta_updated = json.loads((doc_dir / "doc.meta.json").read_text(encoding="utf-8"))
     assert ENH_START not in md_updated
     assert (meta_updated.get("extraction") or {}).get("last_applied") is not None
-    assert compute_llm_processing_state(meta_updated, md_updated) == "stale"
+    assert compute_llm_processing_state(meta_updated, md_updated, doc_dir=doc_dir) == "stale"
 
     # 4. Human-locked doc produces pending_merge -> merge --job applies it
     _invoke_json(ws, ["review", did, "--lock"])
@@ -662,7 +666,8 @@ def test_task_3_2_pipeline_with_llm_merge_job_stale_and_superseded(tmp_path: Pat
     cur_rev = json.loads((doc_dir / "doc.meta.json").read_text(encoding="utf-8"))["governance"]["revision"]
     merged = _invoke_json(ws, ["merge", did, "--job", jid_lock, "--expected-revision", str(cur_rev)])
     assert merged["data"]["status"] == "succeeded"
-    assert ENH_START in (doc_dir / "doc.md").read_text(encoding="utf-8")
+    assert ENH_START not in (doc_dir / "doc.md").read_text(encoding="utf-8")
+    assert ENH_START in (doc_dir / "extraction.md").read_text(encoding="utf-8")
 
     # 5. Superseded concurrency conflict: modify base doc while job is queued
     _invoke_json(ws, ["review", did, "--unlock"])

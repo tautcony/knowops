@@ -45,15 +45,23 @@ def compute_base_fingerprint(
 
 
 def compute_extraction_output_hash(md_text: str) -> str | None:
-    """Compute SHA-256 of the controlled extraction section between markers (or None if absent)."""
+    """Compute SHA-256 of standalone extraction.md or inline extraction section."""
     _, enh_block = strip_extraction_section(md_text)
-    if enh_block is None:
-        return None
-    return _sha256_lf(enh_block)
+    if enh_block is not None:
+        return _sha256_lf(enh_block)
+    if md_text.strip():
+        return _sha256_lf(md_text)
+    return None
 
 
-def compute_llm_processing_state(meta: dict[str, Any], md_text: str | None = None) -> str:
-    """Derive not_processed | current | stale from doc.meta.json and doc.md."""
+def compute_llm_processing_state(
+    meta: dict[str, Any],
+    md_text: str | None = None,
+    *,
+    extraction_md: str | None = None,
+    doc_dir: Any = None,
+) -> str:
+    """Derive not_processed | current | stale from doc.meta.json, doc.md, and extraction.md."""
     enh = meta.get("extraction")
     if not isinstance(enh, dict):
         return "not_processed"
@@ -61,15 +69,25 @@ def compute_llm_processing_state(meta: dict[str, Any], md_text: str | None = Non
     if not isinstance(last, dict):
         return "not_processed"
 
+    if extraction_md is None and doc_dir is not None:
+        ext_path = doc_dir / "extraction.md"
+        if ext_path.is_file():
+            extraction_md = ext_path.read_text(encoding="utf-8")
+
     if md_text is not None and last.get("base_fingerprint") and last.get("output_hash"):
-        base_md, _ = strip_extraction_section(md_text)
+        base_md, inline_block = strip_extraction_section(md_text)
         cur_fp = compute_base_fingerprint(
             category=str(meta.get("category") or ""),
             scenario=str(meta.get("scenario") or ""),
             source_content_hash=str((meta.get("source") or {}).get("content_hash") or ""),
             base_md=base_md,
         )
-        cur_out = compute_extraction_output_hash(md_text)
+        if extraction_md is not None:
+            cur_out = _sha256_lf(extraction_md)
+        elif inline_block is not None:
+            cur_out = _sha256_lf(inline_block)
+        else:
+            cur_out = None
         if cur_out is not None and cur_fp == last.get("base_fingerprint") and cur_out == last.get("output_hash"):
             return "current"
         return "stale"

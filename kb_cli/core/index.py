@@ -58,8 +58,8 @@ def _ensure_schema(conn: sqlite3.Connection, root: Path) -> None:
     conn.executescript(ddl)
 
 
-def _compute_llm_processing_state(meta: dict[str, Any], md_text: str | None = None) -> str:
-    return compute_llm_processing_state(meta, md_text)
+def _compute_llm_processing_state(meta: dict[str, Any], md_text: str | None = None, doc_dir: Path | None = None) -> str:
+    return compute_llm_processing_state(meta, md_text, doc_dir=doc_dir)
 
 
 def _migrate_docs_meta_in_tx(conn: sqlite3.Connection, root: Path) -> None:
@@ -76,7 +76,7 @@ def _migrate_docs_meta_in_tx(conn: sqlite3.Connection, root: Path) -> None:
             try:
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
                 md_text = md_path.read_text(encoding="utf-8") if md_path.is_file() else None
-                state = _compute_llm_processing_state(meta, md_text)
+                state = _compute_llm_processing_state(meta, md_text, doc_dir=root / rel_path)
             except Exception:
                 state = "not_processed"
             conn.execute("UPDATE docs_meta SET llm_processing_state = ? WHERE doc_id = ?", (state, did))
@@ -96,7 +96,7 @@ def _upsert_doc_in_tx(conn: sqlite3.Connection, ddir: Path) -> None:
     src = meta.get("source") or {}
     md_path = ddir / "doc.md"
     md_text = md_path.read_text(encoding="utf-8") if md_path.is_file() else None
-    llm_state = _compute_llm_processing_state(meta, md_text)
+    llm_state = _compute_llm_processing_state(meta, md_text, doc_dir=ddir)
 
     conn.execute(
         """

@@ -1,0 +1,1 @@
+import"./monaco-editor-Bjz7YOwX.js";function n(r){return new Worker("/assets/editor.worker-BCzxt1at.js",{name:r==null?void 0:r.name})}function a(r){return new Worker("/assets/json.worker-B7c_PmGb.js",{name:r==null?void 0:r.name})}self.MonacoEnvironment={getWorker(r,e){return e==="json"?new a:new n}};

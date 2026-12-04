@@ -24,7 +24,15 @@
     <n-split v-if="doc" direction="horizontal" :default-size="0.62" :min="0.4" :max="0.8" style="min-height: 580px">
       <template #1>
         <n-card size="small" style="height: 100%; overflow: auto">
+          <n-space v-if="!editMode && doc.extraction_md" justify="space-between" align="center" style="margin-bottom: 10px">
+            <n-radio-group v-model:value="viewTarget" size="small">
+              <n-radio-button value="doc">基础正文 (doc.md)</n-radio-button>
+              <n-radio-button value="extraction">萃取全文 (extraction.md)</n-radio-button>
+            </n-radio-group>
+            <n-tag size="small" type="info">{{ extractionItems.length }} 条萃取知识</n-tag>
+          </n-space>
           <MonacoEditor v-if="editMode" v-model="draftContent" language="markdown" height="540px" />
+          <MarkdownPreview v-else-if="viewTarget === 'extraction' && doc.extraction_md" :content="doc.extraction_md" :doc-id="docId" />
           <MarkdownPreview v-else :content="doc.content" :doc-id="docId" />
         </n-card>
       </template>
@@ -73,6 +81,39 @@
                   </n-button>
                 </n-space>
               </n-space>
+
+              <template v-if="extractionItems.length">
+                <n-divider />
+                <n-space justify="space-between" align="center" style="margin-bottom: 8px">
+                  <n-h4 style="margin: 0">已萃取知识 ({{ extractionItems.length }})</n-h4>
+                  <n-space size="small">
+                    <n-tag size="tiny" type="success">Fact: {{ kindCounts.fact }}</n-tag>
+                    <n-tag size="tiny" type="warning">Conflict: {{ kindCounts.conflict }}</n-tag>
+                    <n-tag size="tiny" type="info">Question: {{ kindCounts.open_question }}</n-tag>
+                  </n-space>
+                </n-space>
+                <n-collapse>
+                  <n-collapse-item v-for="(item, idx) in extractionItems" :key="idx" :name="idx">
+                    <template #header>
+                      <n-space align="center" size="small" :wrap="false" style="max-width: 340px">
+                        <n-tag size="tiny" :type="kindTagType(item.kind)">{{ item.kind }}</n-tag>
+                        <span style="font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{ item.title }}</span>
+                      </n-space>
+                    </template>
+                    <div style="font-size: 13px; line-height: 1.6; margin-bottom: 8px; white-space: pre-wrap">{{ item.content }}</div>
+                    <div v-if="(item.evidences || []).length" style="background: #fafafa; border: 1px solid #eee; border-radius: 6px; padding: 6px 8px">
+                      <div style="font-size: 11px; font-weight: 600; color: #666; margin-bottom: 4px">
+                        原文证据 ({{ item.evidences.length }})
+                      </div>
+                      <div v-for="(ev, eidx) in item.evidences" :key="eidx" style="font-size: 12px; margin-bottom: 4px">
+                        <n-tag size="tiny" type="default">{{ ev.input_id || 'primary' }} L{{ ev.start_line }}-L{{ ev.end_line }}</n-tag>
+                        <span style="margin-left: 6px; color: #444">{{ ev.quote }}</span>
+                      </div>
+                    </div>
+                  </n-collapse-item>
+                </n-collapse>
+              </template>
+
               <n-divider />
               <n-h4>最近任务</n-h4>
               <n-list size="small" bordered>
@@ -124,6 +165,8 @@ import {
   NButton,
   NCard,
   NCode,
+  NCollapse,
+  NCollapseItem,
   NDescriptions,
   NDescriptionsItem,
   NDivider,
@@ -134,6 +177,8 @@ import {
   NInput,
   NList,
   NListItem,
+  NRadioButton,
+  NRadioGroup,
   NSelect,
   NSpace,
   NSplit,
@@ -155,6 +200,7 @@ const message = useMessage()
 
 const docId = computed(() => String(route.params.docId))
 const doc = ref<any>(null)
+const viewTarget = ref<'doc' | 'extraction'>('doc')
 const editMode = ref(false)
 const draftContent = ref('')
 const saving = ref(false)
@@ -163,6 +209,23 @@ const selectedProfile = ref<string | null>(null)
 const profileOptions = ref<Array<{ label: string; value: string }>>([])
 const cgQuery = ref('')
 const cgResult = ref<any>(null)
+
+const extractionItems = computed<any[]>(() => doc.value?.extraction?.items || [])
+const kindCounts = computed(() => {
+  const counts = { fact: 0, conflict: 0, open_question: 0 }
+  for (const it of extractionItems.value) {
+    if (it.kind === 'fact') counts.fact += 1
+    else if (it.kind === 'conflict') counts.conflict += 1
+    else if (it.kind === 'open_question') counts.open_question += 1
+  }
+  return counts
+})
+
+function kindTagType(kind: string): 'success' | 'warning' | 'info' {
+  if (kind === 'fact') return 'success'
+  if (kind === 'conflict') return 'warning'
+  return 'info'
+}
 
 const metaForm = reactive({
   title: '',

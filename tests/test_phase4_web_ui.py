@@ -265,7 +265,8 @@ def test_extraction_queue_idempotency_events_and_job_scoped_merge(tmp_path: Path
     after_job = client.get(f"/api/extraction/jobs/{job_id}").json()
     assert after_job["job"]["status"] == "succeeded"
     after_doc = client.get(f"/api/docs/{doc_id}").json()
-    assert "<!-- kb-cli:extraction:start -->" in after_doc["content"]
+    assert "<!-- kb-cli:extraction:start -->" not in after_doc["content"]
+    assert "<!-- kb-cli:extraction:start -->" in (after_doc["extraction_md"] or "")
     assert after_doc["llm_processing_state"] == "current"
 
 
@@ -455,7 +456,9 @@ print(json.dumps({"type": "result", "candidate": payload}), flush=True)
     assert merge_res.status_code == 200
     doc_after = client.get(f"/api/docs/{doc_id}").json()
     assert doc_after["llm_processing_state"] == "current"
-    assert "<!-- kb-cli:extraction:start -->" in doc_after["content"]
+    assert "<!-- kb-cli:extraction:start -->" not in doc_after["content"]
+    assert "<!-- kb-cli:extraction:start -->" in (doc_after["extraction_md"] or "")
+    assert len(doc_after["extraction"]["items"]) == 1
 
 
 def test_config_center_profile_deletion_and_source_id_validation(tmp_path: Path) -> None:

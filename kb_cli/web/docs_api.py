@@ -368,7 +368,6 @@ def _resolve_job_candidate_markdown(
     json_cand = sdir / "candidate.validated.json"
     if json_cand.is_file():
         candidate = json.loads(json_cand.read_text(encoding="utf-8"))
-        clean_base, _ = strip_extraction_section(base_md)
         enh_block = render_extraction_section(
             candidate,
             job_id=job["job_id"],
@@ -377,7 +376,7 @@ def _resolve_job_candidate_markdown(
             doc_id=doc_id,
             base_fingerprint=job["base_fingerprint"],
         )
-        return f"{clean_base.rstrip()}\n\n{enh_block}\n"
+        return f"{enh_block.rstrip()}\n"
     return None
 
 
@@ -434,15 +433,22 @@ def api_get_doc(request: Request, doc_id: str) -> dict[str, Any]:
     finally:
         jobs_conn.close()
 
+    ext_md_path = ddir / "extraction.md"
+    ext_json_path = ddir / "extraction.json"
+    extraction_md = ext_md_path.read_text(encoding="utf-8") if ext_md_path.is_file() else None
+    extraction_data = json.loads(ext_json_path.read_text(encoding="utf-8")) if ext_json_path.is_file() else None
+
     return {
         "doc_id": doc_id,
         "content": content,
+        "extraction_md": extraction_md,
+        "extraction": extraction_data,
         "meta": meta,
         "proposed_md": proposed_md,
         "proposed_meta": proposed_meta,
         "pending_extraction_job": pending_job,
         "relations": {"outgoing": outgoing, "incoming": incoming},
-        "llm_processing_state": _compute_llm_processing_state(meta),
+        "llm_processing_state": _compute_llm_processing_state(meta, content, doc_dir=ddir),
         "last_applied": (meta.get("extraction") or {}).get("last_applied"),
         "recent_jobs": recent_jobs,
     }
@@ -533,7 +539,7 @@ def api_update_doc(request: Request, doc_id: str, body: DocUpdateRequest) -> dic
             "ok": True,
             "doc_id": doc_id,
             "revision": new_rev,
-            "llm_processing_state": _compute_llm_processing_state(meta),
+            "llm_processing_state": _compute_llm_processing_state(meta, body.content, doc_dir=ddir),
         }
 
 
@@ -642,11 +648,17 @@ def api_merge_doc(request: Request, doc_id: str, body: DocMergeRequest) -> dict[
                     merged_md = resolved
 
                 _assert_no_secrets(merged_md)
+                base_md = md_path.read_text(encoding="utf-8") if md_path.is_file() else ""
+                clean_base, _ = strip_extraction_section(base_md)
+                _, extracted_part = strip_extraction_section(merged_md)
+                ext_only_md = (extracted_part or merged_md).rstrip() + "\n"
+
                 new_rev = current_rev + 1
                 meta.setdefault("governance", {})["revision"] = new_rev
                 meta["governance"]["update_state"] = "needs_review" if meta["governance"].get("status") == "published" else meta["governance"].get("update_state", "synced")
                 meta["governance"]["updated_at"] = utc_now_iso()
-                meta["sections"] = _recompute_sections(merged_md)
+                meta["sections"] = _recompute_sections(clean_base)
+                applied_at = utc_now_iso()
                 enh = meta.setdefault("extraction", {})
                 enh["last_applied"] = {
                     "job_id": body.job_id,
@@ -655,10 +667,34 @@ def api_merge_doc(request: Request, doc_id: str, body: DocMergeRequest) -> dict[
                     "base_fingerprint": row["base_fingerprint"],
                     "base_revision": new_rev,
                     "base_content_hash": (meta.get("source") or {}).get("content_hash"),
-                    "output_hash": compute_extraction_output_hash(merged_md),
-                    "applied_at": utc_now_iso(),
+                    "output_hash": compute_extraction_output_hash(ext_only_md),
+                    "applied_at": applied_at,
                 }
-                _atomic_write_text(md_path, merged_md)
+                if clean_base != base_md:
+                    _atomic_write_text(md_path, clean_base)
+                _atomic_write_text(ddir / "extraction.md", ext_only_md.rstrip() + "\n")
+                sdir = Path(row["snapshot_dir"]) if row["snapshot_dir"] else enhance_job_dir(root, body.job_id)
+                cand_json = sdir / "candidate.validated.json"
+                if cand_json.is_file():
+                    c_data = json.loads(cand_json.read_text(encoding="utf-8"))
+                    _atomic_write_text(
+                        ddir / "extraction.json",
+                        json.dumps(
+                            {
+                                "schema_version": str(c_data.get("schema_version") or "1.0"),
+                                "doc_id": doc_id,
+                                "job_id": body.job_id,
+                                "profile_id": row["profile_id"],
+                                "profile_version": row["profile_version"],
+                                "base_fingerprint": row["base_fingerprint"],
+                                "base_revision": new_rev,
+                                "applied_at": applied_at,
+                                "items": c_data.get("items") or [],
+                            },
+                            ensure_ascii=False,
+                            indent=2,
+                        ),
+                    )
                 _atomic_write_json(meta_path, meta)
                 conn.execute(
                     "UPDATE extraction_jobs SET status = 'succeeded', phase = 'published', finished_at = ? WHERE job_id = ?",

@@ -137,15 +137,29 @@ def apply_validated_candidate(
         doc_id=doc_id,
         base_fingerprint=cur_fp,
     )
-    new_md = f"{base_md.rstrip()}\n\n{enh_block}\n"
-    out_hash = compute_extraction_output_hash(new_md)
+    extraction_md = f"{enh_block.rstrip()}\n"
+    out_hash = compute_extraction_output_hash(extraction_md)
 
     profile_json_path = Path(job["snapshot_dir"]) / "profile.json"
     agent_name = "pi"
     if profile_json_path.is_file():
         agent_name = str(json.loads(profile_json_path.read_text(encoding="utf-8")).get("agent") or "pi")
 
-    meta["sections"] = extract_sections(new_md)
+    applied_at = utc_now_iso()
+    extraction_json_payload = {
+        "schema_version": str(candidate.get("schema_version") or "1.0"),
+        "doc_id": doc_id,
+        "job_id": job["job_id"],
+        "profile_id": job["profile_id"],
+        "profile_version": job["profile_version"],
+        "agent": agent_name,
+        "base_fingerprint": cur_fp,
+        "base_revision": cur_rev + 1,
+        "applied_at": applied_at,
+        "items": candidate.get("items") or [],
+    }
+
+    meta["sections"] = extract_sections(base_md)
     meta["governance"]["revision"] = cur_rev + 1
     if meta["governance"].get("status") == "published":
         meta["governance"]["update_state"] = "needs_review"
@@ -160,11 +174,14 @@ def apply_validated_candidate(
         "base_content_hash": (meta.get("source") or {}).get("content_hash"),
         "base_revision": cur_rev + 1,
         "output_hash": out_hash,
-        "applied_at": utc_now_iso(),
+        "applied_at": applied_at,
     }
 
     _atomic_write_text(meta_path, json.dumps(meta, ensure_ascii=False, indent=2))
-    _atomic_write_text(md_path, new_md)
+    if base_md != cur_md:
+        _atomic_write_text(md_path, base_md)
+    _atomic_write_text(ddir / "extraction.md", extraction_md)
+    _atomic_write_text(ddir / "extraction.json", json.dumps(extraction_json_payload, ensure_ascii=False, indent=2))
     run_index(root, doc_id=doc_id, rebuild=False)
 
     finish_job_status(root, job_id=job["job_id"], status="succeeded", phase="done")

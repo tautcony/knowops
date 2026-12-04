@@ -253,6 +253,10 @@ def search_docs(
         if md_file.is_file():
             file_map[str(md_file)] = r
             candidate_files.append(md_file)
+        ext_file = (root / r["path"] / "extraction.md").resolve()
+        if ext_file.is_file():
+            file_map[str(ext_file)] = r
+            candidate_files.append(ext_file)
 
     terms = [query] if regex else [t for t in query.split() if t]
     if not terms:
