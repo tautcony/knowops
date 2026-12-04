@@ -161,7 +161,7 @@
                     style="cursor: pointer"
                     @click="applyDetectedModel(prof, m)"
                   >
-                    {{ m.provider }}/{{ m.model }}
+                    {{ m.provider ? `${m.provider}/${m.model}` : m.model }}
                   </n-tag>
                 </n-space>
               </div>

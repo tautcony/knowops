@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +42,113 @@ def _parse_pi_list_models(stdout: str) -> list[dict[str, str]]:
     return models
 
 
+def _fetch_acp_models(
+    resolved_cmd: list[str],
+    cwd: Path,
+    env_overrides: dict[str, str],
+    timeout_sec: float = 10.0,
+) -> tuple[list[dict[str, str]], str]:
+    """Perform lightweight ACP initialize + session/new to read model configOptions."""
+    run_env = os.environ.copy()
+    run_env.update(env_overrides)
+    run_env.pop("PI_NO_PROJECT_CONFIG", None)
+    try:
+        proc = subprocess.Popen(
+            resolved_cmd,
+            cwd=str(cwd),
+            env=run_env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except Exception as exc:
+        return [], str(exc)[:200]
+
+    sess_result: dict[str, Any] | None = None
+    err_msg = ""
+    done = threading.Event()
+
+    def _read_out() -> None:
+        nonlocal sess_result, err_msg
+        if proc.stdout is None:
+            done.set()
+            return
+        for raw in proc.stdout:
+            s = raw.strip()
+            if not s:
+                continue
+            try:
+                msg = json.loads(s)
+            except Exception:
+                continue
+            if not isinstance(msg, dict):
+                continue
+            if msg.get("id") == 2:
+                if "error" in msg:
+                    err_msg = str((msg["error"] or {}).get("message") or msg["error"])[:200]
+                else:
+                    sess_result = msg.get("result") or {}
+                done.set()
+                return
+        done.set()
+
+    t = threading.Thread(target=_read_out, daemon=True)
+    t.start()
+    try:
+        if proc.stdin is not None:
+            proc.stdin.write(
+                json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}}})
+                + "\n"
+            )
+            proc.stdin.write(
+                json.dumps({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": str(cwd), "mcpServers": []}})
+                + "\n"
+            )
+            proc.stdin.flush()
+        if not done.wait(timeout=timeout_sec):
+            return [], f"ACP session/new timed out after {int(timeout_sec)}s"
+    except Exception as exc:
+        return [], str(exc)[:200]
+    finally:
+        try:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
+        except Exception:
+            pass
+        t.join(timeout=1.0)
+
+    if err_msg or not isinstance(sess_result, dict):
+        return [], err_msg or "ACP session/new returned no result"
+
+    models: list[dict[str, str]] = []
+    for opt in sess_result.get("configOptions") or []:
+        if not isinstance(opt, dict):
+            continue
+        if opt.get("id") != "model" and opt.get("category") != "model":
+            continue
+        for ch in opt.get("options") or []:
+            if not isinstance(ch, dict):
+                continue
+            val = str(ch.get("value") or "").strip()
+            if not val:
+                continue
+            if "/" in val:
+                prov, mod = val.split("/", 1)
+            else:
+                prov, mod = "", val
+            models.append(
+                {
+                    "provider": prov,
+                    "model": mod,
+                    "value": val,
+                    "name": str(ch.get("name") or val),
+                }
+            )
+    return models, ""
+
+
 def verify_extraction_profile(
     root: Path,
     *,
@@ -60,6 +169,7 @@ def verify_extraction_profile(
     # 1. Agent availability check
     resolved_cmd: list[str] = []
     resolved_bin = ""
+    env_overrides: dict[str, str] = {}
     agent_found = False
     agent_version = ""
     if agent not in ("pi", "acp"):
@@ -74,7 +184,7 @@ def verify_extraction_profile(
         candidate_bin = agent_bin or os.environ.get(default_env) or default_cmd
         resolved = resolve_agent_command(candidate_bin)
         if resolved is not None:
-            resolved_cmd, resolved_bin = resolved
+            resolved_cmd, resolved_bin, env_overrides = resolved
             agent_found = True
 
         if not agent_found:
@@ -85,20 +195,25 @@ def verify_extraction_profile(
                 "message": f"未找到可执行文件 '{candidate_bin}'（请检查 PATH、{default_env} 或填写 Agent 启动命令）。",
             }
         else:
+            run_env = os.environ.copy()
+            run_env.update(env_overrides)
             if agent == "pi":
                 try:
-                    ver_proc = subprocess.run([*resolved_cmd, "--version"], capture_output=True, text=True, timeout=5)
+                    ver_proc = subprocess.run([*resolved_cmd, "--version"], env=run_env, capture_output=True, text=True, timeout=5)
                     agent_version = (ver_proc.stdout or ver_proc.stderr or "").strip().splitlines()[0] if (ver_proc.stdout or ver_proc.stderr) else ""
                 except Exception:
                     agent_version = ""
+            env_prefix = " ".join(f"{k}={shlex.quote(v)}" for k, v in env_overrides.items())
             cmd_display = " ".join(shlex.quote(c) for c in resolved_cmd)
+            full_display = f"{env_prefix} {cmd_display}".strip()
             agent_check = {
                 "status": "ok",
                 "agent": agent,
                 "binary": resolved_bin,
                 "command": resolved_cmd,
+                "env": env_overrides,
                 "version": agent_version,
-                "message": f"Agent '{agent}' 可用：{cmd_display}" + (f" (v{agent_version})" if agent_version else ""),
+                "message": f"Agent '{agent}' 可用：{full_display}" + (f" (v{agent_version})" if agent_version else ""),
             }
 
     # 2. Skill loading check (needed before live probe so --skill can be verified)
@@ -161,7 +276,9 @@ def verify_extraction_profile(
         list_err = ""
         if agent_found:
             try:
-                lm = subprocess.run([*resolved_cmd, "--list-models"], capture_output=True, text=True, timeout=10)
+                run_env = os.environ.copy()
+                run_env.update(env_overrides)
+                lm = subprocess.run([*resolved_cmd, "--list-models"], env=run_env, capture_output=True, text=True, timeout=10)
                 if lm.returncode == 0:
                     available_models = _parse_pi_list_models(lm.stdout or "")
                     for item in available_models:
@@ -206,12 +323,55 @@ def verify_extraction_profile(
                 "message": f"未在 pi --list-models 中精确匹配 '{model}'（{hint}）。",
             }
     else:
-        model_check = {
-            "status": "ok",
-            "model": model,
-            "provider": provider,
-            "message": f"ACP 模式已配置模型提示 '{model}'（由 ACP 服务端路由）。",
-        }
+        acp_matched: dict[str, str] | None = None
+        acp_err = ""
+        if agent_found:
+            available_models, acp_err = _fetch_acp_models(resolved_cmd, root, env_overrides)
+            for item in available_models:
+                full_name = f"{item['provider']}/{item['model']}" if item["provider"] else item["model"]
+                if provider:
+                    if item["provider"] == provider and (item["model"] == model or full_name == model):
+                        acp_matched = item
+                        break
+                elif item["model"] == model or full_name == model or item.get("value") == model:
+                    acp_matched = item
+                    break
+
+        if not agent_found:
+            model_check = {
+                "status": "warning",
+                "model": model,
+                "provider": provider,
+                "message": "Agent 不可用，跳过 ACP 模型列表检查。",
+            }
+        elif acp_matched is not None:
+            matched_label = f"{acp_matched['provider']}/{acp_matched['model']}" if acp_matched["provider"] else acp_matched["model"]
+            model_check = {
+                "status": "ok",
+                "model": model,
+                "provider": acp_matched["provider"],
+                "matched": acp_matched,
+                "message": f"ACP 模型可用：{matched_label}",
+            }
+        elif available_models:
+            avail_names = [
+                f"{m['provider']}/{m['model']}" if m["provider"] else m["model"]
+                for m in available_models[:10]
+            ]
+            model_check = {
+                "status": "warning",
+                "model": model,
+                "provider": provider,
+                "message": f"未在 ACP 模型列表中精确匹配 '{model}'（可选: {', '.join(avail_names)}）。",
+            }
+        else:
+            note = f"（未获取到模型列表: {acp_err}）" if acp_err else "（由 ACP 服务端路由）"
+            model_check = {
+                "status": "ok",
+                "model": model,
+                "provider": provider,
+                "message": f"ACP 模式已配置模型提示 '{model}'{note}。",
+            }
 
     # 4. System prompt & startup prompt injection preview
     rendered_prompt = build_pi_prompt(root / "<snapshot_dir>", prompt)

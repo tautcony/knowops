@@ -115,33 +115,48 @@ def build_pi_prompt(snapshot_dir: Path, profile_prompt: str) -> str:
     ).strip()
 
 
-def resolve_agent_command(raw_cmd: str) -> tuple[list[str], str] | None:
-    """Parse a binary path or multi-token command (e.g. 'npx -y @agentclientprotocol/codex-acp').
+_ENV_ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
 
-    Returns (argv_prefix, resolved_executable_path) or None if executable is not found.
+
+def resolve_agent_command(raw_cmd: str) -> tuple[list[str], str, dict[str, str]] | None:
+    """Parse a binary path or multi-token command with optional leading ENV=VAL pairs.
+
+    Example: 'CODEX_PATH=/path/to/codex npx -y @agentclientprotocol/codex-acp'
+    Returns (argv_prefix, resolved_executable_path, env_overrides) or None if executable is not found.
     """
     text = raw_cmd.strip()
     if not text:
         return None
     if Path(text).is_file():
         resolved = str(Path(text).resolve())
-        return [resolved], resolved
+        return [resolved], resolved, {}
     direct_which = shutil.which(text)
     if direct_which:
-        return [text], direct_which
+        return [text], direct_which, {}
     try:
         tokens = shlex.split(text)
     except ValueError:
         return None
     if not tokens:
         return None
-    exe = tokens[0]
+
+    env_overrides: dict[str, str] = {}
+    idx = 0
+    while idx < len(tokens) - 1:
+        m = _ENV_ASSIGN_RE.match(tokens[idx])
+        if not m:
+            break
+        env_overrides[m.group(1)] = m.group(2)
+        idx += 1
+
+    cmd_tokens = tokens[idx:]
+    exe = cmd_tokens[0]
     if Path(exe).is_file():
         resolved = str(Path(exe).resolve())
-        return [resolved, *tokens[1:]], resolved
+        return [resolved, *cmd_tokens[1:]], resolved, env_overrides
     exe_which = shutil.which(exe)
     if exe_which:
-        return [exe, *tokens[1:]], exe_which
+        return [exe, *cmd_tokens[1:]], exe_which, env_overrides
     return None
 
 
@@ -234,9 +249,10 @@ def run_acp_agent(
             f"ACP binary '{raw_bin}' not found in PATH.",
             transient=False,
         )
-    acp_cmd, _ = resolved
+    acp_cmd, _, acp_env_overrides = resolved
 
     env = os.environ.copy()
+    env.update(acp_env_overrides)
     env["KB_EXTRACT_SNAPSHOT_DIR"] = str(snapshot_dir)
     env.pop("PI_NO_PROJECT_CONFIG", None)
 
@@ -462,7 +478,7 @@ def run_pi_agent(
             f"Pi CLI binary '{raw_bin}' not found in PATH.",
             transient=False,
         )
-    pi_cmd, _ = resolved
+    pi_cmd, _, pi_env_overrides = resolved
 
     full_prompt = build_pi_prompt(snapshot_dir, prompt)
     cmd = build_pi_command(
@@ -477,6 +493,7 @@ def run_pi_agent(
     )
 
     env = os.environ.copy()
+    env.update(pi_env_overrides)
     env["KB_EXTRACT_SNAPSHOT_DIR"] = str(snapshot_dir)
     env["PI_NO_PROJECT_CONFIG"] = "1"
 

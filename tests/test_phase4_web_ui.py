@@ -974,14 +974,14 @@ print('{"ok": true}')
     assert "name: extract-project-knowledge" in acp_body["checks"]["prompts"]["rendered_prompt_preview"]
     assert "session/set_config_option" in acp_body["checks"]["prompts"]["command_preview"]
 
-    # 5. Verify multi-token npx-style agent_bin command resolution (e.g. "python3 -u <script>")
+    # 5. Verify multi-token npx-style agent_bin command resolution with leading ENV=VAL
     npx_like_verify = client.post(
         "/api/config/extraction/verify",
         json={
             "profile_id": "acp-npx",
             "profile": {
                 "agent": "acp",
-                "agent_bin": f"python3 -u {mock_pi}",
+                "agent_bin": f"CODEX_PATH=/usr/local/bin/codex python3 -u {mock_pi}",
                 "model": "gpt-5",
                 "skills": ["extract-project-knowledge"],
             },
@@ -991,5 +991,59 @@ print('{"ok": true}')
     npx_body = npx_like_verify.json()
     assert npx_body["ok"] is True
     assert npx_body["checks"]["agent"]["status"] == "ok"
+    assert npx_body["checks"]["agent"]["env"] == {"CODEX_PATH": "/usr/local/bin/codex"}
     assert npx_body["checks"]["agent"]["command"][0] == "python3"
     assert npx_body["checks"]["agent"]["command"][1:] == ["-u", str(mock_pi)]
+
+    # 6. Verify ACP model list discovery from session/new configOptions
+    mock_acp = tmp_path / "mock-acp.py"
+    mock_acp.write_text(
+        """#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req.get("id")
+    if req.get("method") == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1}}), flush=True)
+    elif req.get("method") == "session/new":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "sessionId": "s1",
+                "configOptions": [{
+                    "id": "model",
+                    "category": "model",
+                    "options": [
+                        {"value": "deepseek/deepseek-flash", "name": "deepseek-flash"},
+                        {"value": "gpt-5", "name": "gpt-5"},
+                    ],
+                }],
+            },
+        }), flush=True)
+        break
+""",
+        encoding="utf-8",
+    )
+    mock_acp.chmod(0o755)
+    acp_models_res = client.post(
+        "/api/config/extraction/verify",
+        json={
+            "profile_id": "acp-models",
+            "profile": {
+                "agent": "acp",
+                "agent_bin": f"python3 -u {mock_acp}",
+                "model": "deepseek-flash",
+                "skills": ["extract-project-knowledge"],
+            },
+        },
+    )
+    assert acp_models_res.status_code == 200
+    acp_models_body = acp_models_res.json()
+    assert acp_models_body["ok"] is True
+    assert acp_models_body["checks"]["model"]["status"] == "ok"
+    assert len(acp_models_body["available_models"]) == 2
+    assert acp_models_body["available_models"][0]["provider"] == "deepseek"
+    assert acp_models_body["available_models"][0]["model"] == "deepseek-flash"
+    assert acp_models_body["available_models"][1]["provider"] == ""
+    assert acp_models_body["available_models"][1]["model"] == "gpt-5"
