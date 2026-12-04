@@ -26,6 +26,9 @@ export function createSafeMarkdownRenderer(docId?: string): MarkdownIt {
     },
   })
 
+  // Prevent bare filenames with ccTLD extensions (e.g. cli.py, run.sh, README.md) from being auto-linked.
+  md.linkify.set({ fuzzyLink: false, fuzzyEmail: false, fuzzyIP: false })
+
   if (docId) {
     const defaultImage = md.renderer.rules.image || ((tokens: any, idx: number, options: any, _env: any, self: any) => self.renderToken(tokens, idx, options))
     md.renderer.rules.image = (tokens: any, idx: number, options: any, env: any, self: any) => {

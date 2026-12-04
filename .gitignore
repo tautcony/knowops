@@ -16,6 +16,7 @@ venv/
 htmlcov/
 .mypy_cache/
 .ruff_cache/
+.pytest-tmp/
 
 # OS & editors
 .DS_Store
