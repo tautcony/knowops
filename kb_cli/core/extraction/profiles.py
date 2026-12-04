@@ -109,7 +109,7 @@ def resolve_profile(
             exit_code=EXIT_ERROR,
         )
 
-    agent = str(raw.get("agent") or "pi").strip() or "pi"
+    agent = str(raw.get("agent") or "acp").strip() or "acp"
     agent_bin = str(raw.get("agent_bin") or "").strip()
     provider = str(raw.get("provider") or "").strip()
     model = str(raw.get("model") or "openai/gpt-4o-mini").strip()

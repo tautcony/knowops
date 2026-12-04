@@ -827,6 +827,48 @@ for raw in sys.stdin:
             ],
         }
         txt = json.dumps(cand, ensure_ascii=False)
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "exec-123",
+                    "kind": "execute",
+                    "title": "exec-123",
+                    "rawInput": {"command": ["bash", "-lc", "cat inputs/primary.md"]},
+                    "status": "in_progress",
+                },
+            },
+        }), flush=True)
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "exec-123",
+                    "status": "completed",
+                    "rawOutput": {"output": "Rule: Always verify inputs."},
+                },
+            },
+        }), flush=True)
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "exec-unclosed",
+                    "kind": "execute",
+                    "rawInput": {"command": "ls -la"},
+                    "status": "in_progress",
+                },
+            },
+        }), flush=True)
         for part in (txt[:len(txt)//2], txt[len(txt)//2:]):
             print(json.dumps({
                 "jsonrpc": "2.0",
@@ -846,3 +888,11 @@ for raw in sys.stdin:
     acp_updates = [ev for ev in st_acp["events"] if ev["event_type"] == "message_update"]
     assert len(acp_updates) == 1
     assert "ACP Extracted Rule" in acp_updates[0]["message"]
+    tool_events = [ev for ev in st_acp["events"] if ev["event_type"] == "tool_call"]
+    assert len(tool_events) == 2
+    for tev in tool_events:
+        assert tev["payload"]["status"] == "done"
+        assert tev["payload"]["tool_name"] == "bash"
+    assert tool_events[0]["payload"]["args"]["command"] == "cat inputs/primary.md"
+    assert "Always verify" in tool_events[0]["payload"]["result_preview"]
+    assert tool_events[1]["payload"]["args"]["command"] == "ls -la"

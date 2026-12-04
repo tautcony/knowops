@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from kb_cli.core.doc_utils import find_doc_dir, utc_now_iso
-from kb_cli.core.extraction.pi_adapter import PiExecutionError, _extract_text_from_content, run_pi_agent
+from kb_cli.core.extraction.agent_adapter import AgentExecutionError, extract_text_from_content, run_agent
 from kb_cli.core.extraction.queue import (
     claim_next_job,
     finish_job_status,
@@ -220,7 +220,7 @@ def process_one_job(
         profile_meta = json.loads((sdir / "profile.json").read_text(encoding="utf-8"))
         skill_files = [sdir / ".agents" / "skills" / sid / "SKILL.md" for sid in (profile_meta.get("skills") or [])]
 
-        agent_name = str(profile_meta.get("agent") or "pi")
+        agent_name = str(profile_meta.get("agent") or "acp")
         update_job_phase(root, job_id=job_id, lease_token=lease_token, phase="agent_exec")
         record_job_event(root, job_id, phase="agent_exec", event_type="started", message=f"Starting {agent_name} agent.")
 
@@ -298,7 +298,7 @@ def process_one_job(
             if ev_type == "message_end":
                 msg_obj = ev.get("message") or {}
                 if isinstance(msg_obj, dict):
-                    final_txt = _extract_text_from_content(msg_obj.get("content")).strip()
+                    final_txt = extract_text_from_content(msg_obj.get("content")).strip()
                     if final_txt:
                         turn_state["text_chunks"] = [final_txt]
                 _flush_turn(force=True)
@@ -335,13 +335,13 @@ def process_one_job(
                     entry["status"] = "error" if ev.get("isError") else "done"
                     res_obj = ev.get("result")
                     if isinstance(res_obj, dict):
-                        entry["result"] = _extract_text_from_content(res_obj.get("content")).strip()
+                        entry["result"] = extract_text_from_content(res_obj.get("content")).strip()
                     elif isinstance(res_obj, str):
                         entry["result"] = res_obj.strip()
                 elif ev_type == "tool_execution_update":
                     pres_obj = ev.get("partialResult")
                     if isinstance(pres_obj, dict):
-                        ptxt = _extract_text_from_content(pres_obj.get("content")).strip()
+                        ptxt = extract_text_from_content(pres_obj.get("content")).strip()
                         if ptxt:
                             entry["result"] = ptxt
                     elif isinstance(pres_obj, str) and pres_obj.strip():
@@ -383,13 +383,13 @@ def process_one_job(
             upsert_worker_heartbeat(root, worker_id, status="active")
 
         resolved_bin_override = pi_bin or (str(profile_meta.get("agent_bin") or "").strip() or None)
-        pi_res = run_pi_agent(
+        agent_res = run_agent(
             snapshot_dir=sdir,
             model=str(profile_meta.get("model") or "openai/gpt-4o-mini"),
             prompt=str(profile_meta.get("prompt") or ""),
             skill_files=skill_files,
             timeout_sec=int(profile_meta.get("timeout_sec") or 1800),
-            pi_bin=resolved_bin_override,
+            agent_bin=resolved_bin_override,
             agent=agent_name,
             provider=str(profile_meta.get("provider") or ""),
             thinking=str(profile_meta.get("thinking") or ""),
@@ -400,11 +400,36 @@ def process_one_job(
             heartbeat_interval_sec=max(1.0, min(15.0, lease_sec / 3.0)),
         )
 
+        # Ensure no tool_call remains marked 'running' after agent finishes
+        for tc_id, entry in turn_state["tool_calls"].items():
+            if entry.get("status") == "running":
+                entry["status"] = "done"
+                args_str = json.dumps(entry["args"], ensure_ascii=False) if entry["args"] is not None else "{}"
+                lines_md = [f"**Tool `{entry['tool'] or 'unknown'}`** (`done`)", f"- Args: `{args_str[:300]}`"]
+                if entry["result"]:
+                    preview = entry["result"][:500].replace("```", "'''")
+                    lines_md.append(f"- Result:\n```text\n{preview}\n```")
+                entry["event_id"] = upsert_job_event(
+                    root,
+                    job_id,
+                    phase="agent_exec",
+                    event_type="tool_call",
+                    message="\n".join(lines_md),
+                    payload={
+                        "tool_call_id": tc_id,
+                        "tool_name": entry["tool"] or "unknown",
+                        "status": "done",
+                        "args": entry["args"],
+                        "result_preview": entry["result"][:500] if entry["result"] else "",
+                    },
+                    event_id=entry["event_id"],
+                )
+
         update_job_phase(root, job_id=job_id, lease_token=lease_token, phase="validate")
         inputs_map = load_snapshot_inputs(sdir)
-        assert_valid_candidate(pi_res.candidate, inputs_map)
+        assert_valid_candidate(agent_res.candidate, inputs_map)
         (sdir / "candidate.validated.json").write_text(
-            json.dumps(pi_res.candidate, ensure_ascii=False, indent=2),
+            json.dumps(agent_res.candidate, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
         record_job_event(
@@ -412,13 +437,13 @@ def process_one_job(
             job_id,
             phase="validate",
             event_type="validated",
-            message=f"Validated {len(pi_res.candidate.get('items') or [])} extracted item(s).",
-            payload={"items_count": len(pi_res.candidate.get("items") or [])},
+            message=f"Validated {len(agent_res.candidate.get('items') or [])} extracted item(s).",
+            payload={"items_count": len(agent_res.candidate.get("items") or [])},
         )
 
         update_job_phase(root, job_id=job_id, lease_token=lease_token, phase="publish")
         if not renew_lease(root, job_id=job_id, lease_token=lease_token, lease_sec=lease_sec):
-            raise PiExecutionError("LEASE_LOST", "Worker lost lease before publish.", transient=True)
+            raise AgentExecutionError("LEASE_LOST", "Worker lost lease before publish.", transient=True)
 
         # Acquire workspace lock ONLY for final version check & atomic commit
         with workspace_lock(root, exclusive=True):
@@ -426,12 +451,12 @@ def process_one_job(
                 root,
                 doc_id=job["doc_id"],
                 job=job,
-                candidate=pi_res.candidate,
+                candidate=agent_res.candidate,
                 respect_lock=True,
             )
         return {"job_id": job_id, **res}
 
-    except PiExecutionError as exc:
+    except AgentExecutionError as exc:
         new_status = requeue_or_fail_job(
             root,
             job_id=job_id,

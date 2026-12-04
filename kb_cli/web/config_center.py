@@ -204,9 +204,9 @@ def validate_config_draft(
             if not isinstance(pval, dict):
                 errors.append({"field": f"extraction.profiles.{pid}", "message": "Profile must be a mapping."})
                 continue
-            agent_val = str(pval.get("agent") or "pi").strip().lower()
-            if agent_val not in ("pi", "acp"):
-                errors.append({"field": f"extraction.profiles.{pid}.agent", "message": "Agent must be 'pi' or 'acp'."})
+            agent_val = str(pval.get("agent") or "acp").strip().lower()
+            if agent_val not in ("acp", "pi"):
+                errors.append({"field": f"extraction.profiles.{pid}.agent", "message": "Agent must be 'acp' or 'pi'."})
             thinking_val = str(pval.get("thinking") or "").strip().lower()
             if thinking_val and thinking_val not in ("off", "minimal", "low", "medium", "high", "xhigh", "max"):
                 errors.append({"field": f"extraction.profiles.{pid}.thinking", "message": f"Invalid thinking level '{thinking_val}'."})

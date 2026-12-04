@@ -145,7 +145,7 @@
                 <n-form-item label="Agent 类型">
                   <n-select
                     v-model:value="prof.agent"
-                    :options="[{ label: 'pi (Pi CLI)', value: 'pi' }, { label: 'acp (ACP JSON-RPC)', value: 'acp' }]"
+                    :options="[{ label: 'acp (ACP JSON-RPC，默认)', value: 'acp' }, { label: 'pi (Pi CLI)', value: 'pi' }]"
                   />
                 </n-form-item>
                 <n-form-item label="Agent 启动命令 (可选)">
@@ -423,7 +423,7 @@ async function loadAllConfigs() {
     const rawProfiles = JSON.parse(JSON.stringify(enh.profiles || {}))
     for (const pid of Object.keys(rawProfiles)) {
       const p = rawProfiles[pid] || {}
-      p.agent = p.agent || 'pi'
+      p.agent = p.agent || 'acp'
       p.agent_bin = p.agent_bin || ''
       p.provider = p.provider || ''
       p.thinking = p.thinking || ''
@@ -509,7 +509,7 @@ function applyDetectedModelAndNotify(pid: string, m: { provider: string; model: 
 
 function buildCleanProfile(p: any) {
   const out: Record<string, any> = {
-    agent: p.agent || 'pi',
+    agent: p.agent || 'acp',
     model: p.model || '',
     skills: Array.isArray(p.skills) ? p.skills : [],
     timeout_sec: p.timeout_sec ?? 1800,
@@ -570,10 +570,10 @@ function addProfile() {
     return
   }
   extractionDraft.profiles[candidate] = {
-    agent: 'pi',
+    agent: 'acp',
     agent_bin: '',
     provider: '',
-    model: 'openai/gpt-4o-mini',
+    model: 'deepseek-flash',
     thinking: '',
     tools: '',
     system_prompt: '',
