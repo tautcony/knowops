@@ -225,6 +225,21 @@ def _match_acp_model_option(config_options: Any, model: str, provider: str = "")
     return None
 
 
+def _match_acp_available_model(models_obj: Any, model: str, provider: str = "") -> str | None:
+    if not isinstance(models_obj, dict) or not model:
+        return None
+    target_with_prov = f"{provider}/{model}" if provider and "/" not in model else model
+    for am in models_obj.get("availableModels") or []:
+        if not isinstance(am, dict):
+            continue
+        mid = str(am.get("modelId") or am.get("id") or "")
+        if not mid:
+            continue
+        if mid == target_with_prov or mid == model or mid.endswith(f"/{model}"):
+            return mid
+    return None
+
+
 def run_acp_agent(
     *,
     snapshot_dir: Path,
@@ -366,6 +381,17 @@ def run_acp_agent(
                     next_id,
                     "session/set_config_option",
                     {"sessionId": session_id, "configId": "model", "value": matched_model},
+                    min(15.0, float(timeout_sec)),
+                )
+            except PiExecutionError:
+                pass
+            next_id += 1
+        elif (avail_mid := _match_acp_available_model(sess_res.get("models"), model, provider)):
+            try:
+                _rpc_call(
+                    next_id,
+                    "session/set_model",
+                    {"sessionId": session_id, "modelId": avail_mid},
                     min(15.0, float(timeout_sec)),
                 )
             except PiExecutionError:

@@ -46,16 +46,17 @@ def _fetch_acp_models(
     resolved_cmd: list[str],
     cwd: Path,
     env_overrides: dict[str, str],
-    timeout_sec: float = 10.0,
+    timeout_sec: float = 20.0,
 ) -> tuple[list[dict[str, str]], str]:
-    """Perform lightweight ACP initialize + session/new to read model configOptions."""
+    """Perform lightweight ACP initialize -> session/new to read model options/availableModels."""
     run_env = os.environ.copy()
     run_env.update(env_overrides)
     run_env.pop("PI_NO_PROJECT_CONFIG", None)
+    resolved_cwd = cwd.resolve()
     try:
         proc = subprocess.Popen(
             resolved_cmd,
-            cwd=str(cwd),
+            cwd=str(resolved_cwd),
             env=run_env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -67,12 +68,14 @@ def _fetch_acp_models(
 
     sess_result: dict[str, Any] | None = None
     err_msg = ""
-    done = threading.Event()
+    init_done = threading.Event()
+    sess_done = threading.Event()
 
     def _read_out() -> None:
         nonlocal sess_result, err_msg
         if proc.stdout is None:
-            done.set()
+            init_done.set()
+            sess_done.set()
             return
         for raw in proc.stdout:
             s = raw.strip()
@@ -84,14 +87,22 @@ def _fetch_acp_models(
                 continue
             if not isinstance(msg, dict):
                 continue
-            if msg.get("id") == 2:
+            if msg.get("id") == 1:
+                if "error" in msg:
+                    err_msg = str((msg["error"] or {}).get("message") or msg["error"])[:200]
+                    init_done.set()
+                    sess_done.set()
+                    return
+                init_done.set()
+            elif msg.get("id") == 2:
                 if "error" in msg:
                     err_msg = str((msg["error"] or {}).get("message") or msg["error"])[:200]
                 else:
                     sess_result = msg.get("result") or {}
-                done.set()
+                sess_done.set()
                 return
-        done.set()
+        init_done.set()
+        sess_done.set()
 
     t = threading.Thread(target=_read_out, daemon=True)
     t.start()
@@ -101,12 +112,18 @@ def _fetch_acp_models(
                 json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}}})
                 + "\n"
             )
+            proc.stdin.flush()
+        if not init_done.wait(timeout=timeout_sec):
+            return [], f"ACP initialize timed out after {int(timeout_sec)}s"
+        if err_msg:
+            return [], err_msg
+        if proc.stdin is not None:
             proc.stdin.write(
-                json.dumps({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": str(cwd), "mcpServers": []}})
+                json.dumps({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": str(resolved_cwd), "mcpServers": []}})
                 + "\n"
             )
             proc.stdin.flush()
-        if not done.wait(timeout=timeout_sec):
+        if not sess_done.wait(timeout=timeout_sec):
             return [], f"ACP session/new timed out after {int(timeout_sec)}s"
     except Exception as exc:
         return [], str(exc)[:200]
@@ -123,29 +140,36 @@ def _fetch_acp_models(
         return [], err_msg or "ACP session/new returned no result"
 
     models: list[dict[str, str]] = []
+    seen_values: set[str] = set()
+
+    def _add_model(val: str, name: str = "") -> None:
+        val = val.strip()
+        if not val or val in seen_values:
+            return
+        seen_values.add(val)
+        if "/" in val:
+            prov, mod = val.split("/", 1)
+        else:
+            prov, mod = "", val
+        models.append({"provider": prov, "model": mod, "value": val, "name": name or val})
+
+    # 1. ACP configOptions (e.g. pi-acp)
     for opt in sess_result.get("configOptions") or []:
         if not isinstance(opt, dict):
             continue
         if opt.get("id") != "model" and opt.get("category") != "model":
             continue
         for ch in opt.get("options") or []:
-            if not isinstance(ch, dict):
-                continue
-            val = str(ch.get("value") or "").strip()
-            if not val:
-                continue
-            if "/" in val:
-                prov, mod = val.split("/", 1)
-            else:
-                prov, mod = "", val
-            models.append(
-                {
-                    "provider": prov,
-                    "model": mod,
-                    "value": val,
-                    "name": str(ch.get("name") or val),
-                }
-            )
+            if isinstance(ch, dict):
+                _add_model(str(ch.get("value") or ""), str(ch.get("name") or ""))
+
+    # 2. ACP models.availableModels (e.g. codex-acp)
+    raw_models = sess_result.get("models")
+    if isinstance(raw_models, dict):
+        for am in raw_models.get("availableModels") or []:
+            if isinstance(am, dict):
+                _add_model(str(am.get("modelId") or am.get("id") or ""), str(am.get("name") or ""))
+
     return models, ""
 
 

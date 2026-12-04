@@ -995,17 +995,22 @@ print('{"ok": true}')
     assert npx_body["checks"]["agent"]["command"][0] == "python3"
     assert npx_body["checks"]["agent"]["command"][1:] == ["-u", str(mock_pi)]
 
-    # 6. Verify ACP model list discovery from session/new configOptions
+    # 6. Verify ACP model list discovery from configOptions and models.availableModels (strict init-before-session/new)
     mock_acp = tmp_path / "mock-acp.py"
     mock_acp.write_text(
         """#!/usr/bin/env python3
 import json, sys
+initialized = False
 for line in sys.stdin:
     req = json.loads(line)
     rid = req.get("id")
     if req.get("method") == "initialize":
+        initialized = True
         print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1}}), flush=True)
     elif req.get("method") == "session/new":
+        if not initialized:
+            print(json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": -32600, "message": "not initialized"}}), flush=True)
+            break
         print(json.dumps({
             "jsonrpc": "2.0",
             "id": rid,
@@ -1016,9 +1021,13 @@ for line in sys.stdin:
                     "category": "model",
                     "options": [
                         {"value": "deepseek/deepseek-flash", "name": "deepseek-flash"},
-                        {"value": "gpt-5", "name": "gpt-5"},
                     ],
                 }],
+                "models": {
+                    "availableModels": [
+                        {"modelId": "gpt-6.2-sol[medium]", "name": "6.2 Sol (medium)"},
+                    ],
+                },
             },
         }), flush=True)
         break
@@ -1046,4 +1055,4 @@ for line in sys.stdin:
     assert acp_models_body["available_models"][0]["provider"] == "deepseek"
     assert acp_models_body["available_models"][0]["model"] == "deepseek-flash"
     assert acp_models_body["available_models"][1]["provider"] == ""
-    assert acp_models_body["available_models"][1]["model"] == "gpt-5"
+    assert acp_models_body["available_models"][1]["model"] == "gpt-6.2-sol[medium]"
