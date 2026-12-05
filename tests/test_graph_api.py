@@ -149,7 +149,7 @@ def test_auto_materializes_shared_entity_draft_relations_and_respects_delete(tmp
 
 def test_extraction_suggested_relations_validate_and_apply_as_draft(tmp_path: Path) -> None:
     from kb_cli.core.extraction.validator import validate_candidate
-    from kb_cli.core.extraction.worker import _apply_suggested_relations
+    from kb_cli.core.extraction.publication import _apply_suggested_relations
 
     ws, doc_ids = _setup_workspace(tmp_path)
     candidate = {

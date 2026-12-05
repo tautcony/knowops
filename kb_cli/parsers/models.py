@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 
 @dataclass
@@ -88,4 +88,5 @@ class ParsedUnit:
     assets: list[tuple[str, bytes]] = field(default_factory=list)
     source_section: str | None = None
     extra: dict[str, Any] = field(default_factory=dict)
+    body_format: Literal["markdown", "source_text"] = "markdown"
 

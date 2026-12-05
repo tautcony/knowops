@@ -37,6 +37,7 @@ def process_sync_chunk(
     scratch_parent.mkdir(exist_ok=True)
     with TemporaryDirectory(prefix="sync-chunk-", dir=scratch_parent) as work_dir:
         staging_root = Path(work_dir)
+        source_item_updates: dict[str, dict[str, Any]] = {}
         ingest_rep = ingest_items(
             root,
             source_id=source_id,
@@ -44,9 +45,14 @@ def process_sync_chunk(
             staging_root=staging_root,
             defer_deprecation=True,
             save_state=False,
+            source_item_updates=source_item_updates,
         )
         norm_rep = normalize_items(root, doc_ids=set(ingest_rep["doc_ids"]), staging_root=staging_root)
         with workspace_lock(root, exclusive=True):
+            state = load_sync_state(root)
+            for sid, items in source_item_updates.items():
+                state["sources"][sid]["items"].update(items)
+            save_sync_state(root, state)
             meta_rep = apply_meta_items(
                 root,
                 doc_ids=set(norm_rep["doc_ids"]),
@@ -54,19 +60,6 @@ def process_sync_chunk(
                 mark_committing=True,
                 validate=True,
             )
-            if ingest_rep["failed"]:
-                failed_paths = {f["path"]: f["error"] for f in ingest_rep["failed"]}
-                state = load_sync_state(root)
-                for sid, src_state in (state.get("sources") or {}).items():
-                    if source_id is not None and sid != source_id:
-                        continue
-                    for skey in source_keys:
-                        item = (src_state.get("items") or {}).get(skey)
-                        if item and item.get("rel_path") in failed_paths:
-                            item["status"] = "failed"
-                            item["error"] = failed_paths[item["rel_path"]]
-                            item["updated_at"] = utc_now_iso()
-                save_sync_state(root, state)
         validation = meta_rep.pop("validation")
         return {
             "ingest": ingest_rep,
@@ -284,9 +277,8 @@ def run_pipeline(
         deprecated = 0
         for src_state in sources.values():
             for item in (src_state.get("items") or {}).values():
-                if item.get("status") == "deleted" and item.get("deprecation_pending"):
-                    apply_pending_deprecation(root, item)
-                    deprecated += 1
+                if item.get("deprecation_pending") and (item.get("status") == "deleted" or item.get("is_split_parent")):
+                    deprecated += apply_pending_deprecation(root, item)
         meta_rep["deprecated"] = deprecated
         if failed_count and not (meta_rep["updated"] or meta_rep["proposed"] or deprecated):
             raise KBError(code="INGEST_FAILED", message=f"{failed_count} input file(s) failed to parse.", details=result)

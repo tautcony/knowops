@@ -88,9 +88,17 @@ def _validate_tag_list(
         return
     for idx, entry in enumerate(values):
         if isinstance(entry, dict):
-            if not str(entry.get("tag") or "").strip():
+            if not isinstance(entry.get("tag"), str) or not entry["tag"].strip():
                 errors.append(f"{field}[{idx}]: object form requires a non-empty 'tag'.")
                 continue
+            confidence = entry.get("confidence")
+            if confidence is not None and (type(confidence) not in (int, float) or not 0 <= confidence <= 1):
+                errors.append(f"{field}[{idx}].confidence: must be a number from 0 to 1.")
+            if (reason := entry.get("reason")) is not None:
+                if not isinstance(reason, str):
+                    errors.append(f"{field}[{idx}].reason: must be a string.")
+                elif detect_unredacted_secrets(reason):
+                    errors.append(f"{field}[{idx}].reason: unredacted secret detected.")
         elif not isinstance(entry, str):
             errors.append(f"{field}[{idx}]: must be a string or {{tag, confidence, reason}} object.")
             continue
@@ -117,8 +125,8 @@ def _validate_relation_list(values: Any, field: str, errors: list[str]) -> None:
         rel_type = str(entry.get("type") or "").strip()
         if rel_type not in VALID_RELATION_TYPES:
             errors.append(f"{ep}.type: invalid relation type '{rel_type}'.")
-        target = str(entry.get("target_doc_id") or "").strip()
-        if not target:
+        target = entry.get("target_doc_id")
+        if not isinstance(target, str) or not target.strip():
             errors.append(f"{ep}.target_doc_id: must be a non-empty string.")
         elif detect_unredacted_secrets(target):
             errors.append(f"{ep}.target_doc_id: unredacted secret detected.")
@@ -158,6 +166,8 @@ def validate_candidate(
     candidate: dict[str, Any],
     inputs_map: dict[str, list[str]],
     taxonomy: dict[str, Any] | None = None,
+    *,
+    require_evidence: bool = True,
 ) -> list[str]:
     """Validate candidate JSON against evidence snapshots, tag rules, and redaction rules.
 
@@ -169,6 +179,8 @@ def validate_candidate(
     errors: list[str] = []
     if not isinstance(candidate, dict):
         return ["Candidate output must be a JSON object."]
+    if candidate.get("schema_version", "1.0") != "1.0":
+        return ["Unsupported extraction candidate schema_version. Expected '1.0'."]
 
     items = candidate.get("items")
     if not isinstance(items, list) or len(items) == 0:
@@ -183,51 +195,46 @@ def validate_candidate(
             errors.append(f"{prefix}: item must be an object.")
             continue
         kind = item.get("kind")
-        if kind not in _VALID_KINDS:
+        if not isinstance(kind, str) or kind not in _VALID_KINDS:
             errors.append(f"{prefix}: invalid kind '{kind}', expected one of {sorted(_VALID_KINDS)}.")
-        title = str(item.get("title") or "").strip()
-        content = str(item.get("content") or item.get("body") or "").strip()
-        if not title:
-            errors.append(f"{prefix}: missing non-empty 'title'.")
-        if not content:
-            errors.append(f"{prefix}: missing non-empty 'content'.")
-
+        title = item.get("title")
+        content = item.get("content", item.get("body"))
         for field_name, text_val in (("title", title), ("content", content)):
+            if not isinstance(text_val, str) or not text_val.strip():
+                errors.append(f"{prefix}: missing non-empty string '{field_name}'.")
+                continue
             leaks = detect_unredacted_secrets(text_val)
             if leaks:
                 errors.append(f"{prefix}.{field_name}: unredacted secret detected ({leaks[0].rule_type}).")
 
         _validate_tag_list(item.get("tags"), f"{prefix}.tags", taxonomy, errors)
 
-        evidences = item.get("evidences") or []
-        if kind in ("fact", "conflict") and (not isinstance(evidences, list) or len(evidences) == 0):
-            errors.append(f"{prefix}: '{kind}' requires at least one evidence citation.")
-            continue
+        evidences = item.get("evidences", [])
         if not isinstance(evidences, list):
             errors.append(f"{prefix}: 'evidences' must be a list.")
             continue
+        if require_evidence and kind in ("fact", "conflict") and not evidences:
+            errors.append(f"{prefix}: '{kind}' requires at least one evidence citation.")
 
         for e_idx, ev in enumerate(evidences):
             ep = f"{prefix}.evidences[{e_idx}]"
             if not isinstance(ev, dict):
                 errors.append(f"{ep}: evidence must be an object.")
                 continue
-            input_id = str(ev.get("input_id") or "").strip()
-            if input_id not in inputs_map:
+            input_id = ev.get("input_id")
+            if not isinstance(input_id, str) or input_id not in inputs_map:
                 errors.append(f"{ep}: unknown input_id '{input_id}'.")
                 continue
             lines = inputs_map[input_id]
-            try:
-                s_line = int(ev.get("start_line", 0))
-                e_line = int(ev.get("end_line", 0))
-            except Exception:
+            s_line, e_line = ev.get("start_line"), ev.get("end_line")
+            if type(s_line) is not int or type(e_line) is not int:
                 errors.append(f"{ep}: start_line and end_line must be integers.")
                 continue
             if s_line < 1 or e_line < s_line or e_line > len(lines):
                 errors.append(f"{ep}: line range {s_line}-{e_line} out of bounds for '{input_id}' (1-{len(lines)}).")
                 continue
-            quote = str(ev.get("quote") or "").strip()
-            if not quote:
+            quote = ev.get("quote")
+            if not isinstance(quote, str) or not quote.strip():
                 errors.append(f"{ep}: missing non-empty 'quote'.")
                 continue
             slice_text = "\n".join(lines[s_line - 1 : e_line])
@@ -244,8 +251,10 @@ def assert_valid_candidate(
     candidate: dict[str, Any],
     inputs_map: dict[str, list[str]],
     taxonomy: dict[str, Any] | None = None,
+    *,
+    require_evidence: bool = True,
 ) -> None:
-    errs = validate_candidate(candidate, inputs_map, taxonomy)
+    errs = validate_candidate(candidate, inputs_map, taxonomy, require_evidence=require_evidence)
     if errs:
         raise KBError(
             code="EXTRACTMENT_VALIDATION_FAILED",

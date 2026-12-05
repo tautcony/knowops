@@ -14,10 +14,12 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from kb_cli.core.config import load_config, load_taxonomy
+from kb_cli.core.envelope import KBError
 from kb_cli.core.doc_utils import find_doc_dir, sha256_text, utc_now_iso
-from kb_cli.core.extraction.profiles import list_extraction_skills, resolve_profile, resolve_profile_skills
+from kb_cli.core.extraction.profiles import list_extraction_skills, resolve_profile
 from kb_cli.core.extraction.queue import (
     _create_job_snapshot,
+    cancel_job,
     claim_next_job,
     record_job_event,
     renew_lease,
@@ -30,16 +32,14 @@ from kb_cli.core.extraction.queue import (
 )
 from kb_cli.core.extraction.references import prepare_job_references
 from kb_cli.core.extraction.validator import assert_valid_candidate, load_snapshot_inputs
-from kb_cli.core.extraction.worker import apply_validated_candidate
+from kb_cli.core.extraction.publication import apply_validated_candidate, recover_published_extraction
 from kb_cli.core.lock import workspace_lock
 from kb_cli.core.extraction.state import compute_base_fingerprint, strip_extraction_section
 from kb_cli.core.pricing import calculate_job_cost, load_pricing_state
-from kb_cli.core.search.index import _compute_llm_processing_state
+from kb_cli.core.extraction.state import is_extraction_current_for_profile
 from kb_cli.web.extraction_store import (
     ACTIVE_JOB_STATUSES,
     append_job_event,
-    compute_profile_version,
-    extraction_job_dir,
     get_latest_worker_heartbeat,
     get_worker_groups_snapshot,
     new_job_id,
@@ -184,41 +184,6 @@ def _resolve_profile_id(
     return scn_cfg.get("extraction_profile")
 
 
-def _snapshot_job_inputs(
-    root: Path,
-    *,
-    job_id: str,
-    ddir: Path,
-    meta: dict[str, Any],
-    profile_id: str,
-    profile: dict[str, Any],
-    skills_contents: dict[str, str],
-    reference_doc_ids: list[str],
-) -> Path:
-    jdir = extraction_job_dir(root, job_id)
-    jdir.mkdir(parents=True, exist_ok=True)
-    md_text = (ddir / "doc.md").read_text(encoding="utf-8") if (ddir / "doc.md").is_file() else ""
-    (jdir / "input.md").write_text(md_text, encoding="utf-8")
-    (jdir / "input.meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-    (jdir / "profile.json").write_text(
-        json.dumps({"profile_id": profile_id, **profile}, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    if skills_contents:
-        sdir = jdir / "skills"
-        sdir.mkdir(parents=True, exist_ok=True)
-        for sid, scontent in skills_contents.items():
-            (sdir / f"{sid}.md").write_text(scontent, encoding="utf-8")
-    if reference_doc_ids:
-        refs = []
-        for rdoc_id in reference_doc_ids:
-            rddir = find_doc_dir(root, rdoc_id)
-            if rddir and (rddir / "doc.md").is_file():
-                refs.append({"doc_id": rdoc_id, "content": (rddir / "doc.md").read_text(encoding="utf-8")})
-        (jdir / "references.json").write_text(json.dumps(refs, ensure_ascii=False, indent=2), encoding="utf-8")
-    return jdir
-
-
 @router.get("/profiles")
 def api_get_profiles(request: Request) -> dict[str, Any]:
     root = _root(request)
@@ -304,6 +269,10 @@ def api_worker_claim(request: Request, body: WorkerClaimBody) -> dict[str, Any]:
     upsert_worker_heartbeat(root, body.worker_id, status="active", active_job_id=job_id)
     sdir = snapshot_dir(root, job_id)
     try:
+        if job["phase"] == "index" or job["attempt"] > 1:
+            with workspace_lock(root, exclusive=True):
+                if recover_published_extraction(root, job) is not None:
+                    return {"job": None}
         prepare_job_references(root, job=job)
         profile_file = sdir / "profile.json"
         profile_meta = (
@@ -517,7 +486,6 @@ def api_submit_jobs(
         cfg = load_config(root)
         taxonomy = load_taxonomy(root)
         profiles = (cfg.get("extraction") or {}).get("profiles") or {}
-        all_skills = {s["skill_id"]: s["content"] for s in _list_available_skills(root)}
 
         results: list[dict[str, Any]] = []
         single_doc_mode = len(body.docs) == 1
@@ -571,12 +539,6 @@ def api_submit_jobs(
                 continue
 
             raw_md = (ddir / "doc.md").read_text(encoding="utf-8") if (ddir / "doc.md").is_file() else ""
-            # Check already_current when mode == submit
-            llm_state = _compute_llm_processing_state(meta, raw_md, doc_dir=ddir)
-            if body.mode == "submit" and llm_state == "current":
-                results.append({"doc_id": ref.doc_id, "outcome": "already_current", "llm_processing_state": llm_state})
-                continue
-
             pid = _resolve_profile_id(meta, body.profile_id, taxonomy)
             if not pid:
                 results.append({"doc_id": ref.doc_id, "outcome": "no_profile", "message": "No extraction profile configured for this document."})
@@ -587,16 +549,22 @@ def api_submit_jobs(
                 results.append({"doc_id": ref.doc_id, "outcome": "profile_not_found", "profile_id": pid})
                 continue
 
-            profile = profiles[pid]
-            skill_ids = resolve_profile_skills(profile.get("skills"))
-            skills_contents = {sid: all_skills.get(sid, "") for sid in skill_ids}
-            prof_obj = resolve_profile(
+            profile = resolve_profile(
                 root,
                 category=str(meta.get("category") or ""),
                 scenario=str(meta.get("scenario") or ""),
                 explicit_profile=pid,
             )
-            prof_ver = prof_obj.profile_version if prof_obj is not None else compute_profile_version(profile, skills_contents)
+            if profile is None:
+                results.append({"doc_id": ref.doc_id, "outcome": "no_profile"})
+                continue
+            prof_ver = profile.profile_version
+            if body.mode == "submit" and is_extraction_current_for_profile(
+                meta, raw_md, doc_dir=ddir, profile_id=pid, profile_version=prof_ver,
+            ):
+                results.append({"doc_id": ref.doc_id, "outcome": "already_current", "llm_processing_state": "current"})
+                continue
+
             base_md, _ = strip_extraction_section(raw_md)
             base_fp = compute_base_fingerprint(
                 category=str(meta.get("category") or ""),
@@ -606,29 +574,16 @@ def api_submit_jobs(
             )
 
             job_id = new_job_id()
-            if prof_obj is not None:
-                snap_dir = _create_job_snapshot(
-                    root,
-                    job_id=job_id,
-                    doc_id=ref.doc_id,
-                    meta=meta,
-                    base_md=base_md,
-                    ref_doc_ids=body.reference_doc_ids,
-                    profile=prof_obj,
-                )
-            else:
-                snap_dir = _snapshot_job_inputs(
-                    root,
-                    job_id=job_id,
-                    ddir=ddir,
-                    meta=meta,
-                    profile_id=pid,
-                    profile=profile,
-                    skills_contents=skills_contents,
-                    reference_doc_ids=body.reference_doc_ids,
-                )
+            snap_dir = _create_job_snapshot(
+                root,
+                job_id=job_id,
+                doc_id=ref.doc_id,
+                meta=meta,
+                base_md=base_md,
+                ref_doc_ids=body.reference_doc_ids,
+                profile=profile,
+            )
             now = utc_now_iso()
-            max_attempts = int(profile.get("max_attempts", 3))
             conn.execute(
                 """
                 INSERT INTO extraction_jobs (
@@ -645,7 +600,7 @@ def api_submit_jobs(
                     pid,
                     prof_ver,
                     body.mode,
-                    max_attempts,
+                    profile.max_attempts,
                     now,
                     json.dumps(body.reference_doc_ids, ensure_ascii=False),
                     str(snap_dir),
@@ -793,23 +748,9 @@ def api_retry_job(request: Request, job_id: str) -> dict[str, Any]:
 
 @router.post("/jobs/{job_id}/cancel")
 def api_cancel_job(request: Request, job_id: str) -> dict[str, Any]:
-    root = _root(request)
-    conn = open_jobs_db(root)
     try:
-        row = conn.execute("SELECT * FROM extraction_jobs WHERE job_id = ?", (job_id,)).fetchone()
-        if not row:
-            raise HTTPException(status_code=404, detail={"code": "JOB_NOT_FOUND", "message": f"Job '{job_id}' not found."})
-        if row["status"] in ("succeeded", "cancelled", "failed", "superseded"):
-            raise HTTPException(
-                status_code=409,
-                detail={"code": "JOB_ALREADY_TERMINAL", "message": f"Job '{job_id}' is already '{row['status']}'."},
-            )
-        conn.execute(
-            "UPDATE extraction_jobs SET status = 'cancelled', phase = 'cancelled', finished_at = ? WHERE job_id = ?",
-            (utc_now_iso(), job_id),
-        )
-        append_job_event(conn, job_id, phase="cancelled", event_type="cancelled", message="Job cancelled via Web UI.")
-        conn.commit()
-        return {"ok": True, "job_id": job_id, "status": "cancelled"}
-    finally:
-        conn.close()
+        result = cancel_job(_root(request), job_id, reject_terminal=True)
+    except KBError as exc:
+        status = 404 if exc.code == "JOB_NOT_FOUND" else 409
+        raise HTTPException(status_code=status, detail={"code": exc.code, "message": exc.message}) from exc
+    return {"ok": True, "job_id": job_id, "status": result["status"]}

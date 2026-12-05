@@ -29,7 +29,8 @@ from kb_cli.core.extraction.state import (
 from kb_cli.core.envelope import EXIT_ERROR, KBError
 from kb_cli.core.tags import dedupe, effective_tags, normalize_tag, tag_namespace
 from kb_cli.parsers import ensure_builtin_parsers_registered
-from kb_cli.parsers.base import get_parser
+from kb_cli.parsers.base import require_parser
+from kb_cli.parsers.models import ParserContext
 
 
 def index_db_path(root: Path) -> Path:
@@ -238,18 +239,27 @@ def _extract_code_from_doc_or_staging(root: Path, ddir: Path) -> tuple[list[dict
     taxonomy = load_taxonomy(root)
     parser_name = resolve_parser_name(taxonomy, meta.get("category", ""), meta.get("scenario", ""), file_path)
     ensure_builtin_parsers_registered()
-    parser = get_parser(parser_name)
-    if parser is None or not hasattr(parser, "_fn") or getattr(parser, "_mode", None) != "code":
-        return [], [], repo_id
-
-    pr = parser._fn(
+    parser = require_parser(parser_name)
+    units = parser.parse_source_text(
         code_text,
-        doc_id=did,
-        repo_id=repo_id,
-        commit_sha=commit_sha,
-        file_path=file_path,
+        ParserContext(
+            root=root,
+            doc_id=did,
+            source_id=repo_id,
+            source_type=str(src.get("source_type") or "local_dir"),
+            source_key=str(src.get("source_key") or ""),
+            rel_path=file_path,
+            category=meta["category"],
+            scenario=meta["scenario"],
+            commit_sha=commit_sha,
+        ),
     )
-    return [asdict(s) for s in pr.symbols], [asdict(e) for e in pr.edges], repo_id
+    source_section = src.get("source_section")
+    matching = (unit for unit in units if (unit.source_section or unit.sub_key) == source_section)
+    unit = units[0] if len(units) == 1 else next(matching, None)
+    if unit is None:
+        return [], [], repo_id
+    return [asdict(s) for s in unit.symbols], [asdict(e) for e in unit.edges], repo_id
 
 
 _RESOLVABLE_EDGE_TYPES = ("calls", "imports", "extends", "implements", "reads_table", "writes_table")

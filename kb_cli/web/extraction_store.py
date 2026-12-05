@@ -10,101 +10,20 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from kb_cli.core.doc_utils import sha256_text, utc_now_iso
+from kb_cli.core.doc_utils import utc_now_iso
 
-EXTRACTION_JOBS_DDL = """
-PRAGMA journal_mode=WAL;
-PRAGMA busy_timeout=30000;
-
-CREATE TABLE IF NOT EXISTS extraction_jobs (
-    job_id          TEXT PRIMARY KEY,
-    doc_id          TEXT NOT NULL,
-    base_revision   INTEGER NOT NULL,
-    base_fingerprint TEXT NOT NULL,
-    profile_id      TEXT NOT NULL,
-    profile_version TEXT NOT NULL,
-    mode            TEXT NOT NULL DEFAULT 'submit',
-    status          TEXT NOT NULL,
-    phase           TEXT NOT NULL DEFAULT 'queued',
-    attempt         INTEGER NOT NULL DEFAULT 0,
-    max_attempts    INTEGER NOT NULL DEFAULT 3,
-    available_at    TEXT NOT NULL DEFAULT '',
-    lease_token     TEXT,
-    lease_expires_at TEXT,
-    heartbeat_at    TEXT,
-    submitted_at    TEXT NOT NULL,
-    started_at      TEXT,
-    finished_at     TEXT,
-    error_code      TEXT,
-    error_message   TEXT,
-    snapshot_dir    TEXT NOT NULL,
-    candidate_path  TEXT,
-    model           TEXT,
-    usage_json      TEXT,
-    idempotency_key TEXT,
-    parent_job_id   TEXT,
-    ref_doc_ids_json TEXT NOT NULL DEFAULT '[]'
-);
-
-CREATE UNIQUE INDEX IF NOT EXISTS idx_active_doc_job
-    ON extraction_jobs(doc_id)
-    WHERE status IN ('queued', 'running', 'pending_merge');
-
-CREATE INDEX IF NOT EXISTS idx_jobs_status_avail
-    ON extraction_jobs(status, available_at, submitted_at);
-
-CREATE TABLE IF NOT EXISTS job_events (
-    event_id        INTEGER PRIMARY KEY AUTOINCREMENT,
-    job_id          TEXT NOT NULL,
-    phase           TEXT NOT NULL,
-    event_type      TEXT NOT NULL,
-    message         TEXT NOT NULL,
-    payload_json    TEXT NOT NULL DEFAULT '{}',
-    created_at      TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_job_events_job
-    ON job_events(job_id, event_id);
-
-CREATE TABLE IF NOT EXISTS idempotency_keys (
-    idempotency_key TEXT PRIMARY KEY,
-    request_hash    TEXT NOT NULL,
-    status_code     INTEGER NOT NULL,
-    response_json   TEXT NOT NULL,
-    created_at      TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS worker_heartbeats (
-    worker_id       TEXT PRIMARY KEY,
-    last_heartbeat  TEXT NOT NULL,
-    status          TEXT NOT NULL DEFAULT 'idle',
-    active_job_id   TEXT,
-    meta_json       TEXT NOT NULL DEFAULT '{}'
-);
-"""
+from kb_cli.core.extraction.queue import open_jobs_db as _open_core_jobs_db
 
 ACTIVE_JOB_STATUSES = ("queued", "running", "pending_merge")
-
-
-def jobs_db_path(root: Path) -> Path:
-    return root / ".kb-cli" / "jobs.sqlite"
 
 
 def extraction_job_dir(root: Path, job_id: str) -> Path:
     return root / ".kb-cli" / "extract" / job_id
 
 
-from kb_cli.core.db import migrate_jobs_db
-
-
 def open_jobs_db(root: Path) -> sqlite3.Connection:
-    db_path = jobs_db_path(root)
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path), timeout=30.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout = 30000;")
-    conn.executescript(EXTRACTION_JOBS_DDL)
-    migrate_jobs_db(conn)
+    conn = _open_core_jobs_db(root)
+    conn.isolation_level = "DEFERRED"
     return conn
 
 
@@ -166,11 +85,6 @@ def append_job_event(
 
 def new_job_id() -> str:
     return f"enh_{uuid.uuid4().hex[:12]}"
-
-
-def compute_profile_version(profile: dict[str, Any], skills_contents: dict[str, str]) -> str:
-    payload = json.dumps({"profile": profile, "skills": skills_contents}, sort_keys=True, ensure_ascii=False)
-    return sha256_text(payload)[:16]
 
 
 def get_latest_worker_heartbeat(conn: sqlite3.Connection) -> dict[str, Any] | None:

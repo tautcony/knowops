@@ -218,6 +218,8 @@ def normalize_doc_payload(payload: dict[str, Any]) -> str:
 
     if category == "code":
         return _render_code_doc(payload)
+    if payload.get("body_format") == "markdown":
+        return normalize_markdown_body(payload["redacted_text"], title)
     if payload.get("markdown_body"):
         return normalize_markdown_body(payload["markdown_body"], title)
     if ext == ".md":

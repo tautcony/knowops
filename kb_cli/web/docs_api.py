@@ -19,15 +19,12 @@ from kb_cli.core.search.codegraph import get_doc_codegraph, query_codegraph, sug
 from kb_cli.core.config import load_config, load_taxonomy
 from kb_cli.core.doc_utils import find_doc_dir, sha256_text, utc_now_iso
 from kb_cli.core.extraction.state import (
-    compute_base_fingerprint,
-    compute_extraction_output_hash,
     strip_extraction_section,
 )
-from kb_cli.core.extraction.tagging import apply_suggested_tags
+from kb_cli.core.extraction.publication import merge_extraction_job
 from kb_cli.core.extraction.validator import render_extraction_section
 from kb_cli.core.envelope import KBError
 from kb_cli.core.db import index_db_file, open_index_db
-from kb_cli.core.extraction.references import cited_references, reference_dependency_problems
 from kb_cli.core.search.index import _compute_llm_processing_state, run_index
 from kb_cli.core.lock import workspace_lock
 from kb_cli.core.pipeline.merge_review import merge_doc, set_review_status
@@ -52,7 +49,7 @@ from kb_cli.web.sync_jobs import (
     start_sync_job_background,
 )
 from kb_cli.core.pipeline.validate import validate_docs
-from kb_cli.web.extraction_store import append_job_event, extraction_job_dir, open_jobs_db, row_to_job
+from kb_cli.web.extraction_store import extraction_job_dir, open_jobs_db, row_to_job
 
 EXTRACTMENT_START = "<!-- kb-cli:extraction:start -->"
 EXTRACTMENT_END = "<!-- kb-cli:extraction:end -->"
@@ -135,80 +132,6 @@ def _strip_extraction_block(md_text: str) -> str:
         re.MULTILINE,
     )
     return pattern.sub("", md_text).rstrip()
-
-
-def _parse_extraction_markdown_items(ext_md: str) -> list[dict[str, Any]]:
-    """Parse edited extraction.md back into structured knowledge card items."""
-    kind_by_heading = {
-        "业务规则与约束": "fact",
-        "资料冲突": "conflict",
-        "待确认项": "open_question",
-    }
-    items: list[dict[str, Any]] = []
-    current_kind = "fact"
-    current_item: dict[str, Any] | None = None
-    fallback_lines: list[str] = []
-
-    for raw_line in ext_md.splitlines():
-        line = raw_line.rstrip()
-        stripped = line.strip()
-        if not stripped or stripped in (EXTRACTMENT_START, EXTRACTMENT_END):
-            continue
-        if stripped.startswith("## "):
-            continue
-        if stripped.startswith("> 任务 "):
-            continue
-        if stripped.startswith("### "):
-            heading = stripped[4:].strip()
-            current_kind = kind_by_heading.get(heading, current_kind)
-            current_item = None
-            continue
-
-        item_match = re.match(r"^-\s+\*\*(.+?)\*\*[：:]\s*(.*)$", stripped)
-        if item_match:
-            current_item = {
-                "kind": current_kind,
-                "title": item_match.group(1).strip(),
-                "content": item_match.group(2).strip(),
-                "evidences": [],
-            }
-            items.append(current_item)
-            continue
-
-        ev_match = re.match(
-            r'^\s+-\s*依据[：:]\s*`?([^`\s]+)`?\s+L(\d+)-L(\d+)\s*[—\-]+\s*"(.*)"\s*$',
-            line,
-        )
-        if ev_match and current_item is not None:
-            current_item["evidences"].append(
-                {
-                    "input_id": ev_match.group(1),
-                    "start_line": int(ev_match.group(2)),
-                    "end_line": int(ev_match.group(3)),
-                    "quote": ev_match.group(4),
-                }
-            )
-            continue
-
-        if current_item is not None and not stripped.startswith("- "):
-            current_item["content"] = (
-                f"{current_item['content']}\n{stripped}".strip()
-                if current_item["content"]
-                else stripped
-            )
-        else:
-            fallback_lines.append(stripped)
-
-    if not items and fallback_lines:
-        items.append(
-            {
-                "kind": "fact",
-                "title": "人工合并结果",
-                "content": "\n".join(fallback_lines),
-                "evidences": [],
-            }
-        )
-    return items
 
 
 def _assert_no_secrets(text: str) -> None:
@@ -1139,172 +1062,35 @@ def api_merge_doc(request: Request, doc_id: str, body: DocMergeRequest) -> dict[
                 )
             conn = open_jobs_db(root)
             try:
-                row = conn.execute("SELECT * FROM extraction_jobs WHERE job_id = ? AND doc_id = ?", (body.job_id, doc_id)).fetchone()
-                if not row:
-                    raise HTTPException(status_code=404, detail={"code": "JOB_NOT_FOUND", "message": f"Job '{body.job_id}' not found for '{doc_id}'."})
-                if row["status"] != "pending_merge":
-                    raise HTTPException(status_code=409, detail={"code": "JOB_NOT_PENDING_MERGE", "message": f"Job '{body.job_id}' is in status '{row['status']}'."})
-
-                if body.action in ("keep_human", "reject_candidate"):
-                    conn.execute(
-                        "UPDATE extraction_jobs SET status = 'cancelled', phase = 'rejected', finished_at = ? WHERE job_id = ?",
-                        (utc_now_iso(), body.job_id),
-                    )
-                    append_job_event(conn, body.job_id, phase="rejected", event_type="cancelled", message="Candidate rejected by user.")
-                    conn.commit()
-                    return {"ok": True, "doc_id": doc_id, "job_id": body.job_id, "action": "reject_candidate", "revision": current_rev}
-
-                base_md = md_path.read_text(encoding="utf-8") if md_path.is_file() else ""
-                clean_base, _ = strip_extraction_section(base_md)
-                cur_fp = compute_base_fingerprint(
-                    category=str(meta.get("category") or ""),
-                    scenario=str(meta.get("scenario") or ""),
-                    source_content_hash=str((meta.get("source") or {}).get("content_hash") or ""),
-                    base_md=clean_base,
-                )
-                if cur_fp != row["base_fingerprint"]:
-                    conn.execute(
-                        """
-                        UPDATE extraction_jobs
-                        SET status = 'superseded', phase = 'publish', error_code = 'VERSION_CONFLICT',
-                            error_message = ?, finished_at = ?
-                        WHERE job_id = ?
-                        """,
-                        ("Base document changed while extraction job was pending merge.", utc_now_iso(), body.job_id),
-                    )
-                    append_job_event(
-                        conn,
-                        body.job_id,
-                        phase="publish",
-                        event_type="superseded",
-                        message="Base document fingerprint changed; marked superseded.",
-                    )
-                    conn.commit()
-                    raise HTTPException(
-                        status_code=409,
-                        detail={
-                            "code": "VERSION_CONFLICT",
-                            "message": f"Extraction job '{body.job_id}' is superseded because base document '{doc_id}' changed.",
-                            "job_id": body.job_id,
-                            "reason": "base_fingerprint_mismatch",
-                        },
-                    )
-
-                if body.action == "custom" and body.merged_content is not None:
-                    merged_md = body.merged_content
-                else:
-                    resolved = _resolve_job_candidate_markdown(
-                        root,
-                        doc_id=doc_id,
-                        job=row_to_job(row),
-                        base_md=base_md,
-                    )
-                    if resolved is None:
-                        raise HTTPException(status_code=404, detail={"code": "CANDIDATE_NOT_FOUND", "message": "Extraction candidate file not found."})
-                    merged_md = resolved
-
-                _assert_no_secrets(merged_md)
-                _, extracted_part = strip_extraction_section(merged_md)
-                ext_only_md = (extracted_part or merged_md).rstrip() + "\n"
-
-                sdir = Path(row["snapshot_dir"]) if row["snapshot_dir"] else extraction_job_dir(root, body.job_id)
-                cand_json = sdir / "candidate.validated.json"
-                c_data = json.loads(cand_json.read_text(encoding="utf-8")) if cand_json.is_file() else {}
-                cited = cited_references(root, sdir, c_data) if c_data else []
-                if cited:
-                    ref_problems = reference_dependency_problems(root, cited)
-                    if ref_problems:
-                        affected = sorted({str(item["doc_id"]) for item in ref_problems})
-                        conn.execute(
-                            """
-                            UPDATE extraction_jobs
-                            SET status = 'superseded', phase = 'publish', error_code = 'REFERENCE_VERSION_CONFLICT',
-                                error_message = ?, finished_at = ?
-                            WHERE job_id = ?
-                            """,
-                            (
-                                f"Cited reference document(s) changed or unavailable: {', '.join(affected)}.",
-                                utc_now_iso(),
-                                body.job_id,
-                            ),
-                        )
-                        append_job_event(
-                            conn,
-                            body.job_id,
-                            phase="publish",
-                            event_type="superseded",
-                            message=f"Cited reference version changed; marked superseded ({', '.join(affected)}).",
-                            payload={"references": ref_problems},
-                        )
-                        conn.commit()
-                        raise HTTPException(
-                            status_code=409,
-                            detail={
-                                "code": "REFERENCE_VERSION_CONFLICT",
-                                "message": f"Extraction job '{body.job_id}' cites reference document(s) that changed: {', '.join(affected)}.",
-                                "job_id": body.job_id,
-                                "references": ref_problems,
-                            },
-                        )
-
-                previous_refs = ((meta.get("extraction") or {}).get("last_applied") or {}).get("references")
-                stored_refs = cited if (c_data or not isinstance(previous_refs, list)) else previous_refs
-
-                new_rev = current_rev + 1
-                meta.setdefault("governance", {})["revision"] = new_rev
-                meta["governance"]["update_state"] = "needs_review" if meta["governance"].get("status") == "published" else meta["governance"].get("update_state", "synced")
-                meta["sections"] = extract_sections(clean_base)
-                applied_at = utc_now_iso()
-                enh = meta.setdefault("extraction", {})
-                enh["last_applied"] = {
-                    "job_id": body.job_id,
-                    "profile_id": row["profile_id"],
-                    "profile_version": row["profile_version"],
-                    "base_fingerprint": row["base_fingerprint"],
-                    "base_revision": new_rev,
-                    "base_content_hash": (meta.get("source") or {}).get("content_hash"),
-                    "output_hash": compute_extraction_output_hash(ext_only_md),
-                    "applied_at": applied_at,
-                    "references": stored_refs,
-                }
-                if clean_base != base_md:
-                    _atomic_write_text(md_path, clean_base)
-                _atomic_write_text(ddir / "extraction.md", ext_only_md.rstrip() + "\n")
-                if body.action == "custom" and body.merged_content is not None:
-                    merged_items = _parse_extraction_markdown_items(ext_only_md)
-                else:
-                    merged_items = c_data.get("items") or []
-                if cand_json.is_file() or (body.action == "custom" and body.merged_content is not None):                    _atomic_write_text(
-                        ddir / "extraction.json",
-                        json.dumps(
-                            {
-                                "schema_version": str(c_data.get("schema_version") or "1.0"),
-                                "doc_id": doc_id,
-                                "job_id": body.job_id,
-                                "profile_id": row["profile_id"],
-                                "profile_version": row["profile_version"],
-                                "base_fingerprint": row["base_fingerprint"],
-                                "base_revision": new_rev,
-                                "applied_at": applied_at,
-                                "items": merged_items,
-                            },
-                            ensure_ascii=False,
-                            indent=2,
-                        ),
-                    )
-                if c_data:
-                    apply_suggested_tags(meta, c_data, load_taxonomy(root))
-                _atomic_write_json(meta_path, meta)
-                conn.execute(
-                    "UPDATE extraction_jobs SET status = 'succeeded', phase = 'published', finished_at = ? WHERE job_id = ?",
-                    (utc_now_iso(), body.job_id),
-                )
-                append_job_event(conn, body.job_id, phase="published", event_type="succeeded", message="Candidate merged via Web UI.")
-                conn.commit()
-                run_index(root, rebuild=False)
-                return {"ok": True, "doc_id": doc_id, "job_id": body.job_id, "action": body.action, "revision": new_rev}
+                row = conn.execute(
+                    "SELECT status FROM extraction_jobs WHERE job_id = ? AND doc_id = ?", (body.job_id, doc_id),
+                ).fetchone()
             finally:
                 conn.close()
+            if not row:
+                raise HTTPException(status_code=404, detail={"code": "JOB_NOT_FOUND", "message": f"Job '{body.job_id}' not found for '{doc_id}'."})
+            if row["status"] != "pending_merge":
+                raise HTTPException(status_code=409, detail={"code": "JOB_NOT_PENDING_MERGE", "message": f"Job '{body.job_id}' is in status '{row['status']}'."})
+            rejected = body.action in ("keep_human", "reject_candidate")
+            edited_markdown = body.merged_content if body.action == "custom" else None
+            try:
+                result = merge_extraction_job(
+                    root, doc_id=doc_id, job_id=body.job_id, expected_revision=body.expected_revision,
+                    reject=rejected, edited_markdown=edited_markdown,
+                )
+            except KBError as exc:
+                if exc.code == "CANDIDATE_NOT_FOUND":
+                    raise HTTPException(status_code=404, detail={"code": exc.code, "message": exc.message}) from exc
+                if exc.code != "VERSION_CONFLICT":
+                    raise
+                reason = exc.details.get("reason")
+                detail: dict[str, Any] = {"code": exc.code, "message": exc.message, "job_id": body.job_id}
+                if reason == "reference_version_mismatch":
+                    detail.update(code="REFERENCE_VERSION_CONFLICT", references=exc.details["reference_problems"])
+                else:
+                    detail["reason"] = reason
+                raise HTTPException(status_code=409, detail=detail) from exc
+            return {**result, "ok": True, "action": "reject_candidate" if rejected else body.action}
 
         # Upstream .proposed merge
         if body.action == "custom" and body.merged_content is not None:

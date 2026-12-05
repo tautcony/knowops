@@ -19,10 +19,10 @@ from kb_cli.core.extraction.profiles import resolve_profile, snapshot_profile_to
 from kb_cli.core.extraction.references import REFERENCE_MODE_AUTO, REFERENCE_MODE_EXPLICIT
 from kb_cli.core.extraction.state import (
     compute_base_fingerprint,
-    compute_llm_processing_state,
+    is_extraction_current_for_profile,
     strip_extraction_section,
 )
-from kb_cli.core.envelope import EXIT_ERROR, KBError
+from kb_cli.core.envelope import EXIT_ERROR, EXIT_MERGE_CONFLICT, KBError
 from kb_cli.core.redact import redact_text
 
 _JOBS_DDL = """
@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS extraction_jobs (
     phase           TEXT NOT NULL,
     attempt         INTEGER NOT NULL DEFAULT 0,
     max_attempts    INTEGER NOT NULL DEFAULT 3,
-    available_at    TEXT NOT NULL,
+    available_at    TEXT NOT NULL DEFAULT '',
     lease_token     TEXT,
     lease_expires_at TEXT,
     heartbeat_at    TEXT,
@@ -465,10 +465,6 @@ def submit_job(
     md_text = (ddir / "doc.md").read_text(encoding="utf-8")
     base_md, _ = strip_extraction_section(md_text)
 
-    if skip_if_current and not rerun:
-        if compute_llm_processing_state(meta, md_text, doc_dir=ddir) == "current":
-            return {"doc_id": doc_id, "accepted": False, "reason": "already_current"}
-
     profile = resolve_profile(
         root,
         category=str(meta.get("category") or ""),
@@ -477,6 +473,11 @@ def submit_job(
     )
     if profile is None:
         return {"doc_id": doc_id, "accepted": False, "reason": "no_profile"}
+
+    if skip_if_current and not rerun and is_extraction_current_for_profile(
+        meta, md_text, doc_dir=ddir, profile_id=profile.profile_id, profile_version=profile.profile_version,
+    ):
+        return {"doc_id": doc_id, "accepted": False, "reason": "already_current"}
 
     base_rev = int((meta.get("governance") or {}).get("revision", 1))
     base_fp = compute_base_fingerprint(
@@ -588,12 +589,12 @@ def claim_next_job(
 
         # Reclaim expired leases
         expired = conn.execute(
-            "SELECT job_id, attempt, max_attempts FROM extraction_jobs WHERE status = 'running' AND lease_expires_at < ?",
+            "SELECT job_id, phase, attempt, max_attempts FROM extraction_jobs WHERE status = 'running' AND lease_expires_at < ?",
             (now,),
         ).fetchall()
         for erow in expired:
             ejob_id = erow["job_id"]
-            if int(erow["attempt"]) >= int(erow["max_attempts"]):
+            if erow["phase"] != "index" and int(erow["attempt"]) >= int(erow["max_attempts"]):
                 conn.execute(
                     """
                     UPDATE extraction_jobs
@@ -608,7 +609,7 @@ def claim_next_job(
                 conn.execute(
                     """
                     UPDATE extraction_jobs
-                    SET status = 'queued', phase = 'queued', available_at = ?,
+                    SET status = 'queued', phase = CASE WHEN phase = 'index' THEN phase ELSE 'queued' END, available_at = ?,
                         lease_token = NULL, lease_expires_at = NULL,
                         error_code = 'LEASE_EXPIRED', error_message = 'Lease expired; requeued'
                     WHERE job_id = ?
@@ -636,8 +637,8 @@ def claim_next_job(
         conn.execute(
             """
             UPDATE extraction_jobs
-            SET status = 'running', phase = 'prepare',
-                attempt = attempt + 1,
+            SET status = 'running', phase = CASE WHEN phase = 'index' THEN phase ELSE 'prepare' END,
+                attempt = attempt + CASE WHEN phase = 'index' THEN 0 ELSE 1 END,
                 lease_token = ?, lease_expires_at = ?, heartbeat_at = ?,
                 started_at = ?
             WHERE job_id = ? AND status = 'queued'
@@ -775,6 +776,31 @@ def requeue_or_fail_job(
     finally:
         conn.close()
 
+
+
+def defer_job_index_refresh(root: Path, job_id: str, error: str) -> None:
+    """Requeue a committed publication for indexing without consuming an Agent attempt."""
+    message, _ = redact_text(error)
+    conn = _connect(root)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            """
+            UPDATE extraction_jobs
+            SET status = 'queued', phase = 'index', available_at = ?, finished_at = NULL,
+                lease_token = NULL, lease_expires_at = NULL,
+                error_code = 'INDEX_REFRESH_PENDING', error_message = ?
+            WHERE job_id = ?
+            """,
+            (_iso_after(5), message[:500], job_id),
+        )
+        conn.execute(
+            "INSERT INTO job_events (job_id, phase, event_type, message, created_at) VALUES (?, 'index', 'queued', ?, ?)",
+            (job_id, f"Published document; index refresh will retry: {message[:300]}", utc_now_iso()),
+        )
+        conn.execute("COMMIT")
+    finally:
+        conn.close()
 
 
 def finish_job_status(
@@ -944,14 +970,27 @@ def retry_job(root: Path, job_id: str) -> dict[str, Any]:
 
 
 
-def cancel_job(root: Path, job_id: str) -> dict[str, Any]:
+def cancel_job(
+    root: Path, job_id: str, *, reject_terminal: bool = False, reject_candidate: bool = False,
+) -> dict[str, Any]:
     conn = _connect(root)
     try:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT * FROM extraction_jobs WHERE job_id = ?", (job_id,)).fetchone()
         if not row:
             raise KBError(code="JOB_NOT_FOUND", message=f"Extraction job '{job_id}' not found.", exit_code=EXIT_ERROR)
         if row["status"] in ("succeeded", "failed", "cancelled", "superseded"):
+            if reject_terminal:
+                raise KBError(
+                    code="JOB_ALREADY_TERMINAL", message=f"Job '{job_id}' is already '{row['status']}'.",
+                    exit_code=EXIT_MERGE_CONFLICT,
+                )
             return _row_to_dict(row)
+        if row["status"] != "pending_merge" and row["phase"] in ("publish", "index"):
+            raise KBError(
+                code="JOB_PUBLISH_CONFLICT", message=f"Job '{job_id}' is completing publication.",
+                exit_code=EXIT_MERGE_CONFLICT,
+            )
         now = utc_now_iso()
         conn.execute(
             """
@@ -963,10 +1002,12 @@ def cancel_job(root: Path, job_id: str) -> dict[str, Any]:
             (now, job_id),
         )
         conn.execute(
-            "INSERT INTO job_events (job_id, phase, event_type, message, created_at) VALUES (?, 'done', 'cancelled', 'Job cancelled', ?)",
-            (job_id, now),
+            "INSERT INTO job_events (job_id, phase, event_type, message, created_at) VALUES (?, 'done', ?, ?, ?)",
+            (job_id, "rejected" if reject_candidate else "cancelled",
+             "Extraction candidate rejected." if reject_candidate else "Job cancelled.", now),
         )
         updated = conn.execute("SELECT * FROM extraction_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        conn.execute("COMMIT")
         return _row_to_dict(updated)
     finally:
         conn.close()

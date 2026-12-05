@@ -171,6 +171,8 @@ def _queue_file_item(
         "error": None,
         "updated_at": utc_now_iso(),
     }
+    if existing and existing.get("is_split_parent"):
+        items[source_key]["is_split_parent"] = True
     return "queued"
 
 

@@ -19,8 +19,8 @@ from kb_cli.core.extraction.queue import (
     submit_job,
 )
 from kb_cli.core.extraction.tui import run_worker_tui
+from kb_cli.core.extraction.publication import merge_extraction_job
 from kb_cli.core.extraction.worker import (
-    merge_extraction_job,
     normalize_server_url,
     run_remote_worker,
     run_worker,

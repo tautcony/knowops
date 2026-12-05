@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from pathlib import Path
 from typing import Any
 
 ENH_START = "<!-- kb-cli:extraction:start -->"
@@ -150,7 +151,8 @@ def applied_references_stale(meta: dict[str, Any], doc_dir: Any) -> bool:
     doc_id = str(meta.get("doc_id") or "")
     meta_related = _related_doc_ids_for_stale(meta)
     reverse_ids, dir_map = _load_relation_context(root, doc_id, set(cited_map.keys()) | set(meta_related))
-    candidate_ids = sorted(set(cited_map.keys()) | set(reverse_ids) | set(meta_related))
+    related_ids = set(reverse_ids) | set(meta_related)
+    candidate_ids = sorted(set(cited_map) | related_ids)
     for ref_id in candidate_ids:
         rdir = dir_map.get(ref_id)
         if rdir is None:
@@ -168,10 +170,12 @@ def applied_references_stale(meta: dict[str, Any], doc_dir: Any) -> bool:
         if int(rlast.get("cascade_depth", 0) or 0) >= 1:
             continue
         cited_entry = cited_map.get(ref_id)
-        if cited_entry is not None and "extraction_output_hash" in cited_entry:
+        if cited_entry is not None and "extraction_output_hash" in cited_entry and (
+            cited_entry["extraction_output_hash"] is not None or ref_id in related_ids
+        ):
             if rlast.get("output_hash") != cited_entry.get("extraction_output_hash"):
                 return True
-        elif self_applied_at and str(rlast.get("applied_at") or "") > self_applied_at:
+        elif ref_id in related_ids and self_applied_at and str(rlast.get("applied_at") or "") > self_applied_at:
             return True
     return False
 
@@ -224,3 +228,22 @@ def compute_llm_processing_state(
     if not base_hash and base_rev is not None and cur_rev is not None and int(base_rev) == int(cur_rev):
         return "stale" if applied_references_stale(meta, doc_dir) else "current"
     return "stale"
+
+
+
+def is_extraction_current_for_profile(
+    meta: dict[str, Any],
+    md_text: str,
+    *,
+    doc_dir: Path,
+    profile_id: str,
+    profile_version: str,
+) -> bool:
+    """Check both evidence freshness and the requested extraction configuration."""
+    last = (meta.get("extraction") or {}).get("last_applied")
+    return (
+        isinstance(last, dict)
+        and (last.get("profile_id") or last.get("profile")) == profile_id
+        and last.get("profile_version") == profile_version
+        and compute_llm_processing_state(meta, md_text, doc_dir=doc_dir) == "current"
+    )

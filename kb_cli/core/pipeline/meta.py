@@ -160,6 +160,8 @@ def _build_meta_dict(
 
     old_gov = (existing_meta or {}).get("governance") or {}
     old_status = old_gov.get("status", "draft")
+    if payload.get("reactivate") and old_status == "deprecated":
+        old_status = "draft"
     old_rev = int(old_gov.get("revision", 0))
     old_lock = bool(old_gov.get("lock_human_edits", False))
     old_owner = old_gov.get("owner") or payload.get("owner")
@@ -282,7 +284,8 @@ def apply_meta_items(
             content_changed = old_source.get("content_hash") != payload["content_hash"] or existing_md != md_text
             source_moved = old_source.get("source_key") != new_meta["source"].get("source_key")
             pver_changed = old_source.get("pipeline_version") != new_meta["source"].get("pipeline_version")
-            if content_changed or source_moved or pver_changed:
+            status_changed = old_gov.get("status") != new_meta["governance"]["status"]
+            if content_changed or source_moved or pver_changed or status_changed:
                 new_meta["governance"]["revision"] = int(old_gov.get("revision", 1)) + 1
             if content_changed and old_gov.get("status") in ("reviewed", "published"):
                 new_meta["governance"]["update_state"] = "needs_review"

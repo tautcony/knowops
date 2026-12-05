@@ -729,7 +729,7 @@ def test_custom_merge_syncs_extraction_json_and_search_fetch_coordinates_and_sta
                         "kind": "fact",
                         "title": "Original Agent Title",
                         "content": "Original agent content.",
-                        "evidences": [{"input_id": "primary", "start_line": 1, "end_line": 2, "quote": "Auth"}],
+                        "evidences": [{"input_id": "primary", "start_line": 1, "end_line": 2, "quote": "Expense Spec"}],
                     }
                 ],
             }
@@ -749,9 +749,15 @@ def test_custom_merge_syncs_extraction_json_and_search_fetch_coordinates_and_sta
         "## Agent 知识提炼\n\n"
         "### 业务规则与约束\n\n"
         "- **Human Edited Title**：EditedRuleToken99 content.\n"
-        '  - 依据：`primary` L1-L2 — "Auth"\n'
+        '  - 依据：`primary` L1-L2 — "Expense Spec"\n'
         "<!-- kb-cli:extraction:end -->\n"
     )
+    invalid_merge = client.post(
+        f"/api/docs/{doc_id}/merge",
+        json={"expected_revision": cur_rev, "action": "custom", "job_id": job_id,
+              "merged_content": custom_md.replace('"Expense Spec"', '"Some other document"')},
+    )
+    assert invalid_merge.status_code == 400
     merge_res = client.post(
         f"/api/docs/{doc_id}/merge",
         json={"expected_revision": cur_rev, "action": "custom", "job_id": job_id, "merged_content": custom_md},

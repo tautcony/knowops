@@ -131,6 +131,17 @@ def migrate_jobs_db(conn: sqlite3.Connection) -> None:
     ensure_column(conn, "worker_heartbeats", "meta_json", "TEXT NOT NULL DEFAULT '{}'")
     conn.execute(
         """
+        CREATE TABLE IF NOT EXISTS idempotency_keys (
+            idempotency_key TEXT PRIMARY KEY,
+            request_hash    TEXT NOT NULL,
+            status_code     INTEGER NOT NULL,
+            response_json   TEXT NOT NULL,
+            created_at      TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
         CREATE TABLE IF NOT EXISTS sync_chunk_jobs (
             chunk_id         TEXT PRIMARY KEY,
             sync_job_id      TEXT NOT NULL,

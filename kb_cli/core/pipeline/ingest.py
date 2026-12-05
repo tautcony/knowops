@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
@@ -19,17 +19,11 @@ from kb_cli.core.doc_utils import (
     utc_now_iso,
 )
 from kb_cli.core.envelope import EXIT_ERROR, KBError
-from kb_cli.core.redact import redact_text
 from kb_cli.core.pipeline.sources import load_sync_state, save_sync_state
-from kb_cli.core.pipeline.sync import mark_source_item_deleted
+from kb_cli.core.pipeline.sync import apply_pending_deprecation, mark_source_item_deleted
 from kb_cli.parsers import ensure_builtin_parsers_registered
-from kb_cli.parsers.base import clamp_summary, get_parser
-from kb_cli.parsers.code.java import parse_java
-from kb_cli.parsers.code.pkg_prc import parse_pkg_prc
-from kb_cli.parsers.code.shell import parse_shell
-from kb_cli.parsers.code.sql import parse_sql
-from kb_cli.parsers.models import ParsedUnit, ParserContext, ParseResult
-from kb_cli.parsers.docs.text import parse_plain_text
+from kb_cli.parsers.base import clamp_summary, require_parser
+from kb_cli.parsers.models import ParsedUnit, ParserContext
 
 
 def _dispatch_units(
@@ -46,56 +40,59 @@ def _dispatch_units(
     rel_path: str,
     taxonomy: dict[str, Any],
 ) -> tuple[list[ParsedUnit], str, int]:
-    """Dispatch to a registered BaseParser (or legacy text fallback)."""
+    """Parse and validate a source before staging any of its units."""
     ensure_builtin_parsers_registered()
     parser_name = resolve_parser_name(taxonomy, category, scenario, rel_path)
-    parser = get_parser(parser_name)
-    if parser is not None:
-        ctx = ParserContext(
-            root=root,
-            source_id=source_id,
-            source_type=source_type,
-            source_key=source_key,
-            doc_id=doc_id,
-            rel_path=rel_path,
-            category=category,
-            scenario=scenario,
-            commit_sha=commit_sha,
-            redact_sensitive=True,
-        )
-        units = parser.parse(raw_path, ctx)
-        redactions = sum(int(u.extra.get("redacted_count", 0)) for u in units)
-        return units, parser_name, redactions
-
-    raw_text = raw_path.read_text(encoding="utf-8", errors="replace")
-    redacted_text, redactions = redact_text(raw_text)
-    if parser_name == "code_java":
-        pr = parse_java(redacted_text, doc_id=doc_id, repo_id=source_id, commit_sha=commit_sha, file_path=rel_path)
-    elif parser_name == "code_sql":
-        pr = parse_sql(redacted_text, doc_id=doc_id, repo_id=source_id, commit_sha=commit_sha, file_path=rel_path)
-    elif parser_name == "code_shell":
-        pr = parse_shell(redacted_text, doc_id=doc_id, repo_id=source_id, commit_sha=commit_sha, file_path=rel_path)
-    elif parser_name == "code_pkg_prc":
-        pr = parse_pkg_prc(redacted_text, doc_id=doc_id, repo_id=source_id, commit_sha=commit_sha, file_path=rel_path)
-    else:
-        pr = parse_plain_text(redacted_text, category=category, scenario=scenario, file_path=rel_path)
-
-    from kb_cli.core.doc_utils import sha256_text
-
-    unit = ParsedUnit(
-        sub_key=None,
-        title=pr.title,
-        summary=clamp_summary(pr.summary),
-        markdown_body=redacted_text,
-        content_hash=sha256_text(raw_text),
-        tags=list(pr.tags),
-        entities=list(pr.entities),
-        symbols=list(pr.symbols),
-        edges=list(pr.edges),
-        sections_hint=list(pr.sections_hint),
-        extra={"redacted_count": redactions},
+    parser = require_parser(parser_name)
+    ctx = ParserContext(
+        root=root,
+        source_id=source_id,
+        source_type=source_type,
+        source_key=source_key,
+        doc_id=doc_id,
+        rel_path=rel_path,
+        category=category,
+        scenario=scenario,
+        commit_sha=commit_sha,
     )
-    return [unit], parser_name, redactions
+    units = parser.parse(raw_path, ctx)
+    keys = [unit.sub_key for unit in units]
+    if not units or any(
+        key is not None and (not isinstance(key, str) or not key.strip() or "::" in key)
+        for key in keys
+    ) or (len(keys) > 1 and (None in keys or len(set(keys)) != len(keys))):
+        raise KBError(
+            code="INVALID_PARSED_UNITS",
+            message=f"Parser '{parser_name}' must return at least one unit and unique non-empty keys for split units.",
+            exit_code=EXIT_ERROR,
+        )
+    redactions = sum(int(unit.extra.get("redacted_count", 0)) for unit in units)
+    return units, parser_name, redactions
+
+
+def _preserve_unit_keys(
+    root: Path, units: list[ParsedUnit], children: dict[str, dict[str, Any]],
+) -> list[ParsedUnit]:
+    """Reuse a child's key when a parser still identifies its source section."""
+    if not children or not any(unit.source_section for unit in units):
+        return units
+    section_keys: dict[str, str] = {}
+    for key, child in children.items():
+        section = child.get("source_section")
+        if section is None and (ddir := find_doc_dir(root, child["doc_id"])):
+            meta_path = ddir / "doc.meta.json"
+            if meta_path.is_file():
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                section = (meta.get("source") or {}).get("source_section")
+        if section:
+            section_keys[section] = key.rsplit("::", 1)[1]
+    if len({unit.source_section for unit in units}) != len(units):
+        return units
+    return [
+        replace(unit, sub_key=section_keys.get(unit.source_section, unit.sub_key))
+        if unit.source_section else unit
+        for unit in units
+    ]
 
 
 def _write_staged_unit(
@@ -120,6 +117,7 @@ def _write_staged_unit(
     parser_name: str,
     redacted_count: int,
     unit: ParsedUnit,
+    reactivate: bool = False,
 ) -> None:
     sdir = staging_root / doc_id
     sdir.mkdir(parents=True, exist_ok=True)
@@ -150,7 +148,8 @@ def _write_staged_unit(
         "parser_name": parser_name,
         "redacted_count": redacted_count,
         "redacted_text": unit.markdown_body,
-        "markdown_body": unit.markdown_body if unit.extra.get("legacy_mode") is None else None,
+        "body_format": unit.body_format,
+        "reactivate": reactivate,
         "has_assets": bool(unit.assets),
         "parse_result": {
             "title": unit.title,
@@ -200,6 +199,7 @@ def ingest_items(
     staging_root: Path | None = None,
     defer_deprecation: bool = False,
     save_state: bool = True,
+    source_item_updates: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Ingest queued items (or a specific doc/file) into kb/sources/staging/ with redaction."""
     taxonomy = load_taxonomy(root)
@@ -278,6 +278,10 @@ def ingest_items(
             continue
         source_type = src_state.get("source_type", "local_dir")
         items = src_state.get("items") or {}
+        children_by_parent: dict[str, dict[str, Any]] = {}
+        for key, item in items.items():
+            if parent_key := item.get("parent_source_key"):
+                children_by_parent.setdefault(parent_key, {})[key] = item
         for skey, item in list(items.items()):
             # Child items produced by a previous split are managed via their parent item
             if item.get("parent_source_key"):
@@ -325,7 +329,17 @@ def ingest_items(
                     cli_version=__version__,
                 )
 
-                is_multi = len(units) > 1 or (len(units) == 1 and units[0].sub_key is not None)
+                children = children_by_parent.get(skey, {})
+                units = _preserve_unit_keys(root, units, children)
+                chosen_keys = {unit.sub_key for unit in units}
+                if len(chosen_keys) != len(units):
+                    raise KBError(
+                        code="INVALID_PARSED_UNITS",
+                        message=f"Parser '{parser_name}' produced conflicting existing unit identities.",
+                        exit_code=EXIT_ERROR,
+                    )
+                is_multi = len(units) > 1 or units[0].sub_key is not None
+                current_child_keys: set[str] = set()
                 if not is_multi:
                     unit = units[0]
                     _write_staged_unit(
@@ -349,17 +363,18 @@ def ingest_items(
                         parser_name=parser_name,
                         redacted_count=redactions,
                         unit=unit,
+                        reactivate=bool(item.get("is_split_parent")),
                     )
+                    item.pop("is_split_parent", None)
+                    item.pop("deprecation_pending", None)
                     processed_docs.append(did)
                     if item.get("status") == "failed":
                         item["status"] = "pending"
                         item["error"] = None
                 else:
-                    current_child_keys: set[str] = set()
                     child_updates: dict[str, dict[str, Any]] = {}
-                    for idx, unit in enumerate(units):
-                        sub_key = unit.sub_key or f"part-{idx + 1}"
-                        child_skey = f"{skey}::{sub_key}"
+                    for unit in units:
+                        child_skey = f"{skey}::{unit.sub_key}"
                         current_child_keys.add(child_skey)
                         existing_child = items.get(child_skey)
                         child_did = (existing_child or {}).get("doc_id") or make_doc_id(child_skey)
@@ -377,6 +392,7 @@ def ingest_items(
                         child_updates[child_skey] = {
                             "source_key": child_skey,
                             "parent_source_key": skey,
+                            "source_section": unit.source_section,
                             "doc_id": child_did,
                             "raw_path": str(raw_path),
                             "rel_path": item["rel_path"],
@@ -412,27 +428,42 @@ def ingest_items(
                             parser_name=parser_name,
                             redacted_count=int(unit.extra.get("redacted_count", 0)),
                             unit=unit,
+                            reactivate=bool(existing_child and existing_child.get("status") == "deleted"),
                         )
                     items.update(child_updates)
                     processed_docs.extend(child["doc_id"] for child in child_updates.values())
 
-                    # Soft-delete removed child sub-documents
-                    for child_skey, child_item in list(items.items()):
-                        if child_item.get("parent_source_key") == skey and child_skey not in current_child_keys:
-                            if child_item.get("status") != "deleted":
-                                deprecated_units += mark_source_item_deleted(
-                                    root, child_item, defer_doc_writes=defer_deprecation,
-                                )
-
                     item["is_split_parent"] = True
+                    if find_doc_dir(root, did):
+                        if defer_deprecation:
+                            item["deprecation_pending"] = True
+                        else:
+                            deprecated_units += apply_pending_deprecation(root, item)
                     item["status"] = "pending" if defer_deprecation else "done"
                     item["error"] = None
                     item["updated_at"] = utc_now_iso()
+
+                for child_key, child in children.items():
+                    if child_key not in current_child_keys and child.get("status") != "deleted":
+                        deprecated_units += mark_source_item_deleted(
+                            root, child, defer_doc_writes=defer_deprecation,
+                        )
             except Exception as exc:
+                message = exc.message if isinstance(exc, KBError) else str(exc)
                 item["status"] = "failed"
-                item["error"] = str(exc)
+                item["error"] = message
                 item["updated_at"] = utc_now_iso()
-                failed_docs.append({"doc_id": item.get("doc_id", ""), "source_id": sid, "path": item["rel_path"], "error": str(exc)})
+                failure = {"doc_id": item.get("doc_id", ""), "source_id": sid, "path": item["rel_path"], "error": message}
+                if isinstance(exc, KBError):
+                    failure["error_code"] = exc.code
+                failed_docs.append(failure)
+
+        if source_item_updates is not None:
+            affected_keys = source_keys if source_keys is not None else items.keys()
+            source_item_updates[sid] = {
+                key: item for key, item in items.items()
+                if key in affected_keys or item.get("parent_source_key") in affected_keys
+            }
 
     if save_state:
         save_sync_state(root, state)

@@ -1,7 +1,7 @@
 """Persist normalized LLM tag suggestions into ``doc.meta.json`` payloads.
 
-Shared by the extraction worker (`apply_validated_candidate`) and the Web merge
-endpoint so both paths honor `curated.excluded_tags` identically.
+Used by core publication so automatic and manual approval honor
+`curated.excluded_tags` identically.
 """
 
 from __future__ import annotations

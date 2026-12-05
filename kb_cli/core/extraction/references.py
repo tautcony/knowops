@@ -258,6 +258,7 @@ def select_reference_docs(
                 continue
             anchors = verified
 
+        ref_ext_hash = None
         ext_path = ddir / "extraction.md"
         if ext_path.is_file():
             ext_raw = ext_path.read_text(encoding="utf-8", errors="replace").strip()
@@ -266,6 +267,7 @@ def select_reference_docs(
                 combined = f"{redacted.rstrip()}\n\n---\n\n{ext_redacted}\n"
                 if used_bytes + len(combined.encode("utf-8")) <= budget_bytes:
                     redacted = combined
+                    ref_ext_hash = ((meta.get("extraction") or {}).get("last_applied") or {}).get("output_hash")
 
         body_bytes = len(redacted.encode("utf-8"))
         if not redacted.strip() or used_bytes + body_bytes > budget_bytes:
@@ -273,7 +275,6 @@ def select_reference_docs(
             continue
 
         used_bytes += body_bytes
-        ref_ext_hash = ((meta.get("extraction") or {}).get("last_applied") or {}).get("output_hash")
         selected.append(
             SelectedReference(
                 doc_id=other_id,
@@ -439,13 +440,10 @@ def cited_references(
             # Legacy snapshot: adopt the current committed fingerprint instead of failing.
             _meta, current, _reason = _current_reference_fingerprint(root, doc_id)
             fingerprint = current or ""
-        cited.append(
-            {
-                "doc_id": doc_id,
-                "base_fingerprint": fingerprint,
-                "extraction_output_hash": entry.get("extraction_output_hash"),
-            }
-        )
+        dependency = {"doc_id": doc_id, "base_fingerprint": fingerprint}
+        if "extraction_output_hash" in entry:
+            dependency["extraction_output_hash"] = entry["extraction_output_hash"]
+        cited.append(dependency)
     cited.sort(key=lambda item: item["doc_id"])
     return cited
 

@@ -116,6 +116,8 @@ def verify_candidate(
     aliases = aliases or {}
     if not isinstance(candidate, dict):
         return ["Candidate output must be a JSON object."], 0
+    if candidate.get("schema_version", "1.0") != "1.0":
+        return ["Unsupported extraction candidate schema_version. Expected '1.0'."], 0
 
     items = candidate.get("items")
     if not isinstance(items, list) or len(items) == 0:
@@ -129,18 +131,18 @@ def verify_candidate(
             errors.append(f"{prefix}: item must be an object.")
             continue
         kind = item.get("kind")
-        if kind not in VALID_KINDS:
+        if not isinstance(kind, str) or kind not in VALID_KINDS:
             errors.append(f"{prefix}: invalid kind '{kind}', expected one of {sorted(VALID_KINDS)}.")
-        title = str(item.get("title") or "").strip()
-        content = str(item.get("content") or item.get("body") or "").strip()
-        if not title:
+        title = item.get("title")
+        content = item.get("content", item.get("body"))
+        if not isinstance(title, str) or not title.strip():
             errors.append(f"{prefix}: missing non-empty 'title'.")
-        if not content:
+        if not isinstance(content, str) or not content.strip():
             errors.append(f"{prefix}: missing non-empty 'content'.")
 
         check_tags(item.get("tags"), f"{prefix}.tags", taxonomy, aliases, errors)
 
-        evidences = item.get("evidences") or []
+        evidences = item.get("evidences", [])
         if kind in ("fact", "conflict") and (not isinstance(evidences, list) or len(evidences) == 0):
             errors.append(f"{prefix}: '{kind}' requires at least one evidence citation.")
             continue
@@ -153,15 +155,13 @@ def verify_candidate(
             if not isinstance(ev, dict):
                 errors.append(f"{ep}: evidence must be an object.")
                 continue
-            iid = str(ev.get("input_id") or "").strip()
-            if iid not in inputs_map:
+            iid = ev.get("input_id")
+            if not isinstance(iid, str) or iid not in inputs_map:
                 errors.append(f"{ep}: unknown input_id '{iid}' (available: {sorted(inputs_map.keys())}).")
                 continue
             lines = inputs_map[iid]
-            try:
-                start_line = int(ev.get("start_line"))
-                end_line = int(ev.get("end_line"))
-            except (TypeError, ValueError):
+            start_line, end_line = ev.get("start_line"), ev.get("end_line")
+            if type(start_line) is not int or type(end_line) is not int:
                 errors.append(f"{ep}: start_line and end_line must be integers.")
                 continue
             if start_line < 1 or end_line < start_line or end_line > len(lines):
@@ -176,8 +176,8 @@ def verify_candidate(
                     fixed += 1
                 continue
 
-            quote = str(ev.get("quote") or "").strip()
-            if not quote:
+            quote = ev.get("quote")
+            if not isinstance(quote, str) or not quote.strip():
                 errors.append(f"{ep}: missing non-empty 'quote'.")
                 continue
             if quote not in exact_slice and _norm_ws(quote) not in _norm_ws(exact_slice):
