@@ -200,14 +200,23 @@
                   <template #label><FieldLabel label="Agent 类型" yaml-key="agent" /></template>
                   <n-select
                     v-model:value="prof.agent"
-                    :options="[{ label: 'acp (ACP JSON-RPC，默认)', value: 'acp' }, { label: 'pi (Pi CLI)', value: 'pi' }]"
+                    :options="[
+                      { label: 'acp (ACP JSON-RPC，默认)', value: 'acp' },
+                      { label: 'pi (Pi CLI)', value: 'pi' },
+                      { label: 'icode (iCode CLI)', value: 'icode' },
+                    ]"
+                    @update:value="(v: any) => onAgentChange(prof, v)"
                   />
                 </n-form-item>
-                <n-form-item>
+                <n-form-item v-if="prof.agent === 'icode'">
+                  <template #label><FieldLabel label="iCode Agent 档案" yaml-key="agent_profile" /></template>
+                  <n-input v-model:value="prof.agent_profile" placeholder="icode run -a 的取值，留空默认 Code（可选 Explore / General / QA 或自定义档案）" />
+                </n-form-item>
+                <n-form-item required>
                   <template #label><FieldLabel label="Agent 启动命令" yaml-key="agent_bin" /></template>
                   <n-input
                     v-model:value="prof.agent_bin"
-                    :placeholder="prof.agent === 'acp' ? '可选，如 pi-acp 或 npx -y @agentclientprotocol/codex-acp' : '可选，留空默认使用 KB_PI_BIN 或 pi'"
+                    :placeholder="agentBinPlaceholder(prof.agent)"
                   />
                 </n-form-item>
                 <n-form-item>
@@ -217,7 +226,10 @@
                 <n-form-item>
                   <template #label><FieldLabel label="Model" yaml-key="model" /></template>
                   <div style="width: 100%">
-                    <n-input v-model:value="prof.model" placeholder="如 deepseek-flash 或 openai/gpt-4o-mini" />
+                    <n-input
+                      v-model:value="prof.model"
+                      :placeholder="prof.agent === 'icode' ? 'iCode model list 中的档案 id 或名称，如 156319b07d50；留空用当前激活档案' : '如 deepseek-flash 或 openai/gpt-4o-mini'"
+                    />
                     <n-space
                       v-if="verifyResults[String(pid)]?.available_models?.length"
                       size="small"
@@ -669,7 +681,8 @@ async function loadAllConfigs() {
     for (const pid of Object.keys(rawProfiles)) {
       const p = rawProfiles[pid] || {}
       p.agent = p.agent || 'acp'
-      p.agent_bin = p.agent_bin || ''
+      p.agent_bin = p.agent_bin || defaultAgentBin(p.agent)
+      p.agent_profile = p.agent_profile || ''
       p.provider = p.provider || ''
       p.thinking = p.thinking || ''
       p.tools = p.tools || ''
@@ -860,6 +873,12 @@ function checkTagType(status: string): 'success' | 'warning' | 'error' | 'info' 
 }
 
 function applyDetectedModel(prof: any, m: { provider: string; model: string }) {
+  if (prof.agent === 'icode') {
+    // iCode resolves -m against its own model profiles; provider is not a CLI flag.
+    prof.provider = ''
+    prof.model = m.model
+    return
+  }
   prof.provider = m.provider
   prof.model = m.model
 }
@@ -872,16 +891,48 @@ function applyDetectedModelAndNotify(pid: string, m: { provider: string; model: 
   message.success(`已将模型设置为 ${label}`)
 }
 
+const AGENT_BIN_DEFAULTS: Record<string, string> = {
+  acp: 'pi-acp',
+  pi: 'pi',
+  icode: 'icode',
+}
+
+function defaultAgentBin(agent: string) {
+  return AGENT_BIN_DEFAULTS[agent || 'acp'] || AGENT_BIN_DEFAULTS.acp
+}
+
+function agentBinPlaceholder(agent: string) {
+  if (agent === 'acp') return '必填，如 pi-acp 或 npx -y @agentclientprotocol/codex-acp'
+  if (agent === 'icode') return '必填，如 /Users/me/Tools/icode（只填可执行文件，不要带 run 子命令）'
+  return '必填，如 pi'
+}
+
+function onAgentChange(prof: any, next: string) {
+  // 启动命令是必填项：切换 Agent 类型时，若为空或仍是上一个类型的默认值，则换成新类型的默认命令
+  const known = Object.values(AGENT_BIN_DEFAULTS)
+  const current = String(prof.agent_bin || '').trim()
+  if (!current || known.includes(current)) {
+    prof.agent_bin = defaultAgentBin(next)
+  }
+  if (next !== 'icode') {
+    prof.agent_profile = ''
+  } else if (!String(prof.agent_profile || '').trim()) {
+    prof.agent_profile = 'Code'
+  }
+  prof.agent = next
+}
+
 function buildCleanProfile(p: any) {
   const out: Record<string, any> = {
     agent: p.agent || 'acp',
+    agent_bin: p.agent_bin?.trim() || defaultAgentBin(p.agent || 'acp'),
     model: p.model || '',
     skills: Array.isArray(p.skills) ? p.skills : ['extract-project-knowledge', 'verify-source-evidence'],
     timeout_sec: p.timeout_sec ?? 1800,
     max_attempts: p.max_attempts ?? 3,
     prompt: p.prompt ?? '',
   }
-  if (p.agent_bin?.trim()) out.agent_bin = p.agent_bin.trim()
+  if (p.agent_profile?.trim()) out.agent_profile = p.agent_profile.trim()
   if (p.provider?.trim()) out.provider = p.provider.trim()
   if (p.thinking?.trim()) out.thinking = p.thinking.trim()
   if (p.tools?.trim()) out.tools = p.tools.trim()
@@ -936,7 +987,8 @@ function addProfile() {
   }
   extractionDraft.profiles[candidate] = {
     agent: 'acp',
-    agent_bin: '',
+    agent_bin: defaultAgentBin('acp'),
+    agent_profile: '',
     provider: '',
     model: 'deepseek-flash',
     thinking: '',

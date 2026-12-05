@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import subprocess
@@ -20,7 +21,37 @@ from kb_cli.core.extraction.agent_adapter import (
     build_pi_cli_command,
     resolve_agent_command,
 )
+from kb_cli.core.extraction.icode_adapter import DEFAULT_ICODE_AGENT, build_icode_cli_command
 from kb_cli.core.extraction.profiles import resolve_profile_skills, resolve_skill_dir
+
+
+def _parse_icode_model_list(stdout: str) -> list[dict[str, str]]:
+    """Flatten ``icode model list --json`` into the shared available_models shape."""
+    try:
+        payload = json.loads(stdout or "{}")
+    except Exception:
+        return []
+    raw_models = payload.get("models") if isinstance(payload, dict) else payload
+    if not isinstance(raw_models, list):
+        return []
+    models: list[dict[str, str]] = []
+    for item in raw_models:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or item.get("id") or "").strip()
+        if not name:
+            continue
+        models.append(
+            {
+                "provider": "",
+                "model": name,
+                "id": str(item.get("id") or ""),
+                "model_id": str(item.get("modelId") or ""),
+                "context": str(item.get("maxContextTokens") or ""),
+                "active": "yes" if item.get("active") else "",
+            }
+        )
+    return models
 
 
 def _parse_pi_list_models(stdout: str) -> list[dict[str, str]]:
@@ -55,6 +86,7 @@ def verify_extraction_profile(
     cwd = root / "kb"
     agent = str(profile.get("agent") or "acp").strip().lower()
     agent_bin = str(profile.get("agent_bin") or "").strip()
+    agent_profile = str(profile.get("agent_profile") or "").strip()
     provider = str(profile.get("provider") or "").strip()
     model = str(profile.get("model") or "").strip()
     thinking = str(profile.get("thinking") or "").strip()
@@ -69,15 +101,15 @@ def verify_extraction_profile(
     env_overrides: dict[str, str] = {}
     agent_found = False
     agent_version = ""
-    if agent not in ("pi", "acp"):
+    if agent not in ("pi", "acp", "icode"):
         agent_check: dict[str, Any] = {
             "status": "error",
             "agent": agent,
-            "message": f"不支持的 Agent 类型 '{agent}'，必须为 'pi' 或 'acp'。",
+            "message": f"不支持的 Agent 类型 '{agent}'，必须为 'pi'、'acp' 或 'icode'。",
         }
     else:
-        default_env = "KB_ACP_BIN" if agent == "acp" else "KB_PI_BIN"
-        default_cmd = "pi-acp" if agent == "acp" else "pi"
+        default_env = {"acp": "KB_ACP_BIN", "pi": "KB_PI_BIN", "icode": "KB_ICODE_BIN"}[agent]
+        default_cmd = {"acp": "pi-acp", "pi": "pi", "icode": "icode"}[agent]
         candidate_bin = agent_bin or os.environ.get(default_env) or default_cmd
         resolved = resolve_agent_command(candidate_bin)
         if resolved is not None:
@@ -94,7 +126,7 @@ def verify_extraction_profile(
         else:
             run_env = os.environ.copy()
             run_env.update(env_overrides)
-            if agent == "pi":
+            if agent in ("pi", "icode"):
                 try:
                     ver_proc = subprocess.run([*resolved_cmd, "--version"], cwd=cwd, env=run_env, capture_output=True, text=True, timeout=5)
                     agent_version = (ver_proc.stdout or ver_proc.stderr or "").strip().splitlines()[0] if (ver_proc.stdout or ver_proc.stderr) else ""
@@ -163,12 +195,20 @@ def verify_extraction_profile(
     available_models: list[dict[str, str]] = []
     acp_caps: AcpSessionCapabilities | None = None
     if not model:
-        model_check: dict[str, Any] = {
-            "status": "error",
-            "model": model,
-            "provider": provider,
-            "message": "Model 不能为空。",
-        }
+        if agent == "icode":
+            model_check: dict[str, Any] = {
+                "status": "warning",
+                "model": model,
+                "provider": provider,
+                "message": "未配置 Model：iCode CLI 将使用其当前激活的模型档案（可用 id 或名称指定）。",
+            }
+        else:
+            model_check = {
+                "status": "error",
+                "model": model,
+                "provider": provider,
+                "message": "Model 不能为空。",
+            }
     elif agent == "pi":
         matched_model: dict[str, str] | None = None
         list_err = ""
@@ -220,6 +260,72 @@ def verify_extraction_profile(
                 "provider": provider,
                 "message": f"未在 pi --list-models 中精确匹配 '{model}'（{hint}）。",
             }
+    elif agent == "icode":
+        icode_matched: dict[str, str] | None = None
+        icode_err = ""
+        if agent_found:
+            try:
+                run_env = os.environ.copy()
+                run_env.update(env_overrides)
+                lm = subprocess.run(
+                    [*resolved_cmd, "model", "list", "--json"],
+                    cwd=cwd,
+                    env=run_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                if lm.returncode == 0:
+                    available_models = _parse_icode_model_list(lm.stdout or "")
+                else:
+                    icode_err = (lm.stderr or lm.stdout or f"exit {lm.returncode}").strip()[:200]
+            except Exception as exc:
+                icode_err = str(exc)[:200]
+            wanted = model.lower()
+            for item in available_models:
+                keys = {item.get("model", ""), item.get("id", ""), item.get("model_id", "")}
+                if wanted in {k.lower() for k in keys if k}:
+                    icode_matched = item
+                    break
+
+        if not agent_found:
+            model_check = {
+                "status": "warning",
+                "model": model,
+                "provider": provider,
+                "message": "Agent 不可用，跳过 iCode 模型列表检查。",
+            }
+        elif icode_matched is not None:
+            label = icode_matched["model"] + (f" ({icode_matched['id']})" if icode_matched.get("id") else "")
+            model_check = {
+                "status": "ok",
+                "model": model,
+                "provider": "",
+                "matched": icode_matched,
+                "message": (
+                    f"iCode 模型档案已注册：{label}"
+                    + (f" (context={icode_matched['context']})" if icode_matched.get("context") else "")
+                ),
+            }
+        elif available_models:
+            avail_names = [m["model"] for m in available_models[:10]]
+            model_check = {
+                "status": "warning",
+                "model": model,
+                "provider": provider,
+                "message": (
+                    f"未在 iCode 模型档案中精确匹配 '{model}'（可选: {', '.join(avail_names)}）。"
+                    "请填写 iCode `model list` 中的档案 id 或名称。"
+                ),
+            }
+        else:
+            note = f"（未获取到模型列表: {icode_err}）" if icode_err else ""
+            model_check = {
+                "status": "ok",
+                "model": model,
+                "provider": provider,
+                "message": f"iCode 将以模型档案提示 '{model}' 运行{note}。",
+            }
     else:
         acp_err = ""
         acp_matched = None
@@ -267,8 +373,8 @@ def verify_extraction_profile(
 
     # 4. System prompt & startup prompt injection preview
     rendered_prompt = build_extraction_prompt(root / ".kb-cli" / "extract" / "<job_id>", prompt)
+    sys_prefix = f"[System Prompt]\n{system_prompt}\n\n" if system_prompt else ""
     if agent == "acp":
-        sys_prefix = f"[System Prompt]\n{system_prompt}\n\n" if system_prompt else ""
         skill_section = build_acp_skill_section(skill_files)
         skill_block = f"\n\n{skill_section}" if skill_section else ""
         thought_id = acp_caps.thought_config_id if acp_caps and acp_caps.thought_config_id else "thought_level"
@@ -283,6 +389,22 @@ def verify_extraction_profile(
         ]
         rendered_full = sys_prefix + rendered_prompt + f"\nModel hint: {model}{skill_block}"
         injection_mode = "ACP session/prompt 内联注入（快照写入 .agents/skills）"
+    elif agent == "icode":
+        preview_cmd = build_icode_cli_command(
+            resolved_bin=resolved_cmd or "icode",
+            agent_profile=agent_profile or DEFAULT_ICODE_AGENT,
+            model=model,
+            workdir="<snapshot_dir>",
+            prompt_file="<agent_prompt.txt>",
+        )
+        skill_hint = (
+            "\n\nSkills available in this workspace: "
+            + ", ".join(f".agents/skills/{sid}/SKILL.md" for sid in skill_ids)
+            if skill_ids
+            else ""
+        )
+        rendered_full = sys_prefix + rendered_prompt + skill_hint
+        injection_mode = "icode run -t 提示词文件（workdir=快照目录，.agents/skills 自动加载）"
     else:
         preview_cmd = build_pi_cli_command(
             resolved_bin=resolved_cmd or "pi",
@@ -297,11 +419,12 @@ def verify_extraction_profile(
         rendered_full = rendered_prompt
         injection_mode = "--append-system-prompt 参数注入"
 
-    command_str = (
-        " ".join(shlex.quote(part) for part in preview_cmd)
-        if agent == "acp"
-        else (" ".join(shlex.quote(part) for part in preview_cmd[:-1]) + f" {shlex.quote('<rendered_prompt>')}")
-    )
+    if agent == "acp":
+        command_str = " ".join(shlex.quote(part) for part in preview_cmd)
+    elif agent == "icode":
+        command_str = " ".join(shlex.quote(part) for part in preview_cmd)
+    else:
+        command_str = " ".join(shlex.quote(part) for part in preview_cmd[:-1]) + f" {shlex.quote('<rendered_prompt>')}"
     prompts_check: dict[str, Any] = {
         "status": "ok" if (system_prompt or prompt) else "info",
         "system_prompt_injected": bool(system_prompt),

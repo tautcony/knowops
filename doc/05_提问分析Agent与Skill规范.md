@@ -8,7 +8,7 @@
 
 | Skill | 核心规则职责 | 底层调用命令 |
 |---|---|---|
-| **`gov-sync`** | 确认同步范围（单仓/全量/指定 Tag），识别变更与未完成重试项并汇总清单 | `kb-cli sync --all --json` |
+| **`gov-sync`** | 确认同步范围（单仓/全量/指定 Tag），识别变更与未完成重试项并汇总清单 | `kb-cli source list/status --json`、`kb-cli source add ... --json`、`kb-cli sync [--repo\|--source\|--all] [--ref] [--full] --json` |
 | **`gov-ingest`** | 根据知识类型的路由按格式分发解析、执行前置脱敏并按配置抽取 CodeGraph；未支持格式记入 `unsupported` | `kb-cli ingest --changed --json` |
 | **`gov-normalize`** | 依据 `rules/templates/` 以确定性规则规整标准 `doc.md`，遵循人工锁 | `kb-cli normalize --changed --json` |
 | **`gov-meta`** | 提取行号、哈希、Git 坐标与 CodeGraph 实体，保留 `curated` | `kb-cli meta --changed --json` |
@@ -23,7 +23,7 @@
 
 `skills/agent/` 链接到 `kb_cli/resources/skills/agent/`。`kb-cli init` 和 `kb-cli skills update` 从该内置目录发布技能。
 
-> **只读权限边界**：Part 2 问答 Skill 仅允许调用只读命令（`browse`、`search`、`codegraph`、`fetch`、`expand` 以及只读状态查询 `source status`），严禁读取 `sources/archive/` 原始未脱敏件或调用任何治理写入命令。（注：`SKILL.md` 属于 Agent 行为规范；若宿主环境开放了通用 Shell/文件工具，硬权限隔离需由宿主工具/路径白名单配合。）
+> **只读权限边界**：Part 2 问答 Skill 仅允许调用只读命令（`browse`、`search`、`codegraph`、`fetch`、`expand`、`tags list`、`tags facets` 以及只读状态查询 `source status`），严禁读取 `kb/sources/archive/` 原始未脱敏件或调用任何治理写入命令（`init`、`sync`、`ingest`、`normalize`、`meta`、`index`、`merge`、`review`、`update`、`tags retag`、`extract`、`pipeline run`）。（注：`SKILL.md` 属于 Agent 行为规范；若宿主环境开放了通用 Shell/文件工具，硬权限隔离需由宿主工具/路径白名单配合。）
 
 ### 2.1 渐进式取数与双引擎分析流程
 
@@ -37,7 +37,7 @@
   ├─ Step 2a: kb-search    ──▶ kb-cli search "ORA-01555" --category product_doc,log,test,other --top-k 10 --json
   │                            先按分类/标签/实体/关联缩圈，再对候选 doc.md 直接 rg 命中精确行号与章节
   ├─ Step 2b: kb-codegraph ──▶ kb-cli codegraph "PKG_BATCH_SETTLE" --mode callers --depth 2 --json
-  │                            对 code 类（Java/SQL/Shell/PKG）通过 CodeGraph 追查符号定义、调用链、表读写与配置引用
+  │                            对 code 类（Java/SQL/Shell/PKG、JS/TS/Vue/Python）通过 CodeGraph 追查符号定义、调用链、表读写与配置引用
   ├─ Step 3: kb-fetch      ──▶ kb-cli fetch <doc_id> --lines <start>-<end> --revision <rev> --with-meta --json
   │                            读取最新原文片段 + curated.notes；若返回 REVISION_MISMATCH 则重查最新行号
   ├─ Step 4: kb-expand     ──▶ kb-cli expand <doc_id> --depth 1 --json
@@ -51,10 +51,14 @@
 |---|---|---|
 | **`kb-browse`** | 面对宽泛/探索性问题，先用分类分层与标签体系摸清覆盖范围与候选文档 | `kb-cli browse --category <c1,c2> --scenario <s1,s2> --tags <t1,t2> --status published --json` |
 | **`kb-search`** | 充分利用分类、标签、实体与关联邻域缩圈后，直接对候选 `doc.md` 定向 `rg` 检索（支持任意长度中文词、错误码、配置键与正则） | `kb-cli search "<query>" --category <c1,c2> --tags <t1,t2> --top-k 10 --json` |
-| **`kb-codegraph`** | 涉及代码实现（Java/SQL/Shell/PKG\PRC）、方法调用链、表读写或配置引用时**优先使用** | `kb-cli codegraph "<symbol>" --mode symbol\|callers\|callees\|tables\|config --depth 2 --json` |
+| **`kb-codegraph`** | 涉及代码实现（Java/SQL/Shell/PKG\PRC、JavaScript/TypeScript、Vue、Python）、方法调用链、表读写或配置引用时**优先使用** | `kb-cli codegraph "<symbol>" --mode symbol\|callers\|callees\|refs\|tables\|config --depth 2 --json` |
 | **`kb-fetch`** | 已锁定候选 `doc_id` 与章节/行号，拉取最新原文核验（透传 `revision` 防并发错行） | `kb-cli fetch <doc_id> --section "<anchor>" --revision <rev> --with-meta --json` |
 | **`kb-expand`** | 单篇文档信息不足，需要跨类追查上下游依赖（代码 ↔ 接口 ↔ 配置 ↔ 生产问题） | `kb-cli expand <doc_id> --depth 1 --direction both --json` |
 | **`kb-analyze`** | 最终综合分析与回答生成（主控编排 Skill） | 编排调用上述 5 个只读 Skill |
+
+### 2.3 只读 MCP 通道
+
+除 `SKILL.md` 外，同一组只读查询可通过 `kb-cli --root <workspace> mcp` 以 MCP 工具形式暴露给宿主（需要安装 `mcp` 可选依赖）。工具名为 `kb_` 加命令路径（`kb_browse`、`kb_search`、`kb_codegraph`、`kb_fetch`、`kb_expand`、`kb_tags_list`、`kb_tags_facets`、`kb_source_status`），参数从 CLI 声明生成，返回同一份 JSON 信封。MCP 通道与 Skill 共用相同的只读边界，不提供治理写入能力。
 
 ---
 

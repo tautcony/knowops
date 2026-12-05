@@ -6,8 +6,9 @@
 治理成**可直接用 Git 管理**的 Markdown 知识库，并提供一个 CLI、一个本地 Web 管理端，
 以及一组供 AI Agent 只读查询的技能。
 
-- 知识真源就是磁盘上的 `docs/<...>/doc.md` + `doc.meta.json`，天然支持 Diff、PR 评审与回滚。
-- 只用 Python + SQLite + [ripgrep](https://github.com/BurntSushi/ripgrep)，不需要向量库、消息队列或外部数据库。
+- 知识真源就是磁盘上的 `kb/docs/<...>/doc.md` + `doc.meta.json`，天然支持 Diff、PR 评审与回滚。
+- 核心只用 Python + SQLite + [ripgrep](https://github.com/BurntSushi/ripgrep)，不需要向量库、消息队列或外部数据库
+  （代码解析另用 tree-sitter / sqlglot，Web 端为 FastAPI + Vue）。
 - 检索走「**结构化缩圈 → 定向 `rg`**」：先用分类/标签/实体/关联缩小候选文档，再在候选 `doc.md` 上直接搜索，
   因此任意长度的中文词（含 2 字词）、错误码、配置键都能精确命中，且永远读磁盘上的最新原文。
 - 代码类内容（Java / SQL / Shell / PKG\PRC / Python / JS-TS / Vue …）额外构建 **CodeGraph**：
@@ -119,7 +120,8 @@ kb-cli web --open
 kb-cli [--root <workspace>] [--json] <command>
 
 初始化与技能
-  init [--dir <path>] [--no-skills]        初始化工作区（幂等，不覆盖已有文件）
+  init [--dir <path>] [--skills-dir <rel>] [--no-skills]
+                                           初始化工作区（幂等，不覆盖已有文件）
   skills update                            更新 .agents/skills/ 与 AGENTS.md 的 kb-cli 区块
 
 数据源
@@ -131,6 +133,7 @@ kb-cli [--root <workspace>] [--json] <command>
   sync / ingest / update / normalize / meta / validate / index
   update <doc_id> --file <new_file> [--force]   显式替换单篇文档（归档旧原件）
   merge <doc_id> [--diff | --accept-proposed | --keep-human | --job <job_id>]
+                [--reject] [--expected-revision <n>]
   review <doc_id> [--status ...] [--owner ...] [--lock | --unlock]
   pipeline run [...]
   tags retag [--doc <id>] [--force]             基于规则重算 kb/docs/ 标签
@@ -149,7 +152,7 @@ kb-cli [--root <workspace>] [--json] <command>
   search   缩圈后定向 rg；支持 --regex、--entity、--related-to、--preset、--tags、--exclude-tags、--top-k
   tags list / tags facets                        查看标签体系、视角预设与命名空间分面统计
   codegraph <symbol> --mode symbol|callers|callees|refs|tables|config
-  fetch <doc_id> [--section <anchor> | --lines A-B] [--revision <n>] [--with-meta]
+  fetch <doc_id> [--file doc.md|extraction.md] [--section <anchor> | --lines A-B] [--revision <n>] [--with-meta]
   expand <doc_id> [--depth 1] [--direction both|out|in] [--include-entity-candidates]
 
 本地服务
@@ -188,32 +191,36 @@ kb-cli [--root <workspace>] [--json] <command>
 
 ```text
 my-kb/
-├── kb-cli.yaml                  # 检索默认值、Web 端口、提炼 profile
+├── kb-cli.yaml                  # 检索默认值、分块流水线、Web 端口、提炼 profile
 ├── .gitignore
 ├── .kb-cli/                     # 任务库 jobs.sqlite、输入快照、候选产物（不入 Git）
 ├── kb/
 │   ├── sources/
 │   │   ├── registry.yaml        # 数据源注册表（入 Git，禁止明文密钥）
-│   │   ├── sync-state.json      # 同步水位与待处理队列（不入 Git）
-│   │   ├── git/<repo_id>/       # Git 工作副本
-│   │   ├── files/<category>/    # 本地文件副本
+│   │   ├── sync-state.json      # 同步双水位与待处理队列（不入 Git）
+│   │   ├── sync-jobs.json       # 分块同步任务状态（不入 Git）
+│   │   ├── git/<source_id>/     # Git 工作副本
+│   │   ├── files/<source_id>/   # upload 源的默认落盘目录（local_dir 源直接读原路径）
+│   │   ├── staging/             # 解析/标准化中间产物，校验通过后才落 kb/docs/（不入 Git）
 │   │   └── archive/<doc_id>/    # 覆盖更新时的历史原件（允许未脱敏，不入 Git、不进索引）
 │   ├── docs/<category>/<scenario>/<doc_id>/
 │   │   ├── doc.md               # 标准化正文（已脱敏，入 Git）
 │   │   ├── doc.meta.json        # 元数据（机生字段 + curated 人工区，入 Git）
 │   │   ├── doc.md.proposed      # 人工锁冲突时的候选正文（不入 Git）
+│   │   ├── doc.meta.proposed.json # 人工锁冲突时的候选机生元数据（不入 Git）
 │   │   └── assets/              # 架构图/截图等本地资源
 │   └── index/                   # 派生索引，可随时重建（不入 Git）
-│       ├── index.sqlite         # 元数据/标签/实体/关联/CodeGraph
+│       ├── index.sqlite         # 元数据/标签/实体/关联/提炼引用依赖/CodeGraph
 │       └── catalog.json         # 带 generation_id 的目录快照
-├── rules/                       # meta.schema.json、taxonomy.yaml、templates/
+├── rules/                       # init 从打包契约复制：meta.schema.json、index_schema.sql、taxonomy.yaml、registry.example.yaml、templates/
 ├── reports/                     # 同步与校验报告（不入 Git）
 ├── .agents/skills/              # init 释放的只读查询技能（kb-browse / kb-search / ...）
 └── AGENTS.md                    # 给工作区内的 Agent 的查询指令
 ```
 
-`kb/docs/` 与 `rules/` 是要提交到 Git 的资产；`kb/sources/git|files|archive`、`kb/index/`、
-`.kb-cli/`、`reports/`、`*.proposed` 全部被 `.gitignore` 隔离。
+`kb/docs/`、`rules/`、`kb-cli.yaml` 与 `kb/sources/registry.yaml` 是要提交到 Git 的资产；
+`kb/sources/git|files|archive|staging`、`kb/sources/sync-state.json`、`kb/sources/sync-jobs.json`、
+`kb/index/`、`.kb-cli/`、`reports/`、`*.proposed` 全部被 `.gitignore` 隔离。
 新克隆一个知识库后，`kb-cli index --rebuild` 可以仅凭 `kb/docs/` 重建文档索引；
 CodeGraph 依赖源码，需要先 `kb-cli sync`。
 
@@ -234,18 +241,20 @@ CodeGraph 依赖源码，需要先 `kb-cli sync`。
 按字段分层授权，**`curated` 区只能人工改，任何自动流程都不会覆盖**：
 
 - 标识与分类：`doc_id`、`title`、`category`、`scenario`
-- 机生语义：`summary`、`tag_type`、`rule_tags`、`ast_tags`、`llm_tags`、生效 `tags`、`entities`、`relations`、`sections`
-- 来源溯源：`source.git.commit_sha`、`content_hash`、`raw_path` 等
+- 机生语义：`summary`、`tag_type`、`llm_tags`、`llm_tag_details`、生效 `tags`（默认标签 + 规则标签 + AST 符号标签 + LLM 标签合并归一）、`entities`、`relations`、`sections`
+- 来源溯源：`source.source_id / source_key / source_type`、`source.git.commit_sha`、`content_hash`、`raw_path`（绝对路径）等
 - 治理状态：`governance.status / revision / update_state / lock_human_edits`
+- 提炼记录：`extraction.last_applied`（`job_id`、`profile_id`、`agent`、`base_fingerprint`、`references[]` 等）
 - 人工区：`curated.notes / extra_tags / excluded_tags / reviewer / reviewed_at`
 
-`doc_id` 由 `^[a-z0-9][a-z0-9-]{2,96}$` 约束，一旦分配即作为稳定主键，不随源文件改名变化。
+`doc_id` 由 `source_key` 确定性派生（小写 slug + 8 位 sha256 前缀，满足 `^[a-z0-9][a-z0-9-]{2,96}$`）。
+源文件改名会生成新的 `doc_id`；需要保留身份时用 `kb-cli update <doc_id> --file <new_file>`。
 
 ### `index.sqlite`
 
 派生数据，**不要手改**。包含 `index_meta`（`generation_id` / `rebuild_state`）、`docs_meta`、
-`doc_tags`、`symbol_tags`、`doc_entities`、`doc_relations`、`code_symbols`、`code_edges` 八张表。
-索引中**不保存正文**，这是「缩圈 + 定向 rg」能始终读到最新原文的前提。
+`doc_tags`、`symbol_tags`、`doc_entities`、`doc_relations`、`doc_reference_deps`、`code_symbols`、
+`code_edges` 九张表。索引中**不保存正文**，这是「缩圈 + 定向 rg」能始终读到最新原文的前提。
 
 ---
 
@@ -260,7 +269,7 @@ kb-cli web --host 0.0.0.0 --open
 kb-cli extract worker --server 192.168.1.10:8765 --token "$KB_CLI_WEB_TOKEN"
 ```
 
-默认只监听 `127.0.0.1`，单机单用户、无鉴权。绑定非 loopback 地址时**必须**提供令牌
+默认只监听 `127.0.0.1`，回环模式下不校验令牌。绑定非 loopback 地址时**必须**提供令牌
 （`--token` 或环境变量 `KB_CLI_WEB_TOKEN`），否则启动直接失败——Web UI 会读写知识库，
 `/api/extraction/workers/claim` 还会回传快照并接收候选结果。启用令牌后：
 
@@ -340,13 +349,32 @@ extraction:
   max_concurrent_jobs: 1
   profiles:
     project-knowledge:
-      agent: acp                 # acp | pi
+      agent: acp                 # acp | pi | icode
       model: gpt-6-luna
       skills: [extract-project-knowledge, verify-source-evidence]
       timeout_sec: 1800
       max_attempts: 3
       prompt: ''
       agent_bin: npx -y @agentclientprotocol/codex-acp
+```
+
+Agent 可执行命令的解析优先级为 `agent_bin` > 环境变量 > 内置默认值；模型凭据由 Worker 运行环境注入，YAML 中不写明文密钥。
+
+| 环境变量 | 用途 | 默认值 |
+|---|---|---|
+| `KB_CLI_WEB_TOKEN` | Web 绑定非回环地址时的访问令牌，远程 Worker 用同一值 | 无 |
+| `KB_ACP_BIN` | `agent: acp` 的 CLI 启动命令 | `pi-acp` |
+| `KB_PI_BIN` | `agent: pi` 的 CLI 启动命令 | `pi` |
+| `KB_ICODE_BIN` | `agent: icode` 的 CLI 启动命令 | `icode` |
+| `XDG_CACHE_HOME` | 远程 Worker 工作目录根 | `~/.cache` |
+
+`agent: icode` 走 iCode 的无头 CLI 形态（`icode run --json`）。此时 `agent_bin` 填可执行文件路径（留空默认 `icode` 或 `KB_ICODE_BIN`），`agent_profile` 对应 `-a`（留空默认 `Code`），`model` 填 `icode model list` 中的档案 id 或名称（留空则用其当前激活档案）；工作目录固定为任务快照，`.agents/skills/` 由 iCode 自行加载：
+
+```yaml
+      agent: icode
+      agent_bin: /Users/me/Tools/icode
+      agent_profile: Code
+      model: "156319b07d50"
 ```
 
 ```bash
@@ -364,7 +392,7 @@ Worker 每 15 秒内至少刷新一次心跳（空闲轮询与长分块执行期
 
 任务库是 `.kb-cli/jobs.sqlite`，与可重建的 `kb/index/index.sqlite` 分离；
 Agent 结果先作为候选保存，通过证据回查与脱敏校验后才渲染进 `doc.md` 末尾的
-`<!-- kb-cli:enhancement:start/end -->` 章节。任务状态：
+`<!-- kb-cli:extraction:start/end -->` 章节。任务状态：
 `queued` / `running` / `pending_merge` / `succeeded` / `failed` / `cancelled` / `superseded`。
 
 ---
@@ -373,7 +401,7 @@ Agent 结果先作为候选保存，通过证据回查与脱敏校验后才渲�
 
 ```bash
 uv sync --extra dev
-uv run pytest -q                   # 67 个用例，含 M0 端到端与 Web API 测试
+uv run pytest -q                   # 148 个用例（含参数化），覆盖 M0 端到端与 Web API
 uv run pytest tests/test_phase4_web_ui.py -q
 ```
 
@@ -386,7 +414,7 @@ uv run pytest tests/test_phase4_web_ui.py -q
 | `kb_cli/parsers/` | 解析器插件注册表与各语言/文档解析器 |
 | `kb_cli/web/` | FastAPI 后端与 SPA 静态资源托管 |
 | `web/` | Vue 3 前端源码 |
-| `skills/` | 治理技能与查询技能的兼容路径，工作区可在此新增自定义提炼技能 |
+| `skills/` | `governance/` 内置治理技能；`agent/` 指向打包查询技能；工作区可在 `skills/extraction/` 新增自定义提炼技能 |
 | `kb_cli/resources/skills/` | 内置查询和提炼技能的维护源 |
 | `kb_cli/resources/` | 随包发布的契约、模板与技能（`init` 从这里复制） |
 | `doc/` | 方案设计文档（契约、治理、CLI/Web、技能、提炼） |
@@ -398,7 +426,8 @@ uv run pytest tests/test_phase4_web_ui.py -q
 
 ## 10. 安全与边界
 
-- **单机运行**：Web 只绑回环地址，无鉴权，不面向多用户部署。
+- **默认单机运行**：Web 默认只绑回环地址；绑定非 loopback 地址时必须提供访问令牌，
+  `/api`（除 `/api/health`）校验 `X-KB-Token` / Bearer，不面向多用户权限体系。
 - **凭据只走环境变量**：`registry.yaml` 中禁止 `password` / `token` 等明文字段，
   Git 凭据用 `auth_env` 指定环境变量名，写入时会被校验拒绝。
 - **先脱敏再落盘**：`ingest` 阶段完成确定性脱敏，进入 `kb/`、模型或 Agent 的都是脱敏后的内容。

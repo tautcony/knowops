@@ -253,7 +253,7 @@ def get_config_state(root: Path, config_id: str) -> dict[str, Any]:
             "profiles": profiles,
             "doc_types": sorted(doc_types),
             "skills": _list_available_skills(root),
-            "agents": ["acp", "pi"],
+            "agents": ["acp", "pi", "icode"],
             "parsers": parsers,
             "profile_references": profile_refs,
         },
@@ -334,8 +334,8 @@ def validate_config_draft(
                 errors.append({"field": f"extraction.profiles.{pid}", "message": "Profile must be a mapping."})
                 continue
             agent_val = str(pval.get("agent") or "acp").strip().lower()
-            if agent_val not in ("acp", "pi"):
-                errors.append({"field": f"extraction.profiles.{pid}.agent", "message": "Agent must be 'acp' or 'pi'."})
+            if agent_val not in ("acp", "pi", "icode"):
+                errors.append({"field": f"extraction.profiles.{pid}.agent", "message": "Agent must be 'acp', 'pi' or 'icode'."})
             thinking_val = str(pval.get("thinking") or "").strip().lower()
             if thinking_val and thinking_val not in ("off", "minimal", "low", "medium", "high", "xhigh", "max"):
                 errors.append({"field": f"extraction.profiles.{pid}.thinking", "message": f"Invalid thinking level '{thinking_val}'."})

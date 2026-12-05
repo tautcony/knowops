@@ -33,12 +33,16 @@
       "maxLength": 200
     },
     "category": {
-      "$ref": "#/$defs/taxonomy_code",
-      "description": "知识类别编码，合法值由工作区 taxonomy.yaml 定义"
+      "type": "string",
+      "format": "taxonomy_code",
+      "pattern": "^[a-z][a-z0-9_]{0,63}$",
+      "description": "分类编码；与 scenario 的合法组合由 kb-cli validate 对照 rules/taxonomy.yaml 强制校验"
     },
     "scenario": {
-      "$ref": "#/$defs/taxonomy_code",
-      "description": "所属类别下的知识类型编码，category/scenario 必须匹配工作区 taxonomy.yaml"
+      "type": "string",
+      "format": "taxonomy_code",
+      "pattern": "^[a-z][a-z0-9_]{0,63}$",
+      "description": "场景编码；须在 rules/taxonomy.yaml 对应 category.scenarios 中定义"
     },
     "summary": {
       "type": "string",
@@ -53,7 +57,30 @@
     "tags": {
       "type": "array",
       "items": { "type": "string", "minLength": 1, "maxLength": 64 },
-      "uniqueItems": true
+      "uniqueItems": true,
+      "description": "确定性规则标签与 AST 派生标签（origin=rule/ast）"
+    },
+    "llm_tags": {
+      "type": "array",
+      "default": [],
+      "items": { "type": "string", "minLength": 1, "maxLength": 64 },
+      "uniqueItems": true,
+      "description": "LLM 提炼产出的标签（origin=llm），与 tags/curated.extra_tags 合并后生效"
+    },
+    "llm_tag_details": {
+      "type": "array",
+      "default": [],
+      "description": "LLM 标签置信度与理由（可选），供 index.sqlite 落库 confidence",
+      "items": {
+        "type": "object",
+        "required": ["tag"],
+        "additionalProperties": false,
+        "properties": {
+          "tag": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "confidence": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+          "reason": { "type": ["string", "null"] }
+        }
+      }
     },
     "entities": {
       "type": "array",
@@ -88,6 +115,10 @@
           "target_doc_id": {
             "type": "string",
             "pattern": "^[a-z0-9][a-z0-9-]{2,96}$"
+          },
+          "status": {
+            "type": "string",
+            "enum": ["confirmed", "draft"]
           },
           "note": { "type": ["string", "null"] }
         }
@@ -181,42 +212,8 @@
           "default": [],
           "items": { "type": "string" }
         },
-        "lock_human_edits": { "type": "boolean" }
-      }
-    },
-    "enhancement": {
-      "type": "object",
-      "description": "随正式知识版本保存的 Agent 知识提炼采用记录",
-      "additionalProperties": false,
-      "required": ["last_applied"],
-      "properties": {
-        "last_applied": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["job_id", "profile_id", "profile_version", "agent", "base_fingerprint", "output_hash", "applied_at"],
-          "properties": {
-            "job_id": { "type": "string", "minLength": 1 },
-            "profile_id": { "type": "string", "minLength": 1 },
-            "profile_version": { "$ref": "#/$defs/sha256" },
-            "agent": { "type": "string", "minLength": 1 },
-            "base_fingerprint": { "$ref": "#/$defs/sha256" },
-            "output_hash": { "$ref": "#/$defs/sha256" },
-            "applied_at": { "type": "string", "format": "date-time" },
-            "references": {
-              "type": "array",
-              "description": "本次采用的提炼结果实际引用的参考文档及其基础内容指纹",
-              "items": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["doc_id", "base_fingerprint"],
-                "properties": {
-                  "doc_id": { "type": "string", "minLength": 1 },
-                  "base_fingerprint": { "$ref": "#/$defs/sha256" }
-                }
-              }
-            }
-          }
-        }
+        "lock_human_edits": { "type": "boolean" },
+        "updated_at": { "type": ["string", "null"], "format": "date-time" }
       }
     },
     "curated": {
@@ -228,16 +225,51 @@
         "extra_tags": {
           "type": "array",
           "default": [],
-          "items": { "type": "string" },
-          "uniqueItems": true
+          "items": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "uniqueItems": true,
+          "description": "人工追加标签（origin=curated），自动治理不得覆盖"
+        },
+        "excluded_tags": {
+          "type": "array",
+          "default": [],
+          "items": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "uniqueItems": true,
+          "description": "人工排除标签；命中者不进入生效标签集，自动治理不得重新加入"
         },
         "reviewer": { "type": ["string", "null"] },
         "reviewed_at": { "type": ["string", "null"], "format": "date-time" }
       }
+    },
+    "extraction": {
+      "type": ["object", "null"],
+      "description": "可选 Agent 知识提炼元数据（last_applied 记录基线哈希与修订号）",
+      "additionalProperties": true,
+      "properties": {
+        "last_applied": {
+          "type": ["object", "null"],
+          "additionalProperties": true,
+          "properties": {
+            "job_id": { "type": "string" },
+            "profile": { "type": ["string", "null"] },
+            "base_content_hash": { "type": ["string", "null"] },
+            "base_revision": { "type": ["integer", "null"] },
+            "applied_at": { "type": ["string", "null"], "format": "date-time" },
+            "references": {
+              "type": ["array", "null"],
+              "description": "本次采用的提炼结果实际引用的参考文档及其基础内容指纹",
+              "items": {
+                "type": "object",
+                "additionalProperties": true,
+                "required": ["doc_id"],
+                "properties": {
+                  "doc_id": { "type": "string", "minLength": 1 },
+                  "base_fingerprint": { "type": ["string", "null"] }
+                }
+              }
+            }
+          }
+        }
+      }
     }
-  },
-  "$defs": {
-    "sha256": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" },
-    "taxonomy_code": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$" }
   }
 }

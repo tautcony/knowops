@@ -1,6 +1,5 @@
-# sources/registry.yaml 配置示例
-# 支持 Git 仓库与本地静态目录，按路径映射到 rules/taxonomy.yaml 中的知识类型。
-# 类型确定后，按该类型的格式路由选取解析器。
+# kb/sources/registry.yaml 配置示例
+# 支持 Git 仓库与本地静态目录两类数据源，按路径规则映射到 6 大类 × 29 场景
 version: "1.1"
 
 sources:
@@ -42,7 +41,7 @@ sources:
   # 2. 本地产品类文档目录（ISO 标准文档 / 架构图 / 数据字典 / 接口定义）
   - source_id: local-product-docs
     source_type: local_dir
-    path: "sources/files/product_doc"
+    path: "kb/sources/files/product_doc"
     path_mappings:
       - glob: "arch/overall/**"
         category: product_doc
@@ -81,7 +80,7 @@ sources:
   # 3. 测试类导出目录（案例库 / 缺陷演练生产问题 / 性能与非功能测试点）
   - source_id: local-test-assets
     source_type: local_dir
-    path: "sources/files/test"
+    path: "kb/sources/files/test"
     path_mappings:
       - glob: "cases/**"
         category: test
@@ -103,7 +102,7 @@ sources:
   # 4. 日志、版本与其他类本地目录
   - source_id: local-ops-and-release
     source_type: local_dir
-    path: "sources/files"
+    path: "kb/sources/files"
     path_mappings:
       - glob: "log/online/**"
         category: log

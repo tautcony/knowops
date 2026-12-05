@@ -24,9 +24,9 @@
 
 ### 2.2 Agent 执行与权限
 
-首个适配器为 Pi，通过非交互模式启动，显式使用任务快照中的启动提示词和 Skill，例如以 `pi -p --mode json --no-session --skill <快照中的SKILL.md>` 为调用骨架，补充目标模型和输入。适配器负责组装参数、启动进程、读取事件与最终结果、超时及终止进程树。接入其他 CLI Agent 时遵循同一个输入、事件和结果契约。凭据由 Worker 运行环境按适配器注入。
+适配器提供 **ACP（默认，`agent: acp`）**、**Pi CLI（`agent: pi`）** 与 **iCode CLI（`agent: icode`）** 三种实现，由 `kb-cli.yaml` 的 profile 选择，`agent_bin` 可覆盖可执行文件。ACP 以 JSON-RPC 启动 Agent，经 `session/new` 建立会话，按能力协商设置 provider/model 与思考强度，显式传入快照中的启动提示词与 Skill；Pi 以非交互模式启动，例如以 `pi -p --mode json --no-session --skill <快照中的SKILL.md>` 为调用骨架，补充目标模型和输入。iCode 走其无头 CLI 形态 `icode run -a <agent_profile> [-m <模型档案>] -C <快照目录> -t agent-prompt.txt -q --json`：`agent_profile` 对应 iCode 的 Agent 档案（默认 `Code`），`model` 需填 iCode `model list` 中的档案 id/名称（留空则用其当前激活档案），工作目录固定为任务快照，因此 `.agents/skills/` 与 `inputs/` 由 iCode 原生发现，提示词经 `-t` 文件传入以规避 argv 长度限制；其结果取 `--json` 单行输出的 `result` 字段（或快照中的 `candidate.json`），`model_profile_not_found` / `agent_profile_not_found` 等错误映射为独立错误码。三种适配器都负责组装参数、启动进程、读取事件与最终结果、超时及终止进程树，并遵循同一个输入、事件和结果契约；接入其他 CLI Agent 时沿用该契约。凭据由 Worker 运行环境按适配器注入。
 
-本地 Worker 统一在知识库的 `kb/` 启动 ACP 和 Pi，ACP 的 `session/new` 使用相同目录。远程 Worker 按服务地址复用本机缓存中的 `kb/`，下载的快照仍按任务单独存放。
+本地 Worker 统一在知识库的 `kb/` 启动 ACP 和 Pi，ACP 的 `session/new` 使用相同目录；iCode 形态以任务快照目录作为工作目录。远程 Worker 按服务地址复用本机缓存中的 `kb/`，下载的快照仍按任务单独存放。
 
 Worker 提供脱敏后的基础正文快照与参考文档证据。提交时明确选择（CLI `--ref`、Web `reference_doc_ids`）的集合按原样冻结，未指定时由 Worker 在领取后自动选择并冻结脱敏正文。Agent 按首次提炼和修复提示中的绝对路径读取当前任务的快照清单和选定 Skill，清单中的文件路径以快照目录为基准。通用提示词要求 Agent 将主文档与清单中的参考文档一起分析，用它们印证、限定或质疑结论，并引用实际支撑结论的输入。Agent 可以把候选稿写入任务的 `candidate.json` 或直接返回 JSON，工具权限由适配器与运行环境控制。候选稿由 Worker 校验并提交，正式知识库、原始件、配置文件和队列由宿主维护。
 
@@ -60,7 +60,11 @@ Worker 领取任务后、启动 Agent 前进入 `prepare` 阶段，在共享工�
 | `cancelled` | 已取消或候选已被驳回 |
 | `superseded` | 当前版本已变化，所绑定的输入版本已失效 |
 
-任务摘要包含 `job_id`、`doc_id`、`base_revision`、`base_fingerprint`、`profile_id`、`profile_version`、`status`、`phase`、`attempt`、`max_attempts`、提交/开始/结束时间、最近心跳和错误摘要。Agent 执行阶段显示实际事件与运行时长，批量进度按各状态的任务数汇总。Web 界面读取经脱敏的阶段事件和错误摘要。
+任务摘要包含 `job_id`、`doc_id`、`base_revision`、`base_fingerprint`、`profile_id`、`profile_version`、`mode`、`status`、`phase`、`attempt`、`max_attempts`、`reference_doc_ids`、`snapshot_dir`、`candidate_path`、`model`、`usage`、提交/开始/结束时间、最近心跳和错误摘要。Agent 执行阶段显示实际事件与运行时长，批量进度按各状态的任务数汇总。Web 界面读取经脱敏的阶段事件和错误摘要。
+
+**用量与成本**：Worker 在 Agent 执行阶段汇总 `usage_update` 事件，归一化 `usage` 为 `input_tokens`、`output_tokens`、`cache_read_tokens`、`cache_write_tokens`、`total_tokens`、`cost`，并在 `POST /api/extraction/jobs/{job_id}/finish` 上报 `model` 与 `usage`；任务库持久化 `model` 与 `usage_json`。查询任务列表或详情时按 `model + usage` 追加派生字段 `cost`（USD，6 位小数）与 `cost_source`（`reported` 表示 Agent 自报成本、`pricing` 表示按 `.kb-cli/model_pricing.json` 价格表折算），两者都不可用时为 `null`。计价优先级为「Agent 上报 > 价格表」，公式与价格表同步机制见[模型定价与任务成本用量](./04_kb-cli命令行与Web管理端设计.md#45-模型定价与任务成本用量)。
+
+**Worker 心跳**：心跳写入 `.kb-cli/jobs.sqlite` 的 `worker_heartbeats` 表，`status` 超过 **45 秒**未刷新即视为离线，`group_id` 相同的在线 Worker 归为一个集群组。心跳元数据包含 `group_id`、`group_type`（`tui` / `standalone`）、`host`、`ip`、`pid`、`started_at`、`processed_count`、`succeeded_count`、`failed_count`，远程 Worker 另带 `server`。空闲轮询时心跳间隔取 `min(15s, max(5s, poll_interval))`，保证长时间分块同步期间 Worker 仍被视为在线。Worker 协议路由为 `GET /api/extraction/workers`、`POST /api/extraction/workers/heartbeat`、`POST /api/extraction/workers/claim`、`POST /api/extraction/jobs/{job_id}/lease` 与 `POST /api/extraction/jobs/{job_id}/finish`。
 
 ## 4. 产物、发布与文档状态
 

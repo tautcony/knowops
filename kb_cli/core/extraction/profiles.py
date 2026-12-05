@@ -24,6 +24,7 @@ class ResolvedProfile:
     max_attempts: int
     max_concurrency: int
     agent_bin: str = ""
+    agent_profile: str = ""
     provider: str = ""
     thinking: str = ""
     system_prompt: str = ""
@@ -172,6 +173,7 @@ def resolve_profile(
 
     agent = str(raw.get("agent") or "acp").strip() or "acp"
     agent_bin = str(raw.get("agent_bin") or "").strip()
+    agent_profile = str(raw.get("agent_profile") or "").strip()
     provider = str(raw.get("provider") or "").strip()
     model = str(raw.get("model") or "openai/gpt-4o-mini").strip()
     thinking = str(raw.get("thinking") or "").strip()
@@ -191,6 +193,7 @@ def resolve_profile(
                 "profile_id": profile_id,
                 "agent": agent,
                 "agent_bin": agent_bin,
+                "agent_profile": agent_profile,
                 "provider": provider,
                 "model": model,
                 "thinking": thinking,
@@ -223,6 +226,7 @@ def resolve_profile(
         max_attempts=max_attempts,
         max_concurrency=max_concurrency,
         agent_bin=agent_bin,
+        agent_profile=agent_profile,
         provider=provider,
         thinking=thinking,
         system_prompt=system_prompt,
@@ -253,6 +257,7 @@ def snapshot_profile_to_dir(profile: ResolvedProfile, dest_dir: Path) -> list[Pa
         "profile_version": profile.profile_version,
         "agent": profile.agent,
         "agent_bin": profile.agent_bin,
+        "agent_profile": profile.agent_profile,
         "provider": profile.provider,
         "model": profile.model,
         "thinking": profile.thinking,

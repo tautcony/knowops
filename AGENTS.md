@@ -160,7 +160,7 @@ uv build
 
 ## 7. 测试策略
 
-- 全部测试在 `tests/`，约 67 个用例，覆盖：M0 端到端（`test_e2e_m0.py`）、初始化与数据源、
+- 全部测试在 `tests/`，当前 `pytest --collect-only` 约 148 个用例（含参数化），覆盖：M0 端到端（`test_e2e_m0.py`）、初始化与数据源、
   同步与治理、校验/索引/CodeGraph、富文档解析、Web UI 与提炼队列、技能结构校验、排障评测。
 - 大多数用例是**端到端**的：用 `tmp_path` 建临时工作区、造本地 git 仓库、跑真实 SQLite 与文件系统。
   新增测试请沿用这个模式，**不要把仓库根目录的 `kb/` 当测试夹具**。
@@ -195,7 +195,9 @@ npm --prefix web run build                # 仅在改了 web/ 时
   `password`/`token`/`secret` 等字段与 `user:pass@` 形式的 URL，请用 `auth_env`。
 - 任何进入 `kb/docs/`、模型或 CLI Agent 的内容都必须先经 `redact_text`。
 - `kb/sources/archive/` 是未脱敏原件，**不索引、不入 Git、不给只读技能读**。
-- Web 固定 `127.0.0.1`、无鉴权；不要加 `0.0.0.0` 监听、CORS 通配或多用户权限，除非先改安全设计。
+- Web 默认只绑 `127.0.0.1`（回环模式不校验令牌）；绑定非 loopback 时必须提供 `--token` /
+  `KB_CLI_WEB_TOKEN`，除 `/api/health` 外的 `/api` 请求校验 `X-KB-Token` 或 Bearer。
+  不要放宽为无令牌监听、CORS 通配或多用户权限，除非先改安全设计。
 - 只读技能只允许 `browse` / `search` / `codegraph` / `fetch` / `expand` / `tags list` / `tags facets` / `source status`。
   不要在技能里教 Agent 调写命令（如 `tags retag`）或读归档目录。
 
@@ -203,10 +205,10 @@ npm --prefix web run build                # 仅在改了 web/ 时
 
 ## 10. 已知坑
 
-- **命令命名漂移**：`doc/04` 里写的子命令是 `enhance submit|worker|...`，代码实际是
-  `extract submit|worker|...`（见 `kb_cli/cli.py`）。以代码为准，改文档时顺手修正。
-- **契约多副本**：`kb_cli/resources/contracts/`、`rules/`、`doc/contracts/` 三处同名文件
-  已经出现内容差异（如 `taxonomy.yaml`）。修改前先确认目标副本，避免只改到一处。
+- **命令命名**：提炼相关命令统一为 `extract submit|list|status|retry|cancel|worker`；
+  若 `doc/` 或技能里再出现 `enhance ...` 字样即为回归，需修正。
+- **契约多副本**：`kb_cli/resources/contracts/`（发行真源）、`rules/`、`doc/contracts/` 三处同名文件
+  内容必须一致；改契约时三处一起改，并以打包副本为准。
 - **索引迁移只覆盖列**：`open_index_db` 的快速路径只在缺列时补 DDL；新增表不会自动出现在旧库，
   必须 `--rebuild`。
 - **editable 安装无前端**：见第 2 节。

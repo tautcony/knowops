@@ -465,6 +465,7 @@ def run_agent(
     timeout_sec: int = 1800,
     agent_bin: str | None = None,
     agent: str = "acp",
+    agent_profile: str = "",
     provider: str = "",
     thinking: str = "",
     system_prompt: str = "",
@@ -475,7 +476,7 @@ def run_agent(
     on_heartbeat: Callable[[], None] | None = None,
     heartbeat_interval_sec: float = 15.0,
 ) -> AgentRunResult:
-    """Run an extraction agent ('acp' by default, or a CLI adapter such as 'pi')."""
+    """Run an extraction agent ('acp' by default, or a CLI adapter such as 'pi' / 'icode')."""
     kind = agent.strip().lower() or "acp"
     if kind == "acp":
         from kb_cli.core.extraction.acp_client import run_acp_session
@@ -516,8 +517,30 @@ def run_agent(
             on_heartbeat=on_heartbeat,
             heartbeat_interval_sec=heartbeat_interval_sec,
         )
+    if kind == "icode":
+        from kb_cli.core.extraction.icode_adapter import run_icode_cli_agent
+
+        return run_icode_cli_agent(
+            snapshot_dir=snapshot_dir,
+            cwd=cwd,
+            model=model,
+            prompt=prompt,
+            skill_files=skill_files,
+            timeout_sec=timeout_sec,
+            agent_bin=agent_bin,
+            agent_profile=agent_profile,
+            provider=provider,
+            thinking=thinking,
+            system_prompt=system_prompt,
+            tools=tools,
+            validate_fn=validate_fn,
+            max_repair_turns=max_repair_turns,
+            on_event=on_event,
+            on_heartbeat=on_heartbeat,
+            heartbeat_interval_sec=heartbeat_interval_sec,
+        )
     raise AgentExecutionError(
         "UNSUPPORTED_AGENT",
-        f"Unsupported agent '{agent}'. Expected 'acp' or 'pi'.",
+        f"Unsupported agent '{agent}'. Expected 'acp', 'pi' or 'icode'.",
         transient=False,
     )

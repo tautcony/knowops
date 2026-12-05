@@ -29,34 +29,49 @@ CREATE TABLE IF NOT EXISTS docs_meta (
     status          TEXT NOT NULL,                -- draft | reviewed | published | deprecated
     revision        INTEGER NOT NULL DEFAULT 1,
     update_state    TEXT NOT NULL DEFAULT 'synced', -- synced | needs_review（pending_merge 由本地 .proposed 判定）
-    llm_processing_state TEXT NOT NULL DEFAULT 'not_processed'
-                        CHECK (llm_processing_state IN ('not_processed', 'current', 'stale')),
-    base_fingerprint TEXT,                        -- 提交版基础内容指纹（doc.md 除去提炼章节后计算）
     source_id       TEXT NOT NULL,
     source_type     TEXT NOT NULL,
     source_key      TEXT NOT NULL,
     content_hash    TEXT NOT NULL,
     curated_notes   TEXT,
+    llm_processing_state TEXT NOT NULL DEFAULT 'not_processed',
+    base_fingerprint TEXT,                        -- 提交版基础内容指纹（由 doc.md 除去提炼章节后计算）
     updated_at      TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_docs_cat_scn ON docs_meta(category, scenario);
 CREATE INDEX IF NOT EXISTS idx_docs_status ON docs_meta(status, update_state);
-CREATE INDEX IF NOT EXISTS idx_docs_llm_processing ON docs_meta(llm_processing_state);
 CREATE INDEX IF NOT EXISTS idx_docs_tag_type ON docs_meta(tag_type);
 CREATE INDEX IF NOT EXISTS idx_docs_owner ON docs_meta(owner);
 CREATE INDEX IF NOT EXISTS idx_docs_source ON docs_meta(source_id);
 
--- 2. 标签倒排索引表（合并机生 tags 与 curated.extra_tags，支撑毫秒级按标签缩圈）
+-- 2. 标签倒排索引表（合并 rule/ast/llm/curated 生效标签，支撑毫秒级按标签缩圈）
+--    新增列 namespace/origin/confidence 由 db.migrate_index_db_in_tx 负责对旧库 ALTER TABLE；
+--    新列上的索引也在迁移中创建，避免旧库在 executescript 阶段因缺列失败。
 CREATE TABLE IF NOT EXISTS doc_tags (
     doc_id          TEXT NOT NULL,
     tag             TEXT NOT NULL,
     tag_lower       TEXT NOT NULL,
     is_curated      INTEGER NOT NULL DEFAULT 0,   -- 0=机生标签, 1=curated.extra_tags
+    namespace       TEXT NOT NULL DEFAULT 'topic', -- role | stage | ops | req | domain | tech | topic
+    origin          TEXT NOT NULL DEFAULT 'rule',  -- rule | ast | llm | curated
+    confidence      REAL,
     PRIMARY KEY (doc_id, tag_lower)
 );
 
 CREATE INDEX IF NOT EXISTS idx_doc_tags_lower ON doc_tags(tag_lower);
+
+-- 2.1 符号级标签倒排表（CodeGraph AST 派生，聚合到所属代码文档）
+CREATE TABLE IF NOT EXISTS symbol_tags (
+    symbol_id       TEXT NOT NULL,
+    tag             TEXT NOT NULL,
+    tag_lower       TEXT NOT NULL,
+    namespace       TEXT NOT NULL DEFAULT 'topic',
+    origin          TEXT NOT NULL DEFAULT 'ast',
+    PRIMARY KEY (symbol_id, tag_lower)
+);
+
+CREATE INDEX IF NOT EXISTS idx_symbol_tags_lower ON symbol_tags(tag_lower);
 
 -- 3. 技术标识符精确索引表（精确/前缀命中错误码 ORA-01555、配置键 AUTH_CLOCK_SKEW_SEC、schema.table 等）
 CREATE TABLE IF NOT EXISTS doc_entities (
@@ -75,12 +90,14 @@ CREATE TABLE IF NOT EXISTS doc_relations (
     relation_type   TEXT NOT NULL,
     target_doc_id   TEXT NOT NULL,
     note            TEXT,
+    status          TEXT NOT NULL DEFAULT 'confirmed',
     PRIMARY KEY (source_doc_id, relation_type, target_doc_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_rel_target ON doc_relations(target_doc_id);
 
--- 4.1 提炼引用反向依赖表（参考文档变化时刷新直接依赖文档的提炼状态）
+-- 4.1 提炼引用反向依赖表（支撑参考文档变化时刷新直接依赖文档的提炼状态）
+--     期望指纹来自 doc.meta.json 的 extraction.last_applied.references；行键为 (依赖方, 参考方)。
 CREATE TABLE IF NOT EXISTS doc_reference_deps (
     dependent_doc_id TEXT NOT NULL,
     reference_doc_id TEXT NOT NULL,
