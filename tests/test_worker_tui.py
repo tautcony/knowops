@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from pathlib import Path
 
@@ -25,10 +26,11 @@ runner = CliRunner()
 def test_extract_worker_help_shows_tui_and_server_options() -> None:
     res = runner.invoke(app, ["extract", "worker", "--help"])
     assert res.exit_code == 0
-    assert "--workers" in res.stdout
-    assert "--tui" in res.stdout
-    assert "--no-tui" in res.stdout
-    assert "--server" in res.stdout
+    help_text = re.sub(r"\x1b\[[0-9;]*m", "", res.stdout)
+    assert "--workers" in help_text
+    assert "--tui" in help_text
+    assert "--no-tui" in help_text
+    assert "--server" in help_text
 
 
 def test_normalize_server_url() -> None:

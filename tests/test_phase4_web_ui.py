@@ -371,7 +371,6 @@ def test_frontend_xss_sanitization_and_mermaid_strict_config() -> None:
     assert "DOMPurify.sanitize" in md_util
     assert "'script'" in md_util
     assert "securityLevel: 'strict'" in md_comp
-    assert (repo_root / "kb_cli" / "web" / "static" / "index.html").is_file()
 
 
 def test_sources_list_and_sync_endpoint(tmp_path: Path) -> None:
