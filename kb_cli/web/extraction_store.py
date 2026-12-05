@@ -264,7 +264,6 @@ def get_worker_groups_snapshot(conn: sqlite3.Connection, stale_after_sec: int = 
         if st in queue_counts:
             queue_counts[st] = int(row["cnt"])
 
-    running_by_worker: dict[str, dict[str, Any]] = {}
     running_by_job_id: dict[str, dict[str, Any]] = {}
     for row in conn.execute(
         """
@@ -275,9 +274,6 @@ def get_worker_groups_snapshot(conn: sqlite3.Connection, stale_after_sec: int = 
     ).fetchall():
         item = dict(row)
         running_by_job_id[str(item["job_id"])] = item
-        if item.get("lease_token"):
-            wid = str(item["lease_token"]).split(":", 1)[0]
-            running_by_worker[wid] = item
 
     hb_rows = conn.execute(
         "SELECT * FROM worker_heartbeats ORDER BY last_heartbeat DESC"
@@ -319,7 +315,7 @@ def get_worker_groups_snapshot(conn: sqlite3.Connection, stale_after_sec: int = 
         failed_cnt = int(meta.get("failed_count") or 0)
 
         active_job_id = row["active_job_id"] if "active_job_id" in keys else None
-        running_job = running_by_worker.get(wid) or (running_by_job_id.get(str(active_job_id)) if active_job_id else None)
+        running_job = running_by_job_id.get(str(active_job_id)) if active_job_id else None
 
         effective_status = raw_status
         if not is_online:
@@ -407,8 +403,6 @@ def get_worker_groups_snapshot(conn: sqlite3.Connection, stale_after_sec: int = 
         groups_map.values(),
         key=lambda g: (0 if g["online"] else 1, -(1 if g["last_heartbeat_at"] else 0), g["last_heartbeat_at"] or ""),
     )
-    # Sort online first, then by last_heartbeat_at descending cleanly.
-    groups.sort(key=lambda g: (g["online"], g["last_heartbeat_at"] or ""), reverse=True)
 
     online_groups_count = sum(1 for g in groups if g["online"])
     return {

@@ -87,8 +87,6 @@ def _collect_pending_source_keys(root: Path, *, source_id: str | None) -> list[s
                 continue
             if item.get("status") not in ("pending", "committing", "failed"):
                 continue
-            if item.get("status") == "deleted":
-                continue
             keys.append(skey)
     return keys
 
@@ -117,6 +115,21 @@ def _merge_chunk_reports(chunk_results: list[dict[str, Any]]) -> tuple[dict[str,
         val_rep["warnings"].extend(v.get("warnings") or [])
         val_rep["checked"] += int(v.get("checked") or 0)
     return ingest_rep, norm_rep, meta_rep, val_rep
+
+
+def _record_sync_error(root: Path, source_id: str | None, message: str) -> None:
+    """Best-effort write-back of a pipeline failure into sync-state for `source status`."""
+    try:
+        state = load_sync_state(root)
+        changed = False
+        for sid, src_state in (state.get("sources") or {}).items():
+            if source_id is None or sid == source_id:
+                src_state["last_error"] = message
+                changed = True
+        if changed:
+            save_sync_state(root, state)
+    except Exception:
+        pass
 
 
 def run_pipeline(
@@ -158,23 +171,53 @@ def run_pipeline(
             enqueue_sync_chunks(root, sync_job_id=sjob_id, source_id=source_id, chunks=chunks)
             _emit("ingest", 25, f"已切分为 {total_chunks} 个分块（每块 {chunk_size} 条），派发至 Worker 并行处理...", {"chunks": total_chunks, "chunk_size": chunk_size})
             last_done = -1
+            timeout_sec = float((cfg.get("pipeline") or {}).get("chunk_timeout_sec") or 1800)
+            deadline = time.monotonic() + timeout_sec
+            offline_since: float | None = None
+            next_liveness_check = 0.0
             while True:
                 rows = get_sync_chunks_status(root, sjob_id)
                 done_rows = [r for r in rows if r["status"] in ("succeeded", "failed")]
                 if len(done_rows) != last_done:
                     last_done = len(done_rows)
+                    deadline = time.monotonic() + timeout_sec
                     pct = 25 + int(57 * len(done_rows) / max(1, total_chunks))
                     _emit("ingest", pct, f"Worker 分块同步进度：{len(done_rows)}/{total_chunks} 块完成", None)
                 if len(done_rows) >= total_chunks:
                     failed_chunks = [r for r in done_rows if r["status"] == "failed"]
                     if failed_chunks:
-                        raise KBError(
-                            code="SYNC_CHUNK_FAILED",
-                            message=failed_chunks[0].get("error_message") or "Sync chunk failed on worker.",
-                            details=result,
-                        )
+                        message = failed_chunks[0].get("error_message") or "Sync chunk failed on worker."
+                        _record_sync_error(root, source_id, message)
+                        raise KBError(code="SYNC_CHUNK_FAILED", message=message, details=result)
                     chunk_results = [r["result"] for r in done_rows]
                     break
+
+                now = time.monotonic()
+                if now > deadline:
+                    pending = [r["chunk_index"] for r in rows if r["status"] not in ("succeeded", "failed")]
+                    message = (
+                        f"分块同步超时：{len(done_rows)}/{total_chunks} 块完成，"
+                        f"{timeout_sec:.0f}s 内无新进展（剩余分块 {sorted(pending)}）。"
+                    )
+                    _record_sync_error(root, source_id, message)
+                    raise KBError(code="SYNC_CHUNK_TIMEOUT", message=message, details=result)
+
+                # Fail fast when every worker disappeared mid-flight; chunks would otherwise
+                # sit in `running` until their lease expires and nobody picks them up.
+                if now >= next_liveness_check:
+                    next_liveness_check = now + 5.0
+                    if has_online_local_workers(root):
+                        offline_since = None
+                    elif offline_since is None:
+                        offline_since = now
+                    elif now - offline_since >= 30.0:
+                        pending = [r["chunk_index"] for r in rows if r["status"] not in ("succeeded", "failed")]
+                        message = (
+                            f"Worker 全部离线，分块同步中止：{len(done_rows)}/{total_chunks} 块完成"
+                            f"（剩余分块 {sorted(pending)}）。请重启 worker 后重试。"
+                        )
+                        _record_sync_error(root, source_id, message)
+                        raise KBError(code="SYNC_CHUNK_WORKERS_GONE", message=message, details=result)
                 time.sleep(0.4)
         else:
             _emit("ingest", 25, f"已切分为 {total_chunks} 个分块（每块 {chunk_size} 条），本地并行处理...", {"chunks": total_chunks, "chunk_size": chunk_size})

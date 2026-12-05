@@ -62,32 +62,63 @@ def _workspace_root_for_doc_dir(doc_dir: Any) -> Any:
     return parents[4]
 
 
-def _related_doc_ids_for_stale(root: Any, meta: dict[str, Any]) -> list[str]:
+def _related_doc_ids_for_stale(meta: dict[str, Any]) -> list[str]:
+    """Return doc ids of *confirmed* outgoing relations (draft suggestions must not skew state)."""
     doc_id = str(meta.get("doc_id") or "")
     related: set[str] = set()
     for rel in meta.get("relations") or []:
-        if isinstance(rel, dict) and rel.get("target_doc_id"):
-            related.add(str(rel["target_doc_id"]))
-    if doc_id:
-        from kb_cli.core.db import index_db_file
-        import sqlite3
-
-        db_path = index_db_file(root)
-        if db_path.is_file():
-            try:
-                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-                try:
-                    for row in conn.execute(
-                        "SELECT source_doc_id FROM doc_relations WHERE target_doc_id = ?",
-                        (doc_id,),
-                    ).fetchall():
-                        related.add(str(row[0]))
-                finally:
-                    conn.close()
-            except Exception:
-                pass
+        if not isinstance(rel, dict) or not rel.get("target_doc_id"):
+            continue
+        if str(rel.get("status") or "confirmed") != "confirmed":
+            continue
+        related.add(str(rel["target_doc_id"]))
     related.discard(doc_id)
     return sorted(related)
+
+
+def _load_relation_context(
+    root: Any, doc_id: str, known_ids: set[str]
+) -> tuple[list[str], dict[str, Any]]:
+    """Return (reverse-related confirmed ids, doc_id -> doc_dir) using one index connection.
+
+    Path lookups come from `docs_meta` instead of a per-doc `find_doc_dir` glob, which keeps
+    full-index state computation from degrading into O(N^2) directory scans.
+    """
+    related: list[str] = []
+    dirs: dict[str, Any] = {}
+    if not doc_id:
+        return related, dirs
+
+    from kb_cli.core.db import index_db_file
+    import sqlite3
+
+    db_path = index_db_file(root)
+    if not db_path.is_file():
+        return related, dirs
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+        try:
+            conn.execute("PRAGMA busy_timeout=2000")
+            related = [
+                str(row[0])
+                for row in conn.execute(
+                    "SELECT source_doc_id FROM doc_relations WHERE target_doc_id = ? AND status = 'confirmed'",
+                    (doc_id,),
+                ).fetchall()
+            ]
+            ids = sorted({str(i) for i in known_ids if i} | set(related))
+            if ids:
+                placeholders = ",".join("?" for _ in ids)
+                for row in conn.execute(
+                    f"SELECT doc_id, path FROM docs_meta WHERE doc_id IN ({placeholders})",
+                    ids,
+                ).fetchall():
+                    dirs[str(row[0])] = root / str(row[1])
+        finally:
+            conn.close()
+    except Exception:
+        pass
+    return related, dirs
 
 
 def applied_references_stale(meta: dict[str, Any], doc_dir: Any) -> bool:
@@ -116,9 +147,15 @@ def applied_references_stale(meta: dict[str, Any], doc_dir: Any) -> bool:
     import json
 
     self_applied_at = str(last.get("applied_at") or "")
-    candidate_ids = sorted(set(cited_map.keys()) | set(_related_doc_ids_for_stale(root, meta)))
+    doc_id = str(meta.get("doc_id") or "")
+    meta_related = _related_doc_ids_for_stale(meta)
+    reverse_ids, dir_map = _load_relation_context(root, doc_id, set(cited_map.keys()) | set(meta_related))
+    candidate_ids = sorted(set(cited_map.keys()) | set(reverse_ids) | set(meta_related))
     for ref_id in candidate_ids:
-        rdir = find_doc_dir(root, ref_id)
+        rdir = dir_map.get(ref_id)
+        if rdir is None:
+            # Index may lag behind freshly committed docs; fall back to a direct lookup.
+            rdir = find_doc_dir(root, ref_id)
         if rdir is None or not (rdir / "doc.meta.json").is_file():
             continue
         try:

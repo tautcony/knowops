@@ -540,6 +540,8 @@ def materialize_draft_relations(root: Path, doc_id: str | None = None, *, limit_
                 )
                 added += 1
 
+            # Draft suggestions are not authoritative content edits: keep `governance.revision`
+            # untouched so optimistic-lock callers do not see a revision bump on every index.
             meta["relations"] = existing_rels
             meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
 

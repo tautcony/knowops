@@ -745,6 +745,19 @@ def process_one_sync_chunk(
     chunk_id = str(chunk["chunk_id"])
     lease_token = str(chunk["lease_token"])
     upsert_worker_heartbeat(root, worker_id, status="active", active_job_id=chunk_id)
+    # Chunk execution is synchronous and can outlive the heartbeat staleness window;
+    # refresh in the background so the cluster view and dispatcher keep seeing the worker.
+    stop_beat = threading.Event()
+
+    def _beat() -> None:
+        while not stop_beat.wait(10.0):
+            try:
+                upsert_worker_heartbeat(root, worker_id, status="active", active_job_id=chunk_id)
+            except Exception:
+                return
+
+    beat_thread = threading.Thread(target=_beat, name=f"kb-hb-{chunk_id}", daemon=True)
+    beat_thread.start()
     if log_fn is not None:
         log_fn(
             f"[{worker_id}] Claimed sync chunk {chunk_id} "
@@ -778,6 +791,8 @@ def process_one_sync_chunk(
             error_message=str(exc),
         )
         return {"job_id": chunk_id, "status": "failed", "error_code": "SYNC_CHUNK_ERROR", "error": str(exc)}
+    finally:
+        stop_beat.set()
 
 
 def run_worker(
@@ -791,6 +806,7 @@ def run_worker(
     lease_sec: int = 120,
     pi_bin: str | None = None,
     log_fn: Callable[[str], None] | None = None,
+    heartbeat_interval_sec: float | None = None,
 ) -> dict[str, Any]:
     """Run extraction worker loop (or single pass when once=True)."""
     host_slug = local_host_slug()
@@ -817,6 +833,29 @@ def run_worker(
         }
 
     upsert_worker_heartbeat(root, wid, status="idle", meta=_meta())
+    last_heartbeat_at = time.monotonic()
+    # Keep the worker visible to cluster/dispatch logic (45s staleness window) even while
+    # it is blocked polling an empty queue or crunching a long sync chunk.
+    heartbeat_interval = heartbeat_interval_sec or min(15.0, max(5.0, poll_interval))
+
+    def _heartbeat(status: str = "idle", active_job_id: str | None = None) -> None:
+        nonlocal last_heartbeat_at
+        upsert_worker_heartbeat(root, wid, status=status, active_job_id=active_job_id, meta=_meta())
+        last_heartbeat_at = time.monotonic()
+
+    def _heartbeat_if_due() -> None:
+        if time.monotonic() - last_heartbeat_at >= heartbeat_interval:
+            _heartbeat("idle")
+
+    def _idle_wait(seconds: float) -> None:
+        deadline = time.monotonic() + max(0.0, seconds)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            time.sleep(min(remaining, heartbeat_interval))
+            _heartbeat_if_due()
+
     if log_fn is not None:
         log_fn(f"[{wid}] Started (workspace={root}, poll_interval={poll_interval}s, lease_sec={lease_sec}s)")
 
@@ -836,14 +875,13 @@ def run_worker(
                     succeeded_count += 1
                 else:
                     failed_count += 1
-                upsert_worker_heartbeat(root, wid, status="idle", meta=_meta())
+                _heartbeat("idle")
                 if log_fn is not None:
                     log_fn(f"[{wid}] Finished sync chunk {sync_res['job_id']}: status={sync_res['status']}")
                 if max_jobs is not None and len(processed) >= max_jobs:
                     break
                 if once:
-                    continue
-                continue
+                    break
 
             res = process_one_job(root, worker_id=wid, lease_sec=lease_sec, pi_bin=pi_bin, log_fn=log_fn)
             if res is not None:
@@ -852,7 +890,7 @@ def run_worker(
                     succeeded_count += 1
                 else:
                     failed_count += 1
-                upsert_worker_heartbeat(root, wid, status="idle", meta=_meta())
+                _heartbeat("idle")
                 if log_fn is not None:
                     if res.get("error_code"):
                         log_fn(f"[{wid}] Finished job {res['job_id']}: status={res['status']} ({res['error_code']}: {res.get('error')})")
@@ -861,11 +899,11 @@ def run_worker(
                 if max_jobs is not None and len(processed) >= max_jobs:
                     break
                 if once:
-                    continue
+                    break
             else:
                 if once:
                     break
-                time.sleep(poll_interval)
+                _idle_wait(poll_interval)
     except KeyboardInterrupt:
         if log_fn is not None:
             log_fn(f"[{wid}] Interrupted, shutting down...")
@@ -902,18 +940,24 @@ def run_remote_worker(
     lease_sec: int = 120,
     pi_bin: str | None = None,
     log_fn: Callable[[str], None] | None = None,
+    auth_token: str | None = None,
 ) -> dict[str, Any]:
     """Run an extraction worker against a remote `kb-cli web` server over HTTP."""
     import httpx
 
     base_url = normalize_server_url(server_url)
+    token = (auth_token or os.environ.get("KB_CLI_WEB_TOKEN") or "").strip()
     host_slug = local_host_slug()
     started_at = utc_now_iso()
     processed: list[dict[str, Any]] = []
     succeeded_count = 0
     failed_count = 0
 
-    with httpx.Client(base_url=base_url, timeout=30.0) as client:
+    with httpx.Client(
+        base_url=base_url,
+        timeout=30.0,
+        headers={"X-KB-Token": token} if token else None,
+    ) as client:
         if worker_id:
             wid = worker_id
         else:

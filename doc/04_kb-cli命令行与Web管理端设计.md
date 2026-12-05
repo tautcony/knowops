@@ -42,7 +42,9 @@ kb-cli [--root <workspace_path>] [--json]
 │   ├── status <job_id>                                       # 查看任务、阶段、尝试与事件
 │   ├── retry <job_id>                                        # 按原快照重试失败任务
 │   ├── cancel <job_id>                                       # 取消排队或运行任务
-│   └── worker                                                # 独立运行工作区队列消费者
+│   └── worker [-w <n>] [--tui | --no-tui] [--server <host:port>] [--token <token>]
+│              [--once] [--max-jobs <n>] [--poll-interval <s>] [--lease-sec <n>]
+│                                                             # 独立运行工作区队列消费者；--server 接入远程 Web 服务
 │
 ├── merge <doc_id> [--job <job_id>] [--diff | --accept-proposed | --keep-human]
 │                                                             # 查看或处置来源候选稿或指定提炼候选
@@ -70,7 +72,9 @@ kb-cli [--root <workspace_path>] [--json]
 │          [--include-entity-candidates]
 │          [--include-needs-review | --exclude-needs-review]
 │
-└── web [--port <port>] [--open]                              # 端口默认读 kb-cli.yaml（仅监听 127.0.0.1）
+└── web [--host <host>] [--port <port>] [--token <token>] [--open]
+                                                              # 默认 127.0.0.1；绑定非 loopback 必须带 token
+                                                              # token 也可由 KB_CLI_WEB_TOKEN 提供
 ```
 
 ### 2.1 工作区配置（`kb-cli.yaml`）
@@ -79,6 +83,9 @@ kb-cli [--root <workspace_path>] [--json]
 version: "1.1"
 web:
   port: 8765
+pipeline:
+  chunk_size: 50                      # 每个分块的文件数；待处理文件超过它或存在在线 Worker 时走分块并行
+  chunk_timeout_sec: 1800             # 分块等待的「无进展」超时，超时返回 SYNC_CHUNK_TIMEOUT
 search:
   include_needs_review: true          # 默认可检索待审核知识；设为 false 则检索默认排除 needs_review
 llm:

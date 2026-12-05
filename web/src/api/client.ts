@@ -14,6 +14,11 @@ export async function apiFetch<T = any>(path: string, init: RequestInit = {}): P
   if (!(init.body instanceof FormData) && !headers.has('Content-Type') && init.body !== undefined) {
     headers.set('Content-Type', 'application/json')
   }
+  // The server injects this when it is started with an access token (non-loopback binds).
+  const injectedToken = (window as any).__KB_TOKEN__
+  if (injectedToken && !headers.has('X-KB-Token')) {
+    headers.set('X-KB-Token', String(injectedToken))
+  }
   const resp = await fetch(path, { ...init, headers })
   const text = await resp.text()
   let data: any = null

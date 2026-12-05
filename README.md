@@ -99,6 +99,18 @@ kb-cli web --open
 失败语义：解析失败会记录 `last_error` 并返回 `INGEST_FAILED`；存在人工锁冲突时返回退出码 `3`，
 提示你执行 `kb-cli merge <doc_id>` 处理 `.proposed` 候选稿。
 
+### 分块并行同步
+
+待处理文件数超过 `pipeline.chunk_size`，或本机有在线 Worker 时，`pipeline run` 会把文件切成
+多个分块交给 Worker 并行处理（没有在线 Worker 时退化为本地线程池）：
+
+- `pipeline.chunk_size`：每块文件数，默认 `50`；
+- `pipeline.chunk_timeout_sec`：等待分块完成时允许的「无进展」时长，默认 `1800` 秒，超时返回 `SYNC_CHUNK_TIMEOUT`；
+- 所有 Worker 都离线超过 30 秒时中止并返回 `SYNC_CHUNK_WORKERS_GONE`，避免任务永远停在 `running`。
+
+注意：分块路径按块各自校验、各自提交，**不保证跨块的全局原子性**（单块内仍然是「校验通过才落盘」）。
+需要严格的全量原子提交时，把 `chunk_size` 调大（或停掉 Worker）走单块路径。
+
 ---
 
 ## 4. 命令总览
@@ -130,6 +142,7 @@ kb-cli [--root <workspace>] [--json] <command>
   extract retry <job_id>
   extract cancel <job_id>
   extract worker [--once] [--max-jobs <n>] [--lease-sec <n>]
+                 [-w <n>] [--tui/--no-tui] [--server <host:port>] [--token <token>]
 
 只读查询（Agent 与人都用这一组）
   browse   按分类/场景/标签/预设视角（--preset）/负责人/状态筛选；支持 --tag-mode、--exclude-tags、--include-symbols
@@ -140,7 +153,7 @@ kb-cli [--root <workspace>] [--json] <command>
   expand <doc_id> [--depth 1] [--direction both|out|in] [--include-entity-candidates]
 
 本地管理端
-  web [--port <port>] [--open]             仅监听 127.0.0.1
+  web [--host <host>] [--port <port>] [--token <token>] [--open]   默认仅监听 127.0.0.1
 ```
 
 ### 输出协议与退出码
@@ -239,9 +252,20 @@ CodeGraph 依赖源码，需要先 `kb-cli sync`。
 
 ```bash
 kb-cli web --open            # 默认 http://127.0.0.1:8765，端口读 kb-cli.yaml
+
+# 让局域网内的远程 Worker 接入：必须带访问令牌
+export KB_CLI_WEB_TOKEN="$(openssl rand -hex 16)"
+kb-cli web --host 0.0.0.0 --open
+kb-cli extract worker --server 192.168.1.10:8765 --token "$KB_CLI_WEB_TOKEN"
 ```
 
-固定只监听 `127.0.0.1`，单机单用户，无登录与鉴权，不要暴露到公网或局域网。
+默认只监听 `127.0.0.1`，单机单用户、无鉴权。绑定非 loopback 地址时**必须**提供令牌
+（`--token` 或环境变量 `KB_CLI_WEB_TOKEN`），否则启动直接失败——Web UI 会读写知识库，
+`/api/extraction/workers/claim` 还会回传快照并接收候选结果。启用令牌后：
+
+- 除 `/api/health` 外的所有 `/api` 请求都需要 `X-KB-Token: <token>`（或 `Authorization: Bearer <token>`）；
+- 服务端返回 `index.html` 时会注入 `window.__KB_TOKEN__`，同源页面自动携带该请求头；
+- 远程 Worker / Worker TUI 用同一个 `KB_CLI_WEB_TOKEN` 访问服务端。
 
 | 页面 | 路径 | 用途 |
 |---|---|---|
@@ -306,9 +330,15 @@ extraction:
 ```bash
 kb-cli pipeline run --source docs --with-llm --profile project-knowledge
 kb-cli extract worker              # 独立进程消费队列，可长期运行
+kb-cli extract worker -w 4         # 在当前终端启动 TUI，动态扩缩 4 个 Worker 子进程
+kb-cli extract worker --no-tui     # 单进程常驻（systemd/容器内推荐）
+kb-cli extract worker --server 192.168.1.10:8765 --token "$KB_CLI_WEB_TOKEN"   # 接入远程 Web 服务
 kb-cli extract list --status pending_merge
 kb-cli merge <doc_id> --job <job_id> --accept-proposed
 ```
+
+Worker 每 15 秒内至少刷新一次心跳（空闲轮询与长分块执行期都会续），Web 端以 45 秒为离线阈值：
+超过阈值即显示 `stale`，且 `pipeline run` 不再把分块派发给它。
 
 任务库是 `.kb-cli/jobs.sqlite`，与可重建的 `kb/index/index.sqlite` 分离；
 Agent 结果先作为候选保存，通过证据回查与脱敏校验后才渲染进 `doc.md` 末尾的

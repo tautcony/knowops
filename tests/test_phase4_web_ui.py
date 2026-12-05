@@ -124,6 +124,40 @@ def test_cli_web_binds_loopback_and_reads_config_port(tmp_path: Path) -> None:
         assert kwargs2["port"] == 9001
 
 
+def test_web_token_gate_and_spa_token_injection(tmp_path: Path) -> None:
+    ws, _ = _setup_workspace(tmp_path)
+    static_dir = tmp_path / "static"
+    static_dir.mkdir()
+    (static_dir / "index.html").write_text("<html><head></head><body></body></html>", encoding="utf-8")
+
+    client = TestClient(create_app(ws, static_dir=static_dir, auth_token="s3cret"))
+    assert client.get("/api/health").status_code == 200
+    assert client.get("/api/catalog").status_code == 401
+    assert client.get("/api/catalog", headers={"X-KB-Token": "nope"}).status_code == 401
+    assert client.get("/api/catalog", headers={"X-KB-Token": "s3cret"}).status_code == 200
+    assert client.get("/api/catalog", headers={"Authorization": "Bearer s3cret"}).status_code == 200
+
+    # The served UI receives the token so its same-origin fetch calls can authenticate.
+    page = client.get("/")
+    assert page.status_code == 200
+    assert '"s3cret"' in page.text
+    assert "__KB_TOKEN__" in page.text
+
+
+def test_web_refuses_non_loopback_bind_without_token(tmp_path: Path) -> None:
+    ws, _ = _setup_workspace(tmp_path)
+    runner = CliRunner()
+    res = runner.invoke(cli_app, ["--root", str(ws), "web", "--host", "0.0.0.0"])
+    assert res.exit_code == 2
+    assert "AUTH_TOKEN_REQUIRED" in res.output or "access token" in res.output.lower()
+
+    with patch("uvicorn.run") as mock_run:
+        res2 = runner.invoke(cli_app, ["--root", str(ws), "web", "--host", "0.0.0.0", "--token", "t0k"])
+        assert res2.exit_code == 0, res2.output
+        app_instance = mock_run.call_args.args[0]
+        assert app_instance.state.auth_token == "t0k"
+
+
 def test_docs_api_optimistic_lock_redaction_and_upload_security(tmp_path: Path) -> None:
     ws, doc_id = _setup_workspace(tmp_path)
     client = TestClient(create_app(ws))

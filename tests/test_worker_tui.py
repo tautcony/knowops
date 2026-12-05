@@ -5,11 +5,13 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
 from kb_cli.cli import app
 from kb_cli.core.config import init_workspace
+from kb_cli.core.envelope import KBError
 from kb_cli.core.extraction.queue import local_host_slug
 from kb_cli.core.extraction.tui import WorkerPoolSupervisor
 from kb_cli.core.extraction.worker import normalize_server_url
@@ -129,6 +131,93 @@ def test_remote_worker_rpc_heartbeat_and_empty_claim(tmp_path: Path) -> None:
     assert listing["groups"][0]["processed_count"] == 3
 
 
+def test_remote_worker_claim_returns_snapshot_for_real_job(tmp_path: Path) -> None:
+    """A claimed job must return its snapshot payload, not fail inside reference preparation."""
+    import yaml
+
+    from kb_cli.core.extraction.queue import submit_job
+    from kb_cli.core.pipeline.runner import run_pipeline
+
+    ws = tmp_path / "ws"
+    init_workspace(ws)
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "alpha.md").write_text("# Alpha\n\nAlpha body.\n", encoding="utf-8")
+
+    cfg = yaml.safe_load((ws / "kb-cli.yaml").read_text(encoding="utf-8")) or {}
+    cfg["extraction"] = {
+        "max_concurrent_jobs": 1,
+        "profiles": {
+            "test-profile": {
+                "agent": "pi",
+                "model": "openai/gpt-4o-mini",
+                "startup_prompt": "Extract knowledge.",
+                "timeout_sec": 30,
+            }
+        },
+    }
+    (ws / "kb-cli.yaml").write_text(yaml.safe_dump(cfg, allow_unicode=True), encoding="utf-8")
+
+    registry = {
+        "version": "1.1",
+        "sources": [
+            {
+                "source_id": "docs-src",
+                "source_type": "local_dir",
+                "path": str(src),
+                "path_mappings": [{"glob": "**/*.md", "doc_type": "product_doc/tech_design"}],
+            }
+        ],
+    }
+    (ws / "kb" / "sources" / "registry.yaml").write_text(
+        yaml.safe_dump(registry, allow_unicode=True), encoding="utf-8"
+    )
+    rep = run_pipeline(ws, source_id="docs-src")
+    assert rep["ingest"]["processed"] == 1
+
+    doc_dir = next((ws / "kb" / "docs").glob("*/*/*/doc.meta.json")).parent
+    job = submit_job(ws, doc_id=doc_dir.name, profile_id="test-profile")
+    assert job.get("job_id"), job
+
+    client = TestClient(create_app(ws))
+    claim = client.post("/api/extraction/workers/claim", json={"worker_id": "worker-a", "lease_sec": 60})
+    assert claim.status_code == 200, claim.text
+    body = claim.json()
+    assert body["job"]["job_id"] == job["job_id"]
+    assert body["snapshot_files"], "claimed job should carry snapshot files"
+    assert "inputs/primary.md" in body["snapshot_files"]
+    assert body["agent"] == "pi"
+    assert body["taxonomy"]
+
+
+def test_idle_worker_renews_heartbeat_between_polls(tmp_path: Path, monkeypatch) -> None:
+    """An idle worker must keep its heartbeat fresh, otherwise dispatch treats it as offline."""
+    from kb_cli.core.extraction import worker as worker_mod
+
+    ws = tmp_path / "ws"
+    init_workspace(ws)
+    beats: list[str] = []
+    monkeypatch.setattr(
+        worker_mod, "upsert_worker_heartbeat", lambda *a, **k: beats.append(str(k.get("status")))
+    )
+    monkeypatch.setattr(worker_mod, "process_one_sync_chunk", lambda *a, **k: None)
+    monkeypatch.setattr(worker_mod, "process_one_job", lambda *a, **k: None)
+
+    real_sleep = time.sleep
+    started = time.monotonic()
+
+    def fake_sleep(_sec: float) -> None:
+        if time.monotonic() - started > 1.6:
+            raise KeyboardInterrupt
+        real_sleep(0.02)
+
+    monkeypatch.setattr(worker_mod.time, "sleep", fake_sleep)
+
+    worker_mod.run_worker(ws, worker_id="worker-hb", poll_interval=0.4, heartbeat_interval_sec=0.4)
+
+    assert beats.count("idle") >= 3, beats
+
+
 def test_scale_down_never_kills_active_workers(tmp_path: Path) -> None:
     from kb_cli.core.extraction.queue import upsert_worker_heartbeat
 
@@ -228,6 +317,53 @@ def test_chunked_parallel_sync_with_workers_and_config_chunk_size(tmp_path: Path
             conn.close()
     finally:
         sup.stop_all(timeout=5.0)
+
+
+def test_chunk_dispatch_times_out_when_no_progress(tmp_path: Path, monkeypatch) -> None:
+    """A dispatched chunk that never finishes must not hang the pipeline forever."""
+    import yaml
+
+    from kb_cli.core.pipeline import runner as runner_mod
+
+    ws = tmp_path / "ws"
+    init_workspace(ws)
+    src = tmp_path / "src"
+    src.mkdir()
+    for i in range(3):
+        (src / f"doc_{i}.md").write_text(f"# Doc {i}\n\nBody {i}\n", encoding="utf-8")
+
+    cfg = yaml.safe_load((ws / "kb-cli.yaml").read_text(encoding="utf-8")) or {}
+    cfg["pipeline"] = {"chunk_size": 1, "chunk_timeout_sec": 0.5}
+    (ws / "kb-cli.yaml").write_text(yaml.safe_dump(cfg, allow_unicode=True), encoding="utf-8")
+
+    registry = {
+        "version": "1.1",
+        "sources": [
+            {
+                "source_id": "docs-src",
+                "source_type": "local_dir",
+                "path": str(src),
+                "path_mappings": [{"glob": "**/*.md", "doc_type": "product_doc/tech_design"}],
+            }
+        ],
+    }
+    (ws / "kb" / "sources" / "registry.yaml").write_text(
+        yaml.safe_dump(registry, allow_unicode=True), encoding="utf-8"
+    )
+
+    monkeypatch.setattr(runner_mod, "has_online_local_workers", lambda *a, **k: True)
+    monkeypatch.setattr(
+        runner_mod,
+        "get_sync_chunks_status",
+        lambda *a, **k: [{"chunk_index": 0, "status": "running", "result": {}}],
+    )
+
+    with pytest.raises(KBError) as excinfo:
+        runner_mod.run_pipeline(ws, source_id="docs-src")
+    assert excinfo.value.code == "SYNC_CHUNK_TIMEOUT"
+    from kb_cli.core.pipeline.sources import load_sync_state
+
+    assert load_sync_state(ws)["sources"]["docs-src"].get("last_error")
 
 
 def test_web_sync_job_dispatches_to_workers_without_lock_deadlock(tmp_path: Path) -> None:

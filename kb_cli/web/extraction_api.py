@@ -47,6 +47,36 @@ from kb_cli.web.extraction_store import (
     row_to_job,
 )
 
+# Cap what a single claim response can carry: the whole snapshot is serialized as JSON text.
+MAX_SNAPSHOT_FILE_BYTES = 2 * 1024 * 1024
+MAX_SNAPSHOT_TOTAL_BYTES = 16 * 1024 * 1024
+
+
+class SnapshotTooLargeError(Exception):
+    """Raised when a job snapshot exceeds the remote-claim payload budget."""
+
+
+def _read_snapshot_files(sdir: Path) -> dict[str, str]:
+    """Read snapshot text files for a remote worker, enforcing a serialization budget."""
+    files: dict[str, str] = {}
+    used = 0
+    for p in sorted(sdir.rglob("*")):
+        if not p.is_file():
+            continue
+        size = p.stat().st_size
+        rel = str(p.relative_to(sdir)).replace("\\", "/")
+        if size > MAX_SNAPSHOT_FILE_BYTES:
+            raise SnapshotTooLargeError(f"Snapshot file '{rel}' is {size} bytes (limit {MAX_SNAPSHOT_FILE_BYTES}).")
+        if used + size > MAX_SNAPSHOT_TOTAL_BYTES:
+            raise SnapshotTooLargeError(f"Snapshot exceeds {MAX_SNAPSHOT_TOTAL_BYTES} bytes at '{rel}'.")
+        try:
+            files[rel] = p.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        used += size
+    return files
+
+
 router = APIRouter(prefix="/api/extraction", tags=["extraction"])
 
 
@@ -274,24 +304,18 @@ def api_worker_claim(request: Request, body: WorkerClaimBody) -> dict[str, Any]:
     upsert_worker_heartbeat(root, body.worker_id, status="active", active_job_id=job_id)
     sdir = snapshot_dir(root, job_id)
     try:
-        prepare_job_references(root, job, sdir)
-        snap = json.loads((sdir / "snapshot.json").read_text(encoding="utf-8"))
-        profile_meta = snap.get("profile") or {}
+        prepare_job_references(root, job=job)
+        profile_file = sdir / "profile.json"
+        profile_meta = (
+            json.loads(profile_file.read_text(encoding="utf-8")) if profile_file.is_file() else {}
+        )
         agent_name = str(profile_meta.get("agent") or "pi")
         skill_files = sorted(
             str(p.relative_to(sdir)).replace("\\", "/")
             for p in (sdir / "skills").rglob("SKILL.md")
             if p.is_file()
         )
-        snapshot_files: dict[str, str] = {}
-        for p in sorted(sdir.rglob("*")):
-            if not p.is_file():
-                continue
-            rel = str(p.relative_to(sdir)).replace("\\", "/")
-            try:
-                snapshot_files[rel] = p.read_text(encoding="utf-8")
-            except UnicodeDecodeError:
-                continue
+        snapshot_files: dict[str, str] = _read_snapshot_files(sdir)
         taxonomy = load_taxonomy(root)
         return {
             "job": job,
@@ -301,6 +325,16 @@ def api_worker_claim(request: Request, body: WorkerClaimBody) -> dict[str, Any]:
             "snapshot_files": snapshot_files,
             "taxonomy": taxonomy,
         }
+    except SnapshotTooLargeError as exc:
+        requeue_or_fail_job(
+            root,
+            job_id=job_id,
+            lease_token=lease_token,
+            error_code="SNAPSHOT_TOO_LARGE",
+            error_message=str(exc),
+            transient=False,
+        )
+        raise HTTPException(status_code=413, detail={"code": "SNAPSHOT_TOO_LARGE", "message": str(exc)})
     except Exception as exc:
         requeue_or_fail_job(
             root,
@@ -363,11 +397,8 @@ def api_job_finish(request: Request, job_id: str, body: JobFinishBody) -> dict[s
         update_job_usage(root, job_id=job_id, model=body.model, usage=body.usage)
 
     sdir = snapshot_dir(root, job_id)
-    snap_file = sdir / "snapshot.json"
-    if not snap_file.is_file():
+    if not sdir.is_dir():
         raise HTTPException(status_code=404, detail={"code": "SNAPSHOT_NOT_FOUND", "message": "Job snapshot missing."})
-    snap = json.loads(snap_file.read_text(encoding="utf-8"))
-    job = snap.get("job") or {"job_id": job_id}
 
     conn = open_jobs_db(root)
     try:

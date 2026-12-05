@@ -651,6 +651,45 @@ def test_mutual_extraction_propagation_without_ping_pong(tmp_path: Path) -> None
     assert _index_rows(ws, "SELECT llm_processing_state FROM docs_meta WHERE doc_id = 'doc-beta'") == [("current",)]
 
 
+def test_draft_relations_do_not_mark_documents_stale(tmp_path: Path) -> None:
+    """Auto-inferred draft relations must not create false staleness; only confirmed ones propagate."""
+    from kb_cli.core.extraction.state import applied_references_stale
+
+    ws = tmp_path / "ws"
+    init_workspace(ws)
+    a_dir = ws / "kb" / "docs" / "product_doc" / "tech_design" / "doc-a"
+    b_dir = ws / "kb" / "docs" / "product_doc" / "tech_design" / "doc-b"
+    a_dir.mkdir(parents=True)
+    b_dir.mkdir(parents=True)
+
+    (b_dir / "doc.meta.json").write_text(
+        json.dumps(
+            {
+                "doc_id": "doc-b",
+                "extraction": {
+                    "last_applied": {"applied_at": "2026-02-01T00:00:00Z", "output_hash": "sha256:b", "cascade_depth": 0}
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    meta = {
+        "doc_id": "doc-a",
+        "relations": [{"type": "references", "target_doc_id": "doc-b", "status": "draft"}],
+        "extraction": {"last_applied": {"applied_at": "2026-01-01T00:00:00Z", "output_hash": "sha256:a"}},
+    }
+    (a_dir / "doc.meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    assert applied_references_stale(meta, a_dir) is False
+
+    confirmed = {
+        **meta,
+        "relations": [{"type": "references", "target_doc_id": "doc-b", "status": "confirmed"}],
+    }
+    (a_dir / "doc.meta.json").write_text(json.dumps(confirmed), encoding="utf-8")
+    assert applied_references_stale(confirmed, a_dir) is True
+
+
 def _index_rows(ws: Path, sql: str) -> list[tuple]:
     conn = sqlite3.connect(str(index_db_file(ws)))
     try:

@@ -111,6 +111,15 @@ def _connect(root: Path) -> sqlite3.Connection:
     return conn
 
 
+def open_jobs_db(root: Path) -> sqlite3.Connection:
+    """Open the extraction jobs DB with its schema/migrations applied.
+
+    Core owns this database, so both the TUI supervisor and the web layer open it through
+    here instead of importing each other.
+    """
+    return _connect(root)
+
+
 def _iso_after(seconds: int) -> str:
     return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -1003,13 +1012,29 @@ def enqueue_sync_chunks(
     source_id: str | None,
     chunks: list[list[str]],
 ) -> list[str]:
-    """Insert chunked sync tasks into sync_chunk_jobs and return their chunk_ids."""
+    """Insert chunked sync tasks into sync_chunk_jobs and return their chunk_ids.
+
+    Idempotent per `sync_job_id`: calling twice with the same id returns the rows already queued.
+    """
     conn = _connect(root)
     now = utc_now_iso()
     chunk_ids: list[str] = []
     total = len(chunks)
     try:
         conn.execute("BEGIN IMMEDIATE")
+        existing = conn.execute(
+            "SELECT chunk_id FROM sync_chunk_jobs WHERE sync_job_id = ? ORDER BY chunk_index ASC",
+            (sync_job_id,),
+        ).fetchall()
+        if existing:
+            conn.execute("COMMIT")
+            return [str(row[0]) for row in existing]
+        # Chunk rows are pure bookkeeping; prune finished ones so the table cannot grow forever.
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        conn.execute(
+            "DELETE FROM sync_chunk_jobs WHERE status IN ('succeeded', 'failed') AND finished_at IS NOT NULL AND finished_at < ?",
+            (cutoff,),
+        )
         for idx, keys in enumerate(chunks, start=1):
             cid = f"syncchk_{uuid.uuid4().hex[:10]}"
             chunk_ids.append(cid)

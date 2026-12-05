@@ -21,6 +21,7 @@ jobs:
   test:
     name: Test (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -55,11 +56,35 @@ jobs:
       - name: Verify CLI entrypoint
         run: uv run kb-cli --help > /dev/null
 
+  web:
+    name: Web typecheck & build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm --prefix web ci
+
+      # `npm run build` is `vue-tsc -b && vite build`, so this is the only type check.
+      - name: Typecheck and build frontend
+        run: npm --prefix web run build
+
   build:
     name: Build & Package
     needs:
       - test
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repository

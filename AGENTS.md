@@ -10,7 +10,8 @@
 - Python 包名 `kb-cli`，入口 `kb_cli.cli:app`（Typer），版本 `kb_cli/__init__.py:__version__`。
 - 技术栈：Typer / FastAPI / sqlite3（裸 SQL，无 ORM）/ tree-sitter + sqlglot / Vue 3 + Vite + Naive UI + Monaco。
 - 已建 `.venv` + `uv.lock`。**统一用 `uv run ...`**，不要直接 `python`，避免解释器与依赖错位。
-- 仓库没有 CI、没有 ruff/mypy 配置。**唯一自动化验证手段是 pytest**，提交前必须自己跑。
+- CI 在 `.github/workflows/ci.yml`：pytest（3.10 / 3.12）+ 前端 `npm run build`（含 `vue-tsc`）+ wheel 打包校验。
+  本地没有 ruff/mypy 配置，**提交前仍必须自己跑 pytest**（CI 只做兜底）。
 - 文件锁基于 `fcntl`（`kb_cli/core/lock.py`），因此运行时是 **macOS / Linux**；不要假设 Windows 可用。
 - 本仓库自身也被当作 kb-cli 工作区使用：根目录存在 `kb/`、`.kb-cli/`、`kb-cli.yaml`，它们都已被 `.gitignore` 忽略。
 
@@ -74,6 +75,8 @@ uv build
 1. **流水线顺序固定**：`sync → ingest → normalize(staging) → meta(validate) → index`。
    `ingest/normalize/meta` 先写 staging，`meta` 校验通过后才落 `kb/docs/`，最后统一刷新索引。
    中途失败会抛 `KBError`，并把 `last_error` 回写到 `sync-state.json`。
+   例外：分块并行路径（`chunk_size` 小于待处理数或有在线 Worker）按块各自校验、各自提交，
+   **没有跨块全局原子性**；单块内部仍然遵守「校验通过才落盘」。
 2. **索引是派生数据**：`kb/index/` 随时可由 `kb/docs/` 重建（`index --rebuild`）。
    不要把它当状态真源，也不要手写 SQL 修补；改结构走迁移或 `--rebuild`。
 3. **三份持久状态别混**：

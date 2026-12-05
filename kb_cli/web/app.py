@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import hmac
+import json
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from kb_cli.core.envelope import KBError
 from kb_cli.web.config_api import router as config_router
@@ -33,10 +35,21 @@ def _status_for_kb_error(exc: KBError) -> int:
     return 400
 
 
-def create_app(workspace_root: Path, static_dir: Path | None = None) -> FastAPI:
-    """Create FastAPI app bound to a kb-cli workspace root (no auth, loopback-only)."""
+def create_app(
+    workspace_root: Path,
+    static_dir: Path | None = None,
+    *,
+    auth_token: str | None = None,
+) -> FastAPI:
+    """Create FastAPI app bound to a kb-cli workspace root.
+
+    Without an ``auth_token`` the app trusts its caller and must only be bound to loopback
+    (the CLI enforces that). Supplying a token makes every ``/api`` route except ``/api/health``
+    require ``X-KB-Token`` (or ``Authorization: Bearer``), which is what remote workers use.
+    """
     root = workspace_root.resolve()
     spa_dir = (static_dir or STATIC_DIR).resolve()
+    token = (auth_token or "").strip()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -46,6 +59,22 @@ def create_app(workspace_root: Path, static_dir: Path | None = None) -> FastAPI:
     app = FastAPI(title="kb-cli Web", version="0.1.0", docs_url="/api/docs-openapi", redoc_url=None, lifespan=lifespan)
     app.state.workspace_root = root
     app.state.static_dir = spa_dir
+    app.state.auth_token = token
+
+    @app.middleware("http")
+    async def require_token(request: Request, call_next: Any) -> Any:
+        if token and request.url.path.startswith("/api/") and request.url.path != "/api/health":
+            supplied = request.headers.get("x-kb-token") or ""
+            if not supplied:
+                authorization = request.headers.get("authorization") or ""
+                if authorization.lower().startswith("bearer "):
+                    supplied = authorization[7:].strip()
+            if not hmac.compare_digest(supplied, token):
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": {"code": "UNAUTHORIZED", "message": "Missing or invalid kb-cli access token."}},
+                )
+        return await call_next(request)
 
     @app.exception_handler(KBError)
     async def kb_error_handler(_request: Request, exc: KBError) -> JSONResponse:
@@ -83,7 +112,16 @@ def create_app(workspace_root: Path, static_dir: Path | None = None) -> FastAPI:
                     return FileResponse(candidate)
             index_file = spa_dir / "index.html"
             if index_file.is_file():
-                return FileResponse(index_file)
+                if not token:
+                    return FileResponse(index_file)
+                # Hand the token to the same-origin UI so its fetch calls can authenticate.
+                html = index_file.read_text(encoding="utf-8")
+                inject = f"<script>window.__KB_TOKEN__={json.dumps(token)};</script>"
+                if "</head>" in html:
+                    html = html.replace("</head>", f"{inject}</head>", 1)
+                else:
+                    html = inject + html
+                return HTMLResponse(html)
 
         return JSONResponse(
             status_code=200,

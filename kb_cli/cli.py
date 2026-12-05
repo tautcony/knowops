@@ -646,6 +646,12 @@ def cmd_extract_worker(
     poll_interval: float = typer.Option(1.0, "--poll-interval", help="Polling interval in seconds."),
     lease_sec: int = typer.Option(120, "--lease-sec", help="Lease duration in seconds."),
     pi_bin: str | None = typer.Option(None, "--pi-bin", help="Override Pi CLI binary path."),
+    token: str | None = typer.Option(
+        None,
+        "--token",
+        envvar="KB_CLI_WEB_TOKEN",
+        help="Access token for --server mode (must match the web server's KB_CLI_WEB_TOKEN).",
+    ),
     root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
     json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
 ) -> None:
@@ -670,6 +676,7 @@ def cmd_extract_worker(
                 poll_interval=poll_interval,
                 lease_sec=lease_sec,
                 pi_bin=pi_bin,
+                auth_token=token,
             )
             return res, "Worker TUI exited."
         if server_url:
@@ -683,6 +690,7 @@ def cmd_extract_worker(
                 lease_sec=lease_sec,
                 pi_bin=pi_bin,
                 log_fn=(None if json_mode else typer.echo),
+                auth_token=token,
             )
             return res, f"Remote worker {res['worker_id']} processed {res['processed_count']} job(s)."
         assert ws is not None
@@ -1156,6 +1164,12 @@ def cmd_web(
     ctx: typer.Context,
     host: str = typer.Option("127.0.0.1", "--host", help="Host address to bind (default 127.0.0.1; use 0.0.0.0 to accept remote workers)."),
     port: int | None = typer.Option(None, "--port", help="Port to bind (defaults to kb-cli.yaml web.port or 8765)."),
+    token: str | None = typer.Option(
+        None,
+        "--token",
+        envvar="KB_CLI_WEB_TOKEN",
+        help="Shared access token. Required when binding a non-loopback host.",
+    ),
     open_browser: bool = typer.Option(False, "--open", help="Open the local Web UI in the default browser."),
     root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
 ) -> None:
@@ -1168,17 +1182,35 @@ def cmd_web(
     from kb_cli.web.app import create_app
 
     root, _ = _resolve_ctx(ctx, root_opt, False)
-    ws = require_workspace(root)
+    try:
+        ws = require_workspace(root)
+        auth_token = (token or "").strip()
+        loopback_hosts = {"127.0.0.1", "localhost", "::1"}
+        if host not in loopback_hosts and not auth_token:
+            raise KBError(
+                code="AUTH_TOKEN_REQUIRED",
+                message=(
+                    f"Refusing to bind {host} without an access token. "
+                    "Set KB_CLI_WEB_TOKEN or pass --token; remote workers must use the same value."
+                ),
+                exit_code=2,
+            )
+    except KBError as exc:
+        typer.echo(f"Error: {exc.message}", err=True)
+        raise typer.Exit(code=exc.exit_code)
+
     cfg = load_config(ws)
     target_port = int(port if port is not None else (cfg.get("web") or {}).get("port", 8765))
-    browser_host = "127.0.0.1" if host == "0.0.0.0" else host
+    browser_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
     url = f"http://{browser_host}:{target_port}"
 
     if open_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
 
     typer.echo(f"Starting kb-cli Web UI at http://{host}:{target_port} (workspace: {ws})")
-    uvicorn.run(create_app(ws), host=host, port=target_port, log_level="info")
+    if auth_token:
+        typer.echo("Access token is required for /api; remote workers must send the same KB_CLI_WEB_TOKEN.")
+    uvicorn.run(create_app(ws, auth_token=auth_token or None), host=host, port=target_port, log_level="info")
 
 
 if __name__ == "__main__":

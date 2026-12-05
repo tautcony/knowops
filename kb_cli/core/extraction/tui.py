@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import curses
+import os
 import signal
 import subprocess
 import sys
 import threading
 import time
-import uuid
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,8 +18,8 @@ from kb_cli.core.extraction.queue import (
     allocate_stable_group_id_from_groups,
     allocate_stable_worker_id_from_workers,
     local_host_slug,
+    open_jobs_db,
 )
-from kb_cli.web.extraction_store import open_jobs_db
 
 
 @dataclass
@@ -45,11 +45,13 @@ class WorkerPoolSupervisor:
         poll_interval: float = 1.0,
         lease_sec: int = 120,
         pi_bin: str | None = None,
+        auth_token: str | None = None,
         max_workers: int = 32,
         log_maxlen: int = 200,
     ) -> None:
         self.root = Path(root).resolve() if root is not None else None
         self.server_url = server_url
+        self.auth_token = (auth_token or os.environ.get("KB_CLI_WEB_TOKEN") or "").strip()
         self.host_slug = local_host_slug()
         self.poll_interval = float(poll_interval)
         self.lease_sec = int(lease_sec)
@@ -67,7 +69,11 @@ class WorkerPoolSupervisor:
         try:
             import httpx
 
-            with httpx.Client(base_url=self.server_url, timeout=5.0) as client:
+            with httpx.Client(
+                base_url=self.server_url,
+                timeout=5.0,
+                headers={"X-KB-Token": self.auth_token} if self.auth_token else None,
+            ) as client:
                 resp = client.get("/api/extraction/workers")
                 resp.raise_for_status()
                 return resp.json()
@@ -144,6 +150,8 @@ class WorkerPoolSupervisor:
             cmd.extend(["--server", self.server_url])
         if self.pi_bin:
             cmd.extend(["--pi-bin", self.pi_bin])
+        if self.auth_token:
+            cmd.extend(["--token", self.auth_token])
         return cmd
 
     def _spawn_one(self) -> ManagedWorker:
@@ -427,6 +435,7 @@ def run_worker_tui(
     poll_interval: float = 1.0,
     lease_sec: int = 120,
     pi_bin: str | None = None,
+    auth_token: str | None = None,
 ) -> dict[str, Any]:
     """Launch an interactive curses TUI to dynamically scale and monitor extraction workers."""
     sup = WorkerPoolSupervisor(
@@ -435,6 +444,7 @@ def run_worker_tui(
         poll_interval=poll_interval,
         lease_sec=lease_sec,
         pi_bin=pi_bin,
+        auth_token=auth_token,
     )
     sup.scale_to(max(1, int(initial_workers)))
 
