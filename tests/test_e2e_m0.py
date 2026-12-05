@@ -206,6 +206,10 @@ def test_m0_end_to_end_vertical_slice(tmp_path: Path) -> None:
     cg_sym = runner.invoke(app, ["--root", str(ws), "codegraph", "verifyToken", "--mode", "symbol", "--lang", "java", "--json"])
     assert cg_sym.exit_code == 0, cg_sym.output
     assert len(json.loads(cg_sym.output)["data"]["symbols"]) == 2  # overloaded methods
+    graph_declares = runner.invoke(app, ["--root", str(ws), "graph", f"doc:{java_doc_id}", "--depth", "1", "--type", "declares", "--json"])
+    assert graph_declares.exit_code == 0, graph_declares.output
+    graph_paths = json.loads(graph_declares.output)["data"]["paths"]
+    assert graph_paths and graph_paths[0]["edges"][0]["predicate"] == "declares"
 
     cg_tbl = runner.invoke(app, ["--root", str(ws), "codegraph", "T_AUTH_AUDIT", "--mode", "tables", "--json"])
     assert cg_tbl.exit_code == 0, cg_tbl.output

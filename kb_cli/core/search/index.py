@@ -27,6 +27,12 @@ from kb_cli.core.extraction.state import (
     strip_extraction_section,
 )
 from kb_cli.core.envelope import EXIT_ERROR, KBError
+from kb_cli.core.search.markdown_links import (
+    markdown_link_targets,
+    refresh_markdown_relations_in_tx,
+    source_file_path,
+)
+from kb_cli.core.search.knowledge_graph import project_graph_in_tx
 from kb_cli.core.tags import dedupe, effective_tags, normalize_tag, tag_namespace
 from kb_cli.parsers import ensure_builtin_parsers_registered
 from kb_cli.parsers.base import require_parser
@@ -102,6 +108,8 @@ def _upsert_doc_in_tx(
         if base_md is not None
         else None
     )
+    file_path = source_file_path(src)
+    link_targets = markdown_link_targets(base_md or "", file_path)
 
     conn.execute(
         """
@@ -109,8 +117,8 @@ def _upsert_doc_in_tx(
             doc_id, path, title, category, scenario, summary, tag_type,
             tags_json, entities_json, owner, status, revision, update_state,
             source_id, source_type, source_key, content_hash, curated_notes,
-            llm_processing_state, base_fingerprint, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            llm_processing_state, base_fingerprint, source_file_path, markdown_links_json, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(doc_id) DO UPDATE SET
             path=excluded.path,
             title=excluded.title,
@@ -131,6 +139,8 @@ def _upsert_doc_in_tx(
             curated_notes=excluded.curated_notes,
             llm_processing_state=excluded.llm_processing_state,
             base_fingerprint=excluded.base_fingerprint,
+            source_file_path=excluded.source_file_path,
+            markdown_links_json=excluded.markdown_links_json,
             updated_at=excluded.updated_at
         """,
         (
@@ -154,6 +164,8 @@ def _upsert_doc_in_tx(
             curated.get("notes"),
             llm_state,
             base_fingerprint,
+            file_path,
+            json.dumps(link_targets, ensure_ascii=False),
             src.get("ingested_at") or utc_now_iso(),
         ),
     )
@@ -527,9 +539,9 @@ def _refresh_reference_dependents(
             f"""
             SELECT dependent_doc_id FROM doc_reference_deps WHERE reference_doc_id IN ({placeholders})
             UNION
-            SELECT source_doc_id FROM doc_relations WHERE target_doc_id IN ({placeholders})
+            SELECT source_doc_id FROM doc_relations WHERE target_doc_id IN ({placeholders}) AND origin = 'metadata'
             UNION
-            SELECT target_doc_id FROM doc_relations WHERE source_doc_id IN ({placeholders})
+            SELECT target_doc_id FROM doc_relations WHERE source_doc_id IN ({placeholders}) AND origin = 'metadata'
             """,
             changed_list * 3,
         ).fetchall()
@@ -579,6 +591,7 @@ def run_index(
         doc_dirs = sorted(p.parent for p in docs_root.glob("*/*/*/doc.meta.json")) if docs_root.is_dir() else []
 
     conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
     try:
         ensure_index_schema(conn, root)
         conn.execute("BEGIN IMMEDIATE")
@@ -752,6 +765,8 @@ def run_index(
                 changed_doc_ids.add(doc_id)
             _refresh_reference_dependents(conn, root, changed_doc_ids)
 
+        refresh_markdown_relations_in_tx(conn)
+        project_graph_in_tx(conn, root)
         now = utc_now_iso()
         conn.execute("INSERT OR REPLACE INTO index_meta (key, value) VALUES ('generation_id', ?)", (str(new_gen),))
         conn.execute("INSERT OR REPLACE INTO index_meta (key, value) VALUES ('rebuild_state', 'ready')")
@@ -772,7 +787,10 @@ def run_index(
     if materialize_drafts:
         from kb_cli.core.search.codegraph import materialize_draft_relations
 
-        materialize_draft_relations(root, doc_id=doc_id)
+        if materialize_draft_relations(root, doc_id=doc_id):
+            latest_gen = get_generation_id(root)
+            if latest_gen is not None:
+                new_gen = latest_gen
 
     return {
         "generation_id": new_gen,

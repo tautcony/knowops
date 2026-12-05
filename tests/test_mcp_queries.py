@@ -99,6 +99,7 @@ def test_mcp_tools_match_cli_over_stdio(workspace: Path) -> None:
     cases = [
         ("kb_browse", {"category": "code", "include_symbols": True}, ["browse", "--category", "code", "--include-symbols"], 0),
         ("kb_search", {"query": "-trace-marker", "top_k": 2}, ["search", "--top-k", "2", "--", "-trace-marker"], 0),
+        ("kb_graph", {"node_id": f"doc:{doc_id}"}, ["graph", f"doc:{doc_id}"], 0),
         ("kb_fetch", {"doc_id": doc_id, "revision": revision, "lines": "1-2"}, ["fetch", doc_id, "--revision", str(revision), "--lines", "1-2"], 0),
         ("kb_expand", {"doc_id": doc_id, "direction": "in"}, ["expand", doc_id, "--direction", "in"], 0),
         ("kb_codegraph", {"query": "probe", "lang": "python"}, ["codegraph", "probe", "--lang", "python"], 0),

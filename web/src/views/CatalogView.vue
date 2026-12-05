@@ -1,6 +1,6 @@
 <template>
-  <div class="page-wrap">
-    <n-space justify="space-between" align="center" style="margin-bottom: 12px">
+  <div class="page-wrap page-shell">
+    <div class="page-header">
       <n-h2 style="margin: 0">文档</n-h2>
       <n-space>
         <n-button
@@ -12,9 +12,9 @@
         </n-button>
         <n-button @click="refreshAll" :loading="loading">刷新</n-button>
       </n-space>
-    </n-space>
+    </div>
 
-    <n-card size="small" style="margin-bottom: 12px">
+    <n-card size="small" style="flex: 0 0 auto; margin-bottom: 10px">
       <div class="filter-bar">
         <div class="filter-row filter-row-top">
           <div class="perspective-group">
@@ -122,7 +122,7 @@
       </div>
     </n-card>
 
-    <n-split direction="horizontal" :default-size="0.24" :min="0.16" :max="0.4" style="min-height: 560px">
+    <n-split direction="horizontal" :default-size="0.24" :min="0.16" :max="0.4" class="catalog-split">
       <template #1>
         <div class="split-left">
           <n-card title="分类树" size="small">
@@ -187,7 +187,7 @@
 
       <template #2>
         <div class="split-right">
-          <n-card size="small" style="height: 100%">
+          <n-card size="small">
             <template v-if="searchHits !== null">
               <n-space justify="space-between" align="center" style="margin-bottom: 10px">
                 <n-space align="center" size="small">
@@ -893,14 +893,22 @@ onMounted(() => {
   gap: 6px;
 }
 
+.catalog-split {
+  flex: 1;
+  min-height: 0;
+}
+
 .split-left {
+  box-sizing: border-box;
   height: 100%;
-  overflow: auto;
+  overflow-y: auto;
   padding-right: 10px;
 }
 
 .split-right {
+  box-sizing: border-box;
   height: 100%;
+  overflow-y: auto;
   padding-left: 10px;
 }
 

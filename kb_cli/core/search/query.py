@@ -18,6 +18,7 @@ from kb_cli.core.redact import redact_text
 from kb_cli.core.db import index_db_file, open_index_db
 from kb_cli.core.pipeline.meta import extract_sections
 from kb_cli.core.tags import dedupe, expand_preset, normalize_tags
+from kb_cli.core.search.knowledge_graph import query_edges
 
 
 def resolve_tag_params(
@@ -83,6 +84,9 @@ def _filter_candidates(
     status: str | None = None,
     entity: str | None = None,
     related_to: str | None = None,
+    relation_types: list[str] | None = None,
+    relation_origins: list[str] | None = None,
+    relation_direction: str = "both",
     include_needs_review: bool = True,
 ) -> list[sqlite3.Row]:
     where: list[str] = []
@@ -112,12 +116,46 @@ def _filter_candidates(
         where.append("de.entity_lower LIKE ?")
         params.append(f"%{entity.lower()}%")
 
-    if related_to:
-        where.append(
-            "(d.doc_id IN (SELECT target_doc_id FROM doc_relations WHERE source_doc_id = ?) "
-            "OR d.doc_id IN (SELECT source_doc_id FROM doc_relations WHERE target_doc_id = ?))"
-        )
-        params.extend([related_to, related_to])
+    if relation_direction not in {"in", "out", "both"}:
+        raise KBError(code="INVALID_RELATION_DIRECTION", message="Relation direction must be in, out, or both.")
+    if related_to or relation_types or relation_origins:
+        if relation_types or relation_origins:
+            clauses: list[str] = []
+            rel_params: list[Any] = []
+            if related_to:
+                if relation_direction in ("in", "both"):
+                    clauses.append("e.source_node_id = ('doc:' || d.doc_id) AND e.target_node_id = ?")
+                    rel_params.append("doc:" + related_to)
+                if relation_direction in ("out", "both"):
+                    clauses.append("e.target_node_id = ('doc:' || d.doc_id) AND e.source_node_id = ?")
+                    rel_params.append("doc:" + related_to)
+            else:
+                if relation_direction in ("out", "both"):
+                    clauses.append("e.source_node_id = ('doc:' || d.doc_id)")
+                if relation_direction in ("in", "both"):
+                    clauses.append("e.target_node_id = ('doc:' || d.doc_id)")
+            extra = ""
+            if relation_types:
+                extra += " AND e.predicate IN (" + ",".join("?" for _ in relation_types) + ")"
+                rel_params.extend(relation_types)
+            if relation_origins:
+                extra += " AND EXISTS (SELECT 1 FROM graph_evidence ge WHERE ge.edge_id=e.edge_id AND ge.origin IN (" + ",".join("?" for _ in relation_origins) + "))"
+                rel_params.extend(relation_origins)
+            where.append("EXISTS (SELECT 1 FROM graph_edges e WHERE e.effective_state='active' AND (" + " OR ".join(clauses or ["0"]) + ")" + extra + ")")
+            params.extend(rel_params)
+        elif related_to:
+            if relation_direction == "out":
+                where.append("d.doc_id IN (SELECT target_doc_id FROM doc_relations WHERE source_doc_id = ?)")
+                params.append(related_to)
+            elif relation_direction == "in":
+                where.append("d.doc_id IN (SELECT source_doc_id FROM doc_relations WHERE target_doc_id = ?)")
+                params.append(related_to)
+            else:
+                where.append(
+                    "(d.doc_id IN (SELECT target_doc_id FROM doc_relations WHERE source_doc_id = ?) "
+                    "OR d.doc_id IN (SELECT source_doc_id FROM doc_relations WHERE target_doc_id = ?))"
+                )
+                params.extend([related_to, related_to])
 
     if categories:
         placeholders = ",".join("?" for _ in categories)
@@ -349,6 +387,9 @@ def search_docs(
     include_symbols: bool = False,
     entity: str | None = None,
     related_to: str | None = None,
+    relation_types: list[str] | None = None,
+    relation_origins: list[str] | None = None,
+    relation_direction: str = "both",
     owner: str | None = None,
     status: str | None = None,
     top_k: int = 10,
@@ -377,6 +418,9 @@ def search_docs(
             exclude_tags=tag_params["exclude_tags"],
             entity=entity,
             related_to=related_to,
+            relation_types=relation_types,
+            relation_origins=relation_origins,
+            relation_direction=relation_direction,
             owner=owner,
             status=status,
             include_needs_review=inc_nr,
@@ -553,6 +597,22 @@ def search_docs(
         "excluded_tags": tag_params["exclude_tags"],
         "hits": hits,
     }
+    if related_to or relation_types or relation_origins:
+        graph_conn, _ = _open_readonly_db(root)
+        try:
+            for hit in hits:
+                evidence_direction = ("out" if relation_direction == "in" else "in" if relation_direction == "out" else "both") if related_to else relation_direction
+                result = query_edges(graph_conn, node_id=f"doc:{hit['doc_id']}", direction=evidence_direction, predicates=relation_types, origins=relation_origins)
+                edge_list = result["edges"]
+                if related_to:
+                    wanted_node = f"doc:{related_to}"
+                    edge_list = [edge for edge in edge_list if wanted_node in (edge["source_node_id"], edge["target_node_id"])]
+                hit["relationship_paths"] = [
+                    {"node_ids": [edge["source_node_id"], edge["target_node_id"]], "edges": [edge]}
+                    for edge in edge_list
+                ]
+        finally:
+            graph_conn.close()
     if preset:
         data["preset"] = preset
     if include_symbols:
@@ -699,7 +759,8 @@ def expand_doc(
                 if direction in ("both", "out"):
                     out_rows = conn.execute(
                         f"""
-                        SELECT r.relation_type, r.target_doc_id, r.note, r.status AS relation_status,
+                        SELECT r.relation_type, r.target_doc_id, r.note,
+                               r.status AS relation_status, r.origin AS relation_origin,
                                d.title, d.category, d.status, d.update_state
                         FROM doc_relations r
                         JOIN docs_meta d ON r.target_doc_id = d.doc_id
@@ -713,6 +774,7 @@ def expand_doc(
                                 "direction": "out",
                                 "relation_type": r["relation_type"],
                                 "relation_status": r["relation_status"],
+                                "relation_origin": r["relation_origin"],
                                 "target_doc_id": r["target_doc_id"],
                                 "title": r["title"],
                                 "category": r["category"],
@@ -729,7 +791,8 @@ def expand_doc(
                     in_rows = conn.execute(
                         f"""
                         SELECT r.relation_type, r.source_doc_id AS target_doc_id, r.note,
-                               r.status AS relation_status, d.title, d.category, d.status, d.update_state
+                               r.status AS relation_status, r.origin AS relation_origin,
+                               d.title, d.category, d.status, d.update_state
                         FROM doc_relations r
                         JOIN docs_meta d ON r.source_doc_id = d.doc_id
                         WHERE r.target_doc_id = ? {nr_clause}
@@ -742,6 +805,7 @@ def expand_doc(
                                 "direction": "in",
                                 "relation_type": r["relation_type"],
                                 "relation_status": r["relation_status"],
+                                "relation_origin": r["relation_origin"],
                                 "target_doc_id": r["target_doc_id"],
                                 "title": r["title"],
                                 "category": r["category"],

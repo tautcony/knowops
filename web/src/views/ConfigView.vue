@@ -1,13 +1,13 @@
 <template>
-  <div class="page-wrap">
-    <n-space justify="space-between" align="center" style="margin-bottom: 12px">
+  <div class="page-wrap page-shell">
+    <div class="page-header">
       <n-h2 style="margin: 0">工作区设置</n-h2>
       <n-button @click="saveDialog?.reload()" :loading="loading">刷新磁盘配置</n-button>
-    </n-space>
+    </div>
 
     <ConfigSaveDialog ref="saveDialog" @reload="loadAllConfigs" />
 
-    <n-tabs v-model:value="activeTab" type="line">
+    <n-tabs v-model:value="activeTab" type="line" class="page-tabs">
       <n-tab-pane name="taxonomy" tab="分类与解析">
         <n-space justify="space-between" align="center" style="margin-bottom: 10px">
           <span>文件：<code>{{ states.taxonomy?.file_path }}</code></span>
@@ -306,6 +306,10 @@
             <template #label><FieldLabel label="包含待审核" yaml-key="search.include_needs_review" /></template>
             <n-switch v-model:value="runtimeDraft.search.include_needs_review" />
           </n-form-item>
+          <n-form-item>
+            <template #label><FieldLabel label="允许将关联标记为已审阅" yaml-key="graph.allow_draft_unlock" /></template>
+            <n-switch v-model:value="runtimeDraft.graph.allow_draft_unlock" />
+          </n-form-item>
           <n-h4>同步与流水线</n-h4>
           <n-form-item>
             <template #label><FieldLabel label="同步分块大小" yaml-key="pipeline.chunk_size" /></template>
@@ -516,6 +520,7 @@ const extractionDraft = reactive<{ max_concurrent_jobs: number; profiles: Record
 const runtimeDraft = reactive<any>({
   web: { port: 8765 },
   search: { include_needs_review: true },
+  graph: { allow_draft_unlock: true },
   pipeline: { chunk_size: 50 },
 })
 
@@ -700,6 +705,7 @@ async function loadAllConfigs() {
 
     Object.assign(runtimeDraft.web, { port: 8765, ...(ws.data?.web || {}) })
     runtimeDraft.search.include_needs_review = ws.data?.search?.include_needs_review ?? true
+    runtimeDraft.graph.allow_draft_unlock = ws.data?.graph?.allow_draft_unlock ?? true
     Object.assign(runtimeDraft.pipeline, { chunk_size: 50, ...(ws.data?.pipeline || {}) })
     configReady.value = true
     syncRouteQuery()

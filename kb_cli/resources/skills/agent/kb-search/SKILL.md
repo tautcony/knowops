@@ -10,7 +10,7 @@ allowed-tools: Bash(kb-cli:*)
 
 ## 只读权限边界
 
-- **仅允许只读命令**：`browse`、`search`、`codegraph`、`fetch`、`expand`、`tags list`、`tags facets`、`source status`。
+- **仅允许只读命令**：`browse`、`search`、`graph`、`codegraph`、`fetch`、`expand`、`tags list`、`tags facets`、`source status`。
 - **严禁**：读取 `kb/sources/archive/`，或调用任何写入命令（`sync`、`ingest`、`normalize`、`meta`、`index`、`merge`、`review`、`update`、`init`、`source add`、`tags retag`、`pipeline run`）。
 
 ## 命令示例
@@ -19,6 +19,7 @@ allowed-tools: Bash(kb-cli:*)
 # 关键词 / 错误码精确检索（支持中英文词、错误码、配置键）
 kb-cli search "ORA-01555" --json
 kb-cli search "鉴权" --category code --top-k 10 --json
+kb-cli graph doc:<doc_id> --direction both --json
 
 # 视角驱动的标签缩圈：preset 与显式 tags 取交集
 # 可用预设固定为 需求分析 req / 编码 dev / 测试 test / 运维 ops（顺序即研发链路）

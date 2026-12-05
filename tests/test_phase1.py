@@ -468,6 +468,20 @@ END PKG_BATCH_SETTLE;
     assert java_reads[0]["resolution_status"] == "resolved"
     assert java_reads[0]["target_symbol_id"] == "repo-db::T_ORDERS()"
 
+    java_meta = next((ws / "kb" / "docs").glob("code/java/*/doc.meta.json"))
+    java_doc_id = json.loads(java_meta.read_text(encoding="utf-8"))["doc_id"]
+    typed_path = runner.invoke(app, [
+        "--root", str(ws), "graph", f"doc:{java_doc_id}", "--depth", "3",
+        "--type", "declares,reads_table", "--json",
+    ])
+    assert typed_path.exit_code == 0, typed_path.output
+    paths = json.loads(typed_path.output)["data"]["paths"]
+    assert any(
+        path["edges"][-1]["predicate"] == "reads_table"
+        and path["edges"][-1]["target_node_id"] == "sym:repo-db::T_ORDERS()"
+        for path in paths
+    )
+
 
 def test_task_2_2_incremental_codegraph_invalidation(tmp_path: Path) -> None:
     ws = tmp_path / "ws"

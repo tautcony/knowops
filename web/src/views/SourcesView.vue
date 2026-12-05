@@ -1,22 +1,59 @@
 <template>
-  <div class="page-wrap">
-    <n-h2 style="margin: 0 0 12px">数据源</n-h2>
-    <n-tabs :value="activeTab" type="line" @update:value="selectTab">
+  <div class="page-wrap page-shell">
+    <div class="page-header">
+      <n-h2 style="margin: 0">数据源</n-h2>
+    </div>
+    <n-tabs :value="activeTab" type="line" class="page-tabs" @update:value="selectTab">
       <n-tab-pane name="list" tab="来源列表">
-        <n-space justify="end" style="margin-bottom: 12px">
-          <n-button @click="loadSources" :loading="loading">刷新</n-button>
-        </n-space>
-        <n-alert v-if="degradedSources.length > 0" type="warning" style="margin-bottom: 12px">
-          存在降级数据源：{{ degradedSources.map((source) => source.source_id || source.id).join(', ') }}
-        </n-alert>
-        <n-data-table
-          :columns="columns"
-          :data="sources"
-          :loading="loading"
-          :row-key="(row: any) => row.id"
-          :scroll-x="1240"
-          size="small"
-        />
+        <div class="sources-tab-wrap">
+          <div class="sources-toolbar">
+            <div class="sources-filters">
+              <n-input
+                v-model:value="filterQuery"
+                size="small"
+                clearable
+                placeholder="按 ID / 地址筛选..."
+                style="width: 220px"
+                @update:value="page = 1"
+              />
+              <n-select
+                v-model:value="filterType"
+                size="small"
+                clearable
+                placeholder="全部类型"
+                :options="sourceTypeOptions"
+                style="width: 130px"
+                @update:value="page = 1"
+              />
+            </div>
+            <n-button size="small" @click="loadSources" :loading="loading">刷新</n-button>
+          </div>
+          <n-alert v-if="degradedSources.length > 0" type="warning" style="flex: 0 0 auto; margin-bottom: 10px">
+            存在降级数据源：{{ degradedSources.map((source) => source.source_id || source.id).join(', ') }}
+          </n-alert>
+          <div class="sources-table-wrap">
+            <n-data-table
+              :columns="columns"
+              :data="pagedSources"
+              :loading="loading"
+              :row-key="(row: any) => row.id"
+              :scroll-x="960"
+              size="small"
+            />
+          </div>
+          <n-space justify="end" style="flex: 0 0 auto; padding-top: 10px">
+            <n-pagination
+              v-model:page="page"
+              v-model:page-size="pageSize"
+              :item-count="filteredSources.length"
+              :page-sizes="[10, 20, 50]"
+              show-size-picker
+              @update:page-size="onPageSizeChange"
+            >
+              <template #prefix>共 {{ filteredSources.length }} 条</template>
+            </n-pagination>
+          </n-space>
+        </div>
       </n-tab-pane>
       <n-tab-pane name="registry" tab="来源配置" display-directive="show:lazy">
         <SourceRegistry />
@@ -56,7 +93,11 @@ import {
   NDescriptionsItem,
   NDrawer,
   NDrawerContent,
+  NDropdown,
   NH2,
+  NInput,
+  NPagination,
+  NSelect,
   NSpace,
   NSpin,
   NTabPane,
@@ -76,6 +117,33 @@ const loading = ref(false)
 const sources = ref<any[]>([])
 const degradedSources = ref<any[]>([])
 const submitting = reactive(new Set<string>())
+const filterQuery = ref('')
+const filterType = ref<string | null>(null)
+const page = ref(1)
+const pageSize = ref(20)
+const sourceTypeOptions = [
+  { label: 'local_dir', value: 'local_dir' },
+  { label: 'git', value: 'git' },
+  { label: 'upload', value: 'upload' },
+]
+const filteredSources = computed(() => {
+  const q = filterQuery.value.trim().toLowerCase()
+  return sources.value.filter((row) => {
+    if (filterType.value && row.type !== filterType.value) return false
+    if (!q) return true
+    const text = `${row.id || ''} ${row.path || ''} ${row.url || ''}`.toLowerCase()
+    return text.includes(q)
+  })
+})
+const pagedSources = computed(() => {
+  const start = (page.value - 1) * pageSize.value
+  return filteredSources.value.slice(start, start + pageSize.value)
+})
+
+function onPageSizeChange(size: number) {
+  pageSize.value = size
+  page.value = 1
+}
 const uploadOpen = ref(false)
 const uploading = ref(false)
 const uploadSourceId = ref('')
@@ -142,36 +210,43 @@ function triggerUpload(sourceId: string) {
 }
 
 const columns = [
-  { title: 'ID', key: 'id', width: 180, ellipsis: { tooltip: true } },
+  {
+    title: 'Source ID',
+    key: 'id',
+    width: 165,
+    ellipsis: { tooltip: true },
+    render: (row: any) => h('span', { style: 'font-weight: 500; color: #1f2d26' }, row.id),
+  },
   {
     title: '类型',
     key: 'type',
-    width: 90,
-    render: (row: any) => h(NTag, { size: 'small', type: 'info' }, { default: () => row.type }),
+    width: 88,
+    render: (row: any) => h(NTag, { size: 'small', type: 'info', bordered: false }, { default: () => row.type }),
   },
   {
     title: '地址 / 路径',
     key: 'location',
     minWidth: 180,
     ellipsis: { tooltip: true },
-    render: (row: any) => row.path || row.url || '-',
+    render: (row: any) => h('code', { style: 'font-size: 12px; color: #4b564f' }, row.path || row.url || '-'),
   },
   {
     title: 'Commit SHA',
     key: 'processed_commit_sha',
-    width: 120,
-    render: (row: any) => (row.processed_commit_sha ? String(row.processed_commit_sha).slice(0, 10) : '-'),
+    width: 112,
+    render: (row: any) =>
+      h('code', { style: 'font-size: 12px; color: #5b6760' }, row.processed_commit_sha ? String(row.processed_commit_sha).slice(0, 10) : '-'),
   },
   {
     title: '最近同步',
     key: 'last_sync_at',
-    width: 210,
+    width: 185,
     render: (row: any) =>
       h(
         'div',
         {
           title: row.last_error || undefined,
-          style: 'display: flex; align-items: center; gap: 6px; white-space: nowrap',
+          style: 'display: flex; align-items: center; gap: 6px; white-space: nowrap; font-size: 12px',
         },
         [
           h('span', null, row.last_sync_at || '尚未同步'),
@@ -182,45 +257,52 @@ const columns = [
   {
     title: '待合并 / 不支持',
     key: 'counts',
-    width: 130,
+    width: 115,
     render: (row: any) => `${row.pending_merge_count || 0} / ${row.unsupported_count || 0}`,
   },
   {
     title: '操作',
     key: 'actions',
-    width: 320,
-    render: (row: any) =>
-      h('div', { style: 'display: flex; align-items: center; gap: 8px; flex-wrap: nowrap' }, [
+    width: 168,
+    render: (row: any) => {
+      const extraOptions = [
+        { label: '全量重扫', key: 'full_sync', disabled: submitting.has(row.id) },
+        { label: '查看同步记录', key: 'history' },
+        { label: '编辑来源', key: 'edit' },
+      ]
+      const handleExtra = (key: string) => {
+        if (key === 'full_sync') void triggerSync(row.id, true)
+        else if (key === 'history') void router.push({ name: 'jobs', query: { tab: 'sync', source_id: row.id } })
+        else if (key === 'edit') void router.push({ name: 'sources', query: { tab: 'registry', source_id: row.id } })
+      }
+      return h('div', { style: 'display: flex; align-items: center; gap: 6px; flex-wrap: nowrap' }, [
         ...(row.type === 'upload'
           ? [
               h(
                 NButton,
-                { size: 'small', onClick: () => triggerUpload(row.id) },
-                { default: () => '上传文件' },
+                { size: 'tiny', secondary: true, onClick: () => triggerUpload(row.id) },
+                { default: () => '上传' },
               ),
             ]
           : []),
         h(
           NButton,
-          { size: 'small', type: 'primary', disabled: submitting.has(row.id), onClick: () => triggerSync(row.id, false) },
+          { size: 'tiny', type: 'primary', disabled: submitting.has(row.id), onClick: () => triggerSync(row.id, false) },
           { default: () => '立即同步' },
         ),
         h(
-          NButton,
-          { size: 'small', disabled: submitting.has(row.id), onClick: () => triggerSync(row.id, true) },
-          { default: () => '全量重扫' },
+          NDropdown,
+          {
+            trigger: 'click',
+            options: extraOptions,
+            onSelect: handleExtra,
+          },
+          {
+            default: () => h(NButton, { size: 'tiny', secondary: true }, { default: () => '更多 ▾' }),
+          },
         ),
-        h(
-          NButton,
-          { size: 'small', onClick: () => router.push({ name: 'jobs', query: { tab: 'sync', source_id: row.id } }) },
-          { default: () => '查看同步记录' },
-        ),
-        h(
-          NButton,
-          { size: 'small', onClick: () => router.push({ name: 'sources', query: { tab: 'registry', source_id: row.id } }) },
-          { default: () => '编辑来源' },
-        ),
-      ]),
+      ])
+    },
   },
 ]
 
@@ -228,3 +310,35 @@ watch(activeTab, (tab) => {
   if (route.name === 'sources' && tab === 'list') loadSources()
 }, { immediate: true })
 </script>
+
+<style scoped>
+.sources-tab-wrap {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.sources-toolbar {
+  align-items: center;
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+
+.sources-filters {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.sources-table-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+</style>

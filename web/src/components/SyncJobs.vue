@@ -1,17 +1,20 @@
 <template>
-  <n-space justify="space-between" align="center" style="margin-bottom: 12px">
+  <div class="jobs-tab-wrap">
+  <n-space justify="space-between" align="center" style="flex: 0 0 auto; margin-bottom: 10px">
     <n-input :value="sourceInput" placeholder="按数据源 ID 筛选" clearable @update:value="sourceInput = $event" @change="filterSources" />
     <n-button @click="loadSyncJobs()" :loading="jobsLoading">刷新</n-button>
   </n-space>
-  <n-data-table
-    :columns="jobColumns"
-    :data="syncJobs"
-    :loading="jobsLoading"
-    :row-key="(row: any) => row.job_id"
-    :scroll-x="1180"
-    size="small"
-  />
-  <n-space justify="end" style="margin-top: 12px">
+  <div class="jobs-table-wrap">
+    <n-data-table
+      :columns="jobColumns"
+      :data="syncJobs"
+      :loading="jobsLoading"
+      :row-key="(row: any) => row.job_id"
+      :scroll-x="1180"
+      size="small"
+    />
+  </div>
+  <n-space justify="end" style="flex: 0 0 auto; padding-top: 10px">
     <n-pagination
       v-model:page="jobsPage"
       v-model:page-size="jobsPageSize"
@@ -20,7 +23,9 @@
       show-size-picker
       @update:page="() => loadSyncJobs()"
       @update:page-size="onJobsPageSizeChange"
-    />
+    >
+      <template #prefix>共 {{ jobsTotal }} 条</template>
+    </n-pagination>
   </n-space>
 
   <n-drawer :show="Boolean(selectedJobId)" :width="580" placement="right" @update:show="closeJob">
@@ -89,6 +94,7 @@
       </n-spin>
     </n-drawer-content>
   </n-drawer>
+  </div>
 </template>
 
 <script setup lang="ts">
@@ -283,3 +289,17 @@ onMounted(() => {
 })
 onBeforeUnmount(() => window.clearInterval(pollTimer))
 </script>
+
+<style scoped>
+.jobs-tab-wrap {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+.jobs-table-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+</style>

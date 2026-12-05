@@ -442,6 +442,7 @@ def _collect_shared_entity_matches(
 def materialize_draft_relations(root: Path, doc_id: str | None = None, *, limit_per_doc: int = 15) -> int:
     """Auto-materialize inferred doc <-> code and doc <-> doc relations as `draft` in doc.meta.json & doc_relations."""
     from kb_cli.core.db import index_db_file, open_index_db
+    from kb_cli.core.search.knowledge_graph import project_graph_in_tx
 
     if not index_db_file(root).is_file():
         return 0
@@ -460,6 +461,11 @@ def materialize_draft_relations(root: Path, doc_id: str | None = None, *, limit_
             "SELECT doc_id, file_path, name, qualified_name, kind FROM code_symbols"
         ).fetchall()
         doc_texts: dict[str, str] = {}
+        derived_targets: dict[str, set[str]] = {}
+        for src_id, target_id in conn.execute(
+            "SELECT source_doc_id, target_doc_id FROM doc_relations WHERE origin != 'metadata'"
+        ):
+            derived_targets.setdefault(src_id, set()).add(target_id)
 
         target_ids = [doc_id] if (doc_id and doc_id in doc_rows) else list(doc_rows.keys())
         for did in target_ids:
@@ -476,6 +482,7 @@ def materialize_draft_relations(root: Path, doc_id: str | None = None, *, limit_
                 if r.get("target_doc_id")
             }
             existing_targets.add(did)
+            existing_targets.update(derived_targets.get(did, ()))
 
             doc_text_parts = []
             for fname in ("doc.md", "extraction.md"):
@@ -546,7 +553,14 @@ def materialize_draft_relations(root: Path, doc_id: str | None = None, *, limit_
             meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
 
         if added:
+            generation_row = conn.execute("SELECT value FROM index_meta WHERE key='generation_id'").fetchone()
+            generation_id = int(generation_row[0]) + 1 if generation_row else 1
+            project_graph_in_tx(conn, root)
+            conn.execute("INSERT OR REPLACE INTO index_meta(key,value) VALUES('generation_id',?)", (str(generation_id),))
             conn.commit()
+            from kb_cli.core.search.index import _export_catalog
+
+            _export_catalog(conn, root, generation_id)
     finally:
         conn.close()
     return added
@@ -579,6 +593,13 @@ def suggest_doc_relations(root: Path, doc_id: str, limit: int = 15) -> list[dict
 
     conn, _ = _open_readonly_db(root)
     try:
+        existing_targets.update(
+            row[0]
+            for row in conn.execute(
+                "SELECT target_doc_id FROM doc_relations WHERE source_doc_id = ? AND origin != 'metadata'",
+                (doc_id,),
+            )
+        )
         doc_rows = {
             r["doc_id"]: dict(r)
             for r in conn.execute(

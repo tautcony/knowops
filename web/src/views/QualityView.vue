@@ -1,13 +1,13 @@
 <template>
-  <div class="page-wrap">
-    <n-space justify="space-between" align="center" style="margin-bottom: 12px">
+  <div class="page-wrap page-shell">
+    <div class="page-header">
       <n-h2 style="margin: 0">审核与质量</n-h2>
       <n-space>
         <n-button @click="loadReport(true)" :loading="loading">重新校验</n-button>
       </n-space>
-    </n-space>
+    </div>
 
-    <n-tabs v-model:value="activeTab" type="line">
+    <n-tabs v-model:value="activeTab" type="line" class="page-tabs">
       <n-tab-pane name="pending_merge" :tab="`待合并 (${pendingMerge.length})`">
         <n-data-table size="small" :columns="mergeColumns" :data="pendingMerge" :loading="loading" :scroll-x="820" />
       </n-tab-pane>

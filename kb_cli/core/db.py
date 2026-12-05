@@ -75,6 +75,18 @@ def migrate_index_db_in_tx(conn: sqlite3.Connection, root: Path) -> None:
                 conn.execute("UPDATE docs_meta SET llm_processing_state = ? WHERE doc_id = ?", (state, did))
 
     ensure_column(conn, "doc_relations", "status", "TEXT NOT NULL DEFAULT 'confirmed'")
+    if ensure_column(conn, "doc_relations", "origin", "TEXT NOT NULL DEFAULT 'metadata'"):
+        conn.execute("UPDATE doc_relations SET status = 'resolved', origin = 'markdown' WHERE status = 'linked'")
+    ensure_column(conn, "docs_meta", "source_file_path", "TEXT")
+    ensure_column(conn, "docs_meta", "markdown_links_json", "TEXT NOT NULL DEFAULT '[]'")
+
+    # Reset old versioned graph tables if they use the superseded publication schema.
+    graph_edge_cols = {r[1] for r in conn.execute("PRAGMA table_info(graph_edges)").fetchall()}
+    if graph_edge_cols and not {"resolution_state", "review_state", "origins_json"} <= graph_edge_cols:
+        conn.execute("DROP TABLE IF EXISTS graph_evidence")
+        conn.execute("DROP TABLE IF EXISTS graph_edges")
+        conn.execute("DROP TABLE IF EXISTS graph_nodes")
+        ensure_index_schema(conn, root)
 
     # Extraction reference projection: base fingerprints plus reverse dependency edges.
     if ensure_column(conn, "docs_meta", "base_fingerprint", "TEXT"):
@@ -212,13 +224,23 @@ def open_index_db(
                 ).fetchone()
                 is not None
             )
+            graph_edge_cols = {r[1] for r in conn.execute("PRAGMA table_info(graph_edges)").fetchall()}
+            has_graph_projection = (
+                all(
+                    conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
+                    is not None
+                    for table in ("graph_nodes", "graph_edges", "graph_evidence")
+                )
+                and {"resolution_state", "review_state", "origins_json"} <= graph_edge_cols
+            )
             if (
                 "llm_processing_state" not in docs_cols
                 or "base_fingerprint" not in docs_cols
-                or "status" not in rel_cols
+                or not {"status", "origin"} <= rel_cols
                 or not {"namespace", "origin", "confidence"} <= tag_cols
                 or not has_symbol_tags
                 or not has_reference_deps
+                or not has_graph_projection
             ):
                 if read_only:
                     raise KBError(

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import difflib
+import getpass
+import hashlib
 import json
 import os
 import re
@@ -26,6 +28,11 @@ from kb_cli.core.extraction.validator import render_extraction_section
 from kb_cli.core.envelope import KBError
 from kb_cli.core.db import index_db_file, open_index_db
 from kb_cli.core.search.index import _compute_llm_processing_state, run_index
+from kb_cli.core.search.knowledge_graph import (
+    clear_edge_review,
+    save_edge_review,
+    stable_edge_id,
+)
 from kb_cli.core.lock import workspace_lock
 from kb_cli.core.pipeline.merge_review import merge_doc, set_review_status
 from kb_cli.core.pipeline.meta import extract_sections
@@ -41,6 +48,7 @@ from kb_cli.core.redact import detect_unredacted_secrets
 from kb_cli.core.tags import list_tag_catalog, tag_facets, validate_tag
 from kb_cli.core.pipeline.sources import compute_degraded_sources, get_source_status, list_sources, load_sync_state
 from kb_cli.core.pipeline.update import update_document
+from kb_cli.web.relations import relation_provenance
 from kb_cli.web.sync_jobs import (
     create_sync_job,
     get_sync_job,
@@ -538,6 +546,10 @@ def api_search(
     owner: str | None = None,
     status: str | None = None,
     entity: str | None = None,
+    related_to: str | None = None,
+    relation_type: str | None = None,
+    relation_origin: str | None = None,
+    relation_direction: str = "both",
     regex: bool = False,
     limit: int = 20,
     include_needs_review: bool | None = None,
@@ -561,11 +573,15 @@ def api_search(
             owner=owner,
             status=status,
             entity=entity,
+            related_to=related_to,
+            relation_types=[t.strip() for t in relation_type.split(",") if t.strip()] if relation_type else None,
+            relation_origins=[t.strip() for t in relation_origin.split(",") if t.strip()] if relation_origin else None,
+            relation_direction=relation_direction,
             regex=regex,
             top_k=limit,
             include_needs_review=include_needs_review,
         )
-    return {"generation_id": gen_id, **data}
+    return {"generation_id": gen_id, "degraded_sources": compute_degraded_sources(root), **data}
 
 
 @router.get("/tags/facets")
@@ -639,20 +655,44 @@ def api_get_doc(request: Request, doc_id: str) -> dict[str, Any]:
 
     outgoing: list[dict[str, Any]] = []
     incoming: list[dict[str, Any]] = []
+    def relation_row(row: Any) -> dict[str, Any]:
+        data = dict(row)
+        origins_raw = data.pop("origins_json", None)
+        review_state = data.get("review_state") or "draft"
+        data["resolution"] = data.pop("resolution_state", None) or data.get("status")
+        data["review_state"] = review_state
+        data["origins"] = json.loads(origins_raw) if origins_raw else []
+        data["status"] = "confirmed" if review_state == "confirmed" else "draft"
+        return {**data, **relation_provenance(data["origin"])}
+
     if index_db_file(root).is_file():
         conn, _ = open_index_db(root)
         try:
             outgoing = [
-                dict(r)
+                relation_row(r)
                 for r in conn.execute(
-                    "SELECT target_doc_id, relation_type, note, COALESCE(status, 'confirmed') AS status FROM doc_relations WHERE source_doc_id = ?",
+                    """
+                    SELECT r.target_doc_id, r.relation_type, r.note, r.status, r.origin,
+                           ge.edge_id, ge.review_state, ge.resolution_state, ge.effective_state, ge.origins_json
+                    FROM doc_relations r
+                    LEFT JOIN graph_edges ge ON ge.source_node_id = ('doc:' || r.source_doc_id)
+                        AND ge.target_node_id = ('doc:' || r.target_doc_id) AND ge.predicate = r.relation_type
+                    WHERE r.source_doc_id = ?
+                    """,
                     (doc_id,),
                 ).fetchall()
             ]
             incoming = [
-                dict(r)
+                relation_row(r)
                 for r in conn.execute(
-                    "SELECT source_doc_id, relation_type, note, COALESCE(status, 'confirmed') AS status FROM doc_relations WHERE target_doc_id = ?",
+                    """
+                    SELECT r.source_doc_id, r.relation_type, r.note, r.status, r.origin,
+                           ge.edge_id, ge.review_state, ge.resolution_state, ge.effective_state, ge.origins_json
+                    FROM doc_relations r
+                    LEFT JOIN graph_edges ge ON ge.source_node_id = ('doc:' || r.source_doc_id)
+                        AND ge.target_node_id = ('doc:' || r.target_doc_id) AND ge.predicate = r.relation_type
+                    WHERE r.target_doc_id = ?
+                    """,
                     (doc_id,),
                 ).fetchall()
             ]
@@ -677,8 +717,10 @@ def api_get_doc(request: Request, doc_id: str) -> dict[str, Any]:
                                 "target_doc_id": er["target_doc_id"],
                                 "relation_type": er["edge_type"],
                                 "note": f"CodeGraph: {er['target_name']}",
-                                "status": "codegraph",
-                                "readonly": True,
+                                "status": "draft",
+                                "resolution": "resolved",
+                                "review_state": "draft",
+                                **relation_provenance("codegraph"),
                             }
                         )
                 seen_in = {(r["source_doc_id"], r["relation_type"]) for r in incoming}
@@ -701,8 +743,10 @@ def api_get_doc(request: Request, doc_id: str) -> dict[str, Any]:
                                 "source_doc_id": er["source_doc_id"],
                                 "relation_type": er["edge_type"],
                                 "note": f"CodeGraph: {er['source_name']}",
-                                "status": "codegraph",
-                                "readonly": True,
+                                "status": "draft",
+                                "resolution": "resolved",
+                                "review_state": "draft",
+                                **relation_provenance("codegraph"),
                             }
                         )
         finally:
@@ -739,6 +783,7 @@ def api_get_doc(request: Request, doc_id: str) -> dict[str, Any]:
         "proposed_meta": proposed_meta,
         "pending_extraction_job": pending_job,
         "relations": {"outgoing": outgoing, "incoming": incoming},
+        "allow_draft_unlock": (load_config(root).get("graph") or {}).get("allow_draft_unlock", True) is not False,
         "llm_processing_state": _compute_llm_processing_state(meta, content, doc_dir=ddir),
         "last_applied": (meta.get("extraction") or {}).get("last_applied"),
         "recent_jobs": recent_jobs,
@@ -756,20 +801,136 @@ _VALID_RELATION_TYPES = {
     "causes",
     "resolves",
     "supersedes",
+    "declares",
+    "calls",
+    "mentions",
 }
 
 
 class DocRelationRequest(BaseModel):
     target_doc_id: str = Field(..., min_length=3)
     relation_type: str = Field(..., min_length=1)
+    expected_revision: int
     note: str | None = None
+    reason: str | None = None
     status: str = Field(default="confirmed")
+
+
+class KnowledgeEdgeMutation(BaseModel):
+    source_doc_id: str | None = Field(default=None, min_length=3)
+    target_doc_id: str | None = Field(default=None, min_length=3)
+    edge_id: str | None = None
+    predicate: str = Field(..., min_length=1)
+    expected_revision: int | None = None
+    action: str = Field(default="add")  # add | edit | confirm | reject | withdraw
+    note: str | None = None
+    reason: str | None = None
+
+
+def _web_actor(request: Request) -> dict[str, str]:
+    token = getattr(request.app.state, "auth_token", None)
+    if token:
+        workspace_id = hashlib.sha256(str(_root(request).resolve()).encode("utf-8")).hexdigest()[:16]
+        return {
+            "actor_id": f"web-workspace:{workspace_id}",
+            "actor_kind": "web_credential",
+            "identity_source": "workspace_shared_principal",
+        }
+    return {
+        "actor_id": f"local-account:{getpass.getuser()}",
+        "actor_kind": "local_account",
+        "identity_source": "operating_system_account",
+    }
 
 
 @router.get("/docs/{doc_id}/relations/suggestions")
 def api_suggest_doc_relations(request: Request, doc_id: str, limit: int = 15) -> dict[str, Any]:
     root = _root(request)
     return {"doc_id": doc_id, "suggestions": suggest_doc_relations(root, doc_id, limit=limit)}
+
+
+@router.post("/knowledge/edges")
+def api_mutate_knowledge_edge(request: Request, body: KnowledgeEdgeMutation) -> dict[str, Any]:
+    """Apply an editorial action (add, edit, confirm, reject, withdraw) to a graph edge."""
+    root = _root(request)
+    if body.predicate not in _VALID_RELATION_TYPES and not body.edge_id:
+        raise HTTPException(status_code=400, detail={"code": "INVALID_RELATION_TYPE", "message": f"Invalid predicate '{body.predicate}'."})
+    if body.action not in {"add", "edit", "confirm", "reject", "withdraw"}:
+        raise HTTPException(status_code=400, detail={"code": "INVALID_ACTION", "message": "Action must be add, edit, confirm, reject, or withdraw."})
+    if body.note:
+        _assert_no_secrets(body.note)
+    if body.reason:
+        _assert_no_secrets(body.reason)
+    with workspace_lock(root, exclusive=True):
+        edge_id = body.edge_id
+        if not edge_id:
+            if not body.source_doc_id or not body.target_doc_id:
+                raise HTTPException(status_code=400, detail={"code": "INVALID_RELATION", "message": "Provide an edge_id or both document endpoints."})
+            if body.source_doc_id == body.target_doc_id:
+                raise HTTPException(status_code=400, detail={"code": "INVALID_RELATION", "message": "Cannot link a document to itself."})
+            edge_id = stable_edge_id(body.source_doc_id, body.predicate, body.target_doc_id)
+        conn = sqlite3.connect(str(index_db_file(root)))
+        try:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute("SELECT edge_json FROM graph_edges WHERE edge_id = ?", (edge_id,)).fetchone()
+            current_edge = json.loads(row["edge_json"]) if row else None
+        finally:
+            conn.close()
+        if body.edge_id and current_edge is None:
+            raise HTTPException(status_code=404, detail={"code": "EDGE_NOT_FOUND", "message": "Relationship edge was not found."})
+        if body.action in {"edit", "confirm", "reject", "withdraw"} and current_edge is None:
+            raise HTTPException(status_code=404, detail={"code": "EDGE_NOT_FOUND", "message": "Relationship edge was not found."})
+        source_node_id = str(current_edge["source_node_id"]) if current_edge else f"doc:{body.source_doc_id}"
+        target_node_id = str(current_edge["target_node_id"]) if current_edge else f"doc:{body.target_doc_id}"
+        if current_edge and current_edge.get("predicate") != body.predicate:
+            raise HTTPException(status_code=400, detail={"code": "EDGE_PREDICATE_MISMATCH", "message": "Predicate does not match the selected edge."})
+        if body.action in {"add", "edit"} and body.predicate not in _VALID_RELATION_TYPES:
+            raise HTTPException(status_code=400, detail={"code": "INVALID_RELATION_TYPE", "message": f"Invalid predicate '{body.predicate}'."})
+        source_doc_id = source_node_id.removeprefix("doc:") if source_node_id.startswith("doc:") else None
+        target_doc_id = target_node_id.removeprefix("doc:") if target_node_id.startswith("doc:") else None
+        source_dir = find_doc_dir(root, source_doc_id) if source_doc_id else None
+        target_dir = find_doc_dir(root, target_doc_id) if target_doc_id else None
+        if body.action in {"add", "edit"} and (not source_dir or not target_dir):
+            raise HTTPException(status_code=404, detail={"code": "DOC_NOT_FOUND", "message": "Adding editorial evidence requires two document endpoints."})
+        if not current_edge and (not source_dir or not target_dir):
+            raise HTTPException(status_code=404, detail={"code": "DOC_NOT_FOUND", "message": "Both edge endpoints must exist."})
+        if body.action == "confirm" and current_edge and current_edge.get("review_state") == "draft" and (load_config(root).get("graph") or {}).get("allow_draft_unlock", True) is False:
+            raise HTTPException(status_code=409, detail={"code": "DRAFT_REVIEW_DISABLED", "message": "Relationship review is disabled in workspace settings."})
+
+        meta_path = source_dir / "doc.meta.json" if source_dir and target_doc_id else None
+        meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path else {}
+        relations = list(meta.get("relations") or [])
+        previous_relations = json.loads(json.dumps(relations))
+        match = next((item for item in relations if item.get("type") == body.predicate and item.get("target_doc_id") == target_doc_id), None)
+        if body.action == "withdraw" and target_doc_id:
+            relations = [item for item in relations if not (item.get("type") == body.predicate and item.get("target_doc_id") == target_doc_id)]
+        elif body.action in {"add", "edit"}:
+            if match is None:
+                match = {"type": body.predicate, "target_doc_id": target_doc_id, "status": "draft"}
+                relations.append(match)
+            if body.note is not None:
+                match["note"] = body.note
+        elif body.action == "confirm" and match is not None:
+            match["status"] = "confirmed"
+
+        metadata_changed = bool(meta_path and relations != previous_relations)
+        if metadata_changed and meta_path:
+            meta["relations"] = relations
+            gov = meta.setdefault("governance", {})
+            gov["revision"] = int(gov.get("revision", 1)) + 1
+            gov["updated_at"] = utc_now_iso()
+            _atomic_write_text(meta_path, json.dumps(meta, ensure_ascii=False, indent=2))
+
+        actor = _web_actor(request)
+        if body.action == "confirm":
+            save_edge_review(root, edge_id, review_state="confirmed", actor=actor, reason=body.reason)
+        elif body.action == "reject":
+            save_edge_review(root, edge_id, review_state="rejected", actor=actor, reason=body.reason)
+        elif body.action == "add":
+            clear_edge_review(root, edge_id)
+
+        run_index(root, doc_id=source_doc_id if metadata_changed else None, rebuild=False, materialize_drafts=False)
+        return {"ok": True, "edge_id": edge_id}
 
 
 @router.post("/docs/{doc_id}/relations")
@@ -797,12 +958,22 @@ def api_add_doc_relation(request: Request, doc_id: str, body: DocRelationRequest
             raise HTTPException(status_code=404, detail={"code": "DOC_NOT_FOUND", "message": f"Document '{doc_id}' not found."})
         meta_path = ddir / "doc.meta.json"
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        current_revision = int((meta.get("governance") or {}).get("revision", 1))
+        if body.expected_revision != current_revision:
+            raise HTTPException(status_code=409, detail={"code": "REVISION_MISMATCH", "message": "The document changed since it was read.", "current_revision": current_revision})
+        if body.note:
+            _assert_no_secrets(body.note)
+        if body.reason:
+            _assert_no_secrets(body.reason)
         rels = list(meta.get("relations") or [])
-        target_status = body.status if body.status in ("confirmed", "draft") else "confirmed"
         existing_rel = next(
             (r for r in rels if r.get("type") == body.relation_type and r.get("target_doc_id") == body.target_doc_id),
             None,
         )
+        # The compatibility route can add/update notes, but it cannot unlock a
+        # newly created or existing draft relation. Review uses the revisioned
+        # knowledge-edge action and its workspace setting gate.
+        target_status = str((existing_rel or {}).get("status", "draft"))
         changed = False
         if existing_rel is None:
             entry: dict[str, Any] = {
@@ -815,17 +986,16 @@ def api_add_doc_relation(request: Request, doc_id: str, body: DocRelationRequest
             rels.append(entry)
             meta["relations"] = rels
             changed = True
-        elif existing_rel.get("status", "confirmed") != target_status:
-            existing_rel["status"] = target_status
-            if body.note:
+        else:
+            if body.note is not None and existing_rel.get("note") != body.note:
                 existing_rel["note"] = body.note
-            changed = True
+                changed = True
 
         if changed:
             gov = meta.setdefault("governance", {})
             gov["revision"] = int(gov.get("revision", 1)) + 1
             gov["updated_at"] = utc_now_iso()
-            meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+            _atomic_write_text(meta_path, json.dumps(meta, ensure_ascii=False, indent=2))
             run_index(root, doc_id=doc_id, rebuild=False, materialize_drafts=False)
         return {"ok": True, "relations": meta.get("relations") or [], "revision": meta["governance"]["revision"]}
 
@@ -836,6 +1006,7 @@ def api_delete_doc_relation(
     doc_id: str,
     target_doc_id: str = Query(..., min_length=3),
     relation_type: str | None = None,
+    expected_revision: int = Query(..., ge=1),
 ) -> dict[str, Any]:
     root = _root(request)
     with workspace_lock(root, exclusive=True):
@@ -844,6 +1015,9 @@ def api_delete_doc_relation(
             raise HTTPException(status_code=404, detail={"code": "DOC_NOT_FOUND", "message": f"Document '{doc_id}' not found."})
         meta_path = ddir / "doc.meta.json"
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        current_revision = int((meta.get("governance") or {}).get("revision", 1))
+        if expected_revision != current_revision:
+            raise HTTPException(status_code=409, detail={"code": "REVISION_MISMATCH", "message": "The document changed since it was read.", "current_revision": current_revision})
         rels = list(meta.get("relations") or [])
         new_rels = [
             r
@@ -858,7 +1032,7 @@ def api_delete_doc_relation(
             gov = meta.setdefault("governance", {})
             gov["revision"] = int(gov.get("revision", 1)) + 1
             gov["updated_at"] = utc_now_iso()
-            meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+            _atomic_write_text(meta_path, json.dumps(meta, ensure_ascii=False, indent=2))
             run_index(root, doc_id=doc_id, rebuild=False, materialize_drafts=False)
         return {"ok": True, "relations": meta.get("relations") or [], "revision": meta["governance"]["revision"]}
 
@@ -902,6 +1076,7 @@ def api_update_doc(request: Request, doc_id: str, body: DocUpdateRequest) -> dic
         meta_path = ddir / "doc.meta.json"
         md_path = ddir / "doc.md"
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        original_meta = json.loads(json.dumps(meta))
         gov = meta.setdefault("governance", {})
         current_rev = int(gov.get("revision", 1))
         if body.expected_revision != current_rev:
@@ -958,10 +1133,6 @@ def api_update_doc(request: Request, doc_id: str, body: DocUpdateRequest) -> dic
                 meta.pop("llm_tags", None)
                 meta.pop("llm_tag_details", None)
 
-        new_rev = current_rev + 1
-        gov["revision"] = new_rev
-        meta["sections"] = extract_sections(new_md)
-
         if body.content is not None and _strip_extraction_block(new_md) != _strip_extraction_block(current_md):
             base_hash = sha256_text(_strip_extraction_block(new_md))
             meta.setdefault("source", {})["content_hash"] = base_hash
@@ -971,14 +1142,32 @@ def api_update_doc(request: Request, doc_id: str, body: DocUpdateRequest) -> dic
         if body.status is not None:
             set_review_status(meta, body.status)
 
-        _atomic_write_text(md_path, new_md)
+        content_changed = new_md != current_md
+        meta_changed = meta != original_meta
+        if not content_changed and not meta_changed:
+            return {
+                "ok": True,
+                "doc_id": doc_id,
+                "revision": current_rev,
+                "changed": False,
+                "tags": original_meta.get("tags") or [],
+                "tag_details": _doc_tag_details(root, doc_id, original_meta),
+                "llm_processing_state": _compute_llm_processing_state(original_meta, current_md, doc_dir=ddir),
+            }
+
+        new_rev = current_rev + 1
+        gov["revision"] = new_rev
+        if content_changed:
+            meta["sections"] = extract_sections(new_md)
+            _atomic_write_text(md_path, new_md)
         _atomic_write_json(meta_path, meta)
-        run_index(root, rebuild=False)
+        run_index(root, doc_id=doc_id, rebuild=False)
 
         return {
             "ok": True,
             "doc_id": doc_id,
             "revision": new_rev,
+            "changed": True,
             "tags": meta.get("tags") or [],
             "tag_details": _doc_tag_details(root, doc_id, meta),
             "llm_processing_state": _compute_llm_processing_state(meta, new_md, doc_dir=ddir),

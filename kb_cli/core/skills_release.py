@@ -9,7 +9,7 @@ from typing import Any
 AGENTS_START = "<!-- KB-CLI:START -->"
 AGENTS_END = "<!-- KB-CLI:END -->"
 DEFAULT_SKILLS_DIR = ".agents/skills"
-READ_ONLY_QUERY_COMMANDS = ("browse", "search", "codegraph", "fetch", "expand", "tags list", "tags facets", "source status")
+READ_ONLY_QUERY_COMMANDS = ("browse", "search", "graph", "codegraph", "fetch", "expand", "tags list", "tags facets", "source status")
 
 
 def builtin_agent_skills_root() -> Path:

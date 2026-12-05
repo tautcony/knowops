@@ -27,6 +27,12 @@ from kb_cli.core.extraction.worker import (
 )
 from kb_cli.core.envelope import EXIT_ERROR, EXIT_OK, KBError, emit_response
 from kb_cli.core.search.index import get_generation_id, run_index
+from kb_cli.core.search.knowledge_graph import (
+    get_unresolved_references,
+    query_edges,
+    query_paths,
+)
+from kb_cli.core.db import open_index_db
 from kb_cli.core.pipeline.ingest import ingest_items
 from kb_cli.core.lock import workspace_lock
 from kb_cli.core.pipeline.merge_review import merge_doc, review_doc
@@ -934,6 +940,9 @@ def cmd_search(
     include_symbols: bool = typer.Option(False, "--include-symbols", help="Include matching code symbols."),
     entity: str | None = typer.Option(None, "--entity", help="Entity filter."),
     related_to: str | None = typer.Option(None, "--related-to", help="Filter to docs related to doc_id."),
+    related_types: str | None = typer.Option(None, "--related-type", help="Filter related docs by relationship type."),
+    related_origins: str | None = typer.Option(None, "--related-origin", help="Filter related docs by evidence origin."),
+    relation_direction: str = typer.Option("both", "--relation-direction", help="in|out|both"),
     status: str | None = typer.Option(None, "--status", help="Status filter."),
     top_k: int = typer.Option(10, "--top-k", help="Max hits to return."),
     regex: bool = typer.Option(False, "--regex", help="Treat query as regular expression."),
@@ -965,6 +974,9 @@ def cmd_search(
                 include_symbols=include_symbols,
                 entity=entity,
                 related_to=related_to,
+                relation_types=_split_csv(related_types),
+                relation_origins=_split_csv(related_origins),
+                relation_direction=relation_direction,
                 status=status,
                 top_k=top_k,
                 include_needs_review=nr,
@@ -1155,6 +1167,68 @@ def cmd_codegraph(
             errors=[exc.to_dict()],
             exit_code=exc.exit_code,
         )
+
+
+@app.command("graph")
+def cmd_graph(
+    ctx: typer.Context,
+    node_id: str = typer.Argument(..., help="Stable knowledge node ID, such as doc:<doc_id> or sym:<symbol_id>."),
+    direction: str = typer.Option("both", "--direction", help="out|in|both"),
+    edge_types: str | None = typer.Option(None, "--type", help="Comma-separated relationship types."),
+    origins: str | None = typer.Option(None, "--origin", help="Comma-separated evidence origins."),
+    depth: int = typer.Option(0, "--depth", min=0, max=6, help="Use a bounded path traversal when greater than zero."),
+    budget: int = typer.Option(500, "--budget", min=1, max=5000, help="Maximum path expansions."),
+    actor_id: str | None = typer.Option(None, "--actor", help="Filter editorial evidence by actor ID."),
+    since: str | None = typer.Option(None, "--since", help="Filter evidence recorded at or after UTC ISO time."),
+    until: str | None = typer.Option(None, "--until", help="Filter evidence recorded at or before UTC ISO time."),
+    review_state: str | None = typer.Option(None, "--review-state", help="Filter evidence review state."),
+    effective_state: str = typer.Option("active", "--effective-state", help="active|rejected|needs_review|any"),
+    include_unresolved: bool = typer.Option(False, "--include-unresolved", help="Include pending unresolved references."),
+    root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
+    json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
+) -> None:
+    """Query typed knowledge relationships and evidence paths."""
+    root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
+    gen_id: int | None = None
+    degraded: list[dict[str, Any]] = []
+    try:
+        ws = require_workspace(root)
+        with workspace_lock(ws, exclusive=False):
+            degraded = compute_degraded_sources(ws)
+            conn, gen_id = open_index_db(ws, read_only=True, check_rebuild_state=True)
+            try:
+                if depth:
+                    data = query_paths(
+                        conn,
+                        start_node_id=node_id,
+                        predicates=_split_csv(edge_types),
+                        origins=_split_csv(origins),
+                        direction=direction,
+                        max_depth=depth,
+                        budget=budget,
+                    )
+                else:
+                    data = query_edges(
+                        conn,
+                        node_id=node_id,
+                        direction=direction,
+                        predicates=_split_csv(edge_types),
+                        origins=_split_csv(origins),
+                        actor_id=actor_id,
+                        since=since,
+                        until=until,
+                        review_state=review_state,
+                        effective_state=effective_state,
+                    )
+                data["degraded_sources"] = degraded
+                if include_unresolved:
+                    data["unresolved_references"] = get_unresolved_references(conn)
+            finally:
+                conn.close()
+        count = len(data.get("paths", data.get("edges", [])))
+        emit_response(json_mode=json_mode, command="graph", ok=True, generation_id=gen_id, degraded_sources=degraded, data=data, human_text=f"Knowledge graph: {count} result(s)")
+    except KBError as exc:
+        emit_response(json_mode=json_mode, command="graph", ok=False, generation_id=gen_id, degraded_sources=degraded, data=exc.details or {}, errors=[exc.to_dict()], exit_code=exc.exit_code)
 
 
 @app.command("mcp")

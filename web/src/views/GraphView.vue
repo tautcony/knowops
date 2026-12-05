@@ -294,19 +294,23 @@
                 <span class="neighbor-arrow">{{ item.direction === 'out' ? '→' : '←' }}</span>
                 <span class="neighbor-label">{{ item.node.label }}</span>
                 <span v-if="item.edge.status === 'draft'" class="neighbor-draft">draft</span>
+                <span v-else-if="item.edge.status === 'confirmed'" class="neighbor-kind">已审阅</span>
+                <span v-if="item.edge.origin === 'markdown'" class="neighbor-kind">正文链接</span>
                 <span class="neighbor-kind">{{ groupLabel(item.node.kind, item.node.group) }}</span>
               </button>
-              <div v-if="item.edge.scope === 'doc'" class="neighbor-ops">
+              <div v-if="!item.edge.readonly || item.edge.review_state === 'draft' || item.edge.status === 'draft'" class="neighbor-ops">
                 <button
-                  v-if="item.edge.status === 'draft'"
+                  v-if="item.edge.review_state === 'draft' || item.edge.status === 'draft'"
                   type="button"
                   class="neighbor-op is-confirm"
-                  title="确认为正式关联"
+                  :disabled="!allowDraftUnlock"
+                  title="将此关联标记为已审阅"
                   @click.stop="confirmEdge(item)"
                 >
-                  确认
+                  审阅
                 </button>
                 <button
+                  v-if="!item.edge.readonly"
                   type="button"
                   class="neighbor-op is-delete"
                   title="撤销/删除关联"
@@ -326,6 +330,65 @@
             </button>
           </div>
           <div v-if="selectedNeighbors.length === 0" class="muted small">该节点暂无关联边。</div>
+        </div>
+
+        <div class="panel-section">
+          <div class="panel-section__head">
+            <span class="panel-section__title" style="margin-bottom: 0">关联证据 ({{ knowledgeEdges.length }})</span>
+            <span v-if="knowledgeNodeVersion?.content_revision" class="evidence-version-pill">
+              节点 v{{ knowledgeNodeVersion.content_revision }}
+            </span>
+          </div>
+          <div v-if="knowledgeEdges.length === 0" class="muted small">当前节点没有可显示的关系证据。</div>
+          <div v-for="edge in visibleKnowledgeEdges" :key="edge.edge_id" class="evidence-card">
+            <div class="evidence-card__head">
+              <div class="evidence-card__target">
+                <span class="neighbor-arrow">{{ edge.source_node_id === selectedId ? '→' : '←' }}</span>
+                <button
+                  v-if="nodeMap.has(peerNodeId(edge))"
+                  type="button"
+                  class="evidence-peer-link"
+                  @click="selectAndPan(peerNodeId(edge))"
+                >
+                  {{ peerNodeLabel(edge) }}
+                </button>
+                <span v-else class="evidence-peer-text">{{ peerNodeLabel(edge) }}</span>
+              </div>
+              <div class="evidence-card__badges">
+                <span class="evidence-pred">{{ edgeLabel(edge.predicate) }}</span>
+                <span
+                  class="evidence-state"
+                  :class="{
+                    'is-confirmed': edge.review_state === 'confirmed',
+                    'is-rejected': edge.review_state === 'rejected',
+                  }"
+                >
+                  {{ edge.review_state === 'confirmed' ? '已审阅' : edge.review_state === 'rejected' ? '已驳回' : 'draft' }}
+                </span>
+              </div>
+            </div>
+            <div v-for="evidence in edge.evidence" :key="evidence.evidence_id" class="evidence-item">
+              <div class="evidence-item__meta">
+                <span class="evidence-origin">{{ originLabel(evidence.origin) }}</span>
+                <span class="evidence-producer">{{ evidence.producer }}</span>
+                <span v-if="evidenceLocatorText(evidence)" class="evidence-locator">
+                  {{ evidenceLocatorText(evidence) }}
+                </span>
+              </div>
+              <div v-if="evidence.note" class="evidence-item__note">{{ evidence.note }}</div>
+              <div v-if="evidence.actor" class="evidence-item__actor">
+                {{ evidence.actor.actor_id }} · {{ evidence.recorded_at || '时间未知' }}
+              </div>
+            </div>
+          </div>
+          <button
+            v-if="knowledgeEdges.length > 6"
+            type="button"
+            class="neighbor-more"
+            @click="showAllEvidence = !showAllEvidence"
+          >
+            {{ showAllEvidence ? '收起' : `展开全部 ${knowledgeEdges.length} 条` }}
+          </button>
         </div>
       </aside>
     </div>
@@ -355,7 +418,7 @@ import {
 } from 'naive-ui'
 import GraphCanvas from '../components/GraphCanvas.vue'
 import { apiFetch } from '../api/client'
-import { fetchGraph, type GraphEdge, type GraphNode, type GraphPayload } from '../api/graph'
+import { fetchGraph, fetchKnowledgeEdges, type GraphEdge, type GraphNode, type GraphPayload, type KnowledgeEdge, type KnowledgeEdgesPayload } from '../api/graph'
 import { colorForEdge, colorForGroup, edgeLabel, groupLabel } from '../utils/graphTheme'
 
 interface NeighborEntry {
@@ -512,6 +575,14 @@ const enabledTypes = computed<string[]>({
 })
 
 const selectedNode = computed(() => (selectedId.value ? nodeMap.value.get(selectedId.value) ?? null : null))
+const knowledgeEdges = ref<KnowledgeEdge[]>([])
+const knowledgeNodeVersion = ref<KnowledgeEdgesPayload['node_version']>(null)
+const knowledgeEdgesReady = ref(false)
+const allowDraftUnlock = ref(true)
+const showAllEvidence = ref(false)
+const visibleKnowledgeEdges = computed(() =>
+  showAllEvidence.value ? knowledgeEdges.value : knowledgeEdges.value.slice(0, 6),
+)
 const focusedNode = computed(() => (focusId.value ? nodeMap.value.get(focusId.value) ?? null : null))
 const selectedColor = computed(() =>
   selectedNode.value ? colorForGroup(selectedNode.value.kind, selectedNode.value.group) : '#258252',
@@ -598,6 +669,69 @@ function resetTypes(): void {
 function selectNode(id: string | null): void {
   selectedId.value = id
   expandedNeighborGroups.value = new Set()
+  showAllEvidence.value = false
+  knowledgeEdges.value = []
+  knowledgeNodeVersion.value = null
+  knowledgeEdgesReady.value = false
+  if (id) void loadKnowledgeEdges(id)
+}
+
+function peerNodeId(edge: KnowledgeEdge): string {
+  return edge.source_node_id === selectedId.value ? edge.target_node_id : edge.source_node_id
+}
+
+function peerNodeLabel(edge: KnowledgeEdge): string {
+  const peerId = peerNodeId(edge)
+  const node = nodeMap.value.get(peerId)
+  if (node) return node.label
+  return peerId.replace(/^(doc:|sym:|table:[^:]+:|entity:[^:]+:[^:]+:)/, '')
+}
+
+function originLabel(origin: string): string {
+  switch (origin) {
+    case 'markdown':
+      return '正文链接'
+    case 'editorial':
+      return '人工关联'
+    case 'codegraph':
+      return 'CodeGraph'
+    case 'extraction':
+      return '提炼引用'
+    case 'metadata_entity':
+      return '实体'
+    default:
+      return origin
+  }
+}
+
+function evidenceLocatorText(evidence: KnowledgeEdge['evidence'][number]): string {
+  const loc = evidence.locator || {}
+  const base = String(loc.path || loc.file_path || loc.target_doc_id || loc.entity || loc.doc_id || '')
+  const line = loc.line || loc.start_line
+  if (base && line) return `${base}:L${line}`
+  return base
+}
+
+async function loadKnowledgeEdges(nodeId: string): Promise<void> {
+  try {
+    const result = await fetchKnowledgeEdges(nodeId, 'any')
+    if (selectedId.value !== nodeId) return
+    knowledgeEdges.value = result.edges
+    knowledgeEdgesReady.value = true
+    knowledgeNodeVersion.value = result.node_version
+    allowDraftUnlock.value = result.allow_draft_unlock ?? true
+  } catch {
+    knowledgeEdges.value = []
+  }
+}
+
+async function refreshSelectedNodeAfterMutation(): Promise<void> {
+  const nodeId = selectedId.value
+  knowledgeEdges.value = []
+  knowledgeNodeVersion.value = null
+  knowledgeEdgesReady.value = false
+  await load()
+  if (nodeId && selectedId.value === nodeId) await loadKnowledgeEdges(nodeId)
 }
 
 function selectAndPan(id: string): void {
@@ -651,21 +785,19 @@ function copyText(text?: string): void {
 
 async function confirmEdge(item: NeighborEntry): Promise<void> {
   if (!selectedNode.value) return
-  const sourceDocId = item.direction === 'out' ? selectedNode.value.meta.doc_id : item.node.meta.doc_id
-  const targetDocId = item.direction === 'out' ? item.node.meta.doc_id : selectedNode.value.meta.doc_id
-  if (!sourceDocId || !targetDocId) return
   try {
-    await apiFetch(`/api/docs/${encodeURIComponent(sourceDocId)}/relations`, {
+    const existing = knowledgeEdges.value.find((edge) => edge.source_node_id === item.edge.source && edge.target_node_id === item.edge.target && edge.predicate === item.edge.type)
+    if (!knowledgeEdgesReady.value || !existing) throw new Error('Relationship version is not loaded. Refresh this graph node and retry.')
+    await apiFetch('/api/knowledge/edges', {
       method: 'POST',
       body: JSON.stringify({
-        target_doc_id: targetDocId,
-        relation_type: item.edge.type,
-        note: item.edge.note || undefined,
-        status: 'confirmed',
+        edge_id: existing.edge_id,
+        predicate: item.edge.type,
+        action: 'confirm',
       }),
     })
-    item.edge.status = 'confirmed'
-    message.success('已确认关联')
+    message.success('已标记为已审阅')
+    await refreshSelectedNodeAfterMutation()
   } catch (error) {
     message.error(error instanceof Error ? error.message : '确认关联失败')
   }
@@ -673,21 +805,19 @@ async function confirmEdge(item: NeighborEntry): Promise<void> {
 
 async function deleteEdge(item: NeighborEntry): Promise<void> {
   if (!selectedNode.value) return
-  const sourceDocId = item.direction === 'out' ? selectedNode.value.meta.doc_id : item.node.meta.doc_id
-  const targetDocId = item.direction === 'out' ? item.node.meta.doc_id : selectedNode.value.meta.doc_id
-  if (!sourceDocId || !targetDocId) return
   try {
-    await apiFetch(
-      `/api/docs/${encodeURIComponent(sourceDocId)}/relations?target_doc_id=${encodeURIComponent(targetDocId)}&relation_type=${encodeURIComponent(item.edge.type)}`,
-      { method: 'DELETE' },
-    )
-    if (payload.value) {
-      payload.value = {
-        ...payload.value,
-        edges: payload.value.edges.filter((e) => e.id !== item.edge.id),
-      }
-    }
-    message.success('已删除关联')
+    const existing = knowledgeEdges.value.find((edge) => edge.source_node_id === item.edge.source && edge.target_node_id === item.edge.target && edge.predicate === item.edge.type)
+    if (!knowledgeEdgesReady.value || !existing) throw new Error('Relationship version is not loaded. Refresh this graph node and retry.')
+    await apiFetch('/api/knowledge/edges', {
+      method: 'POST',
+      body: JSON.stringify({
+        edge_id: existing.edge_id,
+        predicate: item.edge.type,
+        action: 'withdraw',
+      }),
+    })
+    message.success('已删除元数据关联')
+    await refreshSelectedNodeAfterMutation()
   } catch (error) {
     message.error(error instanceof Error ? error.message : '删除关联失败')
   }
@@ -734,7 +864,7 @@ onMounted(async () => {
   const focus = typeof route.query.focus === 'string' ? route.query.focus : ''
   if (focus && nodeMap.value.has(focus)) {
     focusId.value = focus
-    selectedId.value = focus
+    selectNode(focus)
     await nextTick()
     canvasRef.value?.fit()
   }
@@ -1301,6 +1431,157 @@ onBeforeUnmount(() => {
   font-size: 11px;
   margin-top: 2px;
   padding: 2px 6px;
+}
+
+.panel-section__head {
+  align-items: center;
+  display: flex;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+
+.evidence-version-pill {
+  background: #eef3ef;
+  border-radius: 4px;
+  color: #4b564f;
+  font-size: 10px;
+  padding: 1px 6px;
+}
+
+.evidence-card {
+  background: #f8faf9;
+  border: 1px solid #e6ece8;
+  border-radius: 8px;
+  margin-bottom: 8px;
+  padding: 8px 10px;
+}
+
+.evidence-card__head {
+  align-items: flex-start;
+  display: flex;
+  gap: 6px;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+
+.evidence-card__target {
+  align-items: center;
+  display: flex;
+  flex: 1;
+  font-size: 12px;
+  gap: 4px;
+  min-width: 0;
+}
+
+.evidence-peer-link,
+.evidence-peer-text {
+  color: #1f2d26;
+  font-size: 12px;
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.evidence-peer-link {
+  background: transparent;
+  border: 0;
+  color: #1e6b43;
+  cursor: pointer;
+  padding: 0;
+}
+
+.evidence-peer-link:hover {
+  text-decoration: underline;
+}
+
+.evidence-card__badges {
+  align-items: center;
+  display: flex;
+  flex: 0 0 auto;
+  gap: 4px;
+}
+
+.evidence-pred {
+  background: #e8f1ec;
+  border-radius: 4px;
+  color: #245c3e;
+  font-size: 10px;
+  padding: 1px 5px;
+}
+
+.evidence-state {
+  background: #fef3c7;
+  border-radius: 4px;
+  color: #b45309;
+  font-size: 10px;
+  padding: 1px 5px;
+}
+
+.evidence-state.is-confirmed {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.evidence-state.is-rejected {
+  background: #fee2e2;
+  color: #b91c1c;
+}
+
+.evidence-item {
+  border-top: 1px dashed #e3e9e5;
+  padding-top: 5px;
+}
+
+.evidence-item + .evidence-item {
+  margin-top: 5px;
+}
+
+.evidence-item__meta {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  line-height: 1.4;
+}
+
+.evidence-origin {
+  background: #eef2f0;
+  border-radius: 4px;
+  color: #3f4b44;
+  font-size: 10px;
+  font-weight: 500;
+  padding: 0 5px;
+}
+
+.evidence-producer {
+  color: #6f7c74;
+  font-size: 10px;
+}
+
+.evidence-locator {
+  color: #55635b;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  overflow-wrap: anywhere;
+}
+
+.evidence-item__note {
+  color: #37433c;
+  font-size: 11.5px;
+  line-height: 1.45;
+  margin-top: 3px;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.evidence-item__actor {
+  color: #7b8780;
+  font-size: 10px;
+  margin-top: 2px;
+  overflow-wrap: anywhere;
 }
 
 .neighbor-more:hover {

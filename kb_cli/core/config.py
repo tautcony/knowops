@@ -16,6 +16,8 @@ DEFAULT_KB_CLI_YAML = """version: "1.1"
 search:
   include_needs_review: true
   default_tag_mode: all
+graph:
+  allow_draft_unlock: true
 extraction:
   max_concurrent_jobs: 1
   profiles: {}
@@ -78,6 +80,8 @@ def load_config(root: Path) -> dict[str, Any]:
     search_cfg.pop("default_status", None)
     search_cfg.setdefault("include_needs_review", True)
     search_cfg.setdefault("default_tag_mode", "all")
+    graph_cfg = data.setdefault("graph", {})
+    graph_cfg.setdefault("allow_draft_unlock", True)
     web_cfg = data.setdefault("web", {})
     web_cfg.setdefault("port", 8765)
     pipeline_cfg = data.setdefault("pipeline", {})

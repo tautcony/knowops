@@ -45,6 +45,7 @@ VALID_CLI_COMMANDS = {
     "pipeline run",
     "browse",
     "search",
+    "graph",
     "fetch",
     "expand",
     "codegraph",

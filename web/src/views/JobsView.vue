@@ -1,7 +1,9 @@
 <template>
-  <div class="page-wrap">
-    <n-h2 style="margin: 0 0 12px">处理任务</n-h2>
-    <n-tabs :value="activeTab" type="line" @update:value="selectTab">
+  <div class="page-wrap page-shell">
+    <div class="page-header">
+      <n-h2 style="margin: 0">处理任务</n-h2>
+    </div>
+    <n-tabs :value="activeTab" type="line" class="page-tabs" @update:value="selectTab">
       <n-tab-pane name="sync" tab="同步">
         <SyncJobs />
       </n-tab-pane>

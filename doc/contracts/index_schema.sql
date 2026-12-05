@@ -36,6 +36,8 @@ CREATE TABLE IF NOT EXISTS docs_meta (
     curated_notes   TEXT,
     llm_processing_state TEXT NOT NULL DEFAULT 'not_processed',
     base_fingerprint TEXT,                        -- 提交版基础内容指纹（由 doc.md 除去提炼章节后计算）
+    source_file_path TEXT,                        -- 文档链接匹配使用的实际源文件相对路径
+    markdown_links_json TEXT NOT NULL DEFAULT '[]',
     updated_at      TEXT NOT NULL
 );
 
@@ -84,17 +86,51 @@ CREATE TABLE IF NOT EXISTS doc_entities (
 
 CREATE INDEX IF NOT EXISTS idx_doc_entities_lower ON doc_entities(entity_lower);
 
--- 4. 文档显式关联图边表（支撑 `kb-cli expand` 跨类检索与 `kb-cli validate` 断链检查）
+-- 4. 文档关联图边表（包括元数据关系和可解析的正文链接）
 CREATE TABLE IF NOT EXISTS doc_relations (
     source_doc_id   TEXT NOT NULL,
     relation_type   TEXT NOT NULL,
     target_doc_id   TEXT NOT NULL,
     note            TEXT,
-    status          TEXT NOT NULL DEFAULT 'confirmed',
+    status          TEXT NOT NULL DEFAULT 'confirmed', -- confirmed | draft | resolved
+    origin          TEXT NOT NULL DEFAULT 'metadata',  -- metadata | markdown
     PRIMARY KEY (source_doc_id, relation_type, target_doc_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_rel_target ON doc_relations(target_doc_id);
+
+-- Unified knowledge graph projection (derived from kb/docs, code_edges, and .kb-cli/edge-reviews.json).
+CREATE TABLE IF NOT EXISTS graph_nodes (
+    node_id          TEXT PRIMARY KEY,
+    node_type        TEXT NOT NULL,
+    content_revision TEXT,
+    content_json     TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS graph_edges (
+    edge_id          TEXT PRIMARY KEY,
+    source_node_id   TEXT NOT NULL,
+    predicate        TEXT NOT NULL,
+    target_node_id   TEXT NOT NULL,
+    resolution_state TEXT NOT NULL,
+    review_state     TEXT NOT NULL,
+    effective_state  TEXT NOT NULL,
+    origins_json     TEXT NOT NULL DEFAULT '[]',
+    updated_at       TEXT,
+    edge_json        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_graph_edges_source_type ON graph_edges(source_node_id, predicate, effective_state);
+CREATE INDEX IF NOT EXISTS idx_graph_edges_target_type ON graph_edges(target_node_id, predicate, effective_state);
+CREATE TABLE IF NOT EXISTS graph_evidence (
+    evidence_id      TEXT PRIMARY KEY,
+    edge_id          TEXT NOT NULL,
+    origin           TEXT NOT NULL,
+    producer         TEXT NOT NULL,
+    source_revision  TEXT,
+    locator_json     TEXT NOT NULL,
+    evidence_json    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_graph_evidence_edge ON graph_evidence(edge_id);
+CREATE INDEX IF NOT EXISTS idx_graph_evidence_origin ON graph_evidence(origin);
 
 -- 4.1 提炼引用反向依赖表（支撑参考文档变化时刷新直接依赖文档的提炼状态）
 --     期望指纹来自 doc.meta.json 的 extraction.last_applied.references；行键为 (依赖方, 参考方)。

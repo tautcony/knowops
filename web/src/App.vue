@@ -160,6 +160,52 @@ body {
   max-width: 1440px;
   margin: 0 auto;
 }
+.page-shell {
+  display: flex;
+  flex-direction: column;
+  height: calc(100dvh - 88px);
+  overflow: hidden;
+}
+.page-header {
+  align-items: center;
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+.page-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.page-tabs {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+.page-tabs > .n-tabs-nav {
+  flex: 0 0 auto;
+}
+.page-tabs > .n-tabs-pane-wrapper {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+.page-tabs > .n-tab-pane,
+.page-tabs > .n-tabs-pane-wrapper > .n-tab-pane {
+  box-sizing: border-box;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 4px;
+}
 .n-layout-sider.app-sidebar {
   height: 100dvh;
 }

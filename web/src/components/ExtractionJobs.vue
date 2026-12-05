@@ -1,13 +1,15 @@
 <template>
-  <div>
-    <n-space style="margin-bottom: 12px">
+  <div class="jobs-tab-wrap">
+    <n-space style="flex: 0 0 auto; margin-bottom: 10px">
       <n-input v-model:value="filterDocId" placeholder="按 doc_id 筛选" clearable style="width: 180px" @change="onFilterChange" />
       <n-select v-model:value="filterStatus" placeholder="按状态筛选" clearable style="width: 150px" :options="statusOptions" @update:value="onFilterChange" />
       <n-button @click="loadJobs" :loading="loading">刷新</n-button>
     </n-space>
 
-    <n-data-table :columns="columns" :data="jobs" :loading="loading" :row-key="(r: any) => r.job_id" :scroll-x="1150" size="small" />
-    <n-space justify="end" style="margin-top: 12px">
+    <div class="jobs-table-wrap">
+      <n-data-table :columns="columns" :data="jobs" :loading="loading" :row-key="(r: any) => r.job_id" :scroll-x="1150" size="small" />
+    </div>
+    <n-space justify="end" style="flex: 0 0 auto; padding-top: 10px">
       <n-pagination
         v-model:page="page"
         v-model:page-size="pageSize"
@@ -16,7 +18,9 @@
         show-size-picker
         @update:page="loadJobs"
         @update:page-size="onPageSizeChange"
-      />
+      >
+        <template #prefix>共 {{ totalJobs }} 条</template>
+      </n-pagination>
     </n-space>
 
     <n-drawer v-model:show="drawerOpen" :width="640" placement="right" @after-leave="stopEventPolling">
@@ -542,6 +546,17 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
+.jobs-tab-wrap {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+.jobs-table-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
 .ev-preview-text {
   color: #555;
   font-size: 12px;

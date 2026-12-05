@@ -26,6 +26,8 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 def _status_for_kb_error(exc: KBError) -> int:
     code = exc.code.upper()
+    if code in ("INDEX_REBUILDING", "INDEX_REFRESH_PENDING"):
+        return 503
     if "NOT_FOUND" in code:
         return 404
     if "CONFLICT" in code:

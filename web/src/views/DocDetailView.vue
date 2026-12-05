@@ -1,6 +1,6 @@
 <template>
-  <div class="page-wrap">
-    <n-space justify="space-between" align="center" style="margin-bottom: 12px">
+  <div class="page-wrap doc-detail-page">
+    <div class="doc-detail-header">
       <n-space align="center">
         <n-button @click="router.push('/catalog')">返回文档</n-button>
         <n-h2 style="margin: 0">{{ doc?.meta?.title || docId }}</n-h2>
@@ -14,557 +14,554 @@
           <n-button type="primary" :loading="saving" @click="saveDoc">保存正文</n-button>
         </template>
       </n-space>
-    </n-space>
+    </div>
 
-    <n-alert v-if="conflictBanner" type="error" closable style="margin-bottom: 12px" @close="conflictBanner = ''">
+    <n-alert v-if="conflictBanner" type="error" closable style="flex: 0 0 auto; margin-bottom: 10px" @close="conflictBanner = ''">
       {{ conflictBanner }}
       <n-button text type="primary" style="margin-left: 8px" @click="loadDoc">刷新最新版本</n-button>
     </n-alert>
 
-    <n-split v-if="doc" direction="horizontal" :default-size="0.60" :min="0.4" :max="0.78" style="min-height: 580px">
+    <n-split v-if="doc" direction="horizontal" :default-size="0.60" :min="0.4" :max="0.78" class="doc-split">
       <template #1>
-        <div style="height: 100%; padding-right: 8px">
-          <n-card size="small" style="height: 100%; overflow: auto">
-          <n-space v-if="!editMode && (doc.extraction_md || doc.meta?.category === 'code')" justify="space-between" align="center" style="margin-bottom: 10px">
-            <n-radio-group v-model:value="viewTarget" size="small" @update:value="onViewTargetChange">
-              <n-radio-button value="doc">基础正文 (doc.md)</n-radio-button>
-              <n-radio-button v-if="doc.extraction_md" value="extraction">提炼全文 (extraction.md)</n-radio-button>
-              <n-radio-button v-if="doc.meta?.category === 'code'" value="raw">原始源码 (git/raw)</n-radio-button>
-            </n-radio-group>
-            <n-tag v-if="doc.extraction_md" size="small" type="info">{{ extractionItems.length }} 条提炼知识</n-tag>
-          </n-space>
-          <MonacoEditor v-if="editMode" v-model="draftContent" language="markdown" height="540px" />
-          <MarkdownPreview v-else-if="viewTarget === 'extraction' && doc.extraction_md" :content="doc.extraction_md" :doc-id="docId" />
-          <div v-else-if="viewTarget === 'raw'">
-            <n-alert v-if="rawSourceInfo" type="info" style="margin-bottom: 10px">
-              <div><strong>来源</strong>：<code>{{ rawSourceInfo.origin || '-' }}</code></div>
-              <div v-if="rawSourceInfo.raw_path"><strong>原始路径</strong>：<code>{{ rawSourceInfo.raw_path }}</code></div>
-              <div v-if="rawSourceInfo.git">
-                <strong>分支 / Commit</strong>：<code>{{ rawSourceInfo.git.branch || '-' }}</code> @ <code>{{ String(rawSourceInfo.git.commit_sha || '').slice(0, 12) }}</code>
+        <div class="doc-main-wrap">
+          <n-card size="small" class="doc-pane-card" content-style="height: 100%; display: flex; flex-direction: column; min-height: 0; padding: 12px 14px;">
+            <n-space v-if="!editMode && (doc.extraction_md || doc.meta?.category === 'code')" justify="space-between" align="center" style="flex: 0 0 auto; margin-bottom: 10px">
+              <n-radio-group v-model:value="viewTarget" size="small" @update:value="onViewTargetChange">
+                <n-radio-button value="doc">基础正文 (doc.md)</n-radio-button>
+                <n-radio-button v-if="doc.extraction_md" value="extraction">提炼全文 (extraction.md)</n-radio-button>
+                <n-radio-button v-if="doc.meta?.category === 'code'" value="raw">原始源码 (git/raw)</n-radio-button>
+              </n-radio-group>
+              <n-tag v-if="doc.extraction_md" size="small" type="info">{{ extractionItems.length }} 条提炼知识</n-tag>
+            </n-space>
+            <div class="doc-main-scroll">
+              <MonacoEditor v-if="editMode" v-model="draftContent" language="markdown" height="100%" />
+              <MarkdownPreview v-else-if="viewTarget === 'extraction' && doc.extraction_md" :content="doc.extraction_md" :doc-id="docId" />
+              <div v-else-if="viewTarget === 'raw'">
+                <n-alert v-if="rawSourceInfo" type="info" style="margin-bottom: 10px">
+                  <div><strong>来源</strong>：<code>{{ rawSourceInfo.origin || '-' }}</code></div>
+                  <div v-if="rawSourceInfo.raw_path"><strong>原始路径</strong>：<code>{{ rawSourceInfo.raw_path }}</code></div>
+                  <div v-if="rawSourceInfo.git">
+                    <strong>分支 / Commit</strong>：<code>{{ rawSourceInfo.git.branch || '-' }}</code> @ <code>{{ String(rawSourceInfo.git.commit_sha || '').slice(0, 12) }}</code>
+                  </div>
+                </n-alert>
+                <MonacoEditor
+                  v-if="rawSourceInfo"
+                  :model-value="rawSourceInfo.content || ''"
+                  :language="rawSourceLang"
+                  :read-only="true"
+                  height="540px"
+                />
               </div>
-            </n-alert>
-            <MonacoEditor
-              v-if="rawSourceInfo"
-              :model-value="rawSourceInfo.content || ''"
-              :language="rawSourceLang"
-              :read-only="true"
-              height="540px"
-            />
-          </div>
-            <MarkdownPreview v-else :content="doc.content" :doc-id="docId" />
+              <MarkdownPreview v-else :content="doc.content" :doc-id="docId" />
+            </div>
           </n-card>
         </div>
       </template>
       <template #2>
-        <div style="height: 100%; padding-left: 8px">
-          <n-card size="small" style="height: 100%; overflow: auto">
-            <n-tabs type="line" size="small">
-              <n-tab-pane name="meta" tab="元数据">
-              <n-form label-placement="left" label-width="100" size="small">
-                <n-form-item>
-                  <template #label><FieldLabel label="标题" yaml-key="title" /></template>
-                  <n-input v-model:value="metaForm.title" />
-                </n-form-item>
-                <n-form-item>
-                  <template #label><FieldLabel label="状态" yaml-key="governance.status" /></template>
-                  <n-select v-model:value="metaForm.status" :options="statusOptions" />
-                </n-form-item>
-                <n-form-item>
-                  <template #label><FieldLabel label="负责人" yaml-key="governance.owner" /></template>
-                  <n-input v-model:value="metaForm.owner" placeholder="请输入负责人" />
-                </n-form-item>
-                <n-form-item>
-                  <template #label><FieldLabel label="人工锁" yaml-key="governance.lock_human_edits" /></template>
-                  <n-switch v-model:value="metaForm.lock_human_edits" />
-                </n-form-item>
-                <n-form-item>
-                  <template #label><FieldLabel label="人工备注" yaml-key="curated.notes" /></template>
-                  <n-input v-model:value="metaForm.curated_notes" type="textarea" :rows="3" placeholder="请输入备注" />
-                </n-form-item>
-                <n-space>
-                  <n-button type="primary" size="small" :loading="saving" @click="saveMeta()">保存元数据</n-button>
-                  <n-button
-                    v-if="doc.meta?.governance?.update_state === 'needs_review' && ['reviewed', 'published'].includes(metaForm.status)"
-                    size="small"
-                    :loading="saving"
-                    @click="saveMeta(true)"
-                  >确认已复核</n-button>
-                </n-space>
-              </n-form>
-              <n-divider />
-              <n-h4>上传新版本</n-h4>
-              <n-upload :custom-request="handleUpload" :show-file-list="false">
-                <n-button size="small">选择文件上传并更新</n-button>
-              </n-upload>
-            </n-tab-pane>
+        <div class="doc-side-wrap">
+          <n-card size="small" class="doc-pane-card" content-style="height: 100%; display: flex; flex-direction: column; min-height: 0; padding: 10px 14px;">
+            <n-tabs type="line" size="small" class="doc-side-tabs">
+              <n-tab-pane name="meta" :tab="`元数据 · 标签 (${tagDetails.effective_tags.length})`">
+                <div class="side-summary-grid is-two-col">
+                  <div class="side-kv">
+                    <span class="side-kv__k">doc_id</span>
+                    <span class="side-kv__v side-mono" @click="copyDocId" title="点击复制">{{ docId }}</span>
+                  </div>
+                  <div class="side-kv">
+                    <span class="side-kv__k">分类 / 场景</span>
+                    <span class="side-kv__v">{{ doc.meta?.category || '-' }} / {{ doc.meta?.scenario || '-' }}</span>
+                  </div>
+                  <div class="side-kv">
+                    <span class="side-kv__k">来源</span>
+                    <span class="side-kv__v side-mono">{{ doc.meta?.source?.source_id || '-' }}</span>
+                  </div>
+                  <div class="side-kv">
+                    <span class="side-kv__k">更新时间</span>
+                    <span class="side-kv__v">{{ doc.meta?.governance?.updated_at || doc.meta?.updated_at || '-' }}</span>
+                  </div>
+                </div>
 
-            <n-tab-pane name="tags" :tab="`标签 (${tagDetails.effective_tags.length})`">
-              <n-space justify="space-between" align="center" style="margin-bottom: 8px">
-                <n-space align="center" size="small">
-                  <n-h4 style="margin: 0">生效标签 ({{ tagDetails.effective_tags.length }})</n-h4>
-                  <n-tag v-if="hasTagChanges" size="tiny" type="warning">未保存</n-tag>
-                </n-space>
-                <n-button size="tiny" :loading="saving" @click="loadDoc">刷新</n-button>
-              </n-space>
-              <n-space size="small" style="margin-bottom: 8px">
-                <n-tag
-                  v-for="t in tagDetails.effective_tags"
-                  :key="t"
-                  size="small"
-                  closable
-                  :type="tagOriginType(t)"
-                  :style="tagEdit.excluded_tags.includes(t) ? 'opacity: 0.45; text-decoration: line-through' : ''"
-                  @close="excludeEffectiveTag(t)"
-                >{{ t }}</n-tag>
-                <span v-if="tagDetails.effective_tags.length === 0" style="font-size: 12px; color: #9ca3af">暂无标签</span>
-              </n-space>
-              <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px; font-size: 11px; color: #6b7280; margin-bottom: 12px">
-                <span>来源图例：</span>
-                <span><n-tag size="tiny" type="success" :bordered="false">人工</n-tag></span>
-                <span><n-tag size="tiny" type="warning" :bordered="false">LLM</n-tag></span>
-                <span><n-tag size="tiny" type="info" :bordered="false">AST</n-tag></span>
-                <span><n-tag size="tiny" :bordered="false">规则</n-tag></span>
-                <span style="color: #9ca3af">· 点 × 可快速排除</span>
-              </div>
-
-              <n-descriptions
-                bordered
-                :column="1"
-                size="small"
-                label-placement="left"
-                :label-style="{ width: '122px', whiteSpace: 'nowrap' }"
-                style="margin-bottom: 12px"
-              >
-                <n-descriptions-item>
-                  <template #label><FieldLabel label="规则标签" yaml-key="rule_tags" /></template>
-                  <n-space size="small">
-                    <n-tag v-for="t in tagDetails.rule_tags" :key="t" size="tiny" :bordered="false">{{ t }}</n-tag>
-                    <span v-if="tagDetails.rule_tags.length === 0" style="font-size: 12px; color: #9ca3af">-</span>
-                  </n-space>
-                </n-descriptions-item>
-                <n-descriptions-item>
-                  <template #label><FieldLabel label="代码符号" yaml-key="ast_tags" /></template>
-                  <n-space size="small">
-                    <n-tag v-for="t in tagDetails.ast_tags" :key="t" size="tiny" type="info" :bordered="false">{{ t }}</n-tag>
-                    <span v-if="tagDetails.ast_tags.length === 0" style="font-size: 12px; color: #9ca3af">-</span>
-                  </n-space>
-                </n-descriptions-item>
-                <n-descriptions-item>
-                  <template #label><FieldLabel label="LLM 提炼" yaml-key="llm_tags" /></template>
-                  <n-space size="small" align="center">
-                    <n-tag v-for="t in tagDetails.llm_tags" :key="t" size="tiny" type="warning" :bordered="false">{{ t }}</n-tag>
-                    <span v-if="tagDetails.llm_tags.length === 0" style="font-size: 12px; color: #9ca3af">-</span>
+                <div class="side-section">
+                  <div class="side-section__head">
+                    <span class="side-section__title">治理属性</span>
+                    <div class="side-head-actions">
+                      <div class="side-lock-inline">
+                        <FieldLabel label="人工锁" yaml-key="governance.lock_human_edits" />
+                        <n-switch v-model:value="metaForm.lock_human_edits" size="small" />
+                      </div>
+                      <n-upload :custom-request="handleUpload" :show-file-list="false" style="width: auto">
+                        <n-button size="tiny" secondary>上传新版本</n-button>
+                      </n-upload>
+                    </div>
+                  </div>
+                  <n-form label-placement="top" size="small" :show-feedback="false" class="side-compact-form">
+                    <div class="side-form-grid">
+                      <n-form-item class="is-span-2">
+                        <template #label><FieldLabel label="标题" yaml-key="title" /></template>
+                        <n-input v-model:value="metaForm.title" />
+                      </n-form-item>
+                      <n-form-item>
+                        <template #label><FieldLabel label="状态" yaml-key="governance.status" /></template>
+                        <n-select v-model:value="metaForm.status" :options="statusOptions" />
+                      </n-form-item>
+                      <n-form-item>
+                        <template #label><FieldLabel label="负责人" yaml-key="governance.owner" /></template>
+                        <n-input v-model:value="metaForm.owner" placeholder="负责人" />
+                      </n-form-item>
+                      <n-form-item class="is-span-2">
+                        <template #label><FieldLabel label="人工备注" yaml-key="curated.notes" /></template>
+                        <n-input v-model:value="metaForm.curated_notes" type="textarea" :rows="2" placeholder="请输入备注" />
+                      </n-form-item>
+                    </div>
+                  </n-form>
+                  <div class="side-actions" style="margin-top: 8px">
+                    <n-button type="primary" size="small" :loading="saving" @click="saveMeta()">保存元数据</n-button>
                     <n-button
-                      v-if="tagDetails.llm_tags.length > 0"
-                      size="tiny"
-                      text
-                      type="primary"
-                      @click="adoptLlmTags"
-                    >全部采纳</n-button>
-                  </n-space>
-                </n-descriptions-item>
-                <n-descriptions-item>
-                  <template #label><FieldLabel label="符号级标签" yaml-key="symbol_tags" /></template>
-                  <n-space size="small" align="center">
-                    <n-tag v-for="t in visibleSymbolTags" :key="t" size="tiny" :bordered="false">{{ t }}</n-tag>
-                    <n-button
-                      v-if="tagDetails.symbol_tags.length > 8"
-                      size="tiny"
-                      text
-                      type="primary"
-                      @click="showAllSymbolTags = !showAllSymbolTags"
-                    >
-                      {{ showAllSymbolTags ? '收起' : `展开全部 (${tagDetails.symbol_tags.length})` }}
-                    </n-button>
-                    <span v-if="tagDetails.symbol_tags.length === 0" style="font-size: 12px; color: #9ca3af">-</span>
-                  </n-space>
-                </n-descriptions-item>
-              </n-descriptions>
+                      v-if="doc.meta?.governance?.update_state === 'needs_review' && ['reviewed', 'published'].includes(metaForm.status)"
+                      size="small"
+                      :loading="saving"
+                      @click="saveMeta(true)"
+                    >确认已复核</n-button>
+                  </div>
+                </div>
 
-              <n-divider style="margin: 12px 0" />
-              <n-form label-placement="left" label-width="120" size="small">
-                <n-form-item>
-                  <template #label><FieldLabel label="人工补充标签" yaml-key="curated.extra_tags" /></template>
-                  <n-select
-                    v-model:value="tagEdit.extra_tags"
-                    multiple
-                    filterable
-                    tag
-                    clearable
-                    placeholder="选择已有标签或输入 <namespace>:<value> 回车"
-                    :options="knownTagOptions"
-                  />
-                </n-form-item>
-                <n-form-item>
-                  <template #label><FieldLabel label="人工排除标签" yaml-key="curated.excluded_tags" /></template>
-                  <n-select
-                    v-model:value="tagEdit.excluded_tags"
-                    multiple
-                    filterable
-                    tag
-                    clearable
-                    placeholder="选择或输入要排除的标签"
-                    :options="excludeCandidateOptions"
-                  />
-                </n-form-item>
-                <n-collapse style="margin-bottom: 12px">
-                  <n-collapse-item name="llm_edit">
-                    <template #header><FieldLabel label="高级：编辑 LLM 标签" yaml-key="llm_tags" /></template>
-                    <n-select
-                      v-model:value="tagEdit.llm_tags"
-                      multiple
-                      filterable
-                      tag
-                      clearable
-                      placeholder="选择或输入 <namespace>:<value> 回车"
-                      :options="knownTagOptions"
-                    />
-                  </n-collapse-item>
-                </n-collapse>
-                <n-space>
-                  <n-button type="primary" size="small" :loading="saving" @click="saveTags">保存标签</n-button>
-                  <n-button size="small" :disabled="!hasTagChanges" @click="resetTagEdit">重置</n-button>
-                </n-space>
-              </n-form>
-            </n-tab-pane>
+                <div class="side-section">
+                  <div class="side-section__head">
+                    <span class="side-section__title">
+                      标签 ({{ tagDetails.effective_tags.length }})
+                      <n-tag v-if="hasTagChanges" size="tiny" type="warning" style="margin-left: 6px">未保存</n-tag>
+                    </span>
+                    <div class="side-head-actions">
+                      <n-button v-if="tagDetails.llm_tags.length > 0" size="tiny" text type="primary" @click="adoptLlmTags">采纳 LLM</n-button>
+                      <n-button size="tiny" text type="primary" :loading="saving" @click="loadDoc">刷新</n-button>
+                    </div>
+                  </div>
+                  <div class="side-tag-wrap">
+                    <n-tag
+                      v-for="t in tagDetails.effective_tags"
+                      :key="t"
+                      size="small"
+                      closable
+                      :type="tagOriginType(t)"
+                      :style="tagEdit.excluded_tags.includes(t) ? 'opacity: 0.45; text-decoration: line-through' : ''"
+                      @close="excludeEffectiveTag(t)"
+                    >{{ t }}</n-tag>
+                    <span v-if="tagDetails.effective_tags.length === 0" class="side-empty">暂无标签</span>
+                  </div>
+                  <div class="side-legend">
+                    <n-tag size="tiny" type="success" :bordered="false">人工</n-tag>
+                    <n-tag size="tiny" type="warning" :bordered="false">LLM</n-tag>
+                    <n-tag size="tiny" type="info" :bordered="false">AST</n-tag>
+                    <n-tag size="tiny" :bordered="false">规则</n-tag>
+                    <span class="side-muted">· 点 × 快速排除</span>
+                  </div>
 
-            <n-tab-pane name="extract" tab="知识提炼">
-              <n-descriptions bordered :column="1" size="small" style="margin-bottom: 12px">
-                <n-descriptions-item label="提炼状态">{{ doc.llm_processing_state }}</n-descriptions-item>
-                <n-descriptions-item label="上次采用 Profile">{{ doc.last_applied?.profile_id || '-' }}</n-descriptions-item>
-                <n-descriptions-item label="上次采用时间">{{ doc.last_applied?.applied_at || '-' }}</n-descriptions-item>
-              </n-descriptions>
-              <n-space vertical>
-                <n-select v-model:value="selectedProfile" placeholder="选择提炼 Profile (可选)" clearable :options="profileOptions" />
-                <n-space>
+                  <n-collapse style="margin-top: 8px">
+                    <n-collapse-item title="按来源查看与人工调整标签" name="tag-manage">
+                      <div class="side-tag-groups" style="margin-bottom: 10px">
+                        <div class="side-tag-row">
+                          <span class="side-tag-row__k">规则</span>
+                          <div class="side-tag-row__v">
+                            <n-tag v-for="t in tagDetails.rule_tags" :key="t" size="tiny" :bordered="false">{{ t }}</n-tag>
+                            <span v-if="tagDetails.rule_tags.length === 0" class="side-muted">-</span>
+                          </div>
+                        </div>
+                        <div class="side-tag-row">
+                          <span class="side-tag-row__k">AST</span>
+                          <div class="side-tag-row__v">
+                            <n-tag v-for="t in tagDetails.ast_tags" :key="t" size="tiny" type="info" :bordered="false">{{ t }}</n-tag>
+                            <span v-if="tagDetails.ast_tags.length === 0" class="side-muted">-</span>
+                          </div>
+                        </div>
+                        <div class="side-tag-row">
+                          <span class="side-tag-row__k">LLM</span>
+                          <div class="side-tag-row__v">
+                            <n-tag v-for="t in tagDetails.llm_tags" :key="t" size="tiny" type="warning" :bordered="false">{{ t }}</n-tag>
+                            <span v-if="tagDetails.llm_tags.length === 0" class="side-muted">-</span>
+                          </div>
+                        </div>
+                        <div v-if="tagDetails.symbol_tags.length" class="side-tag-row">
+                          <span class="side-tag-row__k">符号</span>
+                          <div class="side-tag-row__v">
+                            <n-tag v-for="t in visibleSymbolTags" :key="t" size="tiny" :bordered="false">{{ t }}</n-tag>
+                            <n-button
+                              v-if="tagDetails.symbol_tags.length > 8"
+                              size="tiny"
+                              text
+                              type="primary"
+                              @click="showAllSymbolTags = !showAllSymbolTags"
+                            >
+                              {{ showAllSymbolTags ? '收起' : `展开 (${tagDetails.symbol_tags.length})` }}
+                            </n-button>
+                          </div>
+                        </div>
+                      </div>
+                      <n-form label-placement="top" size="small" :show-feedback="false" class="side-compact-form">
+                        <div class="side-form-grid">
+                          <n-form-item class="is-span-2">
+                            <template #label><FieldLabel label="人工补充标签" yaml-key="curated.extra_tags" /></template>
+                            <n-select
+                              v-model:value="tagEdit.extra_tags"
+                              multiple
+                              filterable
+                              tag
+                              clearable
+                              placeholder="选择或输入 <namespace>:<value> 回车"
+                              :options="knownTagOptions"
+                            />
+                          </n-form-item>
+                          <n-form-item class="is-span-2">
+                            <template #label><FieldLabel label="人工排除标签" yaml-key="curated.excluded_tags" /></template>
+                            <n-select
+                              v-model:value="tagEdit.excluded_tags"
+                              multiple
+                              filterable
+                              tag
+                              clearable
+                              placeholder="选择或输入要排除的标签"
+                              :options="excludeCandidateOptions"
+                            />
+                          </n-form-item>
+                          <n-form-item class="is-span-2">
+                            <template #label><FieldLabel label="高级：编辑 LLM 标签" yaml-key="llm_tags" /></template>
+                            <n-select
+                              v-model:value="tagEdit.llm_tags"
+                              multiple
+                              filterable
+                              tag
+                              clearable
+                              placeholder="选择或输入 <namespace>:<value> 回车"
+                              :options="knownTagOptions"
+                            />
+                          </n-form-item>
+                        </div>
+                      </n-form>
+                      <div class="side-actions" style="margin-top: 8px">
+                        <n-button type="primary" size="small" :loading="saving" @click="saveTags">保存标签</n-button>
+                        <n-button size="small" :disabled="!hasTagChanges" @click="resetTagEdit">重置</n-button>
+                      </div>
+                    </n-collapse-item>
+                  </n-collapse>
+                  <div v-if="hasTagChanges" class="side-actions" style="margin-top: 8px">
+                    <n-button type="primary" size="small" :loading="saving" @click="saveTags">保存标签修改</n-button>
+                    <n-button size="small" @click="resetTagEdit">重置</n-button>
+                  </div>
+                </div>
+              </n-tab-pane>
+
+              <n-tab-pane name="extract" :tab="`知识提炼 (${extractionItems.length})`">
+                <div class="side-summary-grid">
+                  <div class="side-kv">
+                    <span class="side-kv__k">提炼状态</span>
+                    <span class="side-kv__v"><n-tag size="tiny" type="info">{{ doc.llm_processing_state }}</n-tag></span>
+                  </div>
+                  <div class="side-kv">
+                    <span class="side-kv__k">Profile</span>
+                    <span class="side-kv__v side-mono">{{ doc.last_applied?.profile_id || '-' }}</span>
+                  </div>
+                  <div class="side-kv">
+                    <span class="side-kv__k">采用时间</span>
+                    <span class="side-kv__v">{{ doc.last_applied?.applied_at || '-' }}</span>
+                  </div>
+                </div>
+
+                <div class="side-inline-controls" style="margin-top: 8px">
+                  <n-select v-model:value="selectedProfile" size="small" placeholder="选择提炼 Profile (可选)" clearable :options="profileOptions" style="flex: 1; min-width: 140px" />
                   <n-button size="small" type="primary" @click="submitExtract('submit')">发起提炼</n-button>
-                  <n-button size="small" @click="submitExtract('rerun')">重跑提炼</n-button>
+                  <n-button size="small" @click="submitExtract('rerun')">重跑</n-button>
                   <n-button v-if="doc.pending_extraction_job" size="small" type="warning" @click="router.push({ name: 'quality', query: { doc: docId, job: doc.pending_extraction_job.job_id } })">
                     审核候选稿
                   </n-button>
-                </n-space>
-              </n-space>
+                </div>
 
-              <template v-if="extractionItems.length">
-                <n-divider />
-                <n-space justify="space-between" align="center" style="margin-bottom: 8px">
-                  <n-h4 style="margin: 0">已提炼知识 ({{ extractionItems.length }})</n-h4>
-                  <n-space size="small">
-                    <n-tag v-if="doc.llm_processing_state === 'stale'" size="tiny" type="warning">对应旧正文 (stale)</n-tag>
-                    <n-tag size="tiny" type="success">Fact: {{ kindCounts.fact }}</n-tag>
-                    <n-tag size="tiny" type="warning">Conflict: {{ kindCounts.conflict }}</n-tag>
-                    <n-tag size="tiny" type="info">Question: {{ kindCounts.open_question }}</n-tag>
-                  </n-space>
-                </n-space>
-                <n-alert
-                  v-if="doc.llm_processing_state === 'stale'"
-                  type="warning"
-                  size="small"
-                  :bordered="false"
-                  style="margin-bottom: 8px"
-                >
-                  当前知识卡片对应旧正文（已过期），建议重跑提炼以同步最新内容。
-                </n-alert>
-                <n-collapse>
-                  <n-collapse-item v-for="(item, idx) in extractionItems" :key="idx" :name="idx">
-                    <template #header>
-                      <n-space align="center" size="small" :wrap="false" style="max-width: 340px">
-                        <n-tag size="tiny" :type="kindTagType(item.kind)">{{ item.kind }}</n-tag>
-                        <span style="font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{ item.title }}</span>
-                      </n-space>
-                    </template>
-                    <div style="font-size: 13px; line-height: 1.6; margin-bottom: 8px; white-space: pre-wrap">{{ item.content }}</div>
-                    <div v-if="(item.evidences || []).length" style="background: #fafafa; border: 1px solid #eee; border-radius: 6px; padding: 6px 8px">
-                      <div style="font-size: 11px; font-weight: 600; color: #666; margin-bottom: 4px">
-                        原文证据 ({{ item.evidences.length }})
+                <div v-if="extractionItems.length" class="side-section">
+                  <div class="side-section__head">
+                    <span class="side-section__title">已提炼知识 ({{ extractionItems.length }})</span>
+                    <div class="side-badge-row">
+                      <n-tag size="tiny" type="success">Fact {{ kindCounts.fact }}</n-tag>
+                      <n-tag size="tiny" type="warning">Conflict {{ kindCounts.conflict }}</n-tag>
+                      <n-tag size="tiny" type="info">Question {{ kindCounts.open_question }}</n-tag>
+                    </div>
+                  </div>
+                  <n-alert
+                    v-if="doc.llm_processing_state === 'stale'"
+                    type="warning"
+                    size="small"
+                    :bordered="false"
+                    style="margin-bottom: 8px"
+                  >
+                    当前知识卡片对应旧正文（已过期），建议重跑提炼以同步最新内容。
+                  </n-alert>
+                  <n-collapse>
+                    <n-collapse-item v-for="(item, idx) in extractionItems" :key="idx" :name="idx">
+                      <template #header>
+                        <div class="side-collapse-head">
+                          <n-tag size="tiny" :type="kindTagType(item.kind)">{{ item.kind }}</n-tag>
+                          <span class="side-collapse-title">{{ item.title }}</span>
+                        </div>
+                      </template>
+                      <div class="side-extract-body">{{ item.content }}</div>
+                      <div v-if="(item.evidences || []).length" class="side-evidence-box">
+                        <div class="side-evidence-box__title">原文证据 ({{ item.evidences.length }})</div>
+                        <div v-for="(ev, eidx) in item.evidences" :key="eidx" class="side-evidence-line">
+                          <n-tag size="tiny" type="default">{{ ev.input_id || 'primary' }} L{{ ev.start_line }}-L{{ ev.end_line }}</n-tag>
+                          <span class="side-evidence-quote">{{ ev.quote }}</span>
+                        </div>
                       </div>
-                      <div v-for="(ev, eidx) in item.evidences" :key="eidx" style="font-size: 12px; margin-bottom: 4px">
-                        <n-tag size="tiny" type="default">{{ ev.input_id || 'primary' }} L{{ ev.start_line }}-L{{ ev.end_line }}</n-tag>
-                        <span style="margin-left: 6px; color: #444">{{ ev.quote }}</span>
+                    </n-collapse-item>
+                  </n-collapse>
+                </div>
+
+                <div class="side-section">
+                  <div class="side-section__head">
+                    <span class="side-section__title">最近任务 ({{ (doc.recent_jobs || []).length }})</span>
+                  </div>
+                  <div v-if="(doc.recent_jobs || []).length === 0" class="side-empty">暂无提炼任务</div>
+                  <div v-for="j in doc.recent_jobs || []" :key="j.job_id" class="side-job-row">
+                    <span class="side-mono">{{ j.job_id }} ({{ j.profile_id }})</span>
+                    <n-tag size="tiny">{{ j.status }}</n-tag>
+                  </div>
+                </div>
+              </n-tab-pane>
+
+              <n-tab-pane name="relations" :tab="`关联图谱 (${totalRelationsCount})`">
+                <div class="side-section" style="border-top: 0; margin-top: 0; padding-top: 0">
+                  <div class="side-section__head">
+                    <span class="side-section__title">Outgoing 关联 ({{ outgoingRelations.length }})</span>
+                    <n-button size="tiny" secondary type="primary" @click="openInGraph">在全局图谱中查看</n-button>
+                  </div>
+                  <div v-if="outgoingRelations.length === 0" class="side-empty">暂无文档级 Outgoing 关联</div>
+                  <div v-for="r in visibleOutgoing" :key="`${r.target_doc_id}-${r.relation_type}`" class="rel-card">
+                    <div class="rel-card__head">
+                      <div class="rel-card__target">
+                        <span class="rel-arrow">→</span>
+                        <button type="button" class="rel-link" @click="router.push(`/docs/${r.target_doc_id}`)">
+                          {{ docTitle(r.target_doc_id) }}
+                        </button>
+                      </div>
+                      <div class="rel-card__ops">
+                        <n-button v-if="r.status === 'draft' && r.edge_id" size="tiny" type="primary" text :disabled="!doc.allow_draft_unlock" @click="confirmRelation(r)">审阅</n-button>
+                        <n-button v-if="!r.readonly" size="tiny" type="error" text @click="removeRelation(r.target_doc_id, r.relation_type)">删除</n-button>
                       </div>
                     </div>
-                  </n-collapse-item>
-                </n-collapse>
-              </template>
-
-              <n-divider />
-              <n-h4>最近任务</n-h4>
-              <n-list size="small" bordered>
-                <n-list-item v-for="j in doc.recent_jobs" :key="j.job_id">
-                  <n-space justify="space-between">
-                    <span>{{ j.job_id }} ({{ j.profile_id }})</span>
-                    <n-tag size="small">{{ j.status }}</n-tag>
-                  </n-space>
-                </n-list-item>
-              </n-list>
-            </n-tab-pane>
-
-            <n-tab-pane name="relations" tab="关联与图谱">
-              <n-space justify="space-between" align="center" style="margin-bottom: 6px">
-                <span style="font-size: 12px; color: #6b756f">文档级关联与 CodeGraph 派生关系的集中视图。</span>
-                <n-button size="tiny" secondary type="primary" @click="openInGraph">在全局图谱中查看</n-button>
-              </n-space>
-              <n-h4>Outgoing 关联 ({{ (doc.relations?.outgoing || []).length }})</n-h4>
-              <n-collapse
-                v-if="(doc.relations?.outgoing || []).length > 10"
-                :key="`rel-out-${docId}-${(doc.relations?.outgoing || []).length}`"
-                style="margin-bottom: 12px"
-              >
-                <n-collapse-item :title="`展开 Outgoing 关联 (${(doc.relations?.outgoing || []).length})`" name="out">
-                  <div style="max-height: 240px; overflow-y: auto">
-                    <n-list size="small" bordered>
-                      <n-list-item v-for="r in doc.relations?.outgoing || []" :key="`${r.target_doc_id}-${r.relation_type}-${r.status || 'confirmed'}`">
-                        <n-space justify="space-between" align="center">
-                          <span>
-                            <n-tag size="tiny" type="info" style="margin-right: 4px">{{ r.relation_type }}</n-tag>
-                            <n-tag v-if="r.status === 'draft'" size="tiny" type="warning" style="margin-right: 6px">draft</n-tag>
-                            <n-tag v-else-if="r.status === 'codegraph'" size="tiny" type="success" style="margin-right: 6px">CodeGraph</n-tag>
-                            <n-button text type="primary" @click="router.push(`/docs/${r.target_doc_id}`)">
-                              {{ r.target_doc_id }}
-                            </n-button>
-                            <span v-if="r.note" style="font-size: 12px; color: #6b7280; margin-left: 6px">{{ r.note }}</span>
-                          </span>
-                          <n-space v-if="!r.readonly && r.status !== 'codegraph'" size="small">
-                            <n-button v-if="r.status === 'draft'" size="tiny" type="primary" text @click="confirmRelation(r)">确认</n-button>
-                            <n-button size="tiny" type="error" text @click="removeRelation(r.target_doc_id, r.relation_type)">删除</n-button>
-                          </n-space>
-                        </n-space>
-                      </n-list-item>
-                    </n-list>
+                    <div class="rel-card__badges">
+                      <n-tag size="tiny" type="info">{{ r.relation_type }}</n-tag>
+                      <n-tag v-if="r.status === 'draft'" size="tiny" type="warning">draft</n-tag>
+                      <n-tag v-else-if="r.status === 'confirmed'" size="tiny" type="success">已审阅</n-tag>
+                      <n-tag v-if="r.origin === 'codegraph'" size="tiny" type="success">CodeGraph</n-tag>
+                      <n-tag v-else-if="r.origin === 'markdown'" size="tiny">正文链接</n-tag>
+                      <span class="rel-id">{{ r.target_doc_id }}</span>
+                    </div>
+                    <div v-if="r.note" class="rel-card__note">{{ r.note }}</div>
                   </div>
-                </n-collapse-item>
-              </n-collapse>
-              <div v-else-if="(doc.relations?.outgoing || []).length > 0" style="max-height: 240px; overflow-y: auto; margin-bottom: 12px">
-                <n-list size="small" bordered>
-                  <n-list-item v-for="r in doc.relations?.outgoing || []" :key="`${r.target_doc_id}-${r.relation_type}-${r.status || 'confirmed'}`">
-                    <n-space justify="space-between" align="center">
-                      <span>
-                        <n-tag size="tiny" type="info" style="margin-right: 4px">{{ r.relation_type }}</n-tag>
-                        <n-tag v-if="r.status === 'draft'" size="tiny" type="warning" style="margin-right: 6px">draft</n-tag>
-                        <n-tag v-else-if="r.status === 'codegraph'" size="tiny" type="success" style="margin-right: 6px">CodeGraph</n-tag>
-                        <n-button text type="primary" @click="router.push(`/docs/${r.target_doc_id}`)">
-                          {{ r.target_doc_id }}
-                        </n-button>
-                        <span v-if="r.note" style="font-size: 12px; color: #6b7280; margin-left: 6px">{{ r.note }}</span>
-                      </span>
-                      <n-space v-if="!r.readonly && r.status !== 'codegraph'" size="small">
-                        <n-button v-if="r.status === 'draft'" size="tiny" type="primary" text @click="confirmRelation(r)">确认</n-button>
-                        <n-button size="tiny" type="error" text @click="removeRelation(r.target_doc_id, r.relation_type)">删除</n-button>
-                      </n-space>
-                    </n-space>
-                  </n-list-item>
-                </n-list>
-              </div>
-              <div v-else style="font-size: 12px; color: #9ca3af; margin-bottom: 12px">暂无文档级 Outgoing 关联</div>
+                  <button
+                    v-if="outgoingRelations.length > 6"
+                    type="button"
+                    class="side-more-btn"
+                    @click="showAllOutgoing = !showAllOutgoing"
+                  >
+                    {{ showAllOutgoing ? '收起' : `展开全部 ${outgoingRelations.length} 条` }}
+                  </button>
+                </div>
 
-              <n-h4>Incoming 关联 ({{ (doc.relations?.incoming || []).length }})</n-h4>
-              <n-collapse
-                v-if="(doc.relations?.incoming || []).length > 10"
-                :key="`rel-in-${docId}-${(doc.relations?.incoming || []).length}`"
-                style="margin-bottom: 12px"
-              >
-                <n-collapse-item :title="`展开 Incoming 关联 (${(doc.relations?.incoming || []).length})`" name="in">
-                  <div style="max-height: 240px; overflow-y: auto">
-                    <n-list size="small" bordered>
-                      <n-list-item v-for="r in doc.relations?.incoming || []" :key="`${r.source_doc_id}-${r.relation_type}-${r.status || 'confirmed'}`">
-                        <n-space align="center">
-                          <n-tag size="tiny" type="success">{{ r.relation_type }}</n-tag>
-                          <n-tag v-if="r.status === 'draft'" size="tiny" type="warning">draft</n-tag>
-                          <n-tag v-else-if="r.status === 'codegraph'" size="tiny" type="info">CodeGraph</n-tag>
-                          <n-button text type="primary" @click="router.push(`/docs/${r.source_doc_id}`)">
-                            {{ r.source_doc_id }}
-                          </n-button>
-                          <span v-if="r.note" style="font-size: 12px; color: #6b7280">{{ r.note }}</span>
-                        </n-space>
-                      </n-list-item>
-                    </n-list>
+                <div class="side-section">
+                  <div class="side-section__head">
+                    <span class="side-section__title">Incoming 关联 ({{ incomingRelations.length }})</span>
                   </div>
-                </n-collapse-item>
-              </n-collapse>
-              <div v-else-if="(doc.relations?.incoming || []).length > 0" style="max-height: 240px; overflow-y: auto; margin-bottom: 12px">
-                <n-list size="small" bordered>
-                  <n-list-item v-for="r in doc.relations?.incoming || []" :key="`${r.source_doc_id}-${r.relation_type}-${r.status || 'confirmed'}`">
-                    <n-space align="center">
+                  <div v-if="incomingRelations.length === 0" class="side-empty">暂无文档级 Incoming 关联</div>
+                  <div v-for="r in visibleIncoming" :key="`${r.source_doc_id}-${r.relation_type}`" class="rel-card">
+                    <div class="rel-card__head">
+                      <div class="rel-card__target">
+                        <span class="rel-arrow">←</span>
+                        <button type="button" class="rel-link" @click="router.push(`/docs/${r.source_doc_id}`)">
+                          {{ docTitle(r.source_doc_id) }}
+                        </button>
+                      </div>
+                    </div>
+                    <div class="rel-card__badges">
                       <n-tag size="tiny" type="success">{{ r.relation_type }}</n-tag>
                       <n-tag v-if="r.status === 'draft'" size="tiny" type="warning">draft</n-tag>
-                      <n-tag v-else-if="r.status === 'codegraph'" size="tiny" type="info">CodeGraph</n-tag>
-                      <n-button text type="primary" @click="router.push(`/docs/${r.source_doc_id}`)">
-                        {{ r.source_doc_id }}
-                      </n-button>
-                      <span v-if="r.note" style="font-size: 12px; color: #6b7280">{{ r.note }}</span>
-                    </n-space>
-                  </n-list-item>
-                </n-list>
-              </div>
-              <div v-else style="font-size: 12px; color: #9ca3af; margin-bottom: 12px">暂无文档级 Incoming 关联</div>
-
-              <n-h4>添加文档关联</n-h4>
-              <n-space vertical size="small" style="margin-bottom: 14px">
-                <n-select
-                  v-model:value="newRelTarget"
-                  filterable
-                  clearable
-                  placeholder="搜索并选择目标文档..."
-                  size="small"
-                  :options="docTargetOptions"
-                />
-                <n-space align="center">
-                  <n-select v-model:value="newRelType" :options="relationTypeOptions" size="small" style="width: 140px" />
-                  <n-input v-model:value="newRelNote" placeholder="备注 (可选)" size="small" style="width: 160px" />
-                  <n-button size="small" type="primary" :disabled="!newRelTarget" :loading="relSaving" @click="addRelation()">添加</n-button>
-                </n-space>
-              </n-space>
-
-              <n-space justify="space-between" align="center" style="margin-bottom: 6px">
-                <n-h4 style="margin: 0">补充推荐关联 (文档 ↔ 文档 / 语义候选)</n-h4>
-                <n-button size="tiny" @click="loadRelationSuggestions" :loading="suggestionsLoading">刷新推荐</n-button>
-              </n-space>
-              <n-list v-if="relationSuggestions.length > 0" size="small" bordered style="margin-bottom: 14px">
-                <n-list-item v-for="s in relationSuggestions" :key="s.target_doc_id">
-                  <n-space justify="space-between" align="center">
-                    <div>
-                      <n-tag size="tiny" type="warning" style="margin-right: 4px">{{ s.suggested_type }}</n-tag>
-                      <n-button text type="primary" size="tiny" @click="router.push(`/docs/${s.target_doc_id}`)">
-                        {{ s.title || s.target_doc_id }}
-                      </n-button>
-                      <div style="font-size: 12px; color: #6b7280; margin-top: 2px">{{ s.reason }}</div>
+                      <n-tag v-else-if="r.status === 'confirmed'" size="tiny" type="success">已审阅</n-tag>
+                      <n-tag v-if="r.origin === 'codegraph'" size="tiny" type="info">CodeGraph</n-tag>
+                      <n-tag v-else-if="r.origin === 'markdown'" size="tiny">正文链接</n-tag>
+                      <span class="rel-id">{{ r.source_doc_id }}</span>
                     </div>
-                    <n-button size="tiny" type="primary" secondary @click="adoptSuggestion(s)">采纳</n-button>
-                  </n-space>
-                </n-list-item>
-              </n-list>
-              <div v-else style="font-size: 12px; color: #9ca3af; margin-bottom: 14px">暂无推荐关联候选</div>
-              <template v-if="doc.meta?.category === 'code' && docCodeGraph">
-                <n-h4>本文件 CodeGraph 关系</n-h4>
-                <n-collapse
-                  :key="`cg-${docId}-${docCodeGraph.symbols?.length || 0}-${docCodeGraph.outgoing_edges?.length || 0}-${docCodeGraph.incoming_edges?.length || 0}`"
-                  :default-expanded-names="cgExpandedNames"
-                  style="margin-bottom: 12px"
-                >
-                  <n-collapse-item
-                    v-if="(docCodeGraph.symbols || []).length > 0"
-                    :title="`本文件符号 (${docCodeGraph.symbols.length})`"
-                    name="symbols"
+                    <div v-if="r.note" class="rel-card__note">{{ r.note }}</div>
+                  </div>
+                  <button
+                    v-if="incomingRelations.length > 6"
+                    type="button"
+                    class="side-more-btn"
+                    @click="showAllIncoming = !showAllIncoming"
                   >
-                    <div style="max-height: 260px; overflow-y: auto">
-                      <n-list size="small" bordered>
-                        <n-list-item v-for="s in docCodeGraph.symbols" :key="s.symbol_id">
-                          <n-space justify="space-between" align="center">
-                            <div>
-                              <n-tag size="tiny" type="info" style="margin-right: 4px">{{ s.kind }}</n-tag>
-                              <code>{{ s.qualified_name || s.name }}</code>
-                              <span style="font-size: 12px; color: #6b7280; margin-left: 6px">L{{ s.start_line }}-L{{ s.end_line }}</span>
+                    {{ showAllIncoming ? '收起' : `展开全部 ${incomingRelations.length} 条` }}
+                  </button>
+                </div>
+
+                <div class="side-section">
+                  <div class="side-section__head">
+                    <span class="side-section__title">添加文档关联</span>
+                  </div>
+                  <div class="side-add-rel">
+                    <n-select
+                      v-model:value="newRelTarget"
+                      filterable
+                      clearable
+                      placeholder="搜索并选择目标文档..."
+                      size="small"
+                      :options="docTargetOptions"
+                    />
+                    <div class="side-inline-controls">
+                      <n-select v-model:value="newRelType" :options="relationTypeOptions" size="small" style="width: 130px; flex: 0 0 auto" />
+                      <n-input v-model:value="newRelNote" placeholder="备注 (可选)" size="small" style="flex: 1; min-width: 110px" />
+                      <n-button size="small" type="primary" :disabled="!newRelTarget" :loading="relSaving" @click="addRelation()">添加</n-button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="side-section">
+                  <div class="side-section__head">
+                    <span class="side-section__title">补充推荐关联 ({{ relationSuggestions.length }})</span>
+                    <n-button size="tiny" text type="primary" @click="loadRelationSuggestions" :loading="suggestionsLoading">刷新推荐</n-button>
+                  </div>
+                  <div v-if="relationSuggestions.length === 0" class="side-empty">暂无推荐关联候选</div>
+                  <div v-for="s in relationSuggestions" :key="s.target_doc_id" class="rel-card">
+                    <div class="rel-card__head">
+                      <div class="rel-card__target">
+                        <n-tag size="tiny" type="warning" style="flex: 0 0 auto">{{ s.suggested_type }}</n-tag>
+                        <button type="button" class="rel-link" @click="router.push(`/docs/${s.target_doc_id}`)">
+                          {{ s.title || s.target_doc_id }}
+                        </button>
+                      </div>
+                      <n-button size="tiny" type="primary" secondary @click="adoptSuggestion(s)">采纳</n-button>
+                    </div>
+                    <div v-if="s.reason" class="rel-card__note">{{ s.reason }}</div>
+                  </div>
+                </div>
+
+                <div v-if="doc.meta?.category === 'code' && docCodeGraph" class="side-section">
+                  <div class="side-section__head">
+                    <span class="side-section__title">本文件 CodeGraph 关系</span>
+                  </div>
+                  <n-collapse
+                    :key="`cg-${docId}-${docCodeGraph.symbols?.length || 0}-${docCodeGraph.outgoing_edges?.length || 0}-${docCodeGraph.incoming_edges?.length || 0}`"
+                    :default-expanded-names="cgExpandedNames"
+                  >
+                    <n-collapse-item
+                      v-if="(docCodeGraph.symbols || []).length > 0"
+                      :title="`本文件符号 (${docCodeGraph.symbols.length})`"
+                      name="symbols"
+                    >
+                      <div style="max-height: 240px; overflow-y: auto">
+                        <div v-for="s in docCodeGraph.symbols" :key="s.symbol_id" class="rel-card">
+                          <div class="rel-card__head">
+                            <div class="rel-card__target">
+                              <n-tag size="tiny" type="info">{{ s.kind }}</n-tag>
+                              <code class="side-mono">{{ s.qualified_name || s.name }}</code>
+                              <span class="side-muted">L{{ s.start_line }}-L{{ s.end_line }}</span>
                             </div>
-                            <n-space size="small">
+                            <div class="rel-card__ops">
                               <n-button size="tiny" text type="primary" @click="quickQuery('callers', s.qualified_name || s.name)">Callers</n-button>
                               <n-button size="tiny" text type="primary" @click="quickQuery('callees', s.qualified_name || s.name)">Callees</n-button>
-                            </n-space>
-                          </n-space>
-                        </n-list-item>
-                      </n-list>
-                    </div>
-                  </n-collapse-item>
-                  <n-collapse-item
-                    v-if="(docCodeGraph.outgoing_edges || []).length > 0"
-                    :title="`对外依赖 (${docCodeGraph.outgoing_edges.length})`"
-                    name="outgoing"
-                  >
-                    <div style="max-height: 280px; overflow-y: auto">
-                      <n-list size="small" bordered>
-                        <n-list-item v-for="(e, idx) in docCodeGraph.outgoing_edges" :key="idx">
-                          <n-space justify="space-between" align="center">
-                            <span>
-                              <n-tag size="tiny" :type="edgeStatusType(e.resolution_status)" style="margin-right: 4px">{{ e.edge_type }}</n-tag>
-                              <n-button
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </n-collapse-item>
+                    <n-collapse-item
+                      v-if="(docCodeGraph.outgoing_edges || []).length > 0"
+                      :title="`对外依赖 (${docCodeGraph.outgoing_edges.length})`"
+                      name="outgoing"
+                    >
+                      <div style="max-height: 240px; overflow-y: auto">
+                        <div v-for="(e, idx) in docCodeGraph.outgoing_edges" :key="idx" class="rel-card">
+                          <div class="rel-card__head">
+                            <div class="rel-card__target">
+                              <n-tag size="tiny" :type="edgeStatusType(e.resolution_status)">{{ e.edge_type }}</n-tag>
+                              <button
                                 v-if="e.target_doc_id && e.target_doc_id !== docId"
-                                text
-                                type="primary"
-                                size="tiny"
+                                type="button"
+                                class="rel-link"
                                 @click="router.push(`/docs/${e.target_doc_id}`)"
                               >
-                                <code>{{ e.target_qname || e.target_name }}</code>
-                              </n-button>
-                              <code v-else>{{ e.target_name }}</code>
-                            </span>
-                            <n-space size="small">
-                              <n-tag size="tiny" :type="edgeStatusType(e.resolution_status)">{{ e.resolution_status }}</n-tag>
-                              <span style="font-size: 12px; color: #6b7280">L{{ e.line_no }}</span>
-                            </n-space>
-                          </n-space>
-                        </n-list-item>
-                      </n-list>
-                    </div>
-                  </n-collapse-item>
-                  <n-collapse-item
-                    v-if="(docCodeGraph.incoming_edges || []).length > 0"
-                    :title="`被外部调用/引用 (${docCodeGraph.incoming_edges.length})`"
-                    name="incoming"
-                  >
-                    <div style="max-height: 280px; overflow-y: auto">
-                      <n-list size="small" bordered>
-                        <n-list-item v-for="(e, idx) in docCodeGraph.incoming_edges" :key="idx">
-                          <n-space justify="space-between" align="center">
-                            <span>
-                              <n-tag size="tiny" type="success" style="margin-right: 4px">{{ e.edge_type }}</n-tag>
-                              <n-button text type="primary" size="tiny" @click="router.push(`/docs/${e.source_doc_id}`)">
-                                <code>{{ e.source_qname || e.file_path }}</code>
-                              </n-button>
-                            </span>
-                            <span style="font-size: 12px; color: #6b7280">{{ e.file_path }}:{{ e.line_no }}</span>
-                          </n-space>
-                        </n-list-item>
-                      </n-list>
-                    </div>
-                  </n-collapse-item>
-                </n-collapse>
-              </template>
-              <n-h4>CodeGraph 查询</n-h4>
-              <n-space style="margin-bottom: 10px" align="center">
-                <n-select v-model:value="cgMode" :options="cgModeOptions" size="small" style="width: 120px" />
-                <n-input v-model:value="cgQuery" placeholder="符号 / 表名 / 配置键..." size="small" style="width: 170px" @keyup.enter="queryCodeGraph" />
-                <n-button size="small" type="primary" :loading="cgLoading" @click="queryCodeGraph">查询</n-button>
-              </n-space>
-              <template v-if="cgResult">
-                <div v-if="(cgResult.symbols || []).length > 0" style="margin-bottom: 10px">
-                  <div style="font-weight: 600; font-size: 12px; margin-bottom: 4px">符号 ({{ cgResult.symbols.length }})</div>
-                  <n-list size="small" bordered>
-                    <n-list-item v-for="s in cgResult.symbols" :key="s.symbol_id">
-                      <n-space justify="space-between" align="center">
-                        <div>
-                          <n-tag size="tiny" type="info" style="margin-right: 4px">{{ s.kind }}</n-tag>
-                          <code>{{ s.qualified_name || s.name }}</code>
-                          <span style="font-size: 12px; color: #6b7280; margin-left: 6px">L{{ s.start_line }}-L{{ s.end_line }}</span>
+                                <code class="side-mono">{{ e.target_qname || e.target_name }}</code>
+                              </button>
+                              <code v-else class="side-mono">{{ e.target_name }}</code>
+                            </div>
+                            <span class="side-muted">L{{ e.line_no }}</span>
+                          </div>
                         </div>
-                        <n-space size="small">
-                          <n-button size="tiny" text type="primary" @click="quickQuery('callers', s.qualified_name || s.name)">Callers</n-button>
-                          <n-button size="tiny" text type="primary" @click="quickQuery('callees', s.qualified_name || s.name)">Callees</n-button>
-                        </n-space>
-                      </n-space>
-                    </n-list-item>
-                  </n-list>
+                      </div>
+                    </n-collapse-item>
+                    <n-collapse-item
+                      v-if="(docCodeGraph.incoming_edges || []).length > 0"
+                      :title="`被外部调用/引用 (${docCodeGraph.incoming_edges.length})`"
+                      name="incoming"
+                    >
+                      <div style="max-height: 240px; overflow-y: auto">
+                        <div v-for="(e, idx) in docCodeGraph.incoming_edges" :key="idx" class="rel-card">
+                          <div class="rel-card__head">
+                            <div class="rel-card__target">
+                              <n-tag size="tiny" type="success">{{ e.edge_type }}</n-tag>
+                              <button type="button" class="rel-link" @click="router.push(`/docs/${e.source_doc_id}`)">
+                                <code class="side-mono">{{ e.source_qname || e.file_path }}</code>
+                              </button>
+                            </div>
+                            <span class="side-muted">{{ e.file_path }}:{{ e.line_no }}</span>
+                          </div>
+                        </div>
+                      </div>
+                    </n-collapse-item>
+                  </n-collapse>
                 </div>
-                <div v-if="(cgResult.edges || []).length > 0" style="margin-bottom: 10px">
-                  <div style="font-weight: 600; font-size: 12px; margin-bottom: 4px">依赖边 ({{ cgResult.edges.length }})</div>
-                  <n-list size="small" bordered>
-                    <n-list-item v-for="(e, idx) in cgResult.edges" :key="idx">
-                      <n-space justify="space-between" align="center">
-                        <span>
-                          <n-tag size="tiny" :type="e.resolution_status === 'resolved' ? 'success' : 'default'" style="margin-right: 4px">{{ e.edge_type }}</n-tag>
-                          <code>{{ e.target_name }}</code>
-                        </span>
-                        <span style="font-size: 12px; color: #6b7280">{{ e.file_path }}:{{ e.line_no }}</span>
-                      </n-space>
-                    </n-list-item>
-                  </n-list>
+
+                <div class="side-section">
+                  <div class="side-section__head">
+                    <span class="side-section__title">CodeGraph 查询</span>
+                  </div>
+                  <div class="side-inline-controls" style="margin-bottom: 8px">
+                    <n-select v-model:value="cgMode" :options="cgModeOptions" size="small" style="width: 108px; flex: 0 0 auto" />
+                    <n-input v-model:value="cgQuery" placeholder="符号 / 表名 / 配置键..." size="small" style="flex: 1; min-width: 120px" @keyup.enter="queryCodeGraph" />
+                    <n-button size="small" type="primary" :loading="cgLoading" @click="queryCodeGraph">查询</n-button>
+                  </div>
+                  <template v-if="cgResult">
+                    <div v-if="(cgResult.symbols || []).length > 0" style="margin-bottom: 8px">
+                      <div class="side-sub-label">符号 ({{ cgResult.symbols.length }})</div>
+                      <div v-for="s in cgResult.symbols" :key="s.symbol_id" class="rel-card">
+                        <div class="rel-card__head">
+                          <div class="rel-card__target">
+                            <n-tag size="tiny" type="info">{{ s.kind }}</n-tag>
+                            <code class="side-mono">{{ s.qualified_name || s.name }}</code>
+                            <span class="side-muted">L{{ s.start_line }}-L{{ s.end_line }}</span>
+                          </div>
+                          <div class="rel-card__ops">
+                            <n-button size="tiny" text type="primary" @click="quickQuery('callers', s.qualified_name || s.name)">Callers</n-button>
+                            <n-button size="tiny" text type="primary" @click="quickQuery('callees', s.qualified_name || s.name)">Callees</n-button>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                    <div v-if="(cgResult.edges || []).length > 0" style="margin-bottom: 8px">
+                      <div class="side-sub-label">依赖边 ({{ cgResult.edges.length }})</div>
+                      <div v-for="(e, idx) in cgResult.edges" :key="idx" class="rel-card">
+                        <div class="rel-card__head">
+                          <div class="rel-card__target">
+                            <n-tag size="tiny" :type="e.resolution_status === 'resolved' ? 'success' : 'default'">{{ e.edge_type }}</n-tag>
+                            <code class="side-mono">{{ e.target_name }}</code>
+                          </div>
+                          <span class="side-muted">{{ e.file_path }}:{{ e.line_no }}</span>
+                        </div>
+                      </div>
+                    </div>
+                    <n-collapse>
+                      <n-collapse-item title="原始 JSON 结果" name="cg-json">
+                        <n-code :code="JSON.stringify(cgResult, null, 2)" language="json" word-wrap />
+                      </n-collapse-item>
+                    </n-collapse>
+                  </template>
                 </div>
-                <n-collapse>
-                  <n-collapse-item title="原始 JSON 结果" name="cg-json">
-                    <n-code :code="JSON.stringify(cgResult, null, 2)" language="json" word-wrap />
-                  </n-collapse-item>
-                </n-collapse>
-              </template>
-            </n-tab-pane>
-          </n-tabs>
+              </n-tab-pane>
+            </n-tabs>
           </n-card>
         </div>
       </template>
@@ -642,6 +639,31 @@ const newRelType = ref('references')
 const newRelNote = ref('')
 const relSaving = ref(false)
 const docTargetOptions = ref<Array<{ label: string; value: string }>>([])
+const showAllOutgoing = ref(false)
+const showAllIncoming = ref(false)
+const outgoingRelations = computed<any[]>(() => doc.value?.relations?.outgoing || [])
+const incomingRelations = computed<any[]>(() => doc.value?.relations?.incoming || [])
+const totalRelationsCount = computed(() => outgoingRelations.value.length + incomingRelations.value.length)
+const visibleOutgoing = computed(() => (showAllOutgoing.value ? outgoingRelations.value : outgoingRelations.value.slice(0, 6)))
+const visibleIncoming = computed(() => (showAllIncoming.value ? incomingRelations.value : incomingRelations.value.slice(0, 6)))
+const docTitleMap = computed(() => {
+  const map = new Map<string, string>()
+  for (const item of docTargetOptions.value) {
+    const title = item.label.replace(/\s+\[[^\]]+\]$/, '')
+    map.set(item.value, title)
+  }
+  return map
+})
+
+function docTitle(id: string): string {
+  return docTitleMap.value.get(id) || id
+}
+
+function copyDocId() {
+  void navigator.clipboard?.writeText(docId.value).then(() => {
+    message.success('已复制 doc_id')
+  })
+}
 const relationSuggestions = ref<any[]>([])
 const suggestionsLoading = ref(false)
 const relationTypeOptions = [
@@ -976,6 +998,11 @@ function cancelEdit() {
 }
 
 async function saveDoc() {
+  if (draftContent.value === (doc.value?.content || '')) {
+    editMode.value = false
+    message.info('正文无变化')
+    return
+  }
   saving.value = true
   try {
     await apiFetch(`/api/docs/${encodeURIComponent(docId.value)}`, {
@@ -1118,19 +1145,23 @@ async function loadRelationSuggestions() {
   }
 }
 
-async function addRelation(targetId?: string, relType?: string, note?: string) {
+async function addRelation(targetId?: string, relType?: string, note?: string, action: 'add' | 'edit' | 'confirm' = 'add') {
   const tid = targetId || newRelTarget.value
   const rtype = relType || newRelType.value
   const rnote = note !== undefined ? note : newRelNote.value.trim()
   if (!tid) return
   relSaving.value = true
   try {
-    await apiFetch(`/api/docs/${encodeURIComponent(docId.value)}/relations`, {
+    const existing = (doc.value?.relations?.outgoing || []).find((edge: any) => edge.target_doc_id === tid && edge.relation_type === rtype)
+    await apiFetch('/api/knowledge/edges', {
       method: 'POST',
       body: JSON.stringify({
+        source_doc_id: docId.value,
         target_doc_id: tid,
-        relation_type: rtype,
+        predicate: rtype,
+        action: existing ? (action === 'add' ? 'edit' : action) : 'add',
         note: rnote || null,
+        reason: action === 'confirm' ? 'Confirmed suggested relationship' : existing ? 'Updated editorial relationship' : 'Added editorial relationship',
       }),
     })
     message.success('已添加文档关联')
@@ -1151,16 +1182,22 @@ async function adoptSuggestion(s: any) {
 }
 
 async function confirmRelation(r: any) {
-  await addRelation(r.target_doc_id, r.relation_type, r.note || undefined)
+  await addRelation(r.target_doc_id, r.relation_type, r.note || undefined, 'confirm')
 }
 
 async function removeRelation(targetDocId: string, relationType: string) {
   try {
-    await apiFetch(
-      `/api/docs/${encodeURIComponent(docId.value)}/relations?target_doc_id=${encodeURIComponent(targetDocId)}&relation_type=${encodeURIComponent(relationType)}`,
-      { method: 'DELETE' },
-    )
-    message.success('已删除关联')
+    await apiFetch('/api/knowledge/edges', {
+      method: 'POST',
+      body: JSON.stringify({
+        source_doc_id: docId.value,
+        target_doc_id: targetDocId,
+        predicate: relationType,
+        action: 'withdraw',
+        reason: 'Removed editorial relationship',
+      }),
+    })
+    message.success('已删除元数据关联')
     await loadDoc()
   } catch (e: any) {
     message.error(e.message || '删除关联失败')
@@ -1180,3 +1217,403 @@ onMounted(() => {
   loadKnownTags()
 })
 </script>
+
+<style scoped>
+.doc-detail-page {
+  display: flex;
+  flex-direction: column;
+  height: calc(100dvh - 88px);
+  overflow: hidden;
+}
+
+.doc-detail-header {
+  align-items: center;
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+
+.doc-split {
+  flex: 1;
+  min-height: 0;
+}
+
+.doc-main-wrap {
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  padding-right: 8px;
+}
+
+.doc-pane-card {
+  height: 100%;
+  overflow: hidden;
+}
+
+.doc-main-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.doc-side-wrap {
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  padding-left: 8px;
+}
+
+.doc-side-tabs {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+.doc-side-tabs :deep(.n-tabs-nav) {
+  flex: 0 0 auto;
+}
+
+.doc-side-tabs :deep(.n-tabs-tab) {
+  font-size: 13px;
+  padding: 6px 0;
+}
+
+.doc-side-tabs :deep(.n-tabs-pane-wrapper) {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.doc-side-tabs :deep(.n-tab-pane) {
+  box-sizing: border-box;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.side-summary-grid {
+  background: #f8faf9;
+  border: 1px solid #e6ece8;
+  border-radius: 8px;
+  display: grid;
+  gap: 6px;
+  padding: 8px 10px;
+}
+
+.side-summary-grid.is-two-col {
+  gap: 8px 12px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.side-kv {
+  display: flex;
+  flex-direction: column;
+  font-size: 12px;
+  gap: 2px;
+  min-width: 0;
+}
+
+.side-kv__k {
+  color: #7b8780;
+  font-size: 10.5px;
+  line-height: 1.2;
+}
+
+.side-kv__v {
+  color: #1f2d26;
+  font-weight: 500;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.side-mono {
+  cursor: pointer;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+}
+
+.side-section {
+  border-top: 1px solid #eef2ef;
+  margin-top: 10px;
+  padding-top: 10px;
+}
+
+.side-section__head {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+
+.side-section__title {
+  color: #2f3b34;
+  font-size: 12px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.side-head-actions {
+  align-items: center;
+  display: flex;
+  gap: 10px;
+}
+
+.side-lock-inline {
+  align-items: center;
+  color: #5b6760;
+  display: flex;
+  font-size: 11.5px;
+  gap: 6px;
+}
+
+.side-form-grid {
+  display: grid;
+  gap: 8px 10px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.side-form-grid .is-span-2 {
+  grid-column: span 2;
+}
+
+.side-compact-form :deep(.n-form-item-label) {
+  font-size: 11.5px;
+  min-height: 0;
+  padding-bottom: 3px;
+}
+
+.side-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.side-tag-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.side-legend {
+  align-items: center;
+  color: #6b7280;
+  display: flex;
+  flex-wrap: wrap;
+  font-size: 11px;
+  gap: 6px;
+}
+
+.side-muted {
+  color: #8a958e;
+  font-size: 11px;
+}
+
+.side-empty {
+  color: #9ca3af;
+  font-size: 12px;
+  padding: 4px 0;
+}
+
+.side-tag-groups {
+  display: grid;
+  gap: 8px;
+}
+
+.side-tag-row {
+  display: grid;
+  gap: 4px;
+}
+
+.side-tag-row__k {
+  color: #5b6760;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.side-tag-row__v {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.side-inline-controls {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.side-badge-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.side-collapse-head {
+  align-items: center;
+  display: flex;
+  gap: 6px;
+  min-width: 0;
+}
+
+.side-collapse-title {
+  font-size: 12.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.side-extract-body {
+  color: #2c3a32;
+  font-size: 12.5px;
+  line-height: 1.55;
+  margin-bottom: 8px;
+  white-space: pre-wrap;
+}
+
+.side-evidence-box {
+  background: #f8faf9;
+  border: 1px solid #e6ece8;
+  border-radius: 6px;
+  padding: 6px 8px;
+}
+
+.side-evidence-box__title {
+  color: #5b6760;
+  font-size: 11px;
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+
+.side-evidence-line {
+  font-size: 12px;
+  line-height: 1.45;
+  margin-bottom: 4px;
+}
+
+.side-evidence-quote {
+  color: #444;
+  margin-left: 6px;
+  overflow-wrap: anywhere;
+}
+
+.side-job-row {
+  align-items: center;
+  border-bottom: 1px dashed #eef2ef;
+  display: flex;
+  font-size: 11.5px;
+  justify-content: space-between;
+  padding: 5px 0;
+}
+
+.side-add-rel {
+  display: grid;
+  gap: 6px;
+}
+
+.side-sub-label {
+  color: #4b564f;
+  font-size: 11px;
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+
+.rel-card {
+  background: #f8faf9;
+  border: 1px solid #e6ece8;
+  border-radius: 8px;
+  margin-bottom: 6px;
+  padding: 7px 9px;
+}
+
+.rel-card__head {
+  align-items: center;
+  display: flex;
+  gap: 6px;
+  justify-content: space-between;
+}
+
+.rel-card__target {
+  align-items: center;
+  display: flex;
+  flex: 1;
+  gap: 5px;
+  min-width: 0;
+}
+
+.rel-arrow {
+  color: #8a958e;
+  flex: 0 0 auto;
+  font-size: 12px;
+}
+
+.rel-link {
+  background: transparent;
+  border: 0;
+  color: #1e6b43;
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  padding: 0;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rel-link:hover {
+  text-decoration: underline;
+}
+
+.rel-card__ops {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 6px;
+}
+
+.rel-card__badges {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  margin-top: 4px;
+}
+
+.rel-id {
+  color: #7c8880;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  overflow-wrap: anywhere;
+}
+
+.rel-card__note {
+  color: #3f4a43;
+  font-size: 11.5px;
+  line-height: 1.45;
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.side-more-btn {
+  background: transparent;
+  border: 0;
+  color: #258252;
+  cursor: pointer;
+  font-size: 11.5px;
+  padding: 2px 4px;
+}
+</style>

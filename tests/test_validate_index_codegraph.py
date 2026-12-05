@@ -526,14 +526,16 @@ def test_doc_relation_suggestions_and_web_crud(tmp_path: Path) -> None:
     code_sugs = client.get(f"/api/docs/{code_id}/relations/suggestions").json()["suggestions"]
     assert all(s.get("category") != "code" for s in code_sugs)
 
-    # Confirming the draft relation promotes it to confirmed
-    add_res = client.post(
-        f"/api/docs/{spec_id}/relations",
-        json={"target_doc_id": code_id, "relation_type": "references", "note": "auto-adopted"},
-    )
-    assert add_res.status_code == 200
-    assert any(r["target_doc_id"] == code_id and r.get("status") == "confirmed" for r in add_res.json()["relations"])
+    # Review is an explicit edge transition; the legacy add route cannot promote it.
+    draft_edge = next(r for r in spec_doc["relations"]["outgoing"] if r["target_doc_id"] == code_id and r["relation_type"] == "references")
+    review_res = client.post("/api/knowledge/edges", json={
+        "edge_id": draft_edge["edge_id"], "predicate": "references",
+        "action": "confirm",
+    })
+    assert review_res.status_code == 200, review_res.text
+    reviewed_doc = client.get(f"/api/docs/{spec_id}").json()
+    assert any(r["target_doc_id"] == code_id and r.get("status") == "confirmed" for r in reviewed_doc["relations"]["outgoing"])
 
-    del_res = client.delete(f"/api/docs/{spec_id}/relations?target_doc_id={code_id}&relation_type=references")
+    del_res = client.delete(f"/api/docs/{spec_id}/relations?target_doc_id={code_id}&relation_type=references&expected_revision={reviewed_doc['meta']['governance']['revision']}")
     assert del_res.status_code == 200
     assert del_res.json()["relations"] == []

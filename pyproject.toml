@@ -9,6 +9,7 @@ description = "File-First Knowledge Base CLI with CodeGraph and Scoped Ripgrep S
 requires-python = ">=3.10"
 dependencies = [
     "typer>=0.12.0",
+    "markdown-it-py>=3.0,<5",
     "pyyaml>=6.0",
     "jsonschema>=4.20.0",
     "tree-sitter>=0.23.0",

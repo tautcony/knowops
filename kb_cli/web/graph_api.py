@@ -2,7 +2,7 @@
 
 Aggregates two independent edge sources into one renderable graph:
 
-- ``doc_relations``: curated / rule derived document-to-document relations.
+- ``doc_relations``: metadata and Markdown-derived document-to-document relations.
 - ``code_edges``: resolved symbol-to-symbol CodeGraph edges.
 
 Symbols are attached to their owning document with a derived ``declares`` edge so the
@@ -20,10 +20,100 @@ from typing import Any
 from fastapi import APIRouter, Query, Request
 
 from kb_cli.core.db import index_db_file
+from kb_cli.core.config import load_config
 from kb_cli.core.envelope import KBError
 from kb_cli.core.search.query import _open_readonly_db, resolve_include_needs_review
+from kb_cli.web.relations import relation_provenance
+from kb_cli.core.search.knowledge_graph import (
+    get_unresolved_references,
+    query_edges,
+    query_paths,
+)
+from kb_cli.core.pipeline.sources import compute_degraded_sources
 
 router = APIRouter(prefix="/api", tags=["graph"])
+
+
+@router.get("/knowledge/edges")
+def api_knowledge_edges(
+    request: Request,
+    node_id: str | None = None,
+    direction: str = "both",
+    predicate: str | None = None,
+    origin: str | None = None,
+    actor_id: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    review_state: str | None = None,
+    effective_state: str = "active",
+    include_unresolved: bool = False,
+) -> dict[str, Any]:
+    """Query unified knowledge edges and preserve evidence provenance."""
+    root = _root(request)
+    allow_draft_unlock = (load_config(root).get("graph") or {}).get("allow_draft_unlock", True) is not False
+    conn, _generation_id = _open_readonly_db(root)
+    try:
+        data = query_edges(
+            conn,
+            node_id=node_id,
+            direction=direction,
+            predicates=_split_csv(predicate),
+            origins=_split_csv(origin),
+            actor_id=actor_id,
+            since=since,
+            until=until,
+            review_state=review_state,
+            effective_state=effective_state,
+        )
+        data["allow_draft_unlock"] = allow_draft_unlock
+        data["degraded_sources"] = compute_degraded_sources(root)
+        node_row = conn.execute(
+            "SELECT node_type, content_revision, content_json FROM graph_nodes WHERE node_id = ?",
+            (node_id,),
+        ).fetchone() if node_id else None
+        data["node_version"] = (
+            {
+                "node_id": node_id,
+                "node_type": node_row["node_type"],
+                "content_revision": node_row["content_revision"],
+                "content": json.loads(node_row["content_json"]),
+            }
+            if node_row
+            else None
+        )
+        if include_unresolved:
+            data["unresolved_references"] = get_unresolved_references(conn)
+        return data
+    finally:
+        conn.close()
+
+
+@router.get("/knowledge/paths")
+def api_knowledge_paths(
+    request: Request,
+    start_node_id: str = Query(..., min_length=3),
+    predicate: str | None = None,
+    origin: str | None = None,
+    direction: str = "out",
+    max_depth: int = 3,
+    budget: int = 500,
+) -> dict[str, Any]:
+    root = _root(request)
+    conn, _generation_id = _open_readonly_db(root)
+    try:
+        data = query_paths(
+            conn,
+            start_node_id=start_node_id,
+            predicates=_split_csv(predicate),
+            origins=_split_csv(origin),
+            direction=direction,
+            max_depth=max_depth,
+            budget=budget,
+        )
+        data["degraded_sources"] = compute_degraded_sources(root)
+        return data
+    finally:
+        conn.close()
 
 DEFAULT_LIMIT = 240
 MAX_LIMIT = 1200
@@ -221,9 +311,11 @@ def _doc_edges(
     edges: list[dict[str, Any]] = []
     rows = conn.execute(
         """
-        SELECT source_doc_id, target_doc_id, relation_type, note,
-               COALESCE(status, 'confirmed') AS status
-        FROM doc_relations
+        SELECT r.source_doc_id, r.target_doc_id, r.relation_type, r.note, r.status, r.origin,
+               ge.edge_id, ge.review_state, ge.resolution_state, ge.origins_json
+        FROM doc_relations r
+        LEFT JOIN graph_edges ge ON ge.source_node_id = ('doc:' || r.source_doc_id)
+          AND ge.target_node_id = ('doc:' || r.target_doc_id) AND ge.predicate = r.relation_type
         """
     ).fetchall()
     for row in rows:
@@ -233,6 +325,7 @@ def _doc_edges(
             continue
         if relation_types and row["relation_type"] not in relation_types:
             continue
+        review_state = row["review_state"] or "draft"
         edges.append(
             {
                 "id": f"rel:{source_id}:{row['relation_type']}:{target_id}",
@@ -240,9 +333,14 @@ def _doc_edges(
                 "target": f"doc:{target_id}",
                 "type": row["relation_type"],
                 "scope": "doc",
-                "status": row["status"],
+                "status": "confirmed" if review_state == "confirmed" else "draft",
+                "resolution": row["resolution_state"] or row["status"],
+                "review_state": review_state,
+                "origins": _loads_list(row["origins_json"]),
+                "edge_id": row["edge_id"],
                 "weight": 1,
                 "note": row["note"],
+                **relation_provenance(row["origin"]),
             }
         )
     return edges
@@ -280,8 +378,10 @@ def _code_edges(
                 "target": f"sym:{target_id}",
                 "type": row["edge_type"],
                 "scope": "code",
-                "status": "resolved",
+                "status": "draft",
+                "resolution": "resolved",
                 "weight": int(row["weight"]),
+                **relation_provenance("codegraph"),
             }
         )
     return edges
@@ -303,8 +403,10 @@ def _declare_edges(
                 "target": node["id"],
                 "type": "declares",
                 "scope": "code",
-                "status": "derived",
+                "status": "draft",
+                "resolution": "resolved",
                 "weight": 1,
+                **relation_provenance("codegraph"),
             }
         )
     return edges

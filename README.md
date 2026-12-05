@@ -256,6 +256,8 @@ CodeGraph 依赖源码，需要先 `kb-cli sync`。
 `doc_tags`、`symbol_tags`、`doc_entities`、`doc_relations`、`doc_reference_deps`、`code_symbols`、
 `code_edges` 九张表。索引中**不保存正文**，这是「缩圈 + 定向 rg」能始终读到最新原文的前提。
 
+已入库 Markdown 正文中的相对链接、同一数据源的根路径链接，以及 `/docs/<doc_id>` 链接，可生成有向 `references` 关联。文档详情、关联图谱和 `kb-cli expand` 都能读取这些边。链接边随正文和目标文档更新，同一类型的手工关联优先。已有工作区升级后运行 `kb-cli index` 即可补齐关联。
+
 ---
 
 ## 7. 本地 Web 管理端

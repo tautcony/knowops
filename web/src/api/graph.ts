@@ -39,6 +39,9 @@ export interface GraphEdge {
   type: string
   scope: 'doc' | 'code'
   status: string
+  review_state?: string
+  origin: 'metadata' | 'markdown' | 'codegraph'
+  readonly: boolean
   weight: number
   note?: string | null
 }
@@ -101,4 +104,44 @@ export function fetchGraph(query: GraphQuery): Promise<GraphPayload> {
   if (query.edgeTypes?.length) params.set('edge_types', query.edgeTypes.join(','))
   if (query.symbolKinds?.length) params.set('symbol_kinds', query.symbolKinds.join(','))
   return apiFetch<GraphPayload>(`/api/graph?${params.toString()}`)
+}
+
+export interface KnowledgeEvidence {
+  evidence_id: string
+  origin: string
+  producer: string
+  source_revision: string | null
+  locator: Record<string, unknown>
+  actor?: { actor_id: string; actor_kind: string; identity_source: string } | null
+  recorded_at?: string | null
+  reason?: string | null
+  note?: string | null
+}
+
+export interface KnowledgeEdge {
+  edge_id: string
+  source_node_id: string
+  predicate: string
+  target_node_id: string
+  resolution_state: string
+  effective_state: string
+  review_state: string
+  origins: string[]
+  updated_at?: string | null
+  evidence: KnowledgeEvidence[]
+}
+
+export interface KnowledgeEdgesPayload {
+  allow_draft_unlock?: boolean
+  edges: KnowledgeEdge[]
+  node_version: {
+    node_id: string
+    content_revision: string | null
+    node_type: string
+  } | null
+}
+
+export function fetchKnowledgeEdges(nodeId: string, effectiveState = 'active'): Promise<KnowledgeEdgesPayload> {
+  const params = new URLSearchParams({ node_id: nodeId, direction: 'both', effective_state: effectiveState })
+  return apiFetch<KnowledgeEdgesPayload>(`/api/knowledge/edges?${params.toString()}`)
 }

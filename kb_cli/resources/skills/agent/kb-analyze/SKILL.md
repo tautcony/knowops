@@ -12,7 +12,7 @@ allowed-tools: Bash(kb-cli:*)
 
 ## 只读权限边界
 
-- **仅允许只读命令**：`browse`、`search`、`codegraph`、`fetch`、`expand`、`tags list`、`tags facets`、`source status`。
+- **仅允许只读命令**：`browse`、`search`、`graph`、`codegraph`、`fetch`、`expand`、`tags list`、`tags facets`、`source status`。
 - **严禁**：读取 `kb/sources/archive/`，或调用任何写入命令（`sync`、`ingest`、`normalize`、`meta`、`index`、`merge`、`review`、`update`、`init`、`source add`、`tags retag`、`pipeline run`）。
 - **宿主隔离说明**：本规范属于行为约束层；若宿主 Agent 额外开放了通用 Shell 或文件读取工具，需配合宿主工具/路径白名单才能实现硬隔离。
 
