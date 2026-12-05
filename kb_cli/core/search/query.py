@@ -67,7 +67,7 @@ def resolve_include_needs_review(root: Path, flag: bool | None) -> bool:
 
 
 def _open_readonly_db(root: Path) -> tuple[sqlite3.Connection, int | None]:
-    return open_index_db(root, check_rebuild_state=True)
+    return open_index_db(root, check_rebuild_state=True, read_only=True)
 
 
 def _filter_candidates(
@@ -301,7 +301,7 @@ def _run_rg_on_files(pattern: str, files: list[Path], *, is_regex: bool) -> dict
     cmd = [rg_bin, "--json", "--line-number", "--no-heading"]
     if not is_regex:
         cmd.append("--fixed-strings")
-    cmd.append(pattern)
+    cmd.extend(["-e", pattern, "--"])
     cmd.extend(str(f) for f in files)
 
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
@@ -491,7 +491,7 @@ def search_docs(
         if not meta_path.is_file():
             continue
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        raw_text, origin = read_source_code_for_meta(root, meta)
+        raw_text, origin = read_source_code_for_meta(root, meta, allow_archive=False)
         if not raw_text:
             continue
         redacted_raw, _ = redact_text(raw_text)
@@ -602,7 +602,7 @@ def fetch_doc(
 
     origin_label = file
     if file == "raw":
-        raw_text, origin_label = read_source_code_for_meta(root, meta)
+        raw_text, origin_label = read_source_code_for_meta(root, meta, allow_archive=False)
         if raw_text is None:
             raise KBError(code="FILE_NOT_FOUND", message=f"Original source code not found for '{doc_id}'.", exit_code=EXIT_ERROR)
         target_text, _ = redact_text(raw_text)
@@ -646,7 +646,7 @@ def fetch_doc(
     db_path = index_db_file(root)
     gen_id = None
     if db_path.is_file():
-        conn = sqlite3.connect(str(db_path))
+        conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
         row = conn.execute("SELECT value FROM index_meta WHERE key = 'generation_id'").fetchone()
         gen_id = int(row[0]) if row else None
         conn.close()

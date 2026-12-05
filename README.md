@@ -152,7 +152,8 @@ kb-cli [--root <workspace>] [--json] <command>
   fetch <doc_id> [--section <anchor> | --lines A-B] [--revision <n>] [--with-meta]
   expand <doc_id> [--depth 1] [--direction both|out|in] [--include-entity-candidates]
 
-本地管理端
+本地服务
+  mcp      通过 stdio 提供同一组只读查询（需安装 mcp extra）
   web [--host <host>] [--port <port>] [--token <token>] [--open]   默认仅监听 127.0.0.1
 ```
 
@@ -307,6 +308,27 @@ kb-analyze  →  kb-browse  →  kb-search / kb-codegraph  →  kb-fetch  →  k
 必要时跨类扩展，最后输出「结论 + 证据片段 + 文件/符号/行号引用 + 缺口说明」。
 
 升级技能：`kb-cli skills update`。
+
+### 本地只读 MCP
+
+从源码安装 MCP 依赖可运行 `uv sync --extra mcp`。使用已发布的软件包时安装 `kb-cli[mcp]`。
+将宿主的启动命令设为 `kb-cli --root /absolute/path/to/workspace mcp`。例如，使用 `mcpServers` 配置的宿主可填写：
+
+```json
+{
+  "mcpServers": {
+    "kb-cli": {
+      "command": "/absolute/path/to/kb-cli",
+      "args": ["--root", "/absolute/path/to/workspace", "mcp"]
+    }
+  }
+}
+```
+
+宿主通过 stdio 启动进程。`kb_browse`、`kb_search`、`kb_fetch`、`kb_expand`、`kb_codegraph`、
+`kb_tags_list`、`kb_tags_facets`、`kb_source_status` 的参数由 CLI 生成，返回相同的 JSON 信封。
+`kb_fetch` 支持用 `revision` 核验搜索命中，零命中时也可查看 `degraded_sources`。
+宿主启动环境需要能找到 `rg`。遇到旧索引的 `INDEX_NOT_READY` 时，在工作区运行 `kb-cli index` 后再查询。
 
 ### 文档知识提炼
 

@@ -8,6 +8,8 @@ allowed-tools: Bash(kb-cli:*)
 
 通过渐进式只读取数链路（`kb-browse` -> `kb-search` / `kb-codegraph` -> `kb-fetch --revision` -> `kb-expand`）完成跨分类排障与代码调用链分析，确保每条结论均有精确可验证的来源依据。
 
+若宿主已连接本工作区的 `kb-cli` MCP 服务，可按工具声明的参数调用相应查询，例如用 `kb_search` 定位命中，再用 `kb_fetch` 和 `revision` 取证。下文的 CLI 示例与 MCP 工具使用同一响应信封和取证规则。
+
 ## 只读权限边界
 
 - **仅允许只读命令**：`browse`、`search`、`codegraph`、`fetch`、`expand`、`tags list`、`tags facets`、`source status`。

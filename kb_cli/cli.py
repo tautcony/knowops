@@ -260,10 +260,8 @@ def cmd_source_status(
     """Query sync watermarks and queue counts for sources."""
     root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
 
-    def _exec() -> tuple[dict[str, Any], str]:
-        ws = require_workspace(root)
-        with workspace_lock(ws, exclusive=False):
-            statuses = get_source_status(ws, source_id=source_id)
+    def _exec(ws: Path) -> tuple[dict[str, Any], str]:
+        statuses = get_source_status(ws, source_id=source_id)
         lines = [
             f"{s['source_id']}: fetched={s['fetched_commit_sha']} processed={s['processed_commit_sha']} "
             f"pending={s['pending_count']} failed={s['failed_count']} unsupported={s['unsupported_count']}"
@@ -271,7 +269,7 @@ def cmd_source_status(
         ]
         return {"sources": statuses}, "\n".join(lines) if lines else "No sources registered."
 
-    _run_command(command_name="source status", json_mode=json_mode, fn=_exec)
+    _run_read_query(command_name="source status", json_mode=json_mode, root=root, fn=_exec)
 
 
 @app.command("sync")
@@ -717,14 +715,14 @@ def _split_csv(val: str | None) -> list[str] | None:
     return parts or None
 
 
-def _run_tags_read(
+def _run_read_query(
     *,
     command_name: str,
     json_mode: bool,
     root: Path,
     fn: Callable[[Path], tuple[dict[str, Any], str]],
 ) -> None:
-    """Run a read-only tags command under LOCK_SH, reporting degraded sources."""
+    """Run a read-only query under LOCK_SH, reporting degraded sources."""
     gen_id: int | None = None
     degraded: list[dict[str, Any]] = []
     try:
@@ -774,7 +772,7 @@ def cmd_tags_list(
         lines += [f"- preset {p['name']}: {', '.join(p['tags']) or '-'}" for p in data["presets"]]
         return data, "\n".join(lines) if lines else "No tag taxonomy configured."
 
-    _run_tags_read(command_name="tags list", json_mode=json_mode, root=root, fn=_exec)
+    _run_read_query(command_name="tags list", json_mode=json_mode, root=root, fn=_exec)
 
 
 @tags_app.command("facets")
@@ -793,9 +791,9 @@ def cmd_tags_facets(
 ) -> None:
     """Report document and symbol tag counts grouped by namespace."""
     root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
-    nr = _resolve_nr_flag(include_needs_review, exclude_needs_review)
 
     def _exec(ws: Path) -> tuple[dict[str, Any], str]:
+        nr = _resolve_nr_flag(include_needs_review, exclude_needs_review)
         data = tag_facets(
             ws,
             categories=_split_csv(category),
@@ -815,7 +813,7 @@ def cmd_tags_facets(
         ]
         return data, "\n".join(lines) if lines else "No tags indexed."
 
-    _run_tags_read(command_name="tags facets", json_mode=json_mode, root=root, fn=_exec)
+    _run_read_query(command_name="tags facets", json_mode=json_mode, root=root, fn=_exec)
 
 
 @tags_app.command("retag")
@@ -1154,6 +1152,29 @@ def cmd_codegraph(
             generation_id=gen_id,
             degraded_sources=degraded,
             data=exc.details or {},
+            errors=[exc.to_dict()],
+            exit_code=exc.exit_code,
+        )
+
+
+@app.command("mcp")
+def cmd_mcp(ctx: typer.Context) -> None:
+    """Serve read-only workspace queries over MCP stdio."""
+    root, _ = _resolve_ctx(ctx, None, False)
+    try:
+        ws = require_workspace(root)
+        try:
+            from kb_cli.mcp_server import serve_mcp
+        except ModuleNotFoundError as exc:
+            if exc.name != "mcp":
+                raise
+            raise KBError("MCP_NOT_INSTALLED", "Install the MCP extra with pip install 'kb-cli[mcp]'.") from exc
+        serve_mcp(ws, app)
+    except KBError as exc:
+        emit_response(
+            json_mode=False,
+            command="mcp",
+            ok=False,
             errors=[exc.to_dict()],
             exit_code=exc.exit_code,
         )

@@ -441,10 +441,11 @@ def tag_facets(
 ) -> dict[str, Any]:
     """Aggregate document and symbol tag counts grouped by namespace."""
     from kb_cli.core.config import load_taxonomy
-    from kb_cli.core.db import index_db_file, open_index_db
+    from kb_cli.core.db import index_db_file
     from kb_cli.core.envelope import KBError
     from kb_cli.core.search.query import (
         _filter_candidates,
+        _open_readonly_db,
         resolve_include_needs_review,
         resolve_tag_params,
     )
@@ -456,7 +457,7 @@ def tag_facets(
     tag_params = resolve_tag_params(root, tags=tags, preset=preset, tag_mode=tag_mode)
     inc_nr = resolve_include_needs_review(root, include_needs_review)
     try:
-        conn, gen_id = open_index_db(root, check_rebuild_state=True)
+        conn, gen_id = _open_readonly_db(root)
     except KBError:
         return {"index_ready": False, "namespaces": {}, "generation_id": None}
 

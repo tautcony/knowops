@@ -42,10 +42,10 @@ jobs:
           rg --version
 
       - name: Install dependencies
-        run: uv sync --locked --extra dev
+        run: uv sync --locked --extra dev --extra mcp
 
       - name: Run pytest
-        run: uv run pytest -q
+        run: uv run --extra mcp pytest -q
 
       - name: Verify CLI entrypoint
         run: uv run kb-cli --help > /dev/null

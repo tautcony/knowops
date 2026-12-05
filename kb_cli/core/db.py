@@ -176,8 +176,9 @@ def open_index_db(
     *,
     create: bool = False,
     check_rebuild_state: bool = False,
+    read_only: bool = False,
 ) -> tuple[sqlite3.Connection, int | None]:
-    """Open index.db, ensuring schema & migrations are up-to-date."""
+    """Open the index, applying schema migrations only on writable connections."""
     db_path = index_db_file(root)
     if not create and not db_path.is_file():
         raise KBError(
@@ -188,7 +189,10 @@ def open_index_db(
     if create:
         db_path.parent.mkdir(parents=True, exist_ok=True)
 
-    conn = sqlite3.connect(str(db_path))
+    conn = (
+        sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+        if read_only else sqlite3.connect(str(db_path))
+    )
     conn.row_factory = sqlite3.Row
     try:
         if create:
@@ -216,6 +220,11 @@ def open_index_db(
                 or not has_symbol_tags
                 or not has_reference_deps
             ):
+                if read_only:
+                    raise KBError(
+                        code="INDEX_NOT_READY",
+                        message="Index database needs a schema update. Run 'kb-cli index' first.",
+                    )
                 ensure_index_schema(conn, root)
                 conn.execute("BEGIN IMMEDIATE")
                 migrate_index_db_in_tx(conn, root)

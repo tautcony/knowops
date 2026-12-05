@@ -9,6 +9,7 @@ from typing import Any
 AGENTS_START = "<!-- KB-CLI:START -->"
 AGENTS_END = "<!-- KB-CLI:END -->"
 DEFAULT_SKILLS_DIR = ".agents/skills"
+READ_ONLY_QUERY_COMMANDS = ("browse", "search", "codegraph", "fetch", "expand", "tags list", "tags facets", "source status")
 
 
 def builtin_agent_skills_root() -> Path:
@@ -30,6 +31,7 @@ def list_packaged_agent_skills() -> list[Path]:
 def render_agents_block(skills_dir: str = DEFAULT_SKILLS_DIR) -> str:
     """Render the managed AGENTS.md section for user Agents querying the knowledge base."""
     norm_dir = skills_dir.rstrip("/")
+    query_commands = ", ".join(f"`{command}`" for command in READ_ONLY_QUERY_COMMANDS)
     return (
         f"{AGENTS_START}\n"
         "## Knowledge Base Query Instructions (`kb-cli`)\n\n"
@@ -37,7 +39,8 @@ def render_agents_block(skills_dir: str = DEFAULT_SKILLS_DIR) -> str:
         f"- **Use read-only `kb-cli` Agent skills** installed under `{norm_dir}/`:\n"
         "  - `kb-analyze` (orchestrated progressive retrieval & 4-part evidence-backed answers)\n"
         "  - `kb-browse`, `kb-search`, `kb-codegraph`, `kb-fetch`, `kb-expand`\n"
-        "- **Read-only boundary**: Only invoke read-only `kb-cli` commands (`browse`, `search`, `codegraph`, `fetch`, `expand`, `tags list`, `tags facets`, `source status`).\n"
+        "- **MCP**: When the `kb-cli` MCP server is connected to this workspace, its tools can run the same read-only queries using the advertised parameters.\n"
+        f"- **Read-only boundary**: Only invoke read-only `kb-cli` commands ({query_commands}).\n"
         "- **Forbidden**: Never read `kb/sources/archive/` or invoke write/governance commands (`init`, `sync`, `ingest`, `normalize`, `meta`, `index`, `merge`, `review`, `update`, `tags retag`, `extract`, `pipeline run`).\n"
         f"{AGENTS_END}"
     )

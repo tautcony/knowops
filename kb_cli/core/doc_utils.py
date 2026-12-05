@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 from datetime import datetime, timezone
+from glob import escape
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -304,7 +305,9 @@ def find_gitignored_paths(base_dir: Path, rel_paths: list[str]) -> set[str]:
     return {rp for rp in rel_paths if matches_any_glob(rp, globs)}
 
 
-def read_source_code_for_meta(root: Path, meta: dict[str, Any]) -> tuple[str | None, str]:
+def read_source_code_for_meta(
+    root: Path, meta: dict[str, Any], *, allow_archive: bool = True
+) -> tuple[str | None, str]:
     """Read exact source code for a document, preferring git show <commit_sha>:./<file_path> over raw_path.
 
     Returns (source_text_or_None, origin_label).
@@ -316,6 +319,7 @@ def read_source_code_for_meta(root: Path, meta: dict[str, Any]) -> tuple[str | N
     file_path = str(git_info.get("file_path") or "").strip().lstrip("/")
     repo_url = str(git_info.get("repo_url") or "").strip()
     source_id = str(src.get("source_id") or "").strip()
+    archive_dir = (root / "kb" / "sources" / "archive").resolve() if not allow_archive else None
 
     if src.get("source_type") == "git" and commit_sha and file_path and shutil.which("git"):
         candidate_repos: list[Path] = []
@@ -333,6 +337,8 @@ def read_source_code_for_meta(root: Path, meta: dict[str, Any]) -> tuple[str | N
                 candidate_repos.append(p.parent)
 
         for repo_cand in candidate_repos:
+            if archive_dir is not None and repo_cand.resolve().is_relative_to(archive_dir):
+                continue
             for git_spec in (f"{commit_sha}:./{file_path}", f"{commit_sha}:{file_path}"):
                 proc = subprocess.run(
                     ["git", "show", git_spec],
@@ -347,6 +353,8 @@ def read_source_code_for_meta(root: Path, meta: dict[str, Any]) -> tuple[str | N
         raw_p = Path(raw_path_str)
         if not raw_p.is_absolute():
             raw_p = root / raw_p
+        if archive_dir is not None and raw_p.resolve().is_relative_to(archive_dir):
+            return None, raw_path_str
         if raw_p.is_file():
             data = raw_p.read_bytes()
             decoded = data.decode("utf-8", errors="replace")
@@ -442,11 +450,12 @@ def doc_dir(root: Path, category: str, scenario: str, doc_id: str) -> Path:
 
 def find_doc_dir(root: Path, doc_id: str) -> Path | None:
     docs_root = root / "kb" / "docs"
-    if not docs_root.is_dir():
+    if not doc_id or Path(doc_id).name != doc_id or doc_id == ".." or not docs_root.is_dir():
         return None
-    for meta_path in docs_root.glob(f"*/*/{doc_id}/doc.meta.json"):
+    literal_id = escape(doc_id)
+    for meta_path in docs_root.glob(f"*/*/{literal_id}/doc.meta.json"):
         return meta_path.parent
-    for md_path in docs_root.glob(f"*/*/{doc_id}/doc.md"):
+    for md_path in docs_root.glob(f"*/*/{literal_id}/doc.md"):
         return md_path.parent
     return None
 

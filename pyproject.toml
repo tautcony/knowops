@@ -28,6 +28,9 @@ dependencies = [
 dev = [
     "pytest>=8.0.0",
 ]
+mcp = [
+    "mcp>=1.28,<2",
+]
 
 [project.scripts]
 kb-cli = "kb_cli.cli:app"

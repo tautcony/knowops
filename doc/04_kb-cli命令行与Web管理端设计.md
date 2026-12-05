@@ -6,10 +6,11 @@
 
 ## 1. `kb-cli` 架构定位
 
-`kb-cli` 是一个标准 Python 包（`pyproject.toml` 注册 `kb-cli = kb_cli.cli:app`），实现**一套核心逻辑、三处复用**：
+`kb-cli` 是一个标准 Python 包（`pyproject.toml` 注册 `kb-cli = kb_cli.cli:app`）。核心逻辑供以下入口复用。
 1. **终端用户**：直接运行 `kb-cli` 完成同步、治理、更新、校验、检索与启动 Web 管理端。
 2. **治理与问答 Skills**：各 `SKILL.md` 统一调用 `kb-cli <subcommand> --json`，自身不维护重复脚本。
 3. **本地 Web 管理端（`kb-cli web`）**：直接 import `kb_cli.core` 提供 HTTP API，保证 CLI 与 Web 行为完全一致。
+4. **本地 MCP（`kb-cli mcp`）**：从 CLI 声明生成只读工具参数，执行同一查询命令并返回 JSON 信封。
 
 ---
 
@@ -35,7 +36,7 @@ kb-cli [--root <workspace_path>] [--json]
 ├── index [--doc <id> | --rebuild]                            # 在 SQLite 单事务内刷新元数据/标签/关系/CodeGraph 并导出 catalog.json
 ├── pipeline run [--source <id> | --all] [--full]             # 同步、解析并校验候选，通过后写入知识库、更新索引
 │                [--with-llm [--profile <id>]]                 # 入库后自动发起 Agent 知识提炼
-├── enhance
+├── extract
 │   ├── submit <doc_id>... [--profile <id>] [--rerun]          # 指定单篇或多篇；已提炼文档可显式重跑
 │   │          [--reference <doc_id>]...                      # 可选参考文档
 │   ├── list [--doc <id>] [--status <status>]                  # 分页查询队列与历史
@@ -72,6 +73,7 @@ kb-cli [--root <workspace_path>] [--json]
 │          [--include-entity-candidates]
 │          [--include-needs-review | --exclude-needs-review]
 │
+├── mcp                                                      # 使用 --root 绑定工作区，通过 stdio 提供只读查询（可选依赖）
 └── web [--host <host>] [--port <port>] [--token <token>] [--open]
                                                               # 默认 127.0.0.1；绑定非 loopback 必须带 token
                                                               # token 也可由 KB_CLI_WEB_TOKEN 提供
