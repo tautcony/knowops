@@ -463,10 +463,10 @@ def test_web_enqueue_worker_mock_pi_validate_and_web_merge_e2e(tmp_path: Path) -
     mock_pi = tmp_path / "mock_pi.py"
     mock_pi.write_text(
         """#!/usr/bin/env python3
-import json
+import json, os
 from pathlib import Path
 
-snap = Path.cwd()
+snap = Path(os.environ["KB_EXTRACT_SNAPSHOT_DIR"])
 primary_lines = (snap / "inputs" / "primary.md").read_text(encoding="utf-8").splitlines()
 snippet = next((ln for ln in primary_lines if ln.strip()), "Overview")
 line_no = next((i + 1 for i, ln in enumerate(primary_lines) if ln == snippet), 1)
@@ -1093,6 +1093,8 @@ print('{"ok": true}')
     mock_acp.write_text(
         """#!/usr/bin/env python3
 import json, sys
+from pathlib import Path
+
 initialized = False
 for line in sys.stdin:
     req = json.loads(line)
@@ -1101,6 +1103,8 @@ for line in sys.stdin:
         initialized = True
         print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1}}), flush=True)
     elif req.get("method") == "session/new":
+        assert Path(req["params"]["cwd"]) == Path.cwd()
+        assert Path.cwd().name == "kb"
         if not initialized:
             print(json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": -32600, "message": "not initialized"}}), flush=True)
             break

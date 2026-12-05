@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 
@@ -131,10 +132,13 @@ def test_remote_worker_rpc_heartbeat_and_empty_claim(tmp_path: Path) -> None:
     assert listing["groups"][0]["processed_count"] == 3
 
 
-def test_remote_worker_claim_returns_snapshot_for_real_job(tmp_path: Path) -> None:
-    """A claimed job must return its snapshot payload, not fail inside reference preparation."""
+def test_remote_worker_reuses_workspace_for_separate_snapshots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise remote reference snapshots and candidate provenance across worker runs."""
+    import httpx
     import yaml
 
+    from kb_cli.core.extraction import worker
+    from kb_cli.core.extraction.agent_adapter import AgentRunResult, build_extraction_prompt
     from kb_cli.core.extraction.queue import submit_job
     from kb_cli.core.pipeline.runner import run_pipeline
 
@@ -142,7 +146,10 @@ def test_remote_worker_claim_returns_snapshot_for_real_job(tmp_path: Path) -> No
     init_workspace(ws)
     src = tmp_path / "src"
     src.mkdir()
-    (src / "alpha.md").write_text("# Alpha\n\nAlpha body.\n", encoding="utf-8")
+    primary_quote = "Rejected orders return PAY-4021."
+    reference_quote = "PAY-4021 requires a retry after 30 seconds."
+    (src / "alpha.md").write_text(f"# Alpha\n\n{primary_quote}\n", encoding="utf-8")
+    (src / "retry.md").write_text(f"# Retry contract\n\n{reference_quote}\n", encoding="utf-8")
 
     cfg = yaml.safe_load((ws / "kb-cli.yaml").read_text(encoding="utf-8")) or {}
     cfg["extraction"] = {
@@ -152,6 +159,7 @@ def test_remote_worker_claim_returns_snapshot_for_real_job(tmp_path: Path) -> No
                 "agent": "pi",
                 "model": "openai/gpt-4o-mini",
                 "startup_prompt": "Extract knowledge.",
+                "skills": ["extract-project-knowledge"],
                 "timeout_sec": 30,
             }
         },
@@ -173,21 +181,72 @@ def test_remote_worker_claim_returns_snapshot_for_real_job(tmp_path: Path) -> No
         yaml.safe_dump(registry, allow_unicode=True), encoding="utf-8"
     )
     rep = run_pipeline(ws, source_id="docs-src")
-    assert rep["ingest"]["processed"] == 1
+    assert rep["ingest"]["processed"] == 2
 
-    doc_dir = next((ws / "kb" / "docs").glob("*/*/*/doc.meta.json")).parent
-    job = submit_job(ws, doc_id=doc_dir.name, profile_id="test-profile")
-    assert job.get("job_id"), job
-
+    meta_paths: dict[str, Path] = {}
+    for path in (ws / "kb" / "docs").glob("*/*/*/doc.meta.json"):
+        meta = json.loads(path.read_text(encoding="utf-8"))
+        meta_paths[Path(meta["source"]["raw_path"]).name] = path
+    primary_meta = meta_paths["alpha.md"]
+    reference_id = meta_paths["retry.md"].parent.name
     client = TestClient(create_app(ws))
-    claim = client.post("/api/extraction/workers/claim", json={"worker_id": "worker-a", "lease_sec": 60})
-    assert claim.status_code == 200, claim.text
-    body = claim.json()
-    assert body["job"]["job_id"] == job["job_id"]
-    assert body["snapshot_files"], "claimed job should carry snapshot files"
-    assert "inputs/primary.md" in body["snapshot_files"]
-    assert body["agent"] == "pi"
-    assert body["taxonomy"]
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: client)
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
+    invocations: list[tuple[Path, Path]] = []
+    reference_modes: list[str] = []
+
+    def mock_agent(*, cwd: Path, snapshot_dir: Path, skill_files: list[Path], **kwargs) -> AgentRunResult:
+        invocations.append((cwd, snapshot_dir))
+        assert cwd.is_dir()
+        assert kwargs["agent"] == "pi"
+        assert skill_files == [snapshot_dir / ".agents" / "skills" / "extract-project-knowledge" / "SKILL.md"]
+        assert skill_files[0].is_file()
+        manifest = json.loads((snapshot_dir / "inputs" / "manifest.json").read_text(encoding="utf-8"))
+        reference_modes.append(manifest["reference_mode"])
+        primary, reference = manifest["inputs"]
+        assert reference["role"] == "reference" and reference["doc_id"] == reference_id
+        prompt = build_extraction_prompt(snapshot_dir, kwargs["prompt"])
+        assert reference["file"] in prompt and "primary input and each listed reference together" in prompt
+        evidences = []
+        for entry, quote in ((primary, primary_quote), (reference, reference_quote)):
+            lines = (snapshot_dir / entry["file"]).read_text(encoding="utf-8").splitlines()
+            line_number = lines.index(quote) + 1
+            evidences.append({
+                "input_id": entry["input_id"], "start_line": line_number, "end_line": line_number, "quote": quote,
+            })
+        return AgentRunResult(
+            candidate={
+                "schema_version": "1.0",
+                "items": [{
+                    "kind": "fact",
+                    "title": "Retry rejected orders",
+                    "content": "Retry rejected orders returning PAY-4021 after 30 seconds.",
+                    "evidences": evidences,
+                }],
+            },
+            events=[],
+            raw_stdout="",
+        )
+
+    monkeypatch.setattr(worker, "run_agent", mock_agent)
+    for refs in (None, [reference_id]):
+        job = submit_job(
+            ws, doc_id=primary_meta.parent.name, profile_id="test-profile", ref_doc_ids=refs, rerun=bool(refs),
+        )
+        result = worker.run_remote_worker("http://testserver:8765", worker_id="remote-worker", once=True)
+        assert result["processed_count"] == 1
+        assert result["results"][0]["job_id"] == job["job_id"]
+        assert result["results"][0]["status"] == "succeeded", result
+        meta = json.loads(primary_meta.read_text(encoding="utf-8"))
+        assert [ref["doc_id"] for ref in meta["extraction"]["last_applied"]["references"]] == [reference_id]
+
+    assert reference_modes == ["auto", "explicit"]
+    (first_cwd, first_snapshot), (second_cwd, second_snapshot) = invocations
+    assert first_cwd == second_cwd
+    assert first_cwd.name == "kb" and first_cwd.is_relative_to(cache)
+    assert first_snapshot != second_snapshot
+    assert not first_snapshot.exists() and not second_snapshot.exists()
 
 
 def test_idle_worker_renews_heartbeat_between_polls(tmp_path: Path, monkeypatch) -> None:

@@ -26,6 +26,7 @@ def run_pi_agent(
     model: str,
     prompt: str,
     skill_files: list[Path],
+    cwd: Path | None = None,
     timeout_sec: int = 1800,
     pi_bin: str | None = None,
     agent: str = "pi",
@@ -40,6 +41,7 @@ def run_pi_agent(
     """Legacy wrapper delegating to agent_adapter.run_agent (defaults agent='pi' for legacy callers)."""
     return run_agent(
         snapshot_dir=snapshot_dir,
+        cwd=cwd,
         model=model,
         prompt=prompt,
         skill_files=skill_files,

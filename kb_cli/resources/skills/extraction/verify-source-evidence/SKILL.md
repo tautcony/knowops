@@ -9,7 +9,7 @@ description: 对照脱敏后的文档与代码快照审查 kb-cli 提炼候选�
 
 ## 核验引用
 
-1. 通过 `inputs/manifest.json` 解析每一个 `input_id`。打开快照中列出的对应文件，当引用原始格式的代码快照时也应一并打开。
+1. 通过任务提示中给出的快照清单解析每一个 `input_id`。相对于快照目录打开清单列出的文件。引用原始格式的代码快照时也应一并打开。
 2. 检查 `start_line` 和 `end_line` 是否为该文件范围内从 1 开始的闭区间整数（1-based inclusive）。按快照文件的物理行计数，包括空行与代码围栏。核验 `quote` 是否为所引行范围内的非空原样文本子串，保留缩进、标点符号与脱敏标记。将不连续的片段拆分为独立的引用条目。
 3. 检查 `items` 是否非空，每个条目是否具备合法的 `kind` 以及有意义的 `title` 和 `content`；当提供了 `tag_taxonomy.json` 时，检查是否已输出文档级 `suggested_tags`（若缺失且存在有依据的标签，应结合已核验的条目与快照内容补全，确无合适标签时显式留空 `[]`），并核验所有标签是否符合分类体系规范。核验所有已提供的引用，包括附着在 `open_question` 上的上下文引用。
 
@@ -23,10 +23,11 @@ description: 对照脱敏后的文档与代码快照审查 kb-cli 提炼候选�
 
 ## 运行内置校验脚本
 
-当具备文件写入与 Shell 执行权限时，审查完成后在快照根目录运行辅助脚本：
+当具备文件写入与 Shell 执行权限时，审查完成后使用任务环境中的 `KB_EXTRACT_SNAPSHOT_DIR` 运行辅助脚本。
 
 ```bash
-python3 .agents/skills/verify-source-evidence/scripts/verify_candidate.py candidate.json
+python3 "$KB_EXTRACT_SNAPSHOT_DIR/.agents/skills/verify-source-evidence/scripts/verify_candidate.py" \
+  "$KB_EXTRACT_SNAPSHOT_DIR/candidate.json" --snapshot-dir "$KB_EXTRACT_SNAPSHOT_DIR"
 ```
 
 阅读脚本报错的条目索引与证据索引，修复候选结果并重新运行直至通过。该脚本会检查结构、标签语法与引用位置，并允许经空白字符规范化后的摘录匹配。仍需通过阅读所引用的文本片段来人工核验精确的摘录文本与断言支撑度。仅当每个引用行范围都已核实相关性且适合整行摘录时，才可使用 `--fix-quotes`，因为它会将 `quote` 替换为现有行范围的完整行内容。如果无法运行该脚本，则通过阅读快照完成上述核验，并通过可用的输出路径返回已验证的 JSON。

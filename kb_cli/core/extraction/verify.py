@@ -52,6 +52,7 @@ def verify_extraction_profile(
     profile: dict[str, Any],
 ) -> dict[str, Any]:
     """Verify agent binary, model availability, skill loading, and prompt injection for an extraction profile."""
+    cwd = root / "kb"
     agent = str(profile.get("agent") or "acp").strip().lower()
     agent_bin = str(profile.get("agent_bin") or "").strip()
     provider = str(profile.get("provider") or "").strip()
@@ -95,7 +96,7 @@ def verify_extraction_profile(
             run_env.update(env_overrides)
             if agent == "pi":
                 try:
-                    ver_proc = subprocess.run([*resolved_cmd, "--version"], env=run_env, capture_output=True, text=True, timeout=5)
+                    ver_proc = subprocess.run([*resolved_cmd, "--version"], cwd=cwd, env=run_env, capture_output=True, text=True, timeout=5)
                     agent_version = (ver_proc.stdout or ver_proc.stderr or "").strip().splitlines()[0] if (ver_proc.stdout or ver_proc.stderr) else ""
                 except Exception:
                     agent_version = ""
@@ -175,7 +176,7 @@ def verify_extraction_profile(
             try:
                 run_env = os.environ.copy()
                 run_env.update(env_overrides)
-                lm = subprocess.run([*resolved_cmd, "--list-models"], env=run_env, capture_output=True, text=True, timeout=10)
+                lm = subprocess.run([*resolved_cmd, "--list-models"], cwd=cwd, env=run_env, capture_output=True, text=True, timeout=10)
                 if lm.returncode == 0:
                     available_models = _parse_pi_list_models(lm.stdout or "")
                     for item in available_models:
@@ -223,7 +224,7 @@ def verify_extraction_profile(
         acp_err = ""
         acp_matched = None
         if agent_found:
-            acp_caps, acp_err = probe_acp_capabilities(resolved_cmd, root, env_overrides)
+            acp_caps, acp_err = probe_acp_capabilities(resolved_cmd, cwd, env_overrides)
             if acp_caps is not None:
                 available_models = [m.to_dict() for m in acp_caps.models]
                 acp_matched = match_acp_model(acp_caps, model, provider)
@@ -265,7 +266,7 @@ def verify_extraction_profile(
             }
 
     # 4. System prompt & startup prompt injection preview
-    rendered_prompt = build_extraction_prompt(root / "<snapshot_dir>", prompt)
+    rendered_prompt = build_extraction_prompt(root / ".kb-cli" / "extract" / "<job_id>", prompt)
     if agent == "acp":
         sys_prefix = f"[System Prompt]\n{system_prompt}\n\n" if system_prompt else ""
         skill_section = build_acp_skill_section(skill_files)

@@ -98,7 +98,8 @@ def _write_mock_pi_script(path: Path, mode: str = "success") -> Path:
 import json, os, sys
 from pathlib import Path
 cwd = Path.cwd()
-primary = (cwd / "inputs" / "primary.md").read_text(encoding="utf-8").splitlines()
+snap = Path(os.environ["KB_EXTRACT_SNAPSHOT_DIR"])
+primary = (snap / "inputs" / "primary.md").read_text(encoding="utf-8").splitlines()
 quote = primary[0] if primary else "empty"
 cand = {
     "schema_version": "1.0",
@@ -116,15 +117,15 @@ print(json.dumps({"type": "result", "candidate": cand}), flush=True)
 """
     elif mode == "transient_then_ok":
         code = """#!/usr/bin/env python3
-import json, sys
+import json, os, sys
 from pathlib import Path
-cwd = Path.cwd()
-marker = cwd / ".attempt_marker"
+snap = Path(os.environ["KB_EXTRACT_SNAPSHOT_DIR"])
+marker = snap / ".attempt_marker"
 if not marker.exists():
     marker.write_text("1", encoding="utf-8")
     sys.stderr.write("temporary rate limit error")
     sys.exit(75)
-primary = (cwd / "inputs" / "primary.md").read_text(encoding="utf-8").splitlines()
+primary = (snap / "inputs" / "primary.md").read_text(encoding="utf-8").splitlines()
 quote = primary[0] if primary else "empty"
 cand = {
     "schema_version": "1.0",
@@ -722,10 +723,13 @@ def test_pi_list_content_message_update_coalescing_and_acp(tmp_path: Path) -> No
     mock_pi = tmp_path / "mock_pi_stream.py"
     mock_pi.write_text(
         """#!/usr/bin/env python3
-import json
+import json, os, sys
 from pathlib import Path
 
-snap = Path.cwd()
+snap = Path(os.environ["KB_EXTRACT_SNAPSHOT_DIR"])
+assert Path.cwd() == snap.parents[2] / "kb"
+assert str(snap / "inputs" / "manifest.json") in sys.argv[-1]
+assert str(snap / "candidate.json") in sys.argv[-1]
 lines = (snap / "inputs" / "primary.md").read_text(encoding="utf-8").splitlines()
 quote = next(ln for ln in lines if "Always verify" in ln)
 line_no = lines.index(quote) + 1
@@ -782,13 +786,19 @@ print(json.dumps({
     mock_pi_file = tmp_path / "mock_pi_outfile.py"
     mock_pi_file.write_text(
         """#!/usr/bin/env python3
-import json
+import json, os, sys
 from pathlib import Path
 
-snap = Path.cwd()
+snap = Path(os.environ["KB_EXTRACT_SNAPSHOT_DIR"])
+assert Path.cwd() == snap.parents[2] / "kb"
+prompt = sys.argv[-1]
+assert str(snap / "inputs" / "manifest.json") in prompt
+assert str(snap / "candidate.json") in prompt
 lines = (snap / "inputs" / "primary.md").read_text(encoding="utf-8").splitlines()
 quote = next(ln for ln in lines if "Always verify" in ln)
 line_no = lines.index(quote) + 1
+if "Validation failed" not in prompt:
+    quote = "WRONG QUOTE"
 cand = {
     "schema_version": "1.0",
     "items": [
@@ -809,6 +819,7 @@ print(json.dumps({"type": "message_end", "message": {"role": "assistant", "conte
     job_out = submit_job(ws, doc_id="doc-pi-list", rerun=True)
     res_out = process_one_job(ws, worker_id="w-outfile", pi_bin=str(mock_pi_file))
     assert res_out is not None and res_out["status"] == "succeeded", res_out
+    assert any(ev["event_type"] == "repair_requested" for ev in get_job_status(ws, job_out["job_id"])["events"])
 
     # 2. Mock ACP JSON-RPC 2.0 agent (initialize -> session/new -> session/update -> session/prompt)
     cfg_path = ws / "kb-cli.yaml"
@@ -827,6 +838,7 @@ print(json.dumps({"type": "message_end", "message": {"role": "assistant", "conte
     mock_acp.write_text(
         """#!/usr/bin/env python3
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -839,7 +851,8 @@ for raw in sys.stdin:
     elif method == "session/new":
         print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "sess-1"}}), flush=True)
     elif method == "session/prompt":
-        lines = (Path.cwd() / "inputs" / "primary.md").read_text(encoding="utf-8").splitlines()
+        snap = Path(os.environ["KB_EXTRACT_SNAPSHOT_DIR"])
+        lines = (snap / "inputs" / "primary.md").read_text(encoding="utf-8").splitlines()
         quote = next(ln for ln in lines if "Always verify" in ln)
         line_no = lines.index(quote) + 1
         cand = {
@@ -1012,9 +1025,10 @@ def test_acp_in_session_validation_repair(tmp_path: Path) -> None:
     mock_acp_repair = tmp_path / "mock_acp_repair.py"
     mock_acp_repair.write_text(
         """#!/usr/bin/env python3
-import json, sys
+import json, os, sys
 from pathlib import Path
 
+snap = Path(os.environ["KB_EXTRACT_SNAPSHOT_DIR"])
 prompt_count = 0
 for raw in sys.stdin:
     req = json.loads(raw)
@@ -1023,10 +1037,14 @@ for raw in sys.stdin:
     if method == "initialize":
         print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}}), flush=True)
     elif method == "session/new":
+        assert Path(req["params"]["cwd"]) == Path.cwd() == snap.parents[2] / "kb"
         print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "sess-repair"}}), flush=True)
     elif method == "session/prompt":
         prompt_count += 1
-        lines = (Path.cwd() / "inputs" / "primary.md").read_text(encoding="utf-8").splitlines()
+        text = req["params"]["prompt"][0]["text"]
+        assert str(snap / "inputs" / "manifest.json") in text
+        assert str(snap / "candidate.json") in text
+        lines = (snap / "inputs" / "primary.md").read_text(encoding="utf-8").splitlines()
         quote = next(ln for ln in lines if "Always verify" in ln)
         line_no = lines.index(quote) + 1
         if prompt_count == 1:
@@ -1042,7 +1060,7 @@ for raw in sys.stdin:
             }
         else:
             # Second turn in same session receives validation error and repairs it
-            assert "does not match" in req["params"]["prompt"][0]["text"]
+            assert "does not match" in text
             cand = {
                 "schema_version": "1.0",
                 "items": [{
@@ -1052,11 +1070,7 @@ for raw in sys.stdin:
                     "evidences": [{"input_id": "primary", "start_line": line_no, "end_line": line_no, "quote": quote}],
                 }],
             }
-        print(json.dumps({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {"sessionId": "sess-repair", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": json.dumps(cand)}}},
-        }), flush=True)
+        (snap / "candidate.json").write_text(json.dumps(cand), encoding="utf-8")
         print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
 """,
         encoding="utf-8",
@@ -1070,3 +1084,10 @@ for raw in sys.stdin:
     repair_evs = [ev for ev in st["events"] if ev["event_type"] == "repair_requested"]
     assert len(repair_evs) == 1
     assert "repair (1/2)" in repair_evs[0]["message"]
+
+    rerun = submit_job(ws, doc_id=doc_id, profile_id="acp-profile", rerun=True)
+    assert rerun["job_id"] != job["job_id"]
+    res = process_one_job(ws, worker_id="w-repair", pi_bin=str(mock_acp_repair))
+    assert res is not None and res["status"] == "succeeded", res
+    for task in (job, rerun):
+        assert (ws / ".kb-cli" / "extract" / task["job_id"] / "candidate.json").is_file()

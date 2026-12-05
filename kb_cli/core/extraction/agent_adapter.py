@@ -124,9 +124,12 @@ def build_extraction_prompt(snapshot_dir: Path, profile_prompt: str) -> str:
     return (
         f"{profile_prompt}\n\n"
         f"Snapshot directory: {snapshot_dir}\n"
-        f"Inputs manifest: inputs/manifest.json\n"
-        f"Input files: {', '.join(input_files)}\n"
-        "Write the final JSON to `candidate.json` in the snapshot directory (or output valid JSON directly) "
+        f"Inputs manifest: {manifest_path}\n"
+        f"Input files (relative to the snapshot directory): {', '.join(input_files)}\n"
+        "Use only the task's snapshot inputs and supplied skills. Resolve their task-relative paths from the snapshot directory.\n"
+        "Read the primary input and each listed reference together. Use the references to corroborate, "
+        "qualify, or challenge findings, and cite the inputs that support each finding.\n"
+        f"Write the final JSON to `{snapshot_dir / 'candidate.json'}` (or output valid JSON directly) "
         "with keys 'schema_version' and 'items' (each item having kind, title, content, evidences)."
     ).strip()
 
@@ -211,6 +214,7 @@ def run_pi_cli_agent(
     model: str,
     prompt: str,
     skill_files: list[Path],
+    cwd: Path | None = None,
     timeout_sec: int = 1800,
     agent_bin: str | None = None,
     provider: str = "",
@@ -223,9 +227,12 @@ def run_pi_cli_agent(
     on_heartbeat: Callable[[], None] | None = None,
     heartbeat_interval_sec: float = 15.0,
 ) -> AgentRunResult:
-    """Invoke Pi CLI in isolated snapshot cwd (with optional validation repair turns)."""
+    """Invoke Pi CLI with optional validation repair turns."""
+    snapshot_dir = snapshot_dir.resolve()
+    working_dir = cwd.resolve() if cwd is not None else snapshot_dir
     res = _run_pi_cli_once(
         snapshot_dir=snapshot_dir,
+        cwd=working_dir,
         model=model,
         full_prompt=build_extraction_prompt(snapshot_dir, prompt),
         skill_files=skill_files,
@@ -265,14 +272,15 @@ def run_pi_cli_agent(
                 f"Validation failed (repair attempt {repair_attempt}/{repair_attempt + repairs_left}):\n"
                 f"{err_msg}\n\n"
                 f"Previous candidate JSON:\n```json\n{json.dumps(res.candidate, ensure_ascii=False, indent=2)[:12000]}\n```\n\n"
-                "Please inspect the exact line numbers in the input files (e.g. `inputs/primary.md`), "
+                "Please inspect the exact line numbers in the snapshot inputs, "
                 "fix the failing items/evidences so every `quote` matches `start_line..end_line` verbatim, "
-                "and output the complete corrected JSON (and update `candidate.json` if used)."
+                "and output the complete corrected JSON."
             )
             res = _run_pi_cli_once(
                 snapshot_dir=snapshot_dir,
+                cwd=working_dir,
                 model=model,
-                full_prompt=repair_prompt,
+                full_prompt=build_extraction_prompt(snapshot_dir, repair_prompt),
                 skill_files=skill_files,
                 timeout_sec=timeout_sec,
                 agent_bin=agent_bin,
@@ -289,6 +297,7 @@ def run_pi_cli_agent(
 def _run_pi_cli_once(
     *,
     snapshot_dir: Path,
+    cwd: Path,
     model: str,
     full_prompt: str,
     skill_files: list[Path],
@@ -302,7 +311,7 @@ def _run_pi_cli_once(
     on_heartbeat: Callable[[], None] | None = None,
     heartbeat_interval_sec: float = 15.0,
 ) -> AgentRunResult:
-    """Invoke Pi CLI once in isolated snapshot cwd."""
+    """Invoke Pi CLI once."""
     raw_bin = agent_bin or os.environ.get("KB_PI_BIN") or "pi"
     resolved = resolve_agent_command(raw_bin)
     if resolved is None:
@@ -331,7 +340,7 @@ def _run_pi_cli_once(
 
     proc = subprocess.Popen(
         cmd,
-        cwd=str(snapshot_dir),
+        cwd=cwd,
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -452,6 +461,7 @@ def run_agent(
     model: str,
     prompt: str,
     skill_files: list[Path],
+    cwd: Path | None = None,
     timeout_sec: int = 1800,
     agent_bin: str | None = None,
     agent: str = "acp",
@@ -472,6 +482,7 @@ def run_agent(
 
         return run_acp_session(
             snapshot_dir=snapshot_dir,
+            cwd=cwd,
             model=model,
             prompt=prompt,
             skill_files=skill_files,
@@ -489,6 +500,7 @@ def run_agent(
     if kind == "pi":
         return run_pi_cli_agent(
             snapshot_dir=snapshot_dir,
+            cwd=cwd,
             model=model,
             prompt=prompt,
             skill_files=skill_files,

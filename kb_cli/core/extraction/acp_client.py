@@ -544,9 +544,9 @@ def _build_repair_prompt(error_msg: str, attempt: int, max_repairs: int) -> str:
     return (
         f"Validation failed (repair attempt {attempt}/{max_repairs}):\n"
         f"{error_msg}\n\n"
-        "Please inspect the exact line numbers in the input files (e.g. `inputs/primary.md`), "
+        "Please inspect the exact line numbers in the snapshot inputs, "
         "fix the failing items/evidences so every `quote` matches `start_line..end_line` verbatim, "
-        "and output the complete corrected JSON (and update `candidate.json` if used)."
+        "and output the complete corrected JSON."
     )
 
 
@@ -567,6 +567,7 @@ def run_acp_session(
     model: str,
     prompt: str,
     skill_files: list[Path],
+    cwd: Path | None = None,
     timeout_sec: int = 1800,
     acp_bin: str | None = None,
     provider: str = "",
@@ -589,6 +590,8 @@ def run_acp_session(
         )
     acp_cmd, _, acp_env_overrides = resolved
 
+    snapshot_dir = snapshot_dir.resolve()
+    working_dir = cwd.resolve() if cwd is not None else snapshot_dir
     env = os.environ.copy()
     env.update(acp_env_overrides)
     env["KB_EXTRACT_SNAPSHOT_DIR"] = str(snapshot_dir)
@@ -596,7 +599,7 @@ def run_acp_session(
 
     transport = _AcpJsonRpcTransport(
         acp_cmd,
-        cwd=snapshot_dir.resolve(),
+        cwd=working_dir,
         env=env,
         on_event=on_event,
         on_heartbeat=on_heartbeat,
@@ -611,7 +614,7 @@ def run_acp_session(
         )
         sess_res = transport.call(
             "session/new",
-            {"cwd": str(snapshot_dir.resolve()), "mcpServers": []},
+            {"cwd": str(working_dir), "mcpServers": []},
             min(30.0, float(timeout_sec)),
         )
         caps = parse_acp_session_capabilities(sess_res, agent_info=init_res.get("agentInfo") or {})
@@ -716,6 +719,7 @@ def run_acp_session(
             transport.chunks.clear()
             prev_mtime = _snapshot_candidate_mtime(snapshot_dir)
             repair_prompt = _build_repair_prompt(err_msg, repair_attempt, repair_attempt + repairs_left)
+            repair_prompt = build_extraction_prompt(snapshot_dir, repair_prompt)
             prompt_res = transport.call(
                 "session/prompt",
                 {"sessionId": caps.session_id, "prompt": [{"type": "text", "text": repair_prompt}]},

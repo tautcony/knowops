@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import signal
@@ -310,7 +311,7 @@ def process_one_job(
     if log_fn is not None:
         log_fn(f"[{worker_id}] Claimed job {job_id} (doc={job['doc_id']}, profile={job['profile_id']}, attempt={job['attempt']}/{job['max_attempts']})")
     lease_token = job["lease_token"]
-    sdir = Path(job["snapshot_dir"])
+    sdir = Path(job["snapshot_dir"]).resolve()
 
     try:
         profile_meta = json.loads((sdir / "profile.json").read_text(encoding="utf-8"))
@@ -638,6 +639,7 @@ def process_one_job(
         configured_provider = str(profile_meta.get("provider") or "")
         agent_res = run_agent(
             snapshot_dir=sdir,
+            cwd=root / "kb",
             model=configured_model,
             prompt=str(profile_meta.get("prompt") or ""),
             skill_files=skill_files,
@@ -946,6 +948,10 @@ def run_remote_worker(
     import httpx
 
     base_url = normalize_server_url(server_url)
+    cache_root = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    server_key = hashlib.sha256(base_url.encode("utf-8")).hexdigest()
+    agent_cwd = cache_root / "kb-cli" / "remote" / server_key / "kb"
+    agent_cwd.mkdir(parents=True, exist_ok=True)
     token = (auth_token or os.environ.get("KB_CLI_WEB_TOKEN") or "").strip()
     host_slug = local_host_slug()
     started_at = utc_now_iso()
@@ -1030,18 +1036,27 @@ def run_remote_worker(
 
                 try:
                     with tempfile.TemporaryDirectory(prefix=f"kb-worker-{job_id}-") as tmpdir:
-                        sdir = Path(tmpdir)
+                        sdir = Path(tmpdir).resolve()
+                        snapshot_files: dict[str, Path] = {}
                         for rel, text in (payload.get("snapshot_files") or {}).items():
                             dest = (sdir / rel).resolve()
-                            if sdir.resolve() not in dest.parents and dest != sdir.resolve():
+                            if sdir not in dest.parents:
                                 continue
                             dest.parent.mkdir(parents=True, exist_ok=True)
                             dest.write_text(text, encoding="utf-8")
+                            snapshot_files[rel] = dest
 
                         inputs_map = load_snapshot_inputs(sdir)
                         taxonomy = payload.get("taxonomy") or {}
                         profile_meta = payload.get("profile") or {}
-                        skill_files = list(payload.get("skill_files") or [])
+                        skill_paths = [
+                            f".agents/skills/{sid}/SKILL.md" for sid in (profile_meta.get("skills") or [])
+                        ]
+                        skill_files = [snapshot_files[rel] for rel in skill_paths if rel in snapshot_files]
+                        if not skill_files:
+                            skill_files = [
+                                snapshot_files[rel] for rel in (payload.get("skill_files") or []) if rel in snapshot_files
+                            ]
                         agent_name = str(payload.get("agent") or "pi")
                         resolved_bin_override = pi_bin or (str(profile_meta.get("agent_bin") or "").strip() or None)
                         configured_model = str(profile_meta.get("model") or "openai/gpt-4o-mini")
@@ -1062,6 +1077,7 @@ def run_remote_worker(
 
                         agent_res = run_agent(
                             snapshot_dir=sdir,
+                            cwd=agent_cwd,
                             model=configured_model,
                             prompt=str(profile_meta.get("prompt") or ""),
                             skill_files=skill_files,

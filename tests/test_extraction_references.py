@@ -89,10 +89,10 @@ def _doc_meta(ws: Path, doc_id: str) -> dict:
 def _write_mock_pi(path: Path, *, max_refs: int = 1) -> Path:
     """Mock pi agent that cites primary plus the first frozen reference."""
     code = f"""#!/usr/bin/env python3
-import json
+import json, os
 from pathlib import Path
 
-snap = Path.cwd()
+snap = Path(os.environ["KB_EXTRACT_SNAPSHOT_DIR"])
 manifest = json.loads((snap / "inputs" / "manifest.json").read_text(encoding="utf-8"))
 refs = [i for i in manifest.get("inputs") or [] if i.get("role") == "reference"]
 
