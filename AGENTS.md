@@ -10,7 +10,7 @@
 - Python 包名 `kb-cli`，入口 `kb_cli.cli:app`（Typer），版本 `kb_cli/__init__.py:__version__`。
 - 技术栈：Typer / FastAPI / sqlite3（裸 SQL，无 ORM）/ tree-sitter + sqlglot / Vue 3 + Vite + Naive UI + Monaco。
 - 已建 `.venv` + `uv.lock`。**统一用 `uv run ...`**，不要直接 `python`，避免解释器与依赖错位。
-- CI 在 `.github/workflows/ci.yml`：pytest（3.10 / 3.12）+ 前端 `npm run build`（含 `vue-tsc`）+ wheel 打包校验。
+- CI 在 `.github/workflows/ci.yml`：pytest（3.12）+ 前端 `npm run build`（含 `vue-tsc`）+ wheel 打包校验。
   本地没有 ruff/mypy 配置，**提交前仍必须自己跑 pytest**（CI 只做兜底）。
 - 文件锁基于 `fcntl`（`kb_cli/core/lock.py`），因此运行时是 **macOS / Linux**；不要假设 Windows 可用。
 - 本仓库自身也被当作 kb-cli 工作区使用：根目录存在 `kb/`、`.kb-cli/`、`kb-cli.yaml`，它们都已被 `.gitignore` 忽略。
