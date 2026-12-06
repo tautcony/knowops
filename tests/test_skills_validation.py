@@ -143,6 +143,12 @@ def test_agent_skill_path_points_to_packaged_directory() -> None:
     assert (REPO_ROOT / "skills" / "agent").samefile(PACKAGED_SKILLS / "agent")
 
 
+def test_taxonomy_contract_copies_match_packaged_resource() -> None:
+    canonical = (REPO_ROOT / "kb_cli" / "resources" / "contracts" / "taxonomy.yaml").read_bytes()
+    assert (REPO_ROOT / "rules" / "taxonomy.yaml").read_bytes() == canonical
+    assert (REPO_ROOT / "doc" / "contracts" / "taxonomy.yaml").read_bytes() == canonical
+
+
 @pytest.mark.parametrize("name", ["extract-project-knowledge", "verify-source-evidence"])
 def test_extraction_skill_frontmatter(name: str) -> None:
     frontmatter, _ = _parse_skill(PACKAGED_SKILLS / "extraction" / name / "SKILL.md")

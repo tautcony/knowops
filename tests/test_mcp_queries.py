@@ -10,10 +10,13 @@ from typing import Any
 
 import pytest
 import yaml
+from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
 from kb_cli.cli import app
+from kb_cli.core.db import open_index_db
 from kb_cli.core.doc_utils import sha256_file
+from kb_cli.web.app import create_app
 
 runner = CliRunner()
 
@@ -96,12 +99,38 @@ def test_mcp_tools_match_cli_over_stdio(workspace: Path) -> None:
     hit = _cli(workspace, "search", "--", "-trace-marker")["data"]["hits"][0]
     doc_id = hit["doc_id"]
     revision = hit["revision"]
+    code_doc = _cli(workspace, "browse", "--category", "code")["data"]["docs"][0]["doc_id"]
+    with TestClient(create_app(workspace)) as http:
+        added = http.post("/api/knowledge/edges", json={
+            "source_doc_id": doc_id,
+            "target_doc_id": code_doc,
+            "predicate": "depends_on",
+            "action": "add",
+            "expected_revision": revision,
+        })
+        assert added.status_code == 200, added.text
+        rejected = http.post("/api/knowledge/edges", json={
+            "edge_id": added.json()["edge_id"],
+            "predicate": "depends_on",
+            "action": "reject",
+            "expected_revision": added.json()["revision"],
+            "reason": "MCP fixture rejection",
+        })
+        assert rejected.status_code == 200, rejected.text
+        revision = http.get(f"/api/docs/{doc_id}").json()["meta"]["governance"]["revision"]
     cases = [
         ("kb_browse", {"category": "code", "include_symbols": True}, ["browse", "--category", "code", "--include-symbols"], 0),
         ("kb_search", {"query": "-trace-marker", "top_k": 2}, ["search", "--top-k", "2", "--", "-trace-marker"], 0),
         ("kb_graph", {"node_id": f"doc:{doc_id}"}, ["graph", f"doc:{doc_id}"], 0),
+        ("kb_graph", {"node_id": f"doc:{doc_id}", "origins": "metadata"}, ["graph", f"doc:{doc_id}", "--origin", "metadata"], 0),
+        # An unknown enum is an error, never an empty graph, over MCP as well.
+        ("kb_graph", {"node_id": f"doc:{doc_id}", "direction": "sideways"}, ["graph", f"doc:{doc_id}", "--direction", "sideways"], 1),
+        # A path query hit its budget of one path: the code document declares a single symbol.
+        ("kb_graph", {"node_id": f"doc:{code_doc}", "depth": 2, "budget": 1}, ["graph", f"doc:{code_doc}", "--depth", "2", "--budget", "1"], 0),
         ("kb_fetch", {"doc_id": doc_id, "revision": revision, "lines": "1-2"}, ["fetch", doc_id, "--revision", str(revision), "--lines", "1-2"], 0),
         ("kb_expand", {"doc_id": doc_id, "direction": "in"}, ["expand", doc_id, "--direction", "in"], 0),
+        ("kb_expand", {"doc_id": doc_id, "direction": "out"}, ["expand", doc_id, "--direction", "out"], 0),
+        ("kb_expand", {"doc_id": doc_id, "direction": "out", "include_rejected": True}, ["expand", doc_id, "--direction", "out", "--include-rejected"], 0),
         ("kb_codegraph", {"query": "probe", "lang": "python"}, ["codegraph", "probe", "--lang", "python"], 0),
         ("kb_tags_list", {}, ["tags", "list"], 0),
         ("kb_tags_facets", {"exclude_needs_review": True}, ["tags", "facets", "--exclude-needs-review"], 0),
@@ -135,8 +164,45 @@ def test_mcp_tools_match_cli_over_stdio(workspace: Path) -> None:
                     assert result.structuredContent == expected
                     assert json.loads(result.content[0].text) == expected
 
+                paths = await client.call_tool("kb_graph", {"node_id": f"doc:{code_doc}", "depth": 2, "budget": 1})
+                assert paths.structuredContent["data"]["truncated"] is True
+                assert [len(path["edges"]) for path in paths.structuredContent["data"]["paths"]] == [1]
+
                 override = await client.call_tool("kb_browse", {"root_opt": str(workspace.parent)})
                 assert override.isError
                 assert "Additional properties" in override.content[0].text
+
+    anyio.run(check)
+
+
+def test_mcp_graph_reports_pending_legacy_projection(workspace: Path) -> None:
+    pytest.importorskip("mcp")
+    import anyio
+    from fastapi.testclient import TestClient
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    doc_id = _cli(workspace, "browse")["data"]["docs"][0]["doc_id"]
+    index_path = workspace / "kb" / "index" / "index.sqlite"
+    with sqlite3.connect(index_path) as conn:
+        conn.execute("DROP TABLE graph_evidence")
+        conn.execute("DROP TABLE graph_edges")
+        conn.execute("DROP TABLE graph_nodes")
+        conn.execute("DELETE FROM index_meta WHERE key='graph_projection_state'")
+
+    # Document detail performs the supported exclusive schema migration, leaving the projection pending.
+    with TestClient(create_app(workspace)) as http:
+        assert http.get(f"/api/docs/{doc_id}").status_code == 200
+    params = StdioServerParameters(command=sys.executable, args=["-m", "kb_cli.cli", "--root", str(workspace), "mcp"])
+
+    async def check() -> None:
+        with anyio.fail_after(30):
+            async with stdio_client(params) as streams, ClientSession(*streams) as client:
+                await client.initialize()
+                result = await client.call_tool("kb_graph", {"node_id": f"doc:{doc_id}"})
+                assert result.isError
+                payload = json.loads(result.content[0].text)
+                assert payload["errors"][0]["code"] == "GRAPH_PROJECTION_PENDING"
+                assert "kb-cli index" in payload["errors"][0]["message"]
 
     anyio.run(check)

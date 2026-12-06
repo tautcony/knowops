@@ -140,6 +140,15 @@ const pagedSources = computed(() => {
   return filteredSources.value.slice(start, start + pageSize.value)
 })
 
+watch(
+  () => filteredSources.value.length,
+  (count) => {
+    const lastPage = Math.max(1, Math.ceil(count / pageSize.value))
+    if (page.value > lastPage) page.value = lastPage
+  },
+  { flush: 'sync' },
+)
+
 function onPageSizeChange(size: number) {
   pageSize.value = size
   page.value = 1

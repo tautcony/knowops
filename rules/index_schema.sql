@@ -99,7 +99,7 @@ CREATE TABLE IF NOT EXISTS doc_relations (
 
 CREATE INDEX IF NOT EXISTS idx_rel_target ON doc_relations(target_doc_id);
 
--- Unified knowledge graph projection (derived from kb/docs, code_edges, and .kb-cli/edge-reviews.json).
+-- Unified knowledge graph projection (derived from kb/docs, code_edges, and kb/edge-reviews.json).
 CREATE TABLE IF NOT EXISTS graph_nodes (
     node_id          TEXT PRIMARY KEY,
     node_type        TEXT NOT NULL,

@@ -1,127 +1,66 @@
-# 版本化知识图谱设计
+# Relationship Graph Design
 
 ## Context
 
-**目标模型。知识库的一次发布既描述知识对象本身，也描述对象之间经证据支持的关系。节点与边都应有稳定身份、独立版本和可追溯的变更。图谱、检索、影响分析和 Agent 引用应读取同一份发布视图。**
+The current implementation combines document relations, Markdown links, CodeGraph edges, extraction evidence, and editorial decisions in a SQLite graph projection. The projection is derived from committed workspace content and can be rebuilt. The canonical review map is `kb/edge-reviews.json`; an older `.kb-cli/edge-reviews.json` map is read until the first index or review write migrates it.
 
-当前仓库已有文档的 `doc_id`、修订号、基础内容指纹，CodeGraph 有符号与调用点，提炼记录已保存实际引用及其指纹。这些都是可用的身份与证据基础。限制在于 `doc_relations` 每个端点与类型组合只保存一行，手工关系会遮住同一条正文引用，SQLite 重建后无法还原曾经存在的关系或是谁撤销了它。图谱对调用点聚合也只服务当前展示。
+## Goals and Non-Goals
 
-文件优先、SQLite 可重建、人工治理记录可追溯、未脱敏原件隔离，是设计约束。现行索引表、页面筛选字段和生产者各自的临时数据结构都可以调整。
+**Goals**
 
-## Goals / Non-Goals
+- Give nodes and directed edges stable IDs across index refreshes.
+- Preserve evidence from multiple origins on the same semantic edge.
+- Apply one current review decision consistently across supported query surfaces.
+- Make review decisions shared across Git clones and durable across index rebuilds.
+- Keep read-only queries on the existing SQLite projection.
 
-- 为知识节点、关系、证据和治理决定提供可定位、可版本化、可查询的数据模型。
-- 让现况查询、历史查询和带证据路径的检索遵循同一套类型、可见性和生效规则。
-- 首个交付闭环覆盖文档、正文链接和人工治理。CodeGraph、实体及已发布提炼证据按同一契约接入。
-- 本地文件和 SQLite 承载首版。全文继续使用现有按路径检索，存储选型根据可复现的负载测量再调整。
+**Non-goals**
 
-## Decisions
+- Store a sequence of prior review events or previous edge states.
+- Provide publication IDs, history comparison, or historical body lookup.
+- Add a type registry or a general multi-user identity system.
 
-### 1. 对象、关系、证据和决定
+## Data Model
 
-```mermaid
-flowchart LR
-    A["知识节点 A"] -->|"有向关系"| B["知识节点 B"]
-    E["一个或多个版本化证据"] --> R["关系的生效与历史视图"]
-    G["带操作者的审核、修订或撤销"] --> R
-    R --> X["节点邻接版本与影响范围"]
-    R --> Q["关系检索 · 文档检索 · 引用 · 图谱"]
-```
-
-| 对象 | 身份 | 最小内容 |
+| Object | Current identity or source | Stored data |
 |---|---|---|
-| 节点 | 稳定的 `node_id`，类型与命名空间下的自然键负责解析 | 类型、展示名、别名、当前版本、内容指纹、责任人、状态、可引用的位置 |
-| 关系 | `edge_id` 由规范化的起点、谓词、终点及类型声明的身份上下文确定 | 方向、类型、作用域、当前关系版本、生效状态、当前证据和人工决定的引用 |
-| 证据 | `evidence_id` 标识一个来源中的证据位置，`evidence_revision` 标识该位置的观测版本 | 来源类型、生产者和版本、源文档或代码版本、定位、记录时间、解析或核验结果 |
-| 变更记录 | 发布内的稳定事件 ID，关联节点或边的前后版本 | 操作、操作者、UTC 时间、原因与改变的字段。删除以撤销或退役记录表达 |
+| Document node | Existing `doc_id` | Current indexed metadata and content revision |
+| Code symbol node | Existing `symbol_id` | Current symbol definition and source location |
+| Entity node | Existing source-scoped entity identity | Current entity evidence and provenance |
+| Directed edge | Stable ID derived from source node, predicate, and target node | Current resolution, review, and effective states |
+| Evidence | Stable evidence ID based on producer, origin, source version, and locator | Current evidence content, origin, producer, locator, and any known timestamp |
+| Manual decision | Canonical `kb/edge-reviews.json`, keyed by edge ID | Latest review state, actor, timestamp, and optional reason |
 
-同一条边可以同时由正文链接、人工说明和解析器结果支持。当前投影合并同一语义的边，保留各自证据。撤回人工证据会重新计算剩余证据的生效状态。人工驳回整条关系则持久生效，直到有操作者重新标记为已审阅。已审阅是边级状态；生产者更新证据时保留该状态，同时记录新的证据版本。
+`graph_nodes`, `graph_edges`, and `graph_evidence` are derived tables in `kb/index/index.sqlite`. Document and Markdown relations come from `kb/docs`; CodeGraph evidence comes from the indexed code sources; current manual decisions come from the canonical review file. The same semantic edge can retain evidence from Markdown, metadata, CodeGraph, extraction, or entities.
 
-例如边详情显示「需求 A → 引用 → 设计 B，关系版本 4」。证据区列出需求 A 第 12 行与第 38 行的两个链接，两者各自固定到同一正文版本。编辑记录显示一位编辑者在发布 17 撤回了自己添加的说明，原说明仍可查。关系继续生效，需求 A 与设计 B 的邻接记录均显示这次变更。
+The manual decision map stores the latest decision for each edge. It is not an event log. `actor`, `updated_at`, and `reason` describe that current decision. Old decisions with unknown identity or time remain unknown; indexing does not invent attribution.
 
-#### 节点身份
+## Review File and Migration
 
-- 文档沿用 `doc_id`。已确认的移动或重命名迁移定位和别名，保留身份。章节和行号默认作为证据锚点，独立编址、治理和引用的章节才注册为节点。
-- 代码符号使用仓库、语言、符号类型和解析器确认的限定签名。提交 SHA、文件路径和行列是版本定位。能确证是同一对象的迁移可登记别名或身份迁移。签名语义变化会产生新身份，旧节点可以用 `supersedes` 追溯。
-- 接口、数据表和配置项在存在可消歧的命名空间后入图。例如接口用系统、HTTP 方法和路由，表用数据源、schema 和表名，配置键用应用、配置命名空间和键。全文提到的术语仍可作为检索线索。
-- 同名对象或路径对应多个拆分文档时，记录候选和原始定位。候选消歧前只可在诊断或审核界面查询。
+- New workspaces use `kb/edge-reviews.json`, which is shared knowledge-base content and is not excluded by the generated ignore rules.
+- Reads use the canonical file when it exists. Otherwise, reads may use a valid legacy `.kb-cli/edge-reviews.json` without modifying either path.
+- The first index or review write runs under the existing exclusive workspace lock. It atomically writes the valid legacy map to the canonical path before removing the old path. If both paths exist, canonical wins and legacy remains untouched.
+- Corrupt canonical data remains authoritative and blocks review writes with `EDGE_REVIEWS_CORRUPT`. Corrupt legacy data is not migrated or overwritten. Read-side indexing can continue with a warning. A write refusal copies the corrupt bytes to `.kb-cli/edge-reviews.corrupt.json` when possible.
+- Index projection reads through `read_edge_reviews`; the reader itself does not acquire a workspace lock because indexing and writes already own the exclusive lock. Direct Web fallback reads acquire a shared workspace lock.
 
-#### 关系类型注册表
+## State and Writes
 
-每个类型声明起点和终点类型、语义方向、合法上下文、校验规则及可用于哪些检索动作。类型和方向是查询语义，来源是证据属性。
+New resolved edges use review state `draft`. Draft edges with valid endpoints remain queryable and traversable. Manual review can confirm or reject an edge; rejection hides it from default graph, `expand`, relationship-constrained search, document details, and the canvas. Explicit include-rejected options expose the current rejected decision and reason.
 
-| 类型 | 示例方向 | 证据与使用 |
-|---|---|---|
-| `references` | 文档 → 文档 | 正文 href 或人工证据。可沿引用找上下文 |
-| `declares` | 代码文档 → 符号 | 解析器的声明坐标。可从文档进入代码 |
-| `calls` | 调用符号 → 被调符号 | AST 调用点及消歧结果。可查调用链 |
-| `reads_table`、`writes_table` | 符号 → 数据表 | SQL 或解析器证据。可查数据影响 |
-| `implements`、`depends_on` | 实现 → 规范、依赖方 → 被依赖方 | 类型认可的声明、规则或审核证据。可按明确语义做影响检索 |
+Document-sourced writes use the source document's `governance.revision` as their expected version. Non-document sources have no document revision to compare. Review changes update the shared decision map under the workspace lock; SQLite is then refreshed from workspace content. Rebuilding the index keeps the same edge IDs and current decision metadata.
 
-入边查询使用同一条边的反向观察视角。对称类型在确有需求时定义唯一的端点排序。关系改类型或换端点时撤销旧边并创建新边，审计记录连接两者。版本号和章节锚点默认是证据定位。只有注册类型明确要求区分环境或发布范围时，上下文才参与边的身份。
+## Query Surfaces
 
-### 2. 三种状态与三种时间
+- CLI `graph` and Web/MCP graph APIs query edges and bounded paths from the SQLite projection. Edge results can filter by direction, predicate, origin, review/effective state, actor, and known `updated_at` bounds.
+- CLI `search --related-to` and the Web search API use relationship conditions to scope candidates. Each matching hit can include its `relationship_paths`; responses also expose degraded-source information.
+- `expand` and document details return stored document relations. Rejected rows are hidden by default and can be requested explicitly.
+- The graph canvas and evidence panel use the same current projection while retaining CodeGraph display behavior.
 
-- **证据解析**记录 `resolved`、`unresolved` 或 `ambiguous`，并保存可定位的原因。明确指向同一文档的多处链接各有证据，图谱仍显示同一条边。
-- **审核状态**新边默认为 `draft`，通过一次可选操作标记为 `confirmed`。默认开启的 `graph.allow_draft_unlock` 只控制能否执行该操作。关闭时边仍可见、可用、可查。旧元数据中已确认的边继续保留已确认状态。
-- **解析与生效状态**分别记录 `resolved` / `unresolved` / `ambiguous` 和当前是否可遍历。有效端点及已解析证据足以让边在 `draft` 时参与默认查询；审核是独立信息，不是启用边的前置条件。驳回事件可隐藏边，未解析目标按需检查。生产者执行失败会保留上次成功发布并标记数据源降级，成功扫描确认的删除才撤销证据。
+There is no publication filter. A `null` graph `updated_at` is unknown and does not match a time bound. Time filters apply to edges; path-mode CLI validation accepts the same timestamp syntax, but path traversal does not filter by time.
 
-| 维度 | 定义 |
-|---|---|
-| `source_occurred_at` | 来源能够证明的发生时间，例如 Git 提交时间，缺失时为空 |
-| `recorded_at`、`updated_at` | 知识库记录一次变化的时间，以及节点或边最近一次有意义变更的时间 |
-| `valid_from`、`valid_to` | 类型支持且证据明确给出的业务生效区间。发布时间只回答知识库在何时知道这件事 |
+## Risks and Trade-offs
 
-同一份输入重跑或重建索引保留原有记录时间与版本。每条边分别展示证据最后变化、人工最后编辑和最近复核。人工记录包含 `actor_id`、`actor_kind`、身份来源和操作原因。Web 共用令牌只足以归因到凭据对应的工作区主体。CLI 的本机帐号和 Git 声明作者按各自身份来源标注，个人编辑身份来自可验证主体。历史缺失身份返回未知。
-
-### 3. 一次变更如何反映到两端
-
-| 对象 | 版本规则 | 可见变化 |
-|---|---|---|
-| 节点 | `content_revision` 标识自身内容或元数据，`adjacency_revision` 标识直接关联视图 | 节点详情能分别显示正文更新与关系更新，以及增加、撤销、待复核的边 |
-| 边 | `edge_revision` 随有效证据集合、语义属性或治理决定变化 | 边详情显示前后值、受影响端点及新旧证据。证据锚点也能按自己的版本回查 |
-| 发布 | `publication_id` 钉住相容的节点、边、证据和正文版本 | 文档检索、路径查询、图谱和引用取同一发布。历史查询可固定在旧发布 |
-
-更新证据时先按具体生产者与来源范围比较前后集合，再重算涉及的边和入出端点。标题或路径变更更新节点定位，已验证的稳定身份可以维持边。目标失效会给出关系何时和为何失效。另一条独立证据仍有效时，保留关系并更新证据集合。影响传播沿明确可传播的关系类型进行，有方向与深度上限。节点邻接版本变化保留现有文档 revision 的含义，提炼任务仍依据实际引用的版本与指纹判断新鲜度。
-
-### 4. 文件真源与发布边界
-
-- 当前 `kb/docs/` 保留正文与元数据编辑入口。`kb/knowledge/` 保存内容寻址的节点和边 JSON 对象、引用对象的发布清单、版本化证据、人工决定，以及独立实体的身份登记。发布清单引用父发布和本次变更，旧的 schema-v1 完整快照仍可读取。脱敏 Markdown 正文按 SHA-256 去重保存，证据定位引用该对象；只读内容接口可按哈希回查早期正文。
-- Markdown 生产者以单篇已提交基础正文为刷新范围，CodeGraph 以已成功解析的仓库版本及作用域为范围。提炼引用只有采用后才进入相应证据集合，候选独立保留。历史仅读取可核查的脱敏版本和锚点。历史材料删减或导入不完整时返回版本不可用或定位丢失。
-- 沿用工作区独占锁。先准备并验证正文版本、证据与人工决定，再以原子替换提交发布指针。SQLite 投影在事务中写入对应发布 ID，并导出同代目录。读路径校验发布与投影代际相符。崩溃重跑以发布清单和幂等事件 ID 恢复，读取完整旧版或新版，或报告索引同步中。
-- SQLite 提供当前节点、边、证据、待解析目标、变更倒排和可选历史检查点，正文从去重后的脱敏内容对象回查。HEAD 读路径只验证清单与引用对象存在，并要求 SQLite 指向同一发布；历史查询按需装载并校验对象。版本化关系查询逻辑先用同一投影实现，文档图谱和 CodeGraph 的原有接口按实际消费者分批接入。提炼任务库继续保存任务及执行状态。
-
-### 5. 关系检索是查询入口
-
-CLI、Web、Agent 共用一套只读查询模型。下列为查询语义，命令参数和 HTTP 编码可在接口设计阶段定型。
-
-| 查询 | 支持条件 | 结果 |
-|---|---|---|
-| 找边及其历史 | 边类型、源或目标节点及方向、来源、审核与生效状态、编辑者、更新时间、作用域、发布版本 | 边版本、证据列表或数量、编辑记录与可解析定位 |
-| 沿关系找知识 | 起始节点、节点类型和标签、每一跳类型与方向、深度、来源及状态 | 可解释的有向路径，每跳边 ID、版本与支持证据，可连接文档和代码对象 |
-| 用关系筛选全文 | 例如“引用这份规范，且正文含权限校验”，或“实现这份规范，调用链写入某表的文档” | 先用边与节点条件选候选，再定向查正文。命中带文本定位和满足的关系路径 |
-| 查询变更影响 | 时间区间或两个发布、节点或边类型、责任人或编辑者、方向与范围 | 新增、撤销、变更或待复核的边，两端节点和最短证据路径 |
-
-- 证据来源筛选检查符合条件的实际证据，编辑者专指治理变更的操作者。端点状态、关系有效性、数据源降级及索引发布在同一读视图中判断。
-- SQLite 邻接索引分别覆盖起点与终点加类型；来源、变更时间、操作者和端点倒排按实际查询建立。路径查询用有限深度和扇出并报告截断，检测环路。排序以明确匹配和有效证据优先，再看路径长度与全文相关度，最后用稳定 ID 破同分。重复证据保留可追溯性，排名按关系去重。
-- 节点、边历史和证据路径的结果带稳定游标和 `publication_id`。Web 的编辑按钮来自 API 返回的可执行动作。人工写请求校验期望的节点或边版本，说明变更原因并记录操作者。移除同一条边的人工证据后，调用方读取重新计算的投影。
-
-## Risks / Trade-offs
-
-| 路线 | 优点与成本 | 取舍 |
-|---|---|---|
-| 现表扩列 | 能快速显示来源、时间、备注。单行投影依然覆盖多份证据，历史与检索会逐入口补齐 | 用于短期兼容展示 |
-| 全量一次切换 | 直接实施完整模型、查询和审计。要求同时迁移文档、CodeGraph、提炼与各入口 | 作为目标模型，不采用一次切换 |
-| 按完整生命周期分阶段切换 | 先让两种关系来源经历统一写入、复核、检索、变更与重建。后续接入复用同一契约 | 推荐 |
-
-从旧索引迁移时，以文档元数据中的人工关系与已提交正文、解析坐标为准，能够重算的来源重新生成证据。历史作者、历史时间与已不可用的源版本保持未知。旧 `doc_relations` 的单行覆盖语义与图谱本地拼接更新逻辑随着新投影接管退出。查询入口的兼容由已经公开的 CLI 和 API 契约决定。
-
-**第一条竖切验证。** 文档 A 从两处引用 B，人工再补一条理由，形成一条边和多份证据。随后固定发布版本、编辑说明、撤回人工证据、移除一处正文引用，再用类型与来源筛选路径、用编辑者和时间查历史。删除 SQLite 后，仅靠工作区脱敏的版本化真源重建，边 ID、节点邻接版本、操作者和历史结果一致。第二条验证用“需求 → 实现符号 → 写入表”量化现有 CodeGraph 解析的接入覆盖与路径查询质量。
-
-**推翻条件。** 如果首条竖切不能用文件真源重建同一份边与历史，先修正身份或发布协议。若抽样发现同一规范化三元组在常见业务查询中对应多个独立事实，应先确定哪些上下文属于身份，再扩展类型。若代表性工作区的有界路径查询无法满足交互预算，则用抽样基线和十倍规模测量迭代投影和存储，避免在未验证语义前绑定数据库。
-
-**首个长期承诺。** 先冻结对外可引用的节点、边与发布身份，以及历史重建边界。字段命名和物理布局可在原型证明后定稿。对目标模型判断较高，身份消歧的真实覆盖、历史体积和查询性能仍需用代表性工作区验证。
-
-### 原型测量（2026-12-05）
-
-使用临时工作区和复制的仓库设计文档、Python 检索、流水线与提炼模块测量，不读取仓库忽略的实际 `kb/` 工作区：12 篇、120 篇合成文档导入分别为 0.31 秒和 2.55 秒，3 跳查询中位数分别为 11.3 毫秒和 15.3 毫秒，版本发布文件分别为 41.0 KiB 和 471.9 KiB。包含 38 篇文档、249 个符号的混合样本导入为 1.69 秒，3 跳查询中位数为 24.8 毫秒；密集节点在 500 个扩展预算内返回 75 条路径并标记截断，完整发布 JSON 为 1,824.4 KiB。数据是可复现的本地设计样本，不代表生产工作区。完整快照体积是已知限制；获得真实工作区规模测量后再评估内容寻址增量发布，避免凭推测引入额外存储层。
+- A Git merge conflict in `kb/edge-reviews.json` needs manual resolution. There is no automatic conflict protocol for two clones editing the same edge.
+- A corrupt merge is preserved and blocks writes rather than silently discarding decisions.
+- Old indexes can be missing the graph projection. They report `GRAPH_PROJECTION_PENDING` for graph queries until `kb-cli index` rebuilds it; document details and `/api/graph` retain their documented pending-window fallbacks.
+- Historical review events and prior graph states are deliberately deferred. Rebuild restores the current map and projection, not a history that was never stored.

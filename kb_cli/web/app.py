@@ -26,11 +26,12 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 def _status_for_kb_error(exc: KBError) -> int:
     code = exc.code.upper()
-    if code in ("INDEX_REBUILDING", "INDEX_REFRESH_PENDING"):
+    if code in ("INDEX_REBUILDING", "INDEX_REFRESH_PENDING", "GRAPH_PROJECTION_PENDING"):
         return 503
     if "NOT_FOUND" in code:
         return 404
-    if "CONFLICT" in code:
+    # A damaged decision store conflicts with the write just like a stale revision.
+    if "CONFLICT" in code or code == "EDGE_REVIEWS_CORRUPT":
         return 409
     if code in ("INDEX_NOT_READY", "CODEGRAPH_NOT_READY", "NO_PROPOSED_CHANGES", "INVALID_ARGUMENTS", "INVALID_STATUS", "INVALID_MODE", "PLAINTEXT_SECRET_FORBIDDEN"):
         return 400

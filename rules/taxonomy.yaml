@@ -1,4 +1,4 @@
-# KnowOps Lite 分类体系与解析器预留配置（6 大类 × 25 场景）
+# KnowOps Lite 分类体系与解析器预留配置（6 大类 × 29 场景）
 version: "1.1"
 
 categories:
@@ -101,187 +101,104 @@ categories:
         label: "总体架构图"
         parser: "doc_diagram"
         parsers:
-          - formats:
-              - .png
-              - .jpg
-              - .jpeg
-              - .svg
-              - .drawio
-              - .puml
-              - .mmd
-              - .mermaid
-            parser: doc_diagram
-          - formats:
-              - .md
-              - .txt
-            parser: text
+          - formats: [".png", ".jpg", ".jpeg", ".svg", ".drawio", ".puml", ".mmd", ".mermaid"]
+            parser: "doc_diagram"
+          - formats: [".md", ".txt"]
+            parser: "text"
         template: "templates/doc_product.md"
-        default_source_types:
-          - local_dir
-          - upload
+        default_source_types: ["local_dir", "upload"]
         default_tag_type: "product_doc"
         default_tags: ["role:dev", "stage:design", "domain:product"]
       deployment_arch:
         label: "部署架构图"
         parser: "doc_diagram"
         parsers:
-          - formats:
-              - .png
-              - .jpg
-              - .jpeg
-              - .svg
-              - .drawio
-              - .puml
-              - .mmd
-              - .mermaid
-            parser: doc_diagram
-          - formats:
-              - .md
-              - .txt
-            parser: text
+          - formats: [".png", ".jpg", ".jpeg", ".svg", ".drawio", ".puml", ".mmd", ".mermaid"]
+            parser: "doc_diagram"
+          - formats: [".md", ".txt"]
+            parser: "text"
         template: "templates/doc_product.md"
-        default_source_types:
-          - local_dir
-          - upload
+        default_source_types: ["local_dir", "upload"]
         default_tag_type: "product_doc"
         default_tags: ["role:ops", "stage:design", "ops:deploy", "domain:product"]
       data_dictionary:
         label: "数据字典"
         parser: "doc_table"
         parsers:
-          - formats:
-              - .xlsx
-              - .xlsm
-              - .csv
-            parser: doc_table
-          - formats:
-              - .md
-              - .txt
-            parser: text
+          - formats: [".xlsx", ".xlsm", ".csv"]
+            parser: "doc_table"
+          - formats: [".md", ".txt"]
+            parser: "text"
         template: "templates/doc_product.md"
-        default_source_types:
-          - local_dir
-          - upload
-          - git
+        default_source_types: ["local_dir", "upload", "git"]
         default_tag_type: "product_doc"
         default_tags: ["role:req", "req:data_model", "domain:data"]
       core_data_flow:
         label: "核心数据流向图"
         parser: "doc_diagram"
         parsers:
-          - formats:
-              - .png
-              - .jpg
-              - .jpeg
-              - .svg
-              - .drawio
-              - .puml
-              - .mmd
-              - .mermaid
-            parser: doc_diagram
-          - formats:
-              - .md
-              - .txt
-            parser: text
+          - formats: [".png", ".jpg", ".jpeg", ".svg", ".drawio", ".puml", ".mmd", ".mermaid"]
+            parser: "doc_diagram"
+          - formats: [".md", ".txt"]
+            parser: "text"
         template: "templates/doc_product.md"
-        default_source_types:
-          - local_dir
-          - upload
+        default_source_types: ["local_dir", "upload"]
         default_tag_type: "product_doc"
         default_tags: ["role:req", "req:data_model", "domain:data"]
       online_api:
         label: "联机接口定义"
         parser: "doc_api"
         parsers:
-          - formats:
-              - .json
-              - .yaml
-              - .yml
-              - .md
-              - .txt
-              - .csv
-            parser: doc_api
+          - formats: [".json", ".yaml", ".yml", ".md", ".txt", ".csv"]
+            parser: "doc_api"
         template: "templates/doc_product.md"
-        default_source_types:
-          - git
-          - local_dir
-          - upload
+        default_source_types: ["git", "local_dir", "upload"]
         default_tag_type: "product_doc"
         default_tags: ["role:req", "req:interface_contract", "domain:product"]
       batch_api:
         label: "批量接口定义"
         parser: "doc_api"
         parsers:
-          - formats:
-              - .json
-              - .yaml
-              - .yml
-              - .md
-              - .txt
-              - .csv
-            parser: doc_api
+          - formats: [".json", ".yaml", ".yml", ".md", ".txt", ".csv"]
+            parser: "doc_api"
         template: "templates/doc_product.md"
-        default_source_types:
-          - git
-          - local_dir
-          - upload
+        default_source_types: ["git", "local_dir", "upload"]
         default_tag_type: "product_doc"
         default_tags: ["role:req", "req:interface_contract", "domain:product"]
       requirement_spec:
         label: "需求说明书"
         parser: "doc_office"
         parsers:
-          - formats:
-              - .docx
-              - .pdf
-            parser: doc_office
-          - formats:
-              - .md
-              - .txt
-            parser: text
+          - formats: [".docx", ".pdf"]
+            parser: "doc_office"
+          - formats: [".md", ".txt"]
+            parser: "text"
         template: "templates/doc_product.md"
-        default_source_types:
-          - local_dir
-          - upload
+        default_source_types: ["local_dir", "upload"]
         default_tag_type: "product_doc"
         default_tags: ["role:req", "stage:plan", "domain:product"]
-        extraction_profile: profile-1
       tech_design:
         label: "技术方案"
         parser: "doc_office"
         parsers:
-          - formats:
-              - .docx
-              - .pdf
-            parser: doc_office
-          - formats:
-              - .md
-              - .txt
-            parser: text
+          - formats: [".docx", ".pdf"]
+            parser: "doc_office"
+          - formats: [".md", ".txt"]
+            parser: "text"
         template: "templates/doc_product.md"
-        default_source_types:
-          - git
-          - local_dir
-          - upload
+        default_source_types: ["git", "local_dir", "upload"]
         default_tag_type: "product_doc"
         default_tags: ["role:dev", "stage:design", "domain:product"]
       user_story:
         label: "用户故事"
         parser: "doc_table"
         parsers:
-          - formats:
-              - .xlsx
-              - .xlsm
-              - .csv
-            parser: doc_table
-          - formats:
-              - .md
-              - .txt
-            parser: text
+          - formats: [".xlsx", ".xlsm", ".csv"]
+            parser: "doc_table"
+          - formats: [".md", ".txt"]
+            parser: "text"
         template: "templates/doc_product.md"
-        default_source_types:
-          - export
-          - local_dir
+        default_source_types: ["export", "local_dir"]
         default_tag_type: "product_doc"
         default_tags: ["role:pm", "req:acceptance", "domain:product"]
 
@@ -292,9 +209,7 @@ categories:
         label: "联机日志"
         parser: "log_pattern"
         template: "templates/doc_issue_log.md"
-        default_source_types:
-          - export
-          - local_dir
+        default_source_types: ["export", "local_dir"]
         default_tag_type: "log"
         default_tags: ["role:ops", "ops:incident", "domain:log"]
         redact_sensitive: true
@@ -302,9 +217,7 @@ categories:
         label: "批量日志"
         parser: "log_pattern"
         template: "templates/doc_issue_log.md"
-        default_source_types:
-          - export
-          - local_dir
+        default_source_types: ["export", "local_dir"]
         default_tag_type: "log"
         default_tags: ["role:ops", "ops:incident", "domain:log"]
         redact_sensitive: true
@@ -316,37 +229,28 @@ categories:
         label: "标准案例库测试点"
         parser: "test_excel"
         template: "templates/doc_issue_log.md"
-        default_source_types:
-          - export
-          - upload
+        default_source_types: ["export", "upload"]
         default_tag_type: "test"
         default_tags: ["role:test", "domain:test"]
       defect_drill_prod_issues:
         label: "功能测试问题、演练问题、生产问题"
         parser: "test_issue"
         template: "templates/doc_issue_log.md"
-        default_source_types:
-          - export
-          - upload
-          - local_dir
+        default_source_types: ["export", "upload", "local_dir"]
         default_tag_type: "test"
         default_tags: ["role:test", "ops:incident", "domain:test"]
       perf_test_points:
         label: "性能测试点"
         parser: "doc_office"
         template: "templates/doc_issue_log.md"
-        default_source_types:
-          - local_dir
-          - upload
+        default_source_types: ["local_dir", "upload"]
         default_tag_type: "test"
         default_tags: ["role:test", "ops:capacity", "domain:test"]
       non_func_test_points:
         label: "非功能测试点"
         parser: "doc_office"
         template: "templates/doc_issue_log.md"
-        default_source_types:
-          - local_dir
-          - upload
+        default_source_types: ["local_dir", "upload"]
         default_tag_type: "test"
         default_tags: ["role:test", "req:non_functional", "domain:test"]
 
@@ -357,9 +261,7 @@ categories:
         label: "版本部署日志"
         parser: "release_log"
         template: "templates/doc_config_release.md"
-        default_source_types:
-          - export
-          - local_dir
+        default_source_types: ["export", "local_dir"]
         default_tag_type: "release"
         default_tags: ["role:ops", "stage:release", "ops:deploy", "domain:release"]
         redact_sensitive: true
@@ -367,18 +269,14 @@ categories:
         label: "制品库版本"
         parser: "release_artifact"
         template: "templates/doc_config_release.md"
-        default_source_types:
-          - export
-          - local_dir
+        default_source_types: ["export", "local_dir"]
         default_tag_type: "release"
         default_tags: ["role:ops", "stage:release", "domain:release"]
       pipeline_scan_issues:
         label: "版本流水线扫描问题"
         parser: "release_scan"
         template: "templates/doc_config_release.md"
-        default_source_types:
-          - export
-          - local_dir
+        default_source_types: ["export", "local_dir"]
         default_tag_type: "release"
         default_tags: ["role:ops", "stage:release", "ops:incident", "domain:release"]
 
@@ -389,9 +287,7 @@ categories:
         label: "环境变量"
         parser: "config_kv"
         template: "templates/doc_config_release.md"
-        default_source_types:
-          - git
-          - local_dir
+        default_source_types: ["git", "local_dir"]
         default_tag_type: "config"
         default_tags: ["role:ops", "ops:config", "domain:config"]
         redact_sensitive: true
@@ -399,9 +295,7 @@ categories:
         label: "配置文件"
         parser: "config_kv"
         template: "templates/doc_config_release.md"
-        default_source_types:
-          - git
-          - local_dir
+        default_source_types: ["git", "local_dir"]
         default_tag_type: "config"
         default_tags: ["role:ops", "ops:config", "domain:config"]
         redact_sensitive: true
@@ -409,9 +303,7 @@ categories:
         label: "产品健康档案"
         parser: "doc_office"
         template: "templates/doc_config_release.md"
-        default_source_types:
-          - local_dir
-          - upload
+        default_source_types: ["local_dir", "upload"]
         default_tag_type: "product_doc"
         default_tags: ["role:pm", "domain:product"]
 
@@ -534,6 +426,7 @@ tag_aliases:
   已废弃: stage:deprecated
 
 # 视角预设：--preset / Web 视角切换器展开为固定标签集（可被 kb-cli.yaml search.presets 覆盖）
+# 声明顺序即展示顺序：需求分析 → 编码 → 测试 → 运维（新增视角请追加在末尾并保持研发链路顺序）
 tag_presets:
   req:
     label: "需求分析视角"

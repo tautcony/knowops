@@ -1,25 +1,18 @@
 # Tasks
 
-## 1. 身份与发布契约
+## Delivered Current-Graph Scope
 
-- [x] 1.1 冻结首批节点标识、关系类型及身份上下文，使用正文多处引用、重命名和拆分文档验证消歧。
-- [x] 1.2 定义文件记录、发布顺序、证据存续、操作者身份等级和旧数据导入规则。
-- [x] 1.3 以小型和代表性工作区建立历史重建、定向检索与路径遍历的基线，确定原型的延迟和空间预算。
+- [x] 1.1 Use stable document, symbol, entity, and directed edge IDs in the current graph projection; retain distinct evidence for each producer and locator.
+- [x] 1.2 Store only the current review decision by edge ID in `kb/edge-reviews.json`; migrate a valid legacy file under the existing exclusive workspace lock and preserve fail-closed corruption handling.
+- [x] 1.3 Keep `graph_nodes`, `graph_edges`, and `graph_evidence` as derived SQLite tables rebuilt from workspace documents, indexed CodeGraph data, and current review decisions.
+- [x] 2.1 Expose current relationship and evidence queries through CLI, Web, and MCP with direction, origin, review/effective state, actor, and supported time filters.
+- [x] 2.2 Keep draft edges available to default traversal, hide rejected edges by default, and provide explicit rejected-edge views.
+- [x] 2.3 Return per-hit `relationship_paths` for relationship-scoped search and preserve `degraded_sources` in the response envelope/API payload.
+- [x] 2.4 Verify Markdown, metadata, CodeGraph, entity, and extraction evidence behavior through the related change's tests and rebuild cases.
 
-## 2. 文档及关系治理竖切
+## Deferred: Historical Graph and Publication Features
 
-- [x] 2.1 将正文链接快照和人工关系导入可版本化证据，在同一边保留各自定位并保存待解析引用。
-- [x] 2.2 实现人工新增、编辑、审核和撤回，保存期望版本、实际操作者、原因和审计事件。
-- [x] 2.3 实现原子发布、两端节点邻接版本和 SQLite 可重建投影，测试增量、重试、崩溃与旧发布回查。
-
-## 3. 统一检索与界面
-
-- [x] 3.1 实现直接查边、按关系限制全文检索、有限类型路径，以及按时间、编辑者和发布的历史过滤。
-- [x] 3.2 统一 CLI、Web 与 Agent 的查询结果，返回可核查的边、证据、版本与降级信息。
-- [x] 3.3 实现边详情与两端的变更记录展示，以同一条关系先后变化的端到端场景验收。
-
-## 4. 跨生产者接入与迁移
-
-- [x] 4.1 接入 CodeGraph 的声明、调用和数据访问证据，验证文档到符号到表的路径。
-- [x] 4.2 接入可消歧技术实体及已发布提炼证据，验证引用历史与提炼新鲜度各自按契约计算。
-- [x] 4.3 按查询入口迁移现有关系投影和旧接口，记录未知历史并核对工作区重建、兼容性与代表性负载。
+- [ ] Deferred 3.1 Add an immutable publication manifest and content-addressed node/edge/evidence records. This is not implemented; the current SQLite graph is derived from workspace files.
+- [ ] Deferred 3.2 Add node adjacency revisions, edge revisions, publication IDs, and an append-only review event history. Current document revisions are used for write concurrency; the review map keeps only the latest decision.
+- [ ] Deferred 3.3 Add historical Markdown body storage and a content-hash resolver. Current evidence points to current indexed source locations only.
+- [ ] Deferred 3.4 Add publication/snapshot comparison and historical edge queries. Current CLI, Web, and MCP query the current projection only.

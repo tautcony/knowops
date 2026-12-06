@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Iterable
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -10,9 +12,11 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+from kb_cli.core.db import chunked
 from kb_cli.core.doc_utils import utc_now_iso
+from kb_cli.core.envelope import EXIT_ERROR, KBError
 from kb_cli.core.extraction.state import strip_extraction_section
-from kb_cli.core.search.markdown_links import markdown_link_locations
+from kb_cli.core.search.markdown_links import markdown_link_locations, resolve_markdown_relations
 
 
 def _stable_id(prefix: str, *parts: str) -> str:
@@ -32,27 +36,137 @@ def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-def _reviews_path(root: Path) -> Path:
+_REVIEWS_WARNING_KEY = "edge_reviews_warning"
+
+
+def _canonical_reviews_path(root: Path) -> Path:
+    return root / "kb" / "edge-reviews.json"
+
+
+def _legacy_reviews_path(root: Path) -> Path:
     return root / ".kb-cli" / "edge-reviews.json"
 
 
-def load_edge_reviews(root: Path) -> dict[str, dict[str, Any]]:
-    path = _reviews_path(root)
-    if not path.is_file():
-        return {}
+def _selected_reviews_path(root: Path) -> Path:
+    canonical = _canonical_reviews_path(root)
+    return canonical if canonical.exists() else _legacy_reviews_path(root)
+
+
+def graph_projection_is_pending(conn: sqlite3.Connection) -> bool:
+    """Return whether the unified graph projection still needs an index run."""
+    state = conn.execute(
+        "SELECT value FROM index_meta WHERE key = 'graph_projection_state'"
+    ).fetchone()
+    if state:
+        return str(state[0]) == "pending"
+
+    # A marker-less index may have been migrated by an older release. Only the
+    # empty-graph + stored-relations shape is ambiguous and needs re-projection.
+    tables_exist = all(
+        conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
+        is not None
+        for table in ("graph_nodes", "graph_edges", "graph_evidence")
+    )
+    if not tables_exist:
+        return True
+    return bool(
+        conn.execute("SELECT 1 FROM doc_relations LIMIT 1").fetchone()
+        and not conn.execute("SELECT 1 FROM graph_edges LIMIT 1").fetchone()
+    )
+
+
+def require_graph_projection_ready(conn: sqlite3.Connection) -> None:
+    """Stop graph reads while an index upgrade awaits explicit projection."""
+    if graph_projection_is_pending(conn):
+        raise KBError(
+            code="GRAPH_PROJECTION_PENDING",
+            message="The graph projection is pending. Run 'kb-cli index' to build it.",
+            exit_code=EXIT_ERROR,
+        )
+
+
+def read_edge_reviews(root: Path) -> tuple[dict[str, dict[str, Any]], str | None]:
+    """Return stored review decisions, or no decisions plus a warning when the file is unusable.
+
+    A missing file only means that nothing has been reviewed yet. A file that exists
+    but cannot be read as a JSON object of decision objects is reported through the
+    warning, so each caller decides whether that state is fatal.
+    """
+    path = _selected_reviews_path(root)
+    if not path.exists():
+        return {}, None
+    shown_path = path.relative_to(root).as_posix()
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
+    except (OSError, ValueError) as exc:
+        return {}, f"{shown_path} could not be read ({exc}); stored review decisions were ignored"
+    if not isinstance(data, dict) or not all(isinstance(entry, dict) for entry in data.values()):
+        return {}, f"{shown_path} is not a JSON object of review decisions; stored review decisions were ignored"
+    return data, None
+
+
+def _preserve_corrupt_edge_reviews(path: Path) -> Path | None:
+    """Copy a damaged review file aside so manual repair keeps access to its bytes."""
+    backup = path.parents[1] / ".kb-cli" / "edge-reviews.corrupt.json"
+    try:
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        data = path.read_bytes()
+        # Repeated refusals of the same damaged file must not rewrite the copy.
+        if not backup.is_file() or backup.read_bytes() != data:
+            backup.write_bytes(data)
+    except OSError:
+        return None
+    return backup
+
+
+def load_edge_reviews(root: Path) -> dict[str, dict[str, Any]]:
+    """Load decisions for a read-modify-write cycle, refusing to build on a damaged file."""
+    reviews, warning = read_edge_reviews(root)
+    if warning is None:
+        return reviews
+    path = _selected_reviews_path(root)
+    backup = _preserve_corrupt_edge_reviews(path)
+    raise KBError(
+        code="EDGE_REVIEWS_CORRUPT",
+        message=f"{warning}. Nothing was written: fix or remove the file before reviewing relationships again.",
+        exit_code=EXIT_ERROR,
+        details={"path": str(path), "backup_path": str(backup) if backup else None},
+    )
+
+
+def edge_reviews_warning(conn: sqlite3.Connection) -> str | None:
+    """Return the warning recorded when the last projection ignored unreadable decisions."""
+    row = conn.execute("SELECT value FROM index_meta WHERE key = ?", (_REVIEWS_WARNING_KEY,)).fetchone()
+    if not row or row[0] is None:
+        return None
+    try:
+        warning = json.loads(row[0])
+    except (TypeError, ValueError):
+        return None
+    return str(warning) if warning else None
 
 
 def _write_edge_reviews(root: Path, reviews: dict[str, dict[str, Any]]) -> None:
-    path = _reviews_path(root)
+    path = _canonical_reviews_path(root)
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_suffix(".json.tmp")
     temp.write_text(json.dumps(reviews, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
     os.replace(temp, path)
+
+
+def migrate_legacy_edge_reviews(root: Path, *, fail_on_corrupt: bool = False) -> None:
+    """Move valid legacy decisions to the canonical knowledge-base path atomically."""
+    canonical = _canonical_reviews_path(root)
+    legacy = _legacy_reviews_path(root)
+    if canonical.exists() or not legacy.exists():
+        return
+    reviews, warning = read_edge_reviews(root)
+    if warning:
+        if fail_on_corrupt:
+            load_edge_reviews(root)
+        return
+    _write_edge_reviews(root, reviews)
+    legacy.unlink()
 
 
 def save_edge_review(
@@ -64,6 +178,7 @@ def save_edge_review(
     reason: str | None = None,
 ) -> dict[str, Any]:
     """Persist an explicit review or rejection decision for a graph edge."""
+    migrate_legacy_edge_reviews(root, fail_on_corrupt=True)
     reviews = load_edge_reviews(root)
     entry = {
         "review_state": review_state,
@@ -78,35 +193,19 @@ def save_edge_review(
 
 def clear_edge_review(root: Path, edge_id: str) -> None:
     """Remove any stored review/reject override for an edge."""
+    migrate_legacy_edge_reviews(root, fail_on_corrupt=True)
     reviews = load_edge_reviews(root)
     if edge_id in reviews:
         reviews.pop(edge_id, None)
         _write_edge_reviews(root, reviews)
 
 
-def _resolve_markdown_targets(conn: sqlite3.Connection) -> dict[tuple[str, str], str | None]:
-    paths: dict[tuple[str, str], str | None] = {}
-    active = {str(row[0]) for row in conn.execute("SELECT doc_id FROM docs_meta WHERE status != 'deprecated'")}
-    for doc_id, source_id, source_path in conn.execute(
-        "SELECT doc_id, source_id, source_file_path FROM docs_meta WHERE source_file_path IS NOT NULL"
-    ):
-        key = (str(source_id), str(source_path))
-        paths[key] = None if key in paths else str(doc_id)
-    result: dict[tuple[str, str], str | None] = {}
-    for doc_id, source_id, destinations in conn.execute(
-        "SELECT doc_id, source_id, markdown_links_json FROM docs_meta WHERE status != 'deprecated'"
-    ):
-        for target in json.loads(destinations or "[]"):
-            target_id = target.removeprefix("/docs/") if target.startswith("/docs/") else paths.get((str(source_id), target))
-            if target.startswith("/docs/") and target_id not in active:
-                target_id = None
-            if target_id and target_id != doc_id:
-                result[(str(doc_id), str(target))] = str(target_id)
-    return result
+def project_graph_in_tx(conn: sqlite3.Connection, root: Path) -> str | None:
+    """Rebuild the unified graph projection inside the active index transaction.
 
-
-def project_graph_in_tx(conn: sqlite3.Connection, root: Path) -> None:
-    """Rebuild the unified graph projection inside the active index transaction."""
+    Returns a warning when stored review decisions were unreadable and therefore
+    ignored; the projection then behaves as if nothing had been reviewed.
+    """
     nodes: dict[str, dict[str, Any]] = {}
     doc_cache: dict[str, tuple[Any, Any, Any, Any, str]] = {}
 
@@ -186,7 +285,7 @@ def project_graph_in_tx(conn: sqlite3.Connection, root: Path) -> None:
             target_id,
             evidence_id=evidence_id,
             detail={
-                "origin": "editorial" if origin == "metadata" else str(origin),
+                "origin": str(origin),
                 "producer": "doc.meta.json",
                 "source_revision": nodes[source_id]["content_revision"],
                 "locator": {"kind": "metadata_relation", "doc_id": str(source), "target_doc_id": str(target)},
@@ -198,7 +297,7 @@ def project_graph_in_tx(conn: sqlite3.Connection, root: Path) -> None:
         )
 
     # 2. Markdown body links (retaining each occurrence's line anchor)
-    target_lookup = _resolve_markdown_targets(conn)
+    target_lookup = resolve_markdown_relations(conn)
     occurrence_counts: dict[tuple[str, str, int], int] = {}
     for source, (doc_rev, doc_hash, source_file, doc_updated, base_md) in doc_cache.items():
         for item in markdown_link_locations(base_md, str(source_file or "")):
@@ -365,7 +464,8 @@ def project_graph_in_tx(conn: sqlite3.Connection, root: Path) -> None:
             },
         )
 
-    reviews = load_edge_reviews(root)
+    # Indexing must survive a damaged decision file; the warning is what makes that visible.
+    reviews, review_warning = read_edge_reviews(root)
     conn.execute("DELETE FROM graph_nodes")
     conn.execute("DELETE FROM graph_edges")
     conn.execute("DELETE FROM graph_evidence")
@@ -391,7 +491,7 @@ def project_graph_in_tx(conn: sqlite3.Connection, root: Path) -> None:
         override_state = review_override.get("review_state")
         if override_state in {"confirmed", "rejected"}:
             review_state = str(override_state)
-        elif any(item.get("origin") == "editorial" and item.get("review_state") == "confirmed" for item in evidence_list):
+        elif any(item.get("origin") == "metadata" and item.get("review_state") == "confirmed" for item in evidence_list):
             review_state = "confirmed"
         else:
             review_state = "draft"
@@ -408,7 +508,7 @@ def project_graph_in_tx(conn: sqlite3.Connection, root: Path) -> None:
         if review_override.get("updated_at"):
             timestamps.append(str(review_override["updated_at"]))
         updated_at = max(timestamps) if timestamps else None
-        editorial_note = next((item.get("note") for item in evidence_list if item.get("origin") == "editorial" and item.get("note")), None)
+        editorial_note = next((item.get("note") for item in evidence_list if item.get("origin") == "metadata" and item.get("note")), None)
         edge_meta = {
             "edge_id": edge_id,
             "source_node_id": edge["source_node_id"],
@@ -462,6 +562,12 @@ def project_graph_in_tx(conn: sqlite3.Connection, root: Path) -> None:
             )
 
     conn.execute("INSERT OR REPLACE INTO index_meta(key,value) VALUES('graph_unresolved_json',?)", (_json(unresolved),))
+    conn.execute(
+        "INSERT OR REPLACE INTO index_meta(key,value) VALUES(?,?)",
+        (_REVIEWS_WARNING_KEY, _json(review_warning)),
+    )
+    conn.execute("INSERT OR REPLACE INTO index_meta(key,value) VALUES('graph_projection_state','ready')")
+    return review_warning
 
 
 def get_unresolved_references(conn: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -473,6 +579,143 @@ def get_unresolved_references(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     except (TypeError, ValueError):
         return []
     return data if isinstance(data, list) else []
+
+
+GRAPH_DIRECTIONS = ("out", "in", "both")
+EFFECTIVE_STATES = ("active", "rejected", "needs_review", "any")
+REVIEW_STATES = ("draft", "confirmed", "rejected")
+EVIDENCE_ORIGINS = ("metadata", "markdown", "codegraph", "extraction", "metadata_entity")
+# Query aliases for stored origins. `editorial` was the name the graph query used
+# for relationships stored in document metadata before the vocabulary was unified.
+ORIGIN_ALIASES = {"editorial": "metadata"}
+
+
+def canonical_origin(origin: str) -> str:
+    """Return the current public spelling for a stored or queried origin."""
+    return ORIGIN_ALIASES.get(origin, origin)
+
+
+def origin_filter_values(origins: list[str] | None) -> list[str] | None:
+    """Include legacy stored spellings when matching a canonical filter."""
+    if not origins:
+        return origins
+    values: list[str] = []
+    for origin in origins:
+        canonical = canonical_origin(origin)
+        if canonical not in values:
+            values.append(canonical)
+        if canonical == "metadata" and "editorial" not in values:
+            values.append("editorial")
+    return values
+
+
+def canonicalize_origins(origins: Iterable[Any]) -> list[str]:
+    """Normalize an origin list read from a stored graph projection."""
+    return list(dict.fromkeys(canonical_origin(str(origin)) for origin in origins))
+
+
+def normalize_origins(origins: list[str] | None) -> list[str] | None:
+    """Map origin filter aliases to the stored values that every interface reports."""
+    if not origins:
+        return origins
+    return list(dict.fromkeys(canonical_origin(origin) for origin in origins))
+
+
+def _invalid_filter(code: str, option: str, value: str, valid: tuple[str, ...]) -> KBError:
+    return KBError(
+        code=code,
+        message=f"Invalid {option} '{value}'. Expected one of: {', '.join(valid)}.",
+        exit_code=EXIT_ERROR,
+        details={"valid_values": list(valid)},
+    )
+
+
+def normalize_graph_time(option: str, value: str | None) -> str | None:
+    """Render an ISO 8601 bound the way ``utc_now_iso`` does.
+
+    ``updated_at`` is compared as text, so a bound in another spelling (space
+    separator, offset, ``Z``) would order wrongly instead of failing. A value
+    without an offset is read as UTC.
+    """
+    if value is None:
+        return None
+    try:
+        # Python 3.11 added support for the UTC `Z` suffix in fromisoformat;
+        # accept the same ISO spelling on the project's Python 3.10 minimum.
+        parse_value = value[:-1] + "+00:00" if value.endswith("Z") else value
+        parsed = datetime.fromisoformat(parse_value)
+    except ValueError:
+        raise KBError(
+            code="INVALID_TIMESTAMP",
+            message=f"Invalid {option} '{value}'. Expected an ISO 8601 timestamp such as 2026-01-31 or 2026-01-31T00:00:00Z.",
+            exit_code=EXIT_ERROR,
+        ) from None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def validate_graph_query(
+    *,
+    direction: str,
+    effective_state: str | None = None,
+    review_state: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Reject filter values that would otherwise match nothing and look like an empty graph.
+
+    Every entry point shares this check, so an unknown enum or an unparseable
+    time is reported instead of being answered with zero results. Returns the
+    normalized ``(since, until)`` bounds; ``None`` means the filter is absent.
+    """
+    if direction not in GRAPH_DIRECTIONS:
+        # Same concept and code as `search --relation-direction`.
+        raise _invalid_filter("INVALID_RELATION_DIRECTION", "--direction", direction, GRAPH_DIRECTIONS)
+    if effective_state is not None and effective_state not in EFFECTIVE_STATES:
+        raise _invalid_filter("INVALID_EFFECTIVE_STATE", "--effective-state", effective_state, EFFECTIVE_STATES)
+    if review_state is not None and review_state not in REVIEW_STATES:
+        raise _invalid_filter("INVALID_REVIEW_STATE", "--review-state", review_state, REVIEW_STATES)
+    return normalize_graph_time("--since", since), normalize_graph_time("--until", until)
+
+
+EDGE_QUERY_LIMIT = 5000
+
+
+def _list_filters(predicates: list[str] | None, origins: list[str] | None) -> tuple[list[str], list[Any]]:
+    """SQL for the relationship-type and evidence-origin filters, shared by edge and path queries."""
+    clauses: list[str] = []
+    params: list[Any] = []
+    origins = origin_filter_values(normalize_origins(origins))
+    if predicates:
+        clauses.append("e.predicate IN (" + ",".join("?" for _ in predicates) + ")")
+        params.extend(predicates)
+    if origins:
+        # Applied in SQL so that a LIMIT never cuts before this filter is considered.
+        clauses.append(
+            "EXISTS (SELECT 1 FROM graph_evidence v WHERE v.edge_id = e.edge_id AND v.origin IN ("
+            + ",".join("?" for _ in origins)
+            + "))"
+        )
+        params.extend(origins)
+    return clauses, params
+
+
+def _evidence_by_edge(conn: sqlite3.Connection, edge_ids: Iterable[str]) -> dict[str, list[dict[str, Any]]]:
+    """Load the evidence of the given edges in batched IN lists, ordered by evidence ID."""
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for batch in chunked(sorted(set(edge_ids))):
+        placeholders = ",".join("?" for _ in batch)
+        for edge_id, evidence_json in conn.execute(
+            f"SELECT edge_id, evidence_json FROM graph_evidence WHERE edge_id IN ({placeholders}) "
+            "ORDER BY edge_id, evidence_id",
+            list(batch),
+        ):
+            item = json.loads(evidence_json)
+            if item.get("origin"):
+                item["origin"] = canonical_origin(str(item["origin"]))
+            grouped.setdefault(str(edge_id), []).append(item)
+    return grouped
 
 
 def query_edges(
@@ -487,8 +730,18 @@ def query_edges(
     until: str | None = None,
     review_state: str | None = None,
     effective_state: str = "active",
+    limit: int = EDGE_QUERY_LIMIT,
 ) -> dict[str, Any]:
-    """Query projected graph edges and their supporting evidence."""
+    """Query projected graph edges and their supporting evidence.
+
+    At most ``limit`` edges are returned; ``truncated`` says whether more matched.
+    """
+    require_graph_projection_ready(conn)
+    limit = max(1, int(limit))
+    since, until = validate_graph_query(
+        direction=direction, effective_state=effective_state, review_state=review_state, since=since, until=until
+    )
+    origins = normalize_origins(origins)
     where = []
     params: list[Any] = []
     if effective_state != "any":
@@ -505,9 +758,9 @@ def query_edges(
             sides.append("e.target_node_id = ?")
         where.append("(" + " OR ".join(sides or ["0"]) + ")")
         params.extend([node_id] * len(sides))
-    if predicates:
-        where.append("e.predicate IN (" + ",".join("?" for _ in predicates) + ")")
-        params.extend(predicates)
+    list_clauses, list_params = _list_filters(predicates, origins)
+    where.extend(list_clauses)
+    params.extend(list_params)
     if since:
         where.append("e.updated_at IS NOT NULL AND e.updated_at >= ?")
         params.append(since)
@@ -516,33 +769,100 @@ def query_edges(
         params.append(until)
 
     where_sql = f"WHERE {' AND '.join(where)}" if where else ""
-    rows = conn.execute(f"SELECT e.* FROM graph_edges e {where_sql} ORDER BY e.edge_id", params).fetchall()
+    # The actor sits inside the edge payload, so that filter has to read every match
+    # before the cut. Without it the limit applies in SQL.
+    rows = conn.execute(
+        f"SELECT e.* FROM graph_edges e {where_sql} ORDER BY e.edge_id{'' if actor_id else ' LIMIT ?'}",
+        [*params, *([] if actor_id else [limit + 1])],
+    ).fetchall()
 
     matched_rows: list[tuple[Any, dict[str, Any]]] = []
     for row in rows:
         edge_data = json.loads(row["edge_json"])
+        edge_data["origins"] = canonicalize_origins(edge_data.get("origins") or [])
         if actor_id and (edge_data.get("actor") or {}).get("actor_id") != actor_id:
             continue
         matched_rows.append((row, edge_data))
 
-    evidence_by_edge: dict[str, list[dict[str, Any]]] = {}
-    if matched_rows:
-        placeholders = ",".join("?" for _ in matched_rows)
-        for ev_edge_id, ev_json in conn.execute(
-            f"SELECT edge_id, evidence_json FROM graph_evidence WHERE edge_id IN ({placeholders}) ORDER BY evidence_id",
-            [row["edge_id"] for row, _ in matched_rows],
-        ):
-            evidence_by_edge.setdefault(str(ev_edge_id), []).append(json.loads(ev_json))
-
+    truncated = len(matched_rows) > limit
+    matched_rows = matched_rows[:limit]
+    evidence_by_edge = _evidence_by_edge(conn, [str(row["edge_id"]) for row, _ in matched_rows])
     result: list[dict[str, Any]] = []
     for row, edge_data in matched_rows:
         evidence = evidence_by_edge.get(str(row["edge_id"]), [])
         if origins:
             evidence = [item for item in evidence if item.get("origin") in origins]
-            if not evidence:
-                continue
         result.append({**edge_data, "evidence": evidence})
-    return {"edges": result, "truncated": False, "degraded_sources": []}
+    return {"edges": result, "truncated": truncated, "degraded_sources": []}
+
+
+def _path_adjacency(
+    conn: sqlite3.Connection,
+    *,
+    start_node_id: str,
+    predicates: list[str] | None,
+    origins: list[str] | None,
+    direction: str,
+    depth_limit: int,
+) -> dict[str, list[tuple[str, Any, bool]]]:
+    """Load the edges a traversal from ``start_node_id`` can reach within ``depth_limit``.
+
+    Nodes are expanded level by level through the indexed endpoint columns, so the
+    cost follows the queried neighbourhood instead of the size of the graph. Each
+    adjacency entry is ``(next_node, edge_row, traversed_reverse)``.
+    """
+    where = ["e.effective_state = 'active'"]
+    params: list[Any] = []
+    list_clauses, list_params = _list_filters(predicates, origins)
+    where.extend(list_clauses)
+    params.extend(list_params)
+    side_columns = [
+        column
+        for column, usable in (
+            ("e.source_node_id", direction in ("out", "both")),
+            ("e.target_node_id", direction in ("in", "both")),
+        )
+        if usable
+    ]
+
+    reached = {start_node_id}
+    expanded: set[str] = set()
+    seen_edges: set[str] = set()
+    adjacency: dict[str, list[tuple[str, Any, bool]]] = {}
+    for _ in range(depth_limit):
+        frontier = sorted(reached - expanded)
+        if not frontier:
+            break
+        expanded.update(frontier)
+        level_rows: list[Any] = []
+        for batch in chunked(frontier):
+            sides = " OR ".join(
+                f"{column} IN ({','.join('?' for _ in batch)})" for column in side_columns
+            )
+            level_rows.extend(
+                conn.execute(
+                    f"SELECT e.* FROM graph_edges e WHERE {' AND '.join(where)} AND ({sides}) ORDER BY e.edge_id",
+                    [*params, *(list(batch) * len(side_columns))],
+                ).fetchall()
+            )
+        new_nodes: set[str] = set()
+        for row in sorted(level_rows, key=lambda item: str(item["edge_id"])):
+            if str(row["edge_id"]) in seen_edges:
+                continue
+            seen_edges.add(str(row["edge_id"]))
+            source, target = str(row["source_node_id"]), str(row["target_node_id"])
+            if direction in ("out", "both"):
+                adjacency.setdefault(source, []).append((target, row, False))
+            if direction in ("in", "both"):
+                adjacency.setdefault(target, []).append((source, row, True))
+            new_nodes.update((source, target))
+        if new_nodes <= reached:
+            break
+        reached |= new_nodes
+    # Entries for one node arrive from different levels; traversal order stays by edge ID.
+    for entries in adjacency.values():
+        entries.sort(key=lambda entry: str(entry[1]["edge_id"]))
+    return adjacency
 
 
 def query_paths(
@@ -555,50 +875,62 @@ def query_paths(
     max_depth: int = 3,
     budget: int = 500,
 ) -> dict[str, Any]:
-    """Run a bounded breadth-first traversal and return evidence-bearing paths."""
+    """Run a bounded breadth-first traversal and return evidence-bearing paths.
+
+    ``budget`` is the number of paths returned, shortest first. ``truncated`` is set
+    when that number is reached: whether more paths exist is then unknown, so the
+    caller is told the list may be short. The depth bound is not a truncation.
+    """
+    require_graph_projection_ready(conn)
+    validate_graph_query(direction=direction)
     depth_limit = max(1, min(int(max_depth), 6))
     budget_limit = max(1, min(int(budget), 5000))
-    origin_filter = set(origins or [])
-    where = ["effective_state = 'active'"]
-    params: list[Any] = []
-    if predicates:
-        where.append("predicate IN (" + ",".join("?" for _ in predicates) + ")")
-        params.extend(predicates)
-    rows = conn.execute(
-        f"SELECT edge_id, edge_json FROM graph_edges WHERE {' AND '.join(where)} ORDER BY edge_id",
-        params,
-    ).fetchall()
-    evidence_by_edge: dict[str, list[dict[str, Any]]] = {}
-    if rows:
-        for ev_edge_id, ev_json in conn.execute(
-            "SELECT edge_id, evidence_json FROM graph_evidence ORDER BY edge_id, evidence_id"
-        ):
-            evidence_by_edge.setdefault(str(ev_edge_id), []).append(json.loads(ev_json))
-    adjacency: dict[str, list[tuple[str, dict[str, Any]]]] = {}
-    for row in rows:
-        evidence = evidence_by_edge.get(str(row["edge_id"]), [])
-        if origin_filter and not any(item["origin"] in origin_filter for item in evidence):
-            continue
-        edge = {**json.loads(row["edge_json"]), "evidence": evidence}
-        if direction in ("out", "both"):
-            adjacency.setdefault(edge["source_node_id"], []).append((edge["target_node_id"], edge))
-        if direction in ("in", "both"):
-            adjacency.setdefault(edge["target_node_id"], []).append((edge["source_node_id"], {**edge, "traversed_reverse": True}))
+    adjacency = _path_adjacency(
+        conn,
+        start_node_id=start_node_id,
+        predicates=predicates,
+        origins=origins,
+        direction=direction,
+        depth_limit=depth_limit,
+    )
 
-    queue: deque[tuple[str, list[str], list[dict[str, Any]]]] = deque([(start_node_id, [start_node_id], [])])
-    paths: list[dict[str, Any]] = []
-    visited_states = 0
-    while queue and visited_states < budget_limit:
-        current, node_path, edge_path = queue.popleft()
-        if edge_path:
-            paths.append({"node_ids": node_path, "edges": edge_path})
-        if len(edge_path) >= depth_limit:
-            continue
-        for next_node, edge in adjacency.get(current, []):
-            visited_states += 1
-            if visited_states >= budget_limit:
+    queue: deque[tuple[str, list[str], list[tuple[Any, bool]]]] = deque([(start_node_id, [start_node_id], [])])
+    found: list[tuple[list[str], list[tuple[Any, bool]]]] = []
+    truncated = False
+    while queue:
+        current, node_path, edge_refs = queue.popleft()
+        if edge_refs:
+            found.append((node_path, edge_refs))
+            if len(found) >= budget_limit:
+                truncated = True
                 break
+        # Nothing this node could enqueue would be returned once the queued paths
+        # alone reach the budget, so expanding it is skipped.
+        if len(edge_refs) >= depth_limit or len(found) + len(queue) >= budget_limit:
+            continue
+        for next_node, row, reverse in adjacency.get(current, []):
             if next_node in node_path:
                 continue
-            queue.append((next_node, [*node_path, next_node], [*edge_path, edge]))
-    return {"paths": paths, "truncated": bool(queue), "degraded_sources": []}
+            queue.append((next_node, [*node_path, next_node], [*edge_refs, (row, reverse)]))
+
+    evidence_by_edge = _evidence_by_edge(conn, [str(row["edge_id"]) for _, refs in found for row, _ in refs])
+    materialized: dict[tuple[str, bool], dict[str, Any]] = {}
+
+    def as_edge(row: Any, reverse: bool) -> dict[str, Any]:
+        key = (str(row["edge_id"]), reverse)
+        if key not in materialized:
+            edge = {**json.loads(row["edge_json"]), "evidence": evidence_by_edge.get(key[0], [])}
+            edge["origins"] = canonicalize_origins(edge.get("origins") or [])
+            if reverse:
+                edge["traversed_reverse"] = True
+            materialized[key] = edge
+        return materialized[key]
+
+    return {
+        "paths": [
+            {"node_ids": node_path, "edges": [as_edge(row, reverse) for row, reverse in refs]}
+            for node_path, refs in found
+        ],
+        "truncated": truncated,
+        "degraded_sources": [],
+    }

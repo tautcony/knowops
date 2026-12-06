@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from pathlib import Path
+from typing import Any, Iterator, Sequence
 
 from kb_cli.core.config import load_index_schema_sql
 from kb_cli.core.envelope import EXIT_ERROR, KBError
@@ -17,6 +18,16 @@ from kb_cli.core.extraction.state import (
 
 def index_db_file(root: Path) -> Path:
     return root / "kb" / "index" / "index.sqlite"
+
+
+# SQLite caps the bound parameters of one statement (32766 on common builds).
+SQL_BATCH_SIZE = 500
+
+
+def chunked(values: Sequence[Any], size: int = SQL_BATCH_SIZE) -> Iterator[Sequence[Any]]:
+    """Split values for IN (...) lists so a large result never exceeds the variable limit."""
+    for start in range(0, len(values), size):
+        yield values[start : start + size]
 
 
 def ensure_column(conn: sqlite3.Connection, table: str, column: str, definition: str) -> bool:
@@ -58,7 +69,12 @@ def _namespace_of(tag: str) -> str:
     return "topic"
 
 
-def migrate_index_db_in_tx(conn: sqlite3.Connection, root: Path) -> None:
+def migrate_index_db_in_tx(
+    conn: sqlite3.Connection,
+    root: Path,
+    *,
+    graph_projection_missing: bool = False,
+) -> None:
     """Apply all index.db schema and column migrations inside an active transaction."""
     if ensure_column(conn, "docs_meta", "llm_processing_state", "TEXT NOT NULL DEFAULT 'not_processed'"):
         rows = conn.execute("SELECT doc_id, path FROM docs_meta").fetchall()
@@ -82,11 +98,31 @@ def migrate_index_db_in_tx(conn: sqlite3.Connection, root: Path) -> None:
 
     # Reset old versioned graph tables if they use the superseded publication schema.
     graph_edge_cols = {r[1] for r in conn.execute("PRAGMA table_info(graph_edges)").fetchall()}
+    graph_schema_reset = graph_projection_missing
     if graph_edge_cols and not {"resolution_state", "review_state", "origins_json"} <= graph_edge_cols:
         conn.execute("DROP TABLE IF EXISTS graph_evidence")
         conn.execute("DROP TABLE IF EXISTS graph_edges")
         conn.execute("DROP TABLE IF EXISTS graph_nodes")
         ensure_index_schema(conn, root)
+        graph_schema_reset = True
+
+    projection_state = conn.execute(
+        "SELECT value FROM index_meta WHERE key = 'graph_projection_state'"
+    ).fetchone()
+    graph_tables_exist = all(
+        conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
+        is not None
+        for table in ("graph_nodes", "graph_edges", "graph_evidence")
+    )
+    if graph_schema_reset or (
+        projection_state is None
+        and graph_tables_exist
+        and conn.execute("SELECT 1 FROM doc_relations LIMIT 1").fetchone()
+        and not conn.execute("SELECT 1 FROM graph_edges LIMIT 1").fetchone()
+    ):
+        conn.execute(
+            "INSERT OR REPLACE INTO index_meta(key, value) VALUES('graph_projection_state', 'pending')"
+        )
 
     # Extraction reference projection: base fingerprints plus reverse dependency edges.
     if ensure_column(conn, "docs_meta", "base_fingerprint", "TEXT"):
@@ -249,7 +285,7 @@ def open_index_db(
                     )
                 ensure_index_schema(conn, root)
                 conn.execute("BEGIN IMMEDIATE")
-                migrate_index_db_in_tx(conn, root)
+                migrate_index_db_in_tx(conn, root, graph_projection_missing=not has_graph_projection)
                 conn.commit()
 
         if check_rebuild_state:

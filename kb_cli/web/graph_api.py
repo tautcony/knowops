@@ -19,15 +19,23 @@ from typing import Any
 
 from fastapi import APIRouter, Query, Request
 
-from kb_cli.core.db import index_db_file
 from kb_cli.core.config import load_config
+from kb_cli.core.db import chunked, index_db_file
 from kb_cli.core.envelope import KBError
+from kb_cli.core.lock import workspace_lock
 from kb_cli.core.search.query import _open_readonly_db, resolve_include_needs_review
 from kb_cli.web.relations import relation_provenance
 from kb_cli.core.search.knowledge_graph import (
+    canonical_origin,
+    canonicalize_origins,
+    edge_reviews_warning,
+    graph_projection_is_pending,
     get_unresolved_references,
     query_edges,
     query_paths,
+    read_edge_reviews,
+    stable_edge_id,
+    stable_node_edge_id,
 )
 from kb_cli.core.pipeline.sources import compute_degraded_sources
 
@@ -83,6 +91,10 @@ def api_knowledge_edges(
         )
         if include_unresolved:
             data["unresolved_references"] = get_unresolved_references(conn)
+        source_revisions = _source_document_revisions(root, conn, data["edges"])
+        for edge in data["edges"]:
+            edge["source_revision"] = source_revisions.get(edge["source_node_id"])
+        data["warnings"] = _review_warnings(conn)
         return data
     finally:
         conn.close()
@@ -111,6 +123,7 @@ def api_knowledge_paths(
             budget=budget,
         )
         data["degraded_sources"] = compute_degraded_sources(root)
+        data["warnings"] = _review_warnings(conn)
         return data
     finally:
         conn.close()
@@ -122,6 +135,43 @@ VALID_SCOPES = ("docs", "code", "all")
 
 def _root(request: Request) -> Path:
     return Path(request.app.state.workspace_root)
+
+
+def _review_warnings(conn: sqlite3.Connection) -> list[str]:
+    warning = edge_reviews_warning(conn)
+    return [warning] if warning else []
+
+
+def _source_document_revisions(
+    root: Path,
+    conn: sqlite3.Connection,
+    edges: list[dict[str, Any]],
+) -> dict[str, int]:
+    """Read the on-disk revision of every document that sources one of ``edges``.
+
+    A client that only loaded the target node still needs the source document's
+    revision for ``POST /api/knowledge/edges``, which compares against the file.
+    The projected revision is not enough: a write whose index refresh failed leaves
+    the projection behind the file.
+    """
+    doc_ids = sorted({edge["source_node_id"][4:] for edge in edges if edge["source_node_id"].startswith("doc:")})
+    if not doc_ids:
+        return {}
+    paths: dict[str, str] = {}
+    for batch in chunked(doc_ids):
+        placeholders = ",".join("?" for _ in batch)
+        paths.update(
+            (row["doc_id"], row["path"])
+            for row in conn.execute(f"SELECT doc_id, path FROM docs_meta WHERE doc_id IN ({placeholders})", list(batch))
+        )
+    revisions: dict[str, int] = {}
+    for doc_id, rel_path in paths.items():
+        try:
+            meta = json.loads((root / str(rel_path) / "doc.meta.json").read_text(encoding="utf-8"))
+            revisions[f"doc:{doc_id}"] = int((meta.get("governance") or {}).get("revision", 1))
+        except (OSError, ValueError, TypeError):
+            continue
+    return revisions
 
 
 def _split_csv(value: str | None) -> list[str]:
@@ -305,6 +355,9 @@ def _doc_edges(
     conn: sqlite3.Connection,
     doc_ids: set[str],
     relation_types: set[str],
+    *,
+    projection_pending: bool = False,
+    reviews: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     if not doc_ids:
         return []
@@ -312,7 +365,7 @@ def _doc_edges(
     rows = conn.execute(
         """
         SELECT r.source_doc_id, r.target_doc_id, r.relation_type, r.note, r.status, r.origin,
-               ge.edge_id, ge.review_state, ge.resolution_state, ge.origins_json
+               ge.edge_id, ge.review_state, ge.resolution_state, ge.origins_json, ge.effective_state, ge.edge_json
         FROM doc_relations r
         LEFT JOIN graph_edges ge ON ge.source_node_id = ('doc:' || r.source_doc_id)
           AND ge.target_node_id = ('doc:' || r.target_doc_id) AND ge.predicate = r.relation_type
@@ -325,7 +378,21 @@ def _doc_edges(
             continue
         if relation_types and row["relation_type"] not in relation_types:
             continue
-        review_state = row["review_state"] or "draft"
+        edge_id = row["edge_id"] or stable_edge_id(str(source_id), str(row["relation_type"]), str(target_id))
+        decision = (reviews or {}).get(edge_id) if projection_pending else None
+        stored_edge = json.loads(row["edge_json"]) if row["edge_json"] else {}
+        if projection_pending:
+            stored_status = str(row["status"] or "")
+            review_state = str((decision or {}).get("review_state") or ("confirmed" if stored_status == "confirmed" else "draft"))
+            resolution = "resolved"
+        else:
+            review_state = row["review_state"] or "draft"
+            resolution = row["resolution_state"] or row["status"]
+        effective_state = "rejected" if review_state == "rejected" else "active" if resolution == "resolved" else "needs_review"
+        if not projection_pending:
+            effective_state = row["effective_state"] or effective_state
+        if effective_state == "rejected":
+            continue
         edges.append(
             {
                 "id": f"rel:{source_id}:{row['relation_type']}:{target_id}",
@@ -334,13 +401,16 @@ def _doc_edges(
                 "type": row["relation_type"],
                 "scope": "doc",
                 "status": "confirmed" if review_state == "confirmed" else "draft",
-                "resolution": row["resolution_state"] or row["status"],
+                "resolution": resolution,
                 "review_state": review_state,
-                "origins": _loads_list(row["origins_json"]),
-                "edge_id": row["edge_id"],
+                "effective_state": effective_state,
+                "origins": canonicalize_origins(_loads_list(row["origins_json"]) or ([row["origin"]] if projection_pending else [])),
+                "edge_id": edge_id,
                 "weight": 1,
                 "note": row["note"],
-                **relation_provenance(row["origin"]),
+                "actor": (decision or stored_edge).get("actor"),
+                "reason": (decision or stored_edge).get("reason"),
+                **relation_provenance(canonical_origin(str(row["origin"]))),
             }
         )
     return edges
@@ -361,6 +431,13 @@ def _code_edges(
         WHERE resolution_status = 'resolved'
           AND target_symbol_id IS NOT NULL
           AND target_symbol_id != ''
+          AND NOT EXISTS (
+            SELECT 1 FROM graph_edges ge
+            WHERE ge.source_node_id = ('sym:' || code_edges.source_symbol_id)
+              AND ge.target_node_id = ('sym:' || code_edges.target_symbol_id)
+              AND ge.predicate = code_edges.edge_type
+              AND ge.effective_state = 'rejected'
+          )
         GROUP BY source_symbol_id, target_symbol_id, edge_type
         """
     ).fetchall()
@@ -388,24 +465,58 @@ def _code_edges(
 
 
 def _declare_edges(
+    conn: sqlite3.Connection,
     symbol_nodes: list[dict[str, Any]],
     doc_ids: set[str],
+    *,
+    projection_pending: bool = False,
+    reviews: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    edges: list[dict[str, Any]] = []
+    candidates: list[tuple[str, str, dict[str, Any]]] = []
     for node in symbol_nodes:
         doc_id = node["meta"].get("doc_id")
-        if not doc_id or doc_id not in doc_ids:
+        if doc_id and doc_id in doc_ids:
+            edge_id = stable_node_edge_id(f"doc:{doc_id}", "declares", node["id"])
+            candidates.append((edge_id, str(doc_id), node))
+
+    projected: dict[str, sqlite3.Row] = {}
+    if not projection_pending:
+        for batch in chunked([edge_id for edge_id, _, _ in candidates]):
+            placeholders = ",".join("?" for _ in batch)
+            projected.update(
+                (row["edge_id"], row)
+                for row in conn.execute(
+                    f"SELECT edge_id, review_state, effective_state FROM graph_edges WHERE edge_id IN ({placeholders})",
+                    list(batch),
+                ).fetchall()
+            )
+
+    edges: list[dict[str, Any]] = []
+    for edge_id, doc_id, node in candidates:
+        decision = (reviews or {}).get(edge_id) if projection_pending else None
+        row = projected.get(edge_id)
+        review_state = str((decision or {}).get("review_state") or (row["review_state"] if row else "draft"))
+        effective_state = str(
+            ("rejected" if review_state == "rejected" else "active")
+            if projection_pending
+            else (row["effective_state"] if row else "active")
+        )
+        if effective_state == "rejected":
             continue
         edges.append(
             {
                 "id": f"declares:{doc_id}:{node['meta']['symbol_id']}",
+                "edge_id": edge_id,
                 "source": f"doc:{doc_id}",
                 "target": node["id"],
                 "type": "declares",
                 "scope": "code",
-                "status": "draft",
+                "status": "confirmed" if review_state == "confirmed" else "draft",
+                "review_state": review_state,
+                "effective_state": effective_state,
                 "resolution": "resolved",
                 "weight": 1,
+                "reason": (decision or {}).get("reason"),
                 **relation_provenance("codegraph"),
             }
         )
@@ -483,6 +594,12 @@ def build_graph(
     include_nr = resolve_include_needs_review(root, include_needs_review)
     conn, generation_id = _open_readonly_db(root)
     try:
+        projection_pending = graph_projection_is_pending(conn)
+        pending_reviews: dict[str, dict[str, Any]] = {}
+        pending_warning: str | None = None
+        if projection_pending:
+            with workspace_lock(root):
+                pending_reviews, pending_warning = read_edge_reviews(root)
         doc_nodes: list[dict[str, Any]] = []
         symbol_nodes: list[dict[str, Any]] = []
         doc_total = 0
@@ -513,9 +630,25 @@ def build_graph(
         symbol_ids = {node["meta"]["symbol_id"] for node in symbol_nodes}
 
         edges: list[dict[str, Any]] = []
-        edges.extend(_doc_edges(conn, doc_ids, set(relation_types or [])))
+        edges.extend(
+            _doc_edges(
+                conn,
+                doc_ids,
+                set(relation_types or []),
+                projection_pending=projection_pending,
+                reviews=pending_reviews,
+            )
+        )
         edges.extend(_code_edges(conn, symbol_ids, set(edge_types or [])))
-        edges.extend(_declare_edges(symbol_nodes, doc_ids))
+        edges.extend(
+            _declare_edges(
+                conn,
+                symbol_nodes,
+                doc_ids,
+                projection_pending=projection_pending,
+                reviews=pending_reviews,
+            )
+        )
 
         nodes = doc_nodes + symbol_nodes
         degrees = Counter()
@@ -550,6 +683,7 @@ def build_graph(
             "facets": facets,
             "nodes": nodes,
             "edges": edges,
+            "warnings": [*_review_warnings(conn), *([pending_warning] if pending_warning else [])],
         }
     finally:
         conn.close()

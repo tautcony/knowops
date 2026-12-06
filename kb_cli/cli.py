@@ -28,9 +28,11 @@ from kb_cli.core.extraction.worker import (
 from kb_cli.core.envelope import EXIT_ERROR, EXIT_OK, KBError, emit_response
 from kb_cli.core.search.index import get_generation_id, run_index
 from kb_cli.core.search.knowledge_graph import (
+    edge_reviews_warning,
     get_unresolved_references,
     query_edges,
     query_paths,
+    validate_graph_query,
 )
 from kb_cli.core.db import open_index_db
 from kb_cli.core.pipeline.ingest import ingest_items
@@ -495,14 +497,17 @@ def cmd_index(
 ) -> None:
     """Refresh SQLite index and CodeGraph in a single transaction and export catalog.json."""
     root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
+    warnings: list[str] = []
 
     def _exec() -> tuple[dict[str, Any], str]:
         ws = require_workspace(root)
         with workspace_lock(ws, exclusive=True):
             rep = run_index(ws, doc_id=doc_id, rebuild=rebuild)
+        # Index-time warnings belong in the envelope rather than the report payload.
+        warnings.extend(rep.pop("warnings", []))
         return rep, f"Indexed {rep['indexed_docs']} doc(s), gen={rep['generation_id']}, symbols={rep['code_symbols']}, edges={rep['code_edges']}"
 
-    _run_command(command_name="index", json_mode=json_mode, fn=_exec)
+    _run_command(command_name="index", json_mode=json_mode, fn=_exec, warnings=warnings)
 
 
 @pipeline_app.command("run")
@@ -941,7 +946,7 @@ def cmd_search(
     entity: str | None = typer.Option(None, "--entity", help="Entity filter."),
     related_to: str | None = typer.Option(None, "--related-to", help="Filter to docs related to doc_id."),
     related_types: str | None = typer.Option(None, "--related-type", help="Filter related docs by relationship type."),
-    related_origins: str | None = typer.Option(None, "--related-origin", help="Filter related docs by evidence origin."),
+    related_origins: str | None = typer.Option(None, "--related-origin", help="Comma-separated evidence origins: metadata|markdown|codegraph|extraction|metadata_entity (editorial is an alias of metadata)."),
     relation_direction: str = typer.Option("both", "--relation-direction", help="in|out|both"),
     status: str | None = typer.Option(None, "--status", help="Status filter."),
     top_k: int = typer.Option(10, "--top-k", help="Max hits to return."),
@@ -1067,6 +1072,7 @@ def cmd_expand(
     doc_id: str = typer.Argument(..., help="Document ID to expand."),
     depth: int = typer.Option(1, "--depth", help="Traversal depth."),
     direction: str = typer.Option("both", "--direction", help="both|out|in"),
+    include_rejected: bool = typer.Option(False, "--include-rejected", help="Include relationships that were rejected."),
     include_entity_candidates: bool = typer.Option(False, "--include-entity-candidates", help="Include shared-entity candidates."),
     include_needs_review: bool = typer.Option(False, "--include-needs-review", help="Include needs_review docs."),
     exclude_needs_review: bool = typer.Option(False, "--exclude-needs-review", help="Exclude needs_review docs."),
@@ -1088,6 +1094,7 @@ def cmd_expand(
                 doc_id=doc_id,
                 depth=depth,
                 direction=direction,
+                include_rejected=include_rejected,
                 include_entity_candidates=include_entity_candidates,
                 include_needs_review=nr,
             )
@@ -1175,13 +1182,13 @@ def cmd_graph(
     node_id: str = typer.Argument(..., help="Stable knowledge node ID, such as doc:<doc_id> or sym:<symbol_id>."),
     direction: str = typer.Option("both", "--direction", help="out|in|both"),
     edge_types: str | None = typer.Option(None, "--type", help="Comma-separated relationship types."),
-    origins: str | None = typer.Option(None, "--origin", help="Comma-separated evidence origins."),
+    origins: str | None = typer.Option(None, "--origin", help="Comma-separated evidence origins: metadata|markdown|codegraph|extraction|metadata_entity (editorial is an alias of metadata)."),
     depth: int = typer.Option(0, "--depth", min=0, max=6, help="Use a bounded path traversal when greater than zero."),
-    budget: int = typer.Option(500, "--budget", min=1, max=5000, help="Maximum path expansions."),
-    actor_id: str | None = typer.Option(None, "--actor", help="Filter editorial evidence by actor ID."),
-    since: str | None = typer.Option(None, "--since", help="Filter evidence recorded at or after UTC ISO time."),
-    until: str | None = typer.Option(None, "--until", help="Filter evidence recorded at or before UTC ISO time."),
-    review_state: str | None = typer.Option(None, "--review-state", help="Filter evidence review state."),
+    budget: int = typer.Option(500, "--budget", min=1, max=5000, help="Maximum number of returned paths (reaching it sets truncated)."),
+    actor_id: str | None = typer.Option(None, "--actor", help="Filter relationships reviewed by this actor ID."),
+    since: str | None = typer.Option(None, "--since", help="Filter evidence updated at or after this ISO 8601 time (a value without an offset is read as UTC)."),
+    until: str | None = typer.Option(None, "--until", help="Filter evidence updated at or before this ISO 8601 time (a value without an offset is read as UTC)."),
+    review_state: str | None = typer.Option(None, "--review-state", help="Filter by review state: draft|confirmed|rejected."),
     effective_state: str = typer.Option("active", "--effective-state", help="active|rejected|needs_review|any"),
     include_unresolved: bool = typer.Option(False, "--include-unresolved", help="Include pending unresolved references."),
     root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
@@ -1191,10 +1198,20 @@ def cmd_graph(
     root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
     gen_id: int | None = None
     degraded: list[dict[str, Any]] = []
+    warnings: list[str] = []
     try:
         ws = require_workspace(root)
         with workspace_lock(ws, exclusive=False):
             degraded = compute_degraded_sources(ws)
+            # Checked before the mode split: a path query does not read the state and
+            # time filters, and an invalid one must not pass silently there either.
+            since, until = validate_graph_query(
+                direction=direction,
+                effective_state=effective_state,
+                review_state=review_state,
+                since=since,
+                until=until,
+            )
             conn, gen_id = open_index_db(ws, read_only=True, check_rebuild_state=True)
             try:
                 if depth:
@@ -1223,10 +1240,13 @@ def cmd_graph(
                 data["degraded_sources"] = degraded
                 if include_unresolved:
                     data["unresolved_references"] = get_unresolved_references(conn)
+                review_warning = edge_reviews_warning(conn)
+                if review_warning:
+                    warnings.append(review_warning)
             finally:
                 conn.close()
         count = len(data.get("paths", data.get("edges", [])))
-        emit_response(json_mode=json_mode, command="graph", ok=True, generation_id=gen_id, degraded_sources=degraded, data=data, human_text=f"Knowledge graph: {count} result(s)")
+        emit_response(json_mode=json_mode, command="graph", ok=True, generation_id=gen_id, degraded_sources=degraded, data=data, warnings=warnings, human_text=f"Knowledge graph: {count} result(s)")
     except KBError as exc:
         emit_response(json_mode=json_mode, command="graph", ok=False, generation_id=gen_id, degraded_sources=degraded, data=exc.details or {}, errors=[exc.to_dict()], exit_code=exc.exit_code)
 

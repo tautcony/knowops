@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 from unittest.mock import patch
 
@@ -70,6 +71,63 @@ extraction:
     assert len(meta_files) == 1
     meta = json.loads(meta_files[0].read_text(encoding="utf-8"))
     return ws, meta["doc_id"]
+
+
+def test_doc_update_noop_preserves_files_revision_and_index(tmp_path: Path) -> None:
+    ws, doc_id = _setup_workspace(tmp_path)
+    client = TestClient(create_app(ws))
+    path = f"/api/docs/{doc_id}"
+    meta_path = next((ws / "kb" / "docs").glob(f"*/*/{doc_id}/doc.meta.json"))
+    md_path = meta_path.with_name("doc.md")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta.pop("curated", None)
+    meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def generation_id() -> int:
+        with sqlite3.connect(ws / "kb" / "index" / "index.sqlite") as conn:
+            return int(conn.execute("SELECT value FROM index_meta WHERE key='generation_id'").fetchone()[0])
+
+    detail = client.get(path).json()
+    revision = detail["meta"].get("governance", {}).get("revision", 1)
+    original_meta = meta_path.read_bytes()
+    original_md = md_path.read_bytes()
+    original_generation = generation_id()
+    noop = client.put(path, json={"expected_revision": revision, "content": detail["content"]})
+    assert noop.status_code == 200, noop.text
+    assert noop.json()["changed"] is False
+    assert noop.json()["revision"] == revision
+    assert meta_path.read_bytes() == original_meta
+    assert md_path.read_bytes() == original_md
+    assert generation_id() == original_generation
+    assert "curated" not in json.loads(meta_path.read_text(encoding="utf-8"))
+
+    # Old metadata without governance also stays byte-identical on an exact save.
+    legacy_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    legacy_meta.pop("governance", None)
+    meta_path.write_text(json.dumps(legacy_meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    legacy_bytes = meta_path.read_bytes()
+    legacy_generation = generation_id()
+    legacy_noop = client.put(path, json={"expected_revision": 1, "content": detail["content"]})
+    assert legacy_noop.status_code == 200, legacy_noop.text
+    assert legacy_noop.json()["changed"] is False
+    assert legacy_noop.json()["revision"] == 1
+    assert meta_path.read_bytes() == legacy_bytes
+    assert md_path.read_bytes() == original_md
+    assert generation_id() == legacy_generation
+
+    metadata_edit = client.put(path, json={"expected_revision": 1, "title": "Expense Spec Updated"})
+    assert metadata_edit.status_code == 200 and metadata_edit.json()["changed"] is True
+    assert metadata_edit.json()["revision"] == 2
+    status_edit = client.put(path, json={"expected_revision": 2, "status": "published"})
+    assert status_edit.status_code == 200 and status_edit.json()["changed"] is True
+    assert status_edit.json()["revision"] == 3
+    published_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert published_meta["governance"]["status"] == "published"
+    assert published_meta["curated"]["reviewed_at"]
+    curated_edit = client.put(path, json={"expected_revision": 3, "curated_notes": "Reviewed note"})
+    assert curated_edit.status_code == 200 and curated_edit.json()["changed"] is True
+    assert curated_edit.json()["revision"] == 4
+    assert json.loads(meta_path.read_text(encoding="utf-8"))["curated"]["notes"] == "Reviewed note"
 
 
 def test_spa_serving_and_health_without_auth(tmp_path: Path) -> None:

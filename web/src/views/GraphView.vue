@@ -121,6 +121,9 @@
     <n-alert v-if="loadError" type="error" :show-icon="true" closable style="flex: 0 0 auto" @close="loadError = ''">
       {{ loadError }}
     </n-alert>
+    <n-alert v-if="payload?.warnings?.length" type="warning" :show-icon="true" style="flex: 0 0 auto">
+      {{ payload.warnings.join('；') }}
+    </n-alert>
 
     <div class="graph-body">
       <div class="graph-stage">
@@ -334,13 +337,25 @@
 
         <div class="panel-section">
           <div class="panel-section__head">
-            <span class="panel-section__title" style="margin-bottom: 0">关联证据 ({{ knowledgeEdges.length }})</span>
-            <span v-if="knowledgeNodeVersion?.content_revision" class="evidence-version-pill">
+            <span class="panel-section__title" style="margin-bottom: 0">
+              关联证据<span v-if="knowledgeEdgesStatus === 'ready'"> ({{ displayKnowledgeEdges.length }})</span>
+            </span>
+            <span v-if="knowledgeEdgesStatus === 'ready' && knowledgeNodeVersion?.content_revision" class="evidence-version-pill">
               节点 v{{ knowledgeNodeVersion.content_revision }}
             </span>
           </div>
-          <div v-if="knowledgeEdges.length === 0" class="muted small">当前节点没有可显示的关系证据。</div>
-          <div v-for="edge in visibleKnowledgeEdges" :key="edge.edge_id" class="evidence-card">
+          <n-alert v-if="knowledgeEdgesStatus === 'loading'" type="info" :show-icon="false" style="margin-top: 8px">
+            正在加载当前节点的关联证据…
+          </n-alert>
+          <n-alert v-else-if="knowledgeEdgesStatus === 'error'" type="error" :show-icon="true" style="margin-top: 8px">
+            关联证据加载失败：{{ knowledgeEdgesError }}
+          </n-alert>
+          <div v-else-if="knowledgeEdgesStatus === 'idle'" class="muted small" style="padding-top: 8px">
+            尚未加载当前节点的关联证据。
+          </div>
+          <template v-else-if="knowledgeEdgesStatus === 'ready'">
+            <div v-if="displayKnowledgeEdges.length === 0" class="muted small">当前节点没有可显示的关系证据。</div>
+            <div v-for="edge in visibleKnowledgeEdges" :key="edge.edge_id" class="evidence-card">
             <div class="evidence-card__head">
               <div class="evidence-card__target">
                 <span class="neighbor-arrow">{{ edge.source_node_id === selectedId ? '→' : '←' }}</span>
@@ -380,15 +395,16 @@
                 {{ evidence.actor.actor_id }} · {{ evidence.recorded_at || '时间未知' }}
               </div>
             </div>
-          </div>
-          <button
-            v-if="knowledgeEdges.length > 6"
-            type="button"
-            class="neighbor-more"
-            @click="showAllEvidence = !showAllEvidence"
-          >
-            {{ showAllEvidence ? '收起' : `展开全部 ${knowledgeEdges.length} 条` }}
-          </button>
+            </div>
+            <button
+              v-if="displayKnowledgeEdges.length > 6"
+              type="button"
+              class="neighbor-more"
+              @click="showAllEvidence = !showAllEvidence"
+            >
+              {{ showAllEvidence ? '收起' : `展开全部 ${displayKnowledgeEdges.length} 条` }}
+            </button>
+          </template>
         </div>
       </aside>
     </div>
@@ -417,7 +433,7 @@ import {
   useMessage,
 } from 'naive-ui'
 import GraphCanvas from '../components/GraphCanvas.vue'
-import { apiFetch } from '../api/client'
+import { ApiError, apiFetch } from '../api/client'
 import { fetchGraph, fetchKnowledgeEdges, type GraphEdge, type GraphNode, type GraphPayload, type KnowledgeEdge, type KnowledgeEdgesPayload } from '../api/graph'
 import { colorForEdge, colorForGroup, edgeLabel, groupLabel } from '../utils/graphTheme'
 
@@ -578,10 +594,14 @@ const selectedNode = computed(() => (selectedId.value ? nodeMap.value.get(select
 const knowledgeEdges = ref<KnowledgeEdge[]>([])
 const knowledgeNodeVersion = ref<KnowledgeEdgesPayload['node_version']>(null)
 const knowledgeEdgesReady = ref(false)
+const knowledgeEdgesStatus = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
+const knowledgeEdgesError = ref('')
+let knowledgeEdgesRequestGeneration = 0
 const allowDraftUnlock = ref(true)
 const showAllEvidence = ref(false)
+const displayKnowledgeEdges = computed(() => knowledgeEdges.value.filter((edge) => edge.effective_state !== 'rejected'))
 const visibleKnowledgeEdges = computed(() =>
-  showAllEvidence.value ? knowledgeEdges.value : knowledgeEdges.value.slice(0, 6),
+  showAllEvidence.value ? displayKnowledgeEdges.value : displayKnowledgeEdges.value.slice(0, 6),
 )
 const focusedNode = computed(() => (focusId.value ? nodeMap.value.get(focusId.value) ?? null : null))
 const selectedColor = computed(() =>
@@ -632,7 +652,7 @@ async function load(): Promise<void> {
       tags: filters.scope === 'code' ? [] : filters.tags,
       limit: filters.limit,
     })
-    if (selectedId.value && !nodeMap.value.has(selectedId.value)) selectedId.value = null
+    if (selectedId.value && !nodeMap.value.has(selectedId.value)) selectNode(null)
     if (focusId.value && !nodeMap.value.has(focusId.value)) focusId.value = null
   } catch (error) {
     const errMsg = error instanceof Error ? error.message : String(error)
@@ -667,12 +687,15 @@ function resetTypes(): void {
 }
 
 function selectNode(id: string | null): void {
+  knowledgeEdgesRequestGeneration += 1
   selectedId.value = id
   expandedNeighborGroups.value = new Set()
   showAllEvidence.value = false
   knowledgeEdges.value = []
   knowledgeNodeVersion.value = null
   knowledgeEdgesReady.value = false
+  knowledgeEdgesStatus.value = 'idle'
+  knowledgeEdgesError.value = ''
   if (id) void loadKnowledgeEdges(id)
 }
 
@@ -691,6 +714,7 @@ function originLabel(origin: string): string {
   switch (origin) {
     case 'markdown':
       return '正文链接'
+    case 'metadata':
     case 'editorial':
       return '人工关联'
     case 'codegraph':
@@ -713,23 +737,36 @@ function evidenceLocatorText(evidence: KnowledgeEdge['evidence'][number]): strin
 }
 
 async function loadKnowledgeEdges(nodeId: string): Promise<void> {
+  const generation = ++knowledgeEdgesRequestGeneration
+  knowledgeEdgesStatus.value = 'loading'
+  knowledgeEdgesError.value = ''
+  knowledgeEdgesReady.value = false
   try {
     const result = await fetchKnowledgeEdges(nodeId, 'any')
-    if (selectedId.value !== nodeId) return
+    if (generation !== knowledgeEdgesRequestGeneration || selectedId.value !== nodeId) return
     knowledgeEdges.value = result.edges
     knowledgeEdgesReady.value = true
     knowledgeNodeVersion.value = result.node_version
     allowDraftUnlock.value = result.allow_draft_unlock ?? true
-  } catch {
+    knowledgeEdgesStatus.value = 'ready'
+  } catch (error) {
+    if (generation !== knowledgeEdgesRequestGeneration || selectedId.value !== nodeId) return
     knowledgeEdges.value = []
+    knowledgeNodeVersion.value = null
+    knowledgeEdgesReady.value = false
+    knowledgeEdgesError.value = error instanceof Error ? error.message : String(error)
+    knowledgeEdgesStatus.value = 'error'
   }
 }
 
 async function refreshSelectedNodeAfterMutation(): Promise<void> {
   const nodeId = selectedId.value
+  knowledgeEdgesRequestGeneration += 1
   knowledgeEdges.value = []
   knowledgeNodeVersion.value = null
   knowledgeEdgesReady.value = false
+  knowledgeEdgesStatus.value = 'idle'
+  knowledgeEdgesError.value = ''
   await load()
   if (nodeId && selectedId.value === nodeId) await loadKnowledgeEdges(nodeId)
 }
@@ -783,23 +820,50 @@ function copyText(text?: string): void {
   })
 }
 
+function edgeExpectedRevision(edge: KnowledgeEdge): number | undefined {
+  if (edge.source_revision !== null && edge.source_revision !== undefined) return edge.source_revision
+  // Edges between non-document nodes have no document revision to compare against.
+  if (!edge.source_node_id.startsWith('doc:')) return undefined
+  throw new Error('Relationship version is not loaded. Refresh this graph node and retry.')
+}
+
+function applyEdgeMutation(edge: KnowledgeEdge, revision: number | null | undefined): void {
+  if (typeof revision !== 'number') return
+  edge.source_revision = revision
+  if (knowledgeNodeVersion.value?.node_id === edge.source_node_id) {
+    knowledgeNodeVersion.value = { ...knowledgeNodeVersion.value, content_revision: String(revision) }
+  }
+}
+
+async function handleEdgeMutationError(error: unknown, fallback: string): Promise<void> {
+  const conflict = error instanceof ApiError && error.status === 409
+  if (conflict && error.detail?.code === 'REVISION_MISMATCH') {
+    message.error(`版本冲突：该关联的源文档已被其他会话修改（当前 Rev ${error.detail.current_revision}），已刷新，请重试`)
+  } else {
+    message.error(error instanceof Error ? error.message : fallback)
+  }
+  if (conflict) await refreshSelectedNodeAfterMutation()
+}
+
 async function confirmEdge(item: NeighborEntry): Promise<void> {
   if (!selectedNode.value) return
   try {
     const existing = knowledgeEdges.value.find((edge) => edge.source_node_id === item.edge.source && edge.target_node_id === item.edge.target && edge.predicate === item.edge.type)
     if (!knowledgeEdgesReady.value || !existing) throw new Error('Relationship version is not loaded. Refresh this graph node and retry.')
-    await apiFetch('/api/knowledge/edges', {
+    const result = await apiFetch<{ revision?: number | null }>('/api/knowledge/edges', {
       method: 'POST',
       body: JSON.stringify({
         edge_id: existing.edge_id,
         predicate: item.edge.type,
         action: 'confirm',
+        expected_revision: edgeExpectedRevision(existing),
       }),
     })
+    applyEdgeMutation(existing, result.revision)
     message.success('已标记为已审阅')
     await refreshSelectedNodeAfterMutation()
   } catch (error) {
-    message.error(error instanceof Error ? error.message : '确认关联失败')
+    await handleEdgeMutationError(error, '确认关联失败')
   }
 }
 
@@ -808,18 +872,20 @@ async function deleteEdge(item: NeighborEntry): Promise<void> {
   try {
     const existing = knowledgeEdges.value.find((edge) => edge.source_node_id === item.edge.source && edge.target_node_id === item.edge.target && edge.predicate === item.edge.type)
     if (!knowledgeEdgesReady.value || !existing) throw new Error('Relationship version is not loaded. Refresh this graph node and retry.')
-    await apiFetch('/api/knowledge/edges', {
+    const result = await apiFetch<{ revision?: number | null }>('/api/knowledge/edges', {
       method: 'POST',
       body: JSON.stringify({
         edge_id: existing.edge_id,
         predicate: item.edge.type,
         action: 'withdraw',
+        expected_revision: edgeExpectedRevision(existing),
       }),
     })
+    applyEdgeMutation(existing, result.revision)
     message.success('已删除元数据关联')
     await refreshSelectedNodeAfterMutation()
   } catch (error) {
-    message.error(error instanceof Error ? error.message : '删除关联失败')
+    await handleEdgeMutationError(error, '删除关联失败')
   }
 }
 

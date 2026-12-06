@@ -8,7 +8,6 @@ import hashlib
 import json
 import os
 import re
-import sqlite3
 from pathlib import Path, PurePosixPath
 from tempfile import mkdtemp
 from typing import Any
@@ -29,9 +28,15 @@ from kb_cli.core.envelope import KBError
 from kb_cli.core.db import index_db_file, open_index_db
 from kb_cli.core.search.index import _compute_llm_processing_state, run_index
 from kb_cli.core.search.knowledge_graph import (
+    canonical_origin,
+    canonicalize_origins,
     clear_edge_review,
+    graph_projection_is_pending,
+    load_edge_reviews,
+    read_edge_reviews,
     save_edge_review,
     stable_edge_id,
+    stable_node_edge_id,
 )
 from kb_cli.core.lock import workspace_lock
 from kb_cli.core.pipeline.merge_review import merge_doc, set_review_status
@@ -97,6 +102,19 @@ class GovernanceRunRequest(BaseModel):
 
 def _root(request: Request) -> Path:
     return Path(request.app.state.workspace_root)
+
+
+def _open_doc_index_readonly(root: Path) -> tuple[Any, int | None]:
+    """Read the index, taking an exclusive lock only when a schema migration is needed."""
+    try:
+        return open_index_db(root, read_only=True)
+    except KBError as exc:
+        if exc.code != "INDEX_NOT_READY":
+            raise
+    with workspace_lock(root, exclusive=True):
+        conn, _ = open_index_db(root)
+        conn.close()
+    return open_index_db(root, read_only=True)
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -640,7 +658,7 @@ def _resolve_job_candidate_markdown(
 
 
 @router.get("/docs/{doc_id}")
-def api_get_doc(request: Request, doc_id: str) -> dict[str, Any]:
+def api_get_doc(request: Request, doc_id: str, include_rejected: bool = False) -> dict[str, Any]:
     root = _root(request)
     ddir = find_doc_dir(root, doc_id)
     if not ddir or not (ddir / "doc.meta.json").is_file():
@@ -655,25 +673,132 @@ def api_get_doc(request: Request, doc_id: str) -> dict[str, Any]:
 
     outgoing: list[dict[str, Any]] = []
     incoming: list[dict[str, Any]] = []
-    def relation_row(row: Any) -> dict[str, Any]:
+    projection_pending = False
+    review_warning: str | None = None
+    pending_reviews: dict[str, dict[str, Any]] = {}
+
+    def relation_row(row: Any, source_doc_id: str, target_doc_id: str) -> dict[str, Any]:
         data = dict(row)
         origins_raw = data.pop("origins_json", None)
-        review_state = data.get("review_state") or "draft"
-        data["resolution"] = data.pop("resolution_state", None) or data.get("status")
+        edge_json = data.pop("edge_json", None)
+        edge_data = json.loads(edge_json) if edge_json else {}
+        edge_id = data.get("edge_id") or stable_edge_id(source_doc_id, str(data["relation_type"]), target_doc_id)
+        resolution_state = data.pop("resolution_state", None)
+        decision = pending_reviews.get(edge_id) if projection_pending else None
+        if projection_pending:
+            relation_status = str(data.get("status") or "")
+            review_state = str((decision or {}).get("review_state") or ("confirmed" if relation_status == "confirmed" else "draft"))
+            has_target = conn.execute("SELECT 1 FROM docs_meta WHERE doc_id = ?", (target_doc_id,)).fetchone()
+            resolution = "resolved" if has_target else "unresolved"
+        else:
+            review_state = data.get("review_state") or "draft"
+            resolution = resolution_state or data.get("status")
+        data["edge_id"] = edge_id
+        data["resolution"] = resolution
         data["review_state"] = review_state
-        data["origins"] = json.loads(origins_raw) if origins_raw else []
+        stored_origins = json.loads(origins_raw) if origins_raw else []
+        data["origins"] = canonicalize_origins(stored_origins or ([data["origin"]] if projection_pending else []))
         data["status"] = "confirmed" if review_state == "confirmed" else "draft"
-        return {**data, **relation_provenance(data["origin"])}
+        if not projection_pending and not data.get("effective_state"):
+            data["effective_state"] = "rejected" if review_state == "rejected" else "active" if resolution == "resolved" else "needs_review"
+        if projection_pending:
+            data["effective_state"] = "rejected" if review_state == "rejected" else "active" if resolution == "resolved" else "needs_review"
+        if decision or edge_data:
+            review_data = decision or edge_data
+            data["actor"] = review_data.get("actor")
+            data["reason"] = review_data.get("reason")
+        return {**data, **relation_provenance(canonical_origin(str(data["origin"])))}
+
+    def codegraph_relations(direction: str) -> list[dict[str, Any]]:
+        if direction == "out":
+            query = """
+                SELECT ts.doc_id AS peer_doc_id, e.edge_type, e.target_name,
+                       ts.qualified_name AS peer_name, e.source_symbol_id, e.target_symbol_id,
+                       ge.edge_id, ge.review_state, ge.effective_state, ge.edge_json
+                FROM code_edges e
+                JOIN code_symbols ss ON e.source_symbol_id = ss.symbol_id
+                JOIN code_symbols ts ON e.target_symbol_id = ts.symbol_id
+                LEFT JOIN graph_edges ge ON ge.source_node_id = ('sym:' || e.source_symbol_id)
+                  AND ge.target_node_id = ('sym:' || e.target_symbol_id) AND ge.predicate = e.edge_type
+                WHERE ss.doc_id = ? AND ts.doc_id != ? AND e.resolution_status = 'resolved'
+                ORDER BY ts.doc_id, e.edge_type, e.target_name
+            """
+        else:
+            query = """
+                SELECT ss.doc_id AS peer_doc_id, e.edge_type, e.target_name,
+                       ss.qualified_name AS peer_name, e.source_symbol_id, e.target_symbol_id,
+                       ge.edge_id, ge.review_state, ge.effective_state, ge.edge_json
+                FROM code_edges e
+                JOIN code_symbols ss ON e.source_symbol_id = ss.symbol_id
+                JOIN code_symbols ts ON e.target_symbol_id = ts.symbol_id
+                LEFT JOIN graph_edges ge ON ge.source_node_id = ('sym:' || e.source_symbol_id)
+                  AND ge.target_node_id = ('sym:' || e.target_symbol_id) AND ge.predicate = e.edge_type
+                WHERE ts.doc_id = ? AND ss.doc_id != ? AND e.resolution_status = 'resolved'
+                ORDER BY ss.doc_id, e.edge_type, e.target_name
+            """
+        groups: dict[tuple[str, str], dict[str, Any]] = {}
+        for row in conn.execute(query, (doc_id, doc_id)).fetchall():
+            peer_id = str(row["peer_doc_id"])
+            relation_type = str(row["edge_type"])
+            edge_id = row["edge_id"] or stable_node_edge_id(
+                f"sym:{row['source_symbol_id']}", relation_type, f"sym:{row['target_symbol_id']}"
+            )
+            decision = pending_reviews.get(edge_id) if projection_pending else None
+            edge_data = json.loads(row["edge_json"]) if row["edge_json"] else {}
+            review_state = str((decision or {}).get("review_state") or row["review_state"] or "draft")
+            if projection_pending:
+                effective_state = "rejected" if review_state == "rejected" else "active"
+            else:
+                effective_state = str(row["effective_state"] or ("rejected" if review_state == "rejected" else "active"))
+            key = (peer_id, relation_type)
+            group = groups.setdefault(key, {"supports": {}, "names": set(), "reasons": set()})
+            group["supports"][edge_id] = (review_state, effective_state)
+            group["names"].add(str(row["peer_name"] or row["target_name"] or relation_type))
+            reason = (decision or edge_data).get("reason")
+            if reason and effective_state == "rejected":
+                group["reasons"].add(str(reason))
+
+        results: list[dict[str, Any]] = []
+        for (peer_id, relation_type), group in groups.items():
+            supports = group["supports"]
+            active_supports = {
+                edge_id: state for edge_id, state in supports.items() if state[1] != "rejected"
+            }
+            rejected = not active_supports
+            if rejected and not include_rejected:
+                continue
+            review_state = "rejected" if rejected else "confirmed" if all(
+                state[0] == "confirmed" for state in active_supports.values()
+            ) else "draft"
+            item: dict[str, Any] = {
+                "relation_type": relation_type,
+                "note": "CodeGraph: " + ", ".join(sorted(group["names"])),
+                "status": review_state,
+                "review_state": review_state,
+                "effective_state": "rejected" if rejected else "active",
+                "resolution": "resolved",
+                "edge_ids": sorted(supports),
+                **relation_provenance("codegraph"),
+            }
+            if rejected and group["reasons"]:
+                item["reason"] = "; ".join(sorted(group["reasons"]))
+            item["target_doc_id" if direction == "out" else "source_doc_id"] = peer_id
+            results.append(item)
+        return results
 
     if index_db_file(root).is_file():
-        conn, _ = open_index_db(root)
+        conn, _ = _open_doc_index_readonly(root)
         try:
+            projection_pending = graph_projection_is_pending(conn)
+            if projection_pending:
+                with workspace_lock(root):
+                    pending_reviews, review_warning = read_edge_reviews(root)
             outgoing = [
-                relation_row(r)
+                relation_row(r, doc_id, str(r["target_doc_id"]))
                 for r in conn.execute(
                     """
                     SELECT r.target_doc_id, r.relation_type, r.note, r.status, r.origin,
-                           ge.edge_id, ge.review_state, ge.resolution_state, ge.effective_state, ge.origins_json
+                           ge.edge_id, ge.review_state, ge.resolution_state, ge.effective_state, ge.origins_json, ge.edge_json
                     FROM doc_relations r
                     LEFT JOIN graph_edges ge ON ge.source_node_id = ('doc:' || r.source_doc_id)
                         AND ge.target_node_id = ('doc:' || r.target_doc_id) AND ge.predicate = r.relation_type
@@ -683,11 +808,11 @@ def api_get_doc(request: Request, doc_id: str) -> dict[str, Any]:
                 ).fetchall()
             ]
             incoming = [
-                relation_row(r)
+                relation_row(r, str(r["source_doc_id"]), doc_id)
                 for r in conn.execute(
                     """
-                    SELECT r.source_doc_id, r.relation_type, r.note, r.status, r.origin,
-                           ge.edge_id, ge.review_state, ge.resolution_state, ge.effective_state, ge.origins_json
+                    SELECT r.source_doc_id, r.target_doc_id, r.relation_type, r.note, r.status, r.origin,
+                           ge.edge_id, ge.review_state, ge.resolution_state, ge.effective_state, ge.origins_json, ge.edge_json
                     FROM doc_relations r
                     LEFT JOIN graph_edges ge ON ge.source_node_id = ('doc:' || r.source_doc_id)
                         AND ge.target_node_id = ('doc:' || r.target_doc_id) AND ge.predicate = r.relation_type
@@ -696,59 +821,22 @@ def api_get_doc(request: Request, doc_id: str) -> dict[str, Any]:
                     (doc_id,),
                 ).fetchall()
             ]
+            if not include_rejected:
+                outgoing = [row for row in outgoing if row.get("effective_state") != "rejected"]
+                incoming = [row for row in incoming if row.get("effective_state") != "rejected"]
             if meta.get("category") == "code":
                 seen_out = {(r["target_doc_id"], r["relation_type"]) for r in outgoing}
-                for er in conn.execute(
-                    """
-                    SELECT ts.doc_id AS target_doc_id, e.edge_type, MIN(e.target_name) AS target_name
-                    FROM code_edges e
-                    JOIN code_symbols ss ON e.source_symbol_id = ss.symbol_id
-                    JOIN code_symbols ts ON e.target_symbol_id = ts.symbol_id
-                    WHERE ss.doc_id = ? AND ts.doc_id != ? AND e.resolution_status = 'resolved'
-                    GROUP BY ts.doc_id, e.edge_type
-                    """,
-                    (doc_id, doc_id),
-                ).fetchall():
-                    key = (er["target_doc_id"], er["edge_type"])
+                for relation in codegraph_relations("out"):
+                    key = (relation["target_doc_id"], relation["relation_type"])
                     if key not in seen_out:
                         seen_out.add(key)
-                        outgoing.append(
-                            {
-                                "target_doc_id": er["target_doc_id"],
-                                "relation_type": er["edge_type"],
-                                "note": f"CodeGraph: {er['target_name']}",
-                                "status": "draft",
-                                "resolution": "resolved",
-                                "review_state": "draft",
-                                **relation_provenance("codegraph"),
-                            }
-                        )
+                        outgoing.append(relation)
                 seen_in = {(r["source_doc_id"], r["relation_type"]) for r in incoming}
-                for er in conn.execute(
-                    """
-                    SELECT ss.doc_id AS source_doc_id, e.edge_type, MIN(ss.qualified_name) AS source_name
-                    FROM code_edges e
-                    JOIN code_symbols ss ON e.source_symbol_id = ss.symbol_id
-                    JOIN code_symbols ts ON e.target_symbol_id = ts.symbol_id
-                    WHERE ts.doc_id = ? AND ss.doc_id != ? AND e.resolution_status = 'resolved'
-                    GROUP BY ss.doc_id, e.edge_type
-                    """,
-                    (doc_id, doc_id),
-                ).fetchall():
-                    key = (er["source_doc_id"], er["edge_type"])
+                for relation in codegraph_relations("in"):
+                    key = (relation["source_doc_id"], relation["relation_type"])
                     if key not in seen_in:
                         seen_in.add(key)
-                        incoming.append(
-                            {
-                                "source_doc_id": er["source_doc_id"],
-                                "relation_type": er["edge_type"],
-                                "note": f"CodeGraph: {er['source_name']}",
-                                "status": "draft",
-                                "resolution": "resolved",
-                                "review_state": "draft",
-                                **relation_provenance("codegraph"),
-                            }
-                        )
+                        incoming.append(relation)
         finally:
             conn.close()
 
@@ -783,6 +871,7 @@ def api_get_doc(request: Request, doc_id: str) -> dict[str, Any]:
         "proposed_meta": proposed_meta,
         "pending_extraction_job": pending_job,
         "relations": {"outgoing": outgoing, "incoming": incoming},
+        **({"warnings": [review_warning]} if review_warning else {}),
         "allow_draft_unlock": (load_config(root).get("graph") or {}).get("allow_draft_unlock", True) is not False,
         "llm_processing_state": _compute_llm_processing_state(meta, content, doc_dir=ddir),
         "last_applied": (meta.get("extraction") or {}).get("last_applied"),
@@ -813,7 +902,6 @@ class DocRelationRequest(BaseModel):
     expected_revision: int
     note: str | None = None
     reason: str | None = None
-    status: str = Field(default="confirmed")
 
 
 class KnowledgeEdgeMutation(BaseModel):
@@ -869,9 +957,19 @@ def api_mutate_knowledge_edge(request: Request, body: KnowledgeEdgeMutation) -> 
             if body.source_doc_id == body.target_doc_id:
                 raise HTTPException(status_code=400, detail={"code": "INVALID_RELATION", "message": "Cannot link a document to itself."})
             edge_id = stable_edge_id(body.source_doc_id, body.predicate, body.target_doc_id)
-        conn = sqlite3.connect(str(index_db_file(root)))
+
+        if body.action in {"add", "confirm", "reject"}:
+            # Refuse a damaged review store before either projection or metadata writes.
+            load_edge_reviews(root)
+
+        conn, _generation_id = open_index_db(root)
+        projection_pending = graph_projection_is_pending(conn)
+        conn.close()
+        if projection_pending:
+            # run_index owns its SQLite connection; never hold one across projection.
+            run_index(root, rebuild=False, materialize_drafts=False)
+        conn, _generation_id = open_index_db(root)
         try:
-            conn.row_factory = sqlite3.Row
             row = conn.execute("SELECT edge_json FROM graph_edges WHERE edge_id = ?", (edge_id,)).fetchone()
             current_edge = json.loads(row["edge_json"]) if row else None
         finally:
@@ -896,6 +994,17 @@ def api_mutate_knowledge_edge(request: Request, body: KnowledgeEdgeMutation) -> 
             raise HTTPException(status_code=404, detail={"code": "DOC_NOT_FOUND", "message": "Both edge endpoints must exist."})
         if body.action == "confirm" and current_edge and current_edge.get("review_state") == "draft" and (load_config(root).get("graph") or {}).get("allow_draft_unlock", True) is False:
             raise HTTPException(status_code=409, detail={"code": "DRAFT_REVIEW_DISABLED", "message": "Relationship review is disabled in workspace settings."})
+
+        # An edge sourced from a document is versioned by that document, so a stale
+        # tab cannot overwrite a newer decision. Edges between non-document nodes
+        # (for example symbol-to-symbol `calls`) have no document revision to check.
+        revision: int | None = None
+        if source_doc_id and source_dir:
+            revision = int((json.loads((source_dir / "doc.meta.json").read_text(encoding="utf-8")).get("governance") or {}).get("revision", 1))
+            if body.expected_revision is None:
+                raise HTTPException(status_code=422, detail={"code": "REVISION_REQUIRED", "message": "expected_revision is required when the edge source is a document."})
+            if body.expected_revision != revision:
+                raise HTTPException(status_code=409, detail={"code": "REVISION_MISMATCH", "message": "The document changed since it was read.", "current_revision": revision})
 
         meta_path = source_dir / "doc.meta.json" if source_dir and target_doc_id else None
         meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path else {}
@@ -930,7 +1039,7 @@ def api_mutate_knowledge_edge(request: Request, body: KnowledgeEdgeMutation) -> 
             clear_edge_review(root, edge_id)
 
         run_index(root, doc_id=source_doc_id if metadata_changed else None, rebuild=False, materialize_drafts=False)
-        return {"ok": True, "edge_id": edge_id}
+        return {"ok": True, "edge_id": edge_id, "revision": revision + 1 if metadata_changed else revision}
 
 
 @router.post("/docs/{doc_id}/relations")
@@ -1077,7 +1186,7 @@ def api_update_doc(request: Request, doc_id: str, body: DocUpdateRequest) -> dic
         md_path = ddir / "doc.md"
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
         original_meta = json.loads(json.dumps(meta))
-        gov = meta.setdefault("governance", {})
+        gov = meta.get("governance") or {}
         current_rev = int(gov.get("revision", 1))
         if body.expected_revision != current_rev:
             raise HTTPException(
@@ -1106,19 +1215,28 @@ def api_update_doc(request: Request, doc_id: str, body: DocUpdateRequest) -> dic
         taxonomy = load_taxonomy(root)
         if body.tags is not None:
             meta["tags"] = _normalize_api_tags(body.tags, taxonomy)
-        if body.owner is not None:
-            gov["owner"] = body.owner
-        if body.lock_human_edits is not None:
-            gov["lock_human_edits"] = body.lock_human_edits
+        governance_updates: dict[str, Any] = {}
+        if body.owner is not None and gov.get("owner") != body.owner:
+            governance_updates["owner"] = body.owner
+        if body.lock_human_edits is not None and gov.get("lock_human_edits") != body.lock_human_edits:
+            governance_updates["lock_human_edits"] = body.lock_human_edits
+        if governance_updates:
+            gov = meta.setdefault("governance", {})
+            gov.update(governance_updates)
 
-        curated = meta.setdefault("curated", {})
+        curated_updates: dict[str, Any] = {}
         if body.curated_notes is not None:
             _assert_no_secrets(body.curated_notes)
-            curated["notes"] = body.curated_notes
+            curated_updates["notes"] = body.curated_notes
         if body.extra_tags is not None:
-            curated["extra_tags"] = _normalize_api_tags(body.extra_tags, taxonomy)
+            curated_updates["extra_tags"] = _normalize_api_tags(body.extra_tags, taxonomy)
         if body.excluded_tags is not None:
-            curated["excluded_tags"] = _normalize_api_tags(body.excluded_tags, taxonomy)
+            curated_updates["excluded_tags"] = _normalize_api_tags(body.excluded_tags, taxonomy)
+        if curated_updates:
+            curated = meta.get("curated") or {}
+            changed_curated = {key: value for key, value in curated_updates.items() if curated.get(key) != value}
+            if changed_curated:
+                meta.setdefault("curated", {}).update(changed_curated)
         if body.llm_tags is not None:
             normalized_llm = _normalize_api_tags(body.llm_tags, taxonomy)
             if normalized_llm:
@@ -1136,8 +1254,8 @@ def api_update_doc(request: Request, doc_id: str, body: DocUpdateRequest) -> dic
         if body.content is not None and _strip_extraction_block(new_md) != _strip_extraction_block(current_md):
             base_hash = sha256_text(_strip_extraction_block(new_md))
             meta.setdefault("source", {})["content_hash"] = base_hash
-            if gov.get("status") in ("reviewed", "published"):
-                gov["update_state"] = "needs_review"
+            if (meta.get("governance") or gov).get("status") in ("reviewed", "published"):
+                meta.setdefault("governance", {}).update({"update_state": "needs_review"})
 
         if body.status is not None:
             set_review_status(meta, body.status)
@@ -1156,6 +1274,7 @@ def api_update_doc(request: Request, doc_id: str, body: DocUpdateRequest) -> dic
             }
 
         new_rev = current_rev + 1
+        gov = meta.setdefault("governance", {})
         gov["revision"] = new_rev
         if content_changed:
             meta["sections"] = extract_sections(new_md)

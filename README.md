@@ -153,7 +153,7 @@ kb-cli [--root <workspace>] [--json] <command>
   tags list / tags facets                        查看标签体系、视角预设与命名空间分面统计
   codegraph <symbol> --mode symbol|callers|callees|refs|tables|config
   fetch <doc_id> [--file doc.md|extraction.md] [--section <anchor> | --lines A-B] [--revision <n>] [--with-meta]
-  expand <doc_id> [--depth 1] [--direction both|out|in] [--include-entity-candidates]
+expand <doc_id> [--depth 1] [--direction both|out|in] [--include-entity-candidates] [--include-rejected]
 
 本地服务
   mcp      通过 stdio 提供同一组只读查询（需安装 mcp extra）
@@ -209,6 +209,7 @@ my-kb/
 │   │   ├── doc.md.proposed      # 人工锁冲突时的候选正文（不入 Git）
 │   │   ├── doc.meta.proposed.json # 人工锁冲突时的候选机生元数据（不入 Git）
 │   │   └── assets/              # 架构图/截图等本地资源
+│   ├── edge-reviews.json        # 共享人工关联审阅/驳回决定（入 Git）
 │   └── index/                   # 派生索引，可随时重建（不入 Git）
 │       ├── index.sqlite         # 元数据/标签/实体/关联/提炼引用依赖/CodeGraph
 │       └── catalog.json         # 带 generation_id 的目录快照
@@ -218,11 +219,14 @@ my-kb/
 └── AGENTS.md                    # 给工作区内的 Agent 的查询指令
 ```
 
-`kb/docs/`、`rules/`、`kb-cli.yaml` 与 `kb/sources/registry.yaml` 是要提交到 Git 的资产；
+`kb/docs/`、`kb/edge-reviews.json`、`rules/`、`kb-cli.yaml` 与 `kb/sources/registry.yaml` 是要提交到 Git 的资产；
 `kb/sources/git|files|archive|staging`、`kb/sources/sync-state.json`、`kb/sources/sync-jobs.json`、
 `kb/index/`、`.kb-cli/`、`reports/`、`*.proposed` 全部被 `.gitignore` 隔离。
+旧版 `.kb-cli/edge-reviews.json` 会在首次索引或关系审阅写入时迁移到 `kb/edge-reviews.json`；若两者同时存在，canonical 文件优先。`index --rebuild` 会从该文件重新投影决定。文件损坏时审阅写入返回 `EDGE_REVIEWS_CORRUPT`，并将原始字节备份到 `.kb-cli/edge-reviews.corrupt.json`。Token Web 模式使用共享身份 `workspace_shared_principal`，不会记录具体用户身份。
 新克隆一个知识库后，`kb-cli index --rebuild` 可以仅凭 `kb/docs/` 重建文档索引；
 CodeGraph 依赖源码，需要先 `kb-cli sync`。
+
+从旧版升级后，首次打开 Web 文档详情会迁移 SQLite 表结构；关系图投影仍需显式刷新。升级窗口内文档详情、关联图谱和 `kb-cli expand` 会继续显示已保存的关系，`graph` 与 knowledge edges/paths 查询会返回 `GRAPH_PROJECTION_PENDING`。运行 `kb-cli index` 后即可查询图关系；关系写操作会在独占锁内先补齐投影再执行。
 
 ---
 
@@ -256,7 +260,7 @@ CodeGraph 依赖源码，需要先 `kb-cli sync`。
 `doc_tags`、`symbol_tags`、`doc_entities`、`doc_relations`、`doc_reference_deps`、`code_symbols`、
 `code_edges` 九张表。索引中**不保存正文**，这是「缩圈 + 定向 rg」能始终读到最新原文的前提。
 
-已入库 Markdown 正文中的相对链接、同一数据源的根路径链接，以及 `/docs/<doc_id>` 链接，可生成有向 `references` 关联。文档详情、关联图谱和 `kb-cli expand` 都能读取这些边。链接边随正文和目标文档更新，同一类型的手工关联优先。已有工作区升级后运行 `kb-cli index` 即可补齐关联。
+已入库 Markdown 正文中的相对链接、同一数据源的根路径链接，以及 `/docs/<doc_id>` 链接，可生成有向 `references` 关联。文档详情、关联图谱和 `kb-cli expand` 都能读取这些边。链接边随正文和目标文档更新，同一类型的手工关联优先。驳回关系默认从 `expand`、`search --related-to`、文档详情与图谱中隐藏；检查时可使用 `expand --include-rejected`、`GET /api/docs/{doc_id}?include_rejected=true` 或 `graph --effective-state rejected`。旧索引升级后如果关系图投影待构建，运行 `kb-cli index` 即可补齐关联。
 
 ---
 

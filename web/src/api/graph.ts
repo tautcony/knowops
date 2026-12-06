@@ -80,6 +80,8 @@ export interface GraphPayload {
   facets: GraphFacets
   nodes: GraphNode[]
   edges: GraphEdge[]
+  /** Non-empty when stored review decisions were unreadable and got ignored. */
+  warnings?: string[]
 }
 
 export interface GraphQuery {
@@ -129,11 +131,15 @@ export interface KnowledgeEdge {
   origins: string[]
   updated_at?: string | null
   evidence: KnowledgeEvidence[]
+  /** Current revision of the source document; null when the source is not a document. */
+  source_revision?: number | null
 }
 
 export interface KnowledgeEdgesPayload {
   allow_draft_unlock?: boolean
   edges: KnowledgeEdge[]
+  /** Non-empty when stored review decisions were unreadable and got ignored. */
+  warnings?: string[]
   node_version: {
     node_id: string
     content_revision: string | null

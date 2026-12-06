@@ -328,6 +328,10 @@
                 <div class="side-section" style="border-top: 0; margin-top: 0; padding-top: 0">
                   <div class="side-section__head">
                     <span class="side-section__title">Outgoing 关联 ({{ outgoingRelations.length }})</span>
+                    <n-space size="small" align="center">
+                      <span class="side-muted">显示已驳回</span>
+                      <n-switch :value="includeRejected" size="small" :loading="relationsLoading" @update:value="reloadRelationVisibility" />
+                    </n-space>
                     <n-button size="tiny" secondary type="primary" @click="openInGraph">在全局图谱中查看</n-button>
                   </div>
                   <div v-if="outgoingRelations.length === 0" class="side-empty">暂无文档级 Outgoing 关联</div>
@@ -340,7 +344,7 @@
                         </button>
                       </div>
                       <div class="rel-card__ops">
-                        <n-button v-if="r.status === 'draft' && r.edge_id" size="tiny" type="primary" text :disabled="!doc.allow_draft_unlock" @click="confirmRelation(r)">审阅</n-button>
+                        <n-button v-if="r.status === 'draft' && r.effective_state !== 'rejected' && r.edge_id" size="tiny" type="primary" text :disabled="!doc.allow_draft_unlock" @click="confirmRelation(r)">审阅</n-button>
                         <n-button v-if="!r.readonly" size="tiny" type="error" text @click="removeRelation(r.target_doc_id, r.relation_type)">删除</n-button>
                       </div>
                     </div>
@@ -348,11 +352,13 @@
                       <n-tag size="tiny" type="info">{{ r.relation_type }}</n-tag>
                       <n-tag v-if="r.status === 'draft'" size="tiny" type="warning">draft</n-tag>
                       <n-tag v-else-if="r.status === 'confirmed'" size="tiny" type="success">已审阅</n-tag>
+                      <n-tag v-if="r.effective_state === 'rejected'" size="tiny" type="error">已驳回</n-tag>
                       <n-tag v-if="r.origin === 'codegraph'" size="tiny" type="success">CodeGraph</n-tag>
                       <n-tag v-else-if="r.origin === 'markdown'" size="tiny">正文链接</n-tag>
                       <span class="rel-id">{{ r.target_doc_id }}</span>
                     </div>
                     <div v-if="r.note" class="rel-card__note">{{ r.note }}</div>
+                    <div v-if="r.effective_state === 'rejected' && r.reason" class="rel-card__note">驳回原因：{{ r.reason }}</div>
                   </div>
                   <button
                     v-if="outgoingRelations.length > 6"
@@ -382,11 +388,13 @@
                       <n-tag size="tiny" type="success">{{ r.relation_type }}</n-tag>
                       <n-tag v-if="r.status === 'draft'" size="tiny" type="warning">draft</n-tag>
                       <n-tag v-else-if="r.status === 'confirmed'" size="tiny" type="success">已审阅</n-tag>
+                      <n-tag v-if="r.effective_state === 'rejected'" size="tiny" type="error">已驳回</n-tag>
                       <n-tag v-if="r.origin === 'codegraph'" size="tiny" type="info">CodeGraph</n-tag>
                       <n-tag v-else-if="r.origin === 'markdown'" size="tiny">正文链接</n-tag>
                       <span class="rel-id">{{ r.source_doc_id }}</span>
                     </div>
                     <div v-if="r.note" class="rel-card__note">{{ r.note }}</div>
+                    <div v-if="r.effective_state === 'rejected' && r.reason" class="rel-card__note">驳回原因：{{ r.reason }}</div>
                   </div>
                   <button
                     v-if="incomingRelations.length > 6"
@@ -641,6 +649,9 @@ const relSaving = ref(false)
 const docTargetOptions = ref<Array<{ label: string; value: string }>>([])
 const showAllOutgoing = ref(false)
 const showAllIncoming = ref(false)
+const includeRejected = ref(false)
+const relationsLoading = ref(false)
+const relationRequestId = ref(0)
 const outgoingRelations = computed<any[]>(() => doc.value?.relations?.outgoing || [])
 const incomingRelations = computed<any[]>(() => doc.value?.relations?.incoming || [])
 const totalRelationsCount = computed(() => outgoingRelations.value.length + incomingRelations.value.length)
@@ -931,12 +942,14 @@ const statusOptions = [
 ]
 
 async function loadDoc() {
+  relationRequestId.value += 1
+  relationsLoading.value = false
   conflictBanner.value = ''
   rawSourceInfo.value = null
   docCodeGraph.value = null
   viewTarget.value = 'doc'
   try {
-    const res = await apiFetch(`/api/docs/${encodeURIComponent(docId.value)}`)
+    const res = await apiFetch(`/api/docs/${encodeURIComponent(docId.value)}?include_rejected=${includeRejected.value}`)
     doc.value = res
     draftContent.value = res.content || ''
     metaForm.title = res.meta?.title || ''
@@ -965,6 +978,26 @@ async function loadDoc() {
     }
   } catch (e: any) {
     message.error(e.message || '加载文档失败')
+  }
+}
+
+async function reloadRelationVisibility(include: boolean) {
+  const requestId = ++relationRequestId.value
+  const currentDocId = docId.value
+  const previous = includeRejected.value
+  includeRejected.value = include
+  relationsLoading.value = true
+  try {
+    const res = await apiFetch(`/api/docs/${encodeURIComponent(currentDocId)}?include_rejected=${include}`)
+    if (requestId !== relationRequestId.value || currentDocId !== docId.value || doc.value?.doc_id !== currentDocId) return
+    doc.value = { ...doc.value, relations: res.relations }
+  } catch (e: any) {
+    if (requestId === relationRequestId.value && currentDocId === docId.value) {
+      includeRejected.value = previous
+      message.error(e.message || '加载关联失败')
+    }
+  } finally {
+    if (requestId === relationRequestId.value) relationsLoading.value = false
   }
 }
 
@@ -1145,6 +1178,49 @@ async function loadRelationSuggestions() {
   }
 }
 
+// Relation writes only change metadata. Refresh the document without the full
+// reload, which would also discard unsaved edits in the editor. When the body
+// changed elsewhere while the editor holds unsaved edits, keep the page as it is:
+// adopting the new revision would let a later save overwrite that change.
+async function refreshAfterRelationChange(): Promise<boolean> {
+  const res = await apiFetch(`/api/docs/${encodeURIComponent(docId.value)}?include_rejected=${includeRejected.value}`)
+  const baseContent = doc.value?.content || ''
+  const draftDirty = draftContent.value !== baseContent
+  if (draftDirty && (res.content || '') !== baseContent) {
+    conflictBanner.value = `正文已被其他会话修改（磁盘 Rev ${res.meta?.governance?.revision ?? '?'}），已保留未保存的正文；请先保存或放弃正文修改，再刷新页面。`
+    return false
+  }
+  doc.value = res
+  if (!draftDirty) {
+    draftContent.value = res.content || ''
+    // No unsaved body remains, so a banner about preserving it is out of date.
+    conflictBanner.value = ''
+  }
+  loadRelationSuggestions()
+  return true
+}
+
+// Relation writes are versioned by this document. A 409 means another session
+// changed it first: say so and refresh, so that a retry carries the new revision.
+async function handleRelationConflict(e: any, action: string): Promise<boolean> {
+  if (!(e instanceof ApiError) || e.status !== 409) return false
+  const stale = e.detail?.code === 'REVISION_MISMATCH'
+  let refreshed = false
+  if (stale) {
+    try {
+      refreshed = await refreshAfterRelationChange()
+    } catch {
+      refreshed = false
+    }
+  }
+  message.error(
+    stale
+      ? `版本冲突：磁盘已是 Rev ${e.detail?.current_revision ?? '?'}，${action}未提交${refreshed ? '，已刷新，请重试' : ''}`
+      : e.message || `${action}失败`,
+  )
+  return true
+}
+
 async function addRelation(targetId?: string, relType?: string, note?: string, action: 'add' | 'edit' | 'confirm' = 'add') {
   const tid = targetId || newRelTarget.value
   const rtype = relType || newRelType.value
@@ -1153,24 +1229,27 @@ async function addRelation(targetId?: string, relType?: string, note?: string, a
   relSaving.value = true
   try {
     const existing = (doc.value?.relations?.outgoing || []).find((edge: any) => edge.target_doc_id === tid && edge.relation_type === rtype)
-    await apiFetch('/api/knowledge/edges', {
+    const res = await apiFetch<{ revision?: number | null }>('/api/knowledge/edges', {
       method: 'POST',
       body: JSON.stringify({
         source_doc_id: docId.value,
         target_doc_id: tid,
         predicate: rtype,
         action: existing ? (action === 'add' ? 'edit' : action) : 'add',
+        expected_revision: doc.value.meta.governance.revision,
         note: rnote || null,
         reason: action === 'confirm' ? 'Confirmed suggested relationship' : existing ? 'Updated editorial relationship' : 'Added editorial relationship',
       }),
     })
+    if (typeof res.revision === 'number') doc.value.meta.governance.revision = res.revision
     message.success('已添加文档关联')
     if (!targetId) {
       newRelTarget.value = null
       newRelNote.value = ''
     }
-    await loadDoc()
+    await refreshAfterRelationChange()
   } catch (e: any) {
+    if (await handleRelationConflict(e, '添加关联')) return
     message.error(e.message || '添加关联失败')
   } finally {
     relSaving.value = false
@@ -1187,19 +1266,22 @@ async function confirmRelation(r: any) {
 
 async function removeRelation(targetDocId: string, relationType: string) {
   try {
-    await apiFetch('/api/knowledge/edges', {
+    const res = await apiFetch<{ revision?: number | null }>('/api/knowledge/edges', {
       method: 'POST',
       body: JSON.stringify({
         source_doc_id: docId.value,
         target_doc_id: targetDocId,
         predicate: relationType,
         action: 'withdraw',
+        expected_revision: doc.value.meta.governance.revision,
         reason: 'Removed editorial relationship',
       }),
     })
+    if (typeof res.revision === 'number') doc.value.meta.governance.revision = res.revision
     message.success('已删除元数据关联')
-    await loadDoc()
+    await refreshAfterRelationChange()
   } catch (e: any) {
+    if (await handleRelationConflict(e, '删除关联')) return
     message.error(e.message || '删除关联失败')
   }
 }

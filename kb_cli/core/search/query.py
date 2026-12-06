@@ -18,7 +18,15 @@ from kb_cli.core.redact import redact_text
 from kb_cli.core.db import index_db_file, open_index_db
 from kb_cli.core.pipeline.meta import extract_sections
 from kb_cli.core.tags import dedupe, expand_preset, normalize_tags
-from kb_cli.core.search.knowledge_graph import query_edges
+from kb_cli.core.search.knowledge_graph import (
+    graph_projection_is_pending,
+    normalize_origins,
+    origin_filter_values,
+    query_edges,
+    read_edge_reviews,
+    require_graph_projection_ready,
+    stable_edge_id,
+)
 
 
 def resolve_tag_params(
@@ -120,6 +128,7 @@ def _filter_candidates(
         raise KBError(code="INVALID_RELATION_DIRECTION", message="Relation direction must be in, out, or both.")
     if related_to or relation_types or relation_origins:
         if relation_types or relation_origins:
+            require_graph_projection_ready(conn)
             clauses: list[str] = []
             rel_params: list[Any] = []
             if related_to:
@@ -139,8 +148,9 @@ def _filter_candidates(
                 extra += " AND e.predicate IN (" + ",".join("?" for _ in relation_types) + ")"
                 rel_params.extend(relation_types)
             if relation_origins:
-                extra += " AND EXISTS (SELECT 1 FROM graph_evidence ge WHERE ge.edge_id=e.edge_id AND ge.origin IN (" + ",".join("?" for _ in relation_origins) + "))"
-                rel_params.extend(relation_origins)
+                filter_origins = origin_filter_values(relation_origins) or relation_origins
+                extra += " AND EXISTS (SELECT 1 FROM graph_evidence ge WHERE ge.edge_id=e.edge_id AND ge.origin IN (" + ",".join("?" for _ in filter_origins) + "))"
+                rel_params.extend(filter_origins)
             where.append("EXISTS (SELECT 1 FROM graph_edges e WHERE e.effective_state='active' AND (" + " OR ".join(clauses or ["0"]) + ")" + extra + ")")
             params.extend(rel_params)
         elif related_to:
@@ -401,6 +411,7 @@ def search_docs(
             re.compile(query)
         except re.error as exc:
             raise KBError(code="INVALID_REGEX", message=f"Invalid regex '{query}': {exc}", exit_code=EXIT_ERROR)
+    relation_origins = normalize_origins(relation_origins)
 
     inc_nr = resolve_include_needs_review(root, include_needs_review)
     tag_params = resolve_tag_params(
@@ -425,6 +436,35 @@ def search_docs(
             status=status,
             include_needs_review=inc_nr,
         )
+        if related_to and not relation_types and not relation_origins:
+            projection_pending = graph_projection_is_pending(conn)
+            relation_where = "r.source_doc_id = ?" if relation_direction == "out" else "r.target_doc_id = ?" if relation_direction == "in" else "(r.source_doc_id = ? OR r.target_doc_id = ?)"
+            relation_params = [related_to] if relation_direction != "both" else [related_to, related_to]
+            related_rows = conn.execute(
+                f"""
+                SELECT r.source_doc_id, r.target_doc_id, r.relation_type,
+                       ge.edge_id, ge.effective_state
+                FROM doc_relations r
+                LEFT JOIN graph_edges ge ON ge.source_node_id = ('doc:' || r.source_doc_id)
+                  AND ge.target_node_id = ('doc:' || r.target_doc_id) AND ge.predicate = r.relation_type
+                WHERE {relation_where}
+                """,
+                relation_params,
+            ).fetchall()
+            reviews = read_edge_reviews(root)[0] if projection_pending else {}
+            related_doc_ids: set[str] = set()
+            for relation in related_rows:
+                edge_id = relation["edge_id"] or stable_edge_id(
+                    str(relation["source_doc_id"]), str(relation["relation_type"]), str(relation["target_doc_id"])
+                )
+                decision = reviews.get(edge_id) if projection_pending else None
+                effective_state = (decision or {}).get("review_state") or relation["effective_state"]
+                if effective_state != "rejected":
+                    if relation_direction == "out" or (relation_direction == "both" and relation["source_doc_id"] == related_to):
+                        related_doc_ids.add(str(relation["target_doc_id"]))
+                    else:
+                        related_doc_ids.add(str(relation["source_doc_id"]))
+            rows = [row for row in rows if str(row["doc_id"]) in related_doc_ids]
         symbols = (
             _matching_symbols(
                 conn,
@@ -600,17 +640,21 @@ def search_docs(
     if related_to or relation_types or relation_origins:
         graph_conn, _ = _open_readonly_db(root)
         try:
-            for hit in hits:
-                evidence_direction = ("out" if relation_direction == "in" else "in" if relation_direction == "out" else "both") if related_to else relation_direction
-                result = query_edges(graph_conn, node_id=f"doc:{hit['doc_id']}", direction=evidence_direction, predicates=relation_types, origins=relation_origins)
-                edge_list = result["edges"]
-                if related_to:
-                    wanted_node = f"doc:{related_to}"
-                    edge_list = [edge for edge in edge_list if wanted_node in (edge["source_node_id"], edge["target_node_id"])]
-                hit["relationship_paths"] = [
-                    {"node_ids": [edge["source_node_id"], edge["target_node_id"]], "edges": [edge]}
-                    for edge in edge_list
-                ]
+            if graph_projection_is_pending(graph_conn) and not relation_types and not relation_origins:
+                for hit in hits:
+                    hit["relationship_paths"] = []
+            else:
+                for hit in hits:
+                    evidence_direction = ("out" if relation_direction == "in" else "in" if relation_direction == "out" else "both") if related_to else relation_direction
+                    result = query_edges(graph_conn, node_id=f"doc:{hit['doc_id']}", direction=evidence_direction, predicates=relation_types, origins=relation_origins)
+                    edge_list = result["edges"]
+                    if related_to:
+                        wanted_node = f"doc:{related_to}"
+                        edge_list = [edge for edge in edge_list if wanted_node in (edge["source_node_id"], edge["target_node_id"])]
+                    hit["relationship_paths"] = [
+                        {"node_ids": [edge["source_node_id"], edge["target_node_id"]], "edges": [edge]}
+                        for edge in edge_list
+                    ]
         finally:
             graph_conn.close()
     if preset:
@@ -739,11 +783,14 @@ def expand_doc(
     depth: int = 1,
     direction: str = "both",
     include_entity_candidates: bool = False,
+    include_rejected: bool = False,
     include_needs_review: bool | None = None,
 ) -> tuple[dict[str, Any], int | None]:
     inc_nr = resolve_include_needs_review(root, include_needs_review)
     conn, gen_id = _open_readonly_db(root)
     try:
+        projection_pending = graph_projection_is_pending(conn)
+        reviews = read_edge_reviews(root)[0] if projection_pending else {}
         root_row = conn.execute("SELECT * FROM docs_meta WHERE doc_id = ?", (doc_id,)).fetchone()
         if not root_row or (not inc_nr and root_row["update_state"] == "needs_review"):
             raise KBError(code="DOC_NOT_FOUND", message=f"Document '{doc_id}' not found in index.", exit_code=EXIT_ERROR)
@@ -753,6 +800,41 @@ def expand_doc(
         frontier = [doc_id]
         nr_clause = "" if inc_nr else "AND d.update_state != 'needs_review'"
 
+        def append_relation(row: sqlite3.Row, *, edge_direction: str, source_id: str, target_id: str) -> bool:
+            edge_id = row["edge_id"] or stable_edge_id(source_id, str(row["relation_type"]), target_id)
+            decision = reviews.get(edge_id) if projection_pending else None
+            review_state = str((decision or {}).get("review_state") or row["graph_review_state"] or ("confirmed" if row["relation_status"] == "confirmed" else "draft"))
+            resolution = row["graph_resolution_state"] or "resolved"
+            effective_state = row["graph_effective_state"] or (
+                "rejected" if review_state == "rejected" else "active" if resolution == "resolved" else "needs_review"
+            )
+            if effective_state == "rejected" and not include_rejected:
+                return False
+            peer_id = target_id if edge_direction == "out" else source_id
+            item = {
+                "direction": edge_direction,
+                "relation_type": row["relation_type"],
+                "relation_status": row["relation_status"],
+                "relation_origin": row["relation_origin"],
+                "target_doc_id": peer_id,
+                "title": row["title"],
+                "category": row["category"],
+                "status": row["status"],
+                "update_state": row["update_state"],
+                "note": row["note"],
+                "edge_id": edge_id,
+                "review_state": review_state,
+                "effective_state": effective_state,
+            }
+            if decision:
+                item["reason"] = decision.get("reason")
+                item["actor"] = decision.get("actor")
+            explicit.append(item)
+            if peer_id not in visited:
+                visited.add(peer_id)
+                next_frontier.append(peer_id)
+            return True
+
         for _ in range(max(1, depth)):
             next_frontier: list[str] = []
             for cur_id in frontier:
@@ -761,62 +843,38 @@ def expand_doc(
                         f"""
                         SELECT r.relation_type, r.target_doc_id, r.note,
                                r.status AS relation_status, r.origin AS relation_origin,
+                               ge.edge_id, ge.review_state AS graph_review_state,
+                               ge.resolution_state AS graph_resolution_state, ge.effective_state AS graph_effective_state,
                                d.title, d.category, d.status, d.update_state
                         FROM doc_relations r
                         JOIN docs_meta d ON r.target_doc_id = d.doc_id
+                        LEFT JOIN graph_edges ge ON ge.source_node_id = ('doc:' || r.source_doc_id)
+                          AND ge.target_node_id = ('doc:' || r.target_doc_id) AND ge.predicate = r.relation_type
                         WHERE r.source_doc_id = ? {nr_clause}
                         """,
                         (cur_id,),
                     ).fetchall()
                     for r in out_rows:
-                        explicit.append(
-                            {
-                                "direction": "out",
-                                "relation_type": r["relation_type"],
-                                "relation_status": r["relation_status"],
-                                "relation_origin": r["relation_origin"],
-                                "target_doc_id": r["target_doc_id"],
-                                "title": r["title"],
-                                "category": r["category"],
-                                "status": r["status"],
-                                "update_state": r["update_state"],
-                                "note": r["note"],
-                            }
-                        )
-                        if r["target_doc_id"] not in visited:
-                            visited.add(r["target_doc_id"])
-                            next_frontier.append(r["target_doc_id"])
+                        append_relation(r, edge_direction="out", source_id=cur_id, target_id=str(r["target_doc_id"]))
 
                 if direction in ("both", "in"):
                     in_rows = conn.execute(
                         f"""
                         SELECT r.relation_type, r.source_doc_id AS target_doc_id, r.note,
                                r.status AS relation_status, r.origin AS relation_origin,
+                               ge.edge_id, ge.review_state AS graph_review_state,
+                               ge.resolution_state AS graph_resolution_state, ge.effective_state AS graph_effective_state,
                                d.title, d.category, d.status, d.update_state
                         FROM doc_relations r
                         JOIN docs_meta d ON r.source_doc_id = d.doc_id
+                        LEFT JOIN graph_edges ge ON ge.source_node_id = ('doc:' || r.source_doc_id)
+                          AND ge.target_node_id = ('doc:' || r.target_doc_id) AND ge.predicate = r.relation_type
                         WHERE r.target_doc_id = ? {nr_clause}
                         """,
                         (cur_id,),
                     ).fetchall()
                     for r in in_rows:
-                        explicit.append(
-                            {
-                                "direction": "in",
-                                "relation_type": r["relation_type"],
-                                "relation_status": r["relation_status"],
-                                "relation_origin": r["relation_origin"],
-                                "target_doc_id": r["target_doc_id"],
-                                "title": r["title"],
-                                "category": r["category"],
-                                "status": r["status"],
-                                "update_state": r["update_state"],
-                                "note": r["note"],
-                            }
-                        )
-                        if r["target_doc_id"] not in visited:
-                            visited.add(r["target_doc_id"])
-                            next_frontier.append(r["target_doc_id"])
+                        append_relation(r, edge_direction="in", source_id=str(r["target_doc_id"]), target_id=str(cur_id))
             frontier = next_frontier
             if not frontier:
                 break

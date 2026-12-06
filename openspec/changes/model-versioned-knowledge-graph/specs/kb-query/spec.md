@@ -1,46 +1,57 @@
 ## ADDED Requirements
 
-### Requirement: Search and filter by typed relationships
+### Requirement: Query current relationships consistently
 
-The system SHALL provide consistent relationship queries across read-only interfaces. Queries SHALL support edge type and direction, endpoint filters, evidence origin, effective or review state, editorial actor, edge update time, and publication. Document search SHALL be able to use a relationship filter to scope text search.
+The system SHALL use the current SQLite graph projection for supported CLI, Web, and MCP relationship queries. Queries SHALL filter by node, direction, predicate, evidence origin, review/effective state, actor, and known edge update time where the interface exposes those filters.
 
-#### Scenario: A document search is narrowed by relation origin
+#### Scenario: Equivalent edge filters return the current edge
 
-- **GIVEN** some documents are linked to a requirement through Markdown and others only through a suggestion
-- **WHEN** a user searches for a phrase along incoming Markdown references to that requirement
-- **THEN** text search is restricted to documents satisfying that edge filter
-- **AND** each hit includes the evidence path and the version of the publication queried
+- **GIVEN** an active edge with metadata evidence
+- **WHEN** a caller queries it by node and origin through the CLI or Web API
+- **THEN** the result identifies the same edge and evidence origin
 
-### Requirement: Draft edges stay available to queries
+#### Scenario: A time bound does not match an edge with unknown time
 
-Draft review state SHALL remain queryable and SHALL NOT exclude otherwise resolved edges from default active traversal.
+- **GIVEN** an edge has no `updated_at` value
+- **WHEN** a caller applies a `since` or `until` filter
+- **THEN** the edge is excluded from that time-filtered result
 
-#### Scenario: A draft remains available to path queries
+### Requirement: Scope document search by relationships
 
-- **GIVEN** an edge has valid endpoints and review state `draft`
-- **WHEN** a default path query traverses an active edge
-- **THEN** the draft edge can appear in the returned path
+The system SHALL support relationship conditions for document search. Each returned hit under a relationship filter SHALL include its matching `relationship_paths`; responses SHALL expose degraded-source information.
 
-### Requirement: Historical body content is resolvable
+#### Scenario: Search hits include their supporting relationship path
 
-Historical Markdown evidence SHALL expose a read-only resolver for its content-addressed redacted body revision.
+- **GIVEN** a matching document has an active edge to the requested related document
+- **WHEN** a caller searches with a relationship condition
+- **THEN** the hit includes the matching edge and its evidence in `relationship_paths`
 
-#### Scenario: A historical locator resolves its body
+### Requirement: Draft edges remain traversable
 
-- **GIVEN** a Markdown evidence locator references a published redacted body revision
-- **WHEN** a caller requests the content by its hash
-- **THEN** the earlier redacted body is returned and its hash is verified
+The system SHALL include resolved draft edges in default active graph queries and relationship traversal.
 
-### Requirement: Explain typed paths and history within a bounded search
+#### Scenario: A draft edge is returned by default traversal
 
-The system SHALL return ordered paths of node IDs, typed edge IDs and supporting evidence locators. Traversal SHALL honor the requested directions, visibility and a bounded search budget. Results SHALL disclose truncation and affected degraded sources when applicable.
+- **GIVEN** a resolved edge has review state `draft`
+- **WHEN** a default active-edge query runs
+- **THEN** the edge is available for traversal and retains review state `draft`
 
-#### Scenario: A user follows a requirement to a data-table writer
+### Requirement: Rejected edges require explicit inclusion
 
-- **WHEN** a query follows approved implementation relations and resolved code relations toward its write targets
-- **THEN** it returns bounded, directed paths with citations to the requirement, implementation, and recorded write locations
+The system SHALL exclude rejected edges from default graph, expansion, document detail, and relationship-constrained search results. Supported interfaces SHALL expose rejected edges when explicitly requested.
 
-#### Scenario: A user compares two publications
+#### Scenario: A rejected edge is hidden by default and shown on request
 
-- **WHEN** a user asks how the neighborhood of a node changed between two available publications
-- **THEN** the system identifies added, changed or withdrawn edges with supporting evidence and editorial changes at their respective versions
+- **GIVEN** an edge has effective state `rejected`
+- **WHEN** a caller queries default results and then requests rejected edges explicitly
+- **THEN** the default result omits the edge and the explicit result includes its current reason
+
+### Requirement: Bounded graph queries report truncation
+
+The system SHALL bound edge and path results and SHALL set `truncated` when a result limit is reached.
+
+#### Scenario: A path result reaches its budget
+
+- **GIVEN** more paths match than the caller's path budget
+- **WHEN** the bounded query returns its results
+- **THEN** it returns no more than the budget and sets `truncated` to true

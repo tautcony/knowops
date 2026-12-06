@@ -32,7 +32,7 @@ from kb_cli.core.search.markdown_links import (
     refresh_markdown_relations_in_tx,
     source_file_path,
 )
-from kb_cli.core.search.knowledge_graph import project_graph_in_tx
+from kb_cli.core.search.knowledge_graph import migrate_legacy_edge_reviews, project_graph_in_tx
 from kb_cli.core.tags import dedupe, effective_tags, normalize_tag, tag_namespace
 from kb_cli.parsers import ensure_builtin_parsers_registered
 from kb_cli.parsers.base import require_parser
@@ -582,6 +582,10 @@ def run_index(
     db_path.parent.mkdir(parents=True, exist_ok=True)
     docs_root = root / "kb" / "docs"
 
+    # Callers own the exclusive workspace lock. Migrate before opening the
+    # projection transaction so its reader sees only the selected canonical map.
+    migrate_legacy_edge_reviews(root)
+
     if doc_id:
         ddir = find_doc_dir(root, doc_id)
         if not ddir:
@@ -592,6 +596,7 @@ def run_index(
 
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
+    review_warning: str | None = None
     try:
         ensure_index_schema(conn, root)
         conn.execute("BEGIN IMMEDIATE")
@@ -766,7 +771,7 @@ def run_index(
             _refresh_reference_dependents(conn, root, changed_doc_ids)
 
         refresh_markdown_relations_in_tx(conn)
-        project_graph_in_tx(conn, root)
+        review_warning = project_graph_in_tx(conn, root)
         now = utc_now_iso()
         conn.execute("INSERT OR REPLACE INTO index_meta (key, value) VALUES ('generation_id', ?)", (str(new_gen),))
         conn.execute("INSERT OR REPLACE INTO index_meta (key, value) VALUES ('rebuild_state', 'ready')")
@@ -799,4 +804,5 @@ def run_index(
         "code_edges": edge_count,
         "recomputed_edges": recomputed_edges,
         "rebuild_state": "ready",
+        "warnings": [review_warning] if review_warning else [],
     }

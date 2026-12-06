@@ -530,7 +530,7 @@ def test_doc_relation_suggestions_and_web_crud(tmp_path: Path) -> None:
     draft_edge = next(r for r in spec_doc["relations"]["outgoing"] if r["target_doc_id"] == code_id and r["relation_type"] == "references")
     review_res = client.post("/api/knowledge/edges", json={
         "edge_id": draft_edge["edge_id"], "predicate": "references",
-        "action": "confirm",
+        "action": "confirm", "expected_revision": spec_doc["meta"]["governance"]["revision"],
     })
     assert review_res.status_code == 200, review_res.text
     reviewed_doc = client.get(f"/api/docs/{spec_id}").json()

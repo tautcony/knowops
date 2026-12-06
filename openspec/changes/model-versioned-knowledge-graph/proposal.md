@@ -2,27 +2,27 @@
 
 ## Why
 
-知识库已有文档关联、代码调用和提炼引用。现有关系可以回答“连到哪里”，但一条边的证据、版本、审核与编辑记录散落在不同流程里，检索也无法把这些维度统一作为条件。需要把关联作为可独立查询、引用和追溯的知识。
+Documents, Markdown links, CodeGraph edges, extraction references, and editorial relationships are indexed through different producers. Callers need a shared view of stable relationship IDs, evidence, review state, and the current effective state. Review decisions must also survive index rebuilds and move with a cloned knowledge base.
 
 ## What Changes
 
-- 为文档、代码符号和具备稳定身份的技术实体定义统一的节点标识、版本与关系变更记录。
-- 将有向、带类型的关系、来自不同生产者的证据、人工决定和当前生效视图组成可重建的知识结构。保留同一关系上的多条独立证据。
-- 以文件为真源记录知识发布版本。每次发布可追溯受影响的节点、边、证据、操作者和时间。SQLite 将这些记录投影成检索与图谱所用的结构。
-- 让 CLI、Web 和只读 Agent 使用同一套关联查询条件和证据路径。分阶段接入正文链接、人工治理、CodeGraph 和已发布的提炼证据。
-- 按现有字段和来源可证明的范围迁移历史数据。旧关系的未知作者、时间和证据位置保留为未知。
+- Project document, symbol, entity, and relationship nodes into the unified graph tables in `kb/index/index.sqlite`.
+- Preserve distinct evidence for each source of a relationship and use stable directed edge IDs.
+- Store the current manual review decision for each edge in the shared `kb/edge-reviews.json` file. Migrate the older `.kb-cli/edge-reviews.json` on index or review write.
+- Use the same current projection for graph queries, relationship-constrained search, document details, `expand`, Web, and MCP.
+- Keep SQLite as derived query data. Rebuild it from `kb/docs`, indexed CodeGraph data, and current review decisions.
 
 ## Capabilities
 
 ### New Capabilities
 
-- `knowledge-graph` 建立节点、关系、证据、治理与知识发布的契约。
+- `knowledge-graph` defines stable graph IDs, evidence provenance, current review decisions, and current effective state.
 
 ### Modified Capabilities
 
-- `kb-index` 从知识发布文件可重复地构建节点、边、证据与历史索引。
-- `kb-query` 将关系作为直接查询和文档检索的条件，返回可核对的路径与版本。
+- `kb-index` builds and rebuilds the unified graph projection.
+- `kb-query` filters and traverses the current graph across supported read-only interfaces.
 
 ## Impact
 
-涉及工作区文件契约、文档治理及生产者发布、SQLite、CLI 查询、Web 关系界面和只读 Agent。既有 `doc_id`、文档版本和 CodeGraph 的解析坐标继续作为输入。首个交付切片使用正文链接和人工关系，验证从入库、审核到历史查询的完整生命周期。
+This change covers current graph identity, evidence, review decisions, queries, and rebuild behavior. It does not add a publication ledger, immutable event history, past-state comparison, or historical-body resolver. Manual decisions retain only the latest state per edge, including actor, timestamp, and optional reason.

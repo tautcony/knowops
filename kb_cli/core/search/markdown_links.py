@@ -83,8 +83,15 @@ def markdown_link_locations(body: str, source_path: str) -> list[dict[str, int |
     return locations
 
 
-def refresh_markdown_relations_in_tx(conn: sqlite3.Connection) -> None:
-    """Resolve cached destinations against the current committed document set."""
+def resolve_markdown_relations(conn: sqlite3.Connection) -> dict[tuple[str, str], str]:
+    """Map ``(doc_id, link destination)`` to the one active document it resolves to.
+
+    This is the single resolution rule for body links. The relationship index and
+    the knowledge graph projection both call it, so a link is a relationship in
+    either both or neither. A destination resolves only when the linking document
+    and the target are active, the target is unique among active documents, and it
+    is not the linking document itself.
+    """
     rows = conn.execute(
         """
         SELECT doc_id, source_id, source_file_path, markdown_links_json
@@ -97,10 +104,9 @@ def refresh_markdown_relations_in_tx(conn: sqlite3.Connection) -> None:
         if source_path:
             key = (source_id, source_path)
             source_paths[key] = None if key in source_paths else doc_id
-
-    resolved: set[tuple[str, str]] = set()
+    resolved: dict[tuple[str, str], str] = {}
     for doc_id, source_id, _, destinations in rows:
-        for path in json.loads(destinations):
+        for path in json.loads(destinations or "[]"):
             if path.startswith("/docs/"):
                 target_id = path.removeprefix("/docs/")
                 if target_id not in active_ids:
@@ -108,14 +114,28 @@ def refresh_markdown_relations_in_tx(conn: sqlite3.Connection) -> None:
             else:
                 target_id = source_paths.get((source_id, path))
             if target_id and target_id != doc_id:
-                resolved.add((doc_id, target_id))
+                resolved[(doc_id, path)] = target_id
+    return resolved
 
-    existing = set(conn.execute(
-        """
-        SELECT source_doc_id, target_doc_id FROM doc_relations
-        WHERE relation_type = 'references' AND origin = 'markdown'
-        """
-    ))
+
+def refresh_markdown_relations_in_tx(conn: sqlite3.Connection) -> None:
+    """Reconcile the derived link relationships with the current committed document set."""
+    resolved = {
+        (doc_id, target_id)
+        for (doc_id, _destination), target_id in resolve_markdown_relations(conn).items()
+    }
+
+    # Compare plain tuples on both sides: the index connection yields sqlite3.Row,
+    # which never equals the tuples in `resolved`.
+    existing = {
+        (source_doc_id, target_doc_id)
+        for source_doc_id, target_doc_id in conn.execute(
+            """
+            SELECT source_doc_id, target_doc_id FROM doc_relations
+            WHERE relation_type = 'references' AND origin = 'markdown'
+            """
+        )
+    }
     conn.executemany(
         """
         DELETE FROM doc_relations

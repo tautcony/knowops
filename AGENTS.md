@@ -79,10 +79,13 @@ uv build
    **没有跨块全局原子性**；单块内部仍然遵守「校验通过才落盘」。
 2. **索引是派生数据**：`kb/index/` 随时可由 `kb/docs/` 重建（`index --rebuild`）。
    不要把它当状态真源，也不要手写 SQL 修补；改结构走迁移或 `--rebuild`。
-3. **三份持久状态别混**：
-   - `kb/index/index.sqlite`：可重建，`generation_id` + `rebuild_state`。
+3. **四份持久状态别混**：
+   - `kb/index/index.sqlite`：派生查询索引，可由 `kb/docs/`、CodeGraph 数据与 `kb/edge-reviews.json` 重建；含 `generation_id` + `rebuild_state`，不可当作关系历史真源。
    - `.kb-cli/jobs.sqlite`：提炼任务，**不可丢**；快照与候选在 `.kb-cli/extract/<job_id>/`。
    - `kb/sources/sync-state.json`：同步水位与待处理/失败项。
+   - `kb/edge-reviews.json`：关系的人工审阅/驳回决定，**入 Git、不可丢、不可由 `kb/docs` 重建**。旧版 `.kb-cli/edge-reviews.json` 在首次索引或写入时迁移；canonical 文件损坏时写入口拒绝写入，备份在 `.kb-cli/edge-reviews.corrupt.json`。
+     读写只能经 `kb_cli/core/search/knowledge_graph.py` 的 `read_edge_reviews` / `load_edge_reviews`：
+     文件损坏时写入口拒绝写入（`EDGE_REVIEWS_CORRUPT`），索引按「没有决定」继续并在 `warnings` 告警。Token Web 模式的审阅者是共享身份 `workspace_shared_principal`，不能归因到具体用户。
 4. **机器不改人工**：`curated` 区与 `lock_human_edits` 是硬约束；人工锁开启时机器只写
    `doc.md.proposed` / `doc.meta.proposed.json`，绝不直接覆盖正文。
 5. **错误必须是 `KBError(code=..., exit_code=...)`**：`code` 供 Agent 分支判断（如
@@ -160,7 +163,7 @@ uv build
 
 ## 7. 测试策略
 
-- 全部测试在 `tests/`，当前 `pytest --collect-only` 约 148 个用例（含参数化），覆盖：M0 端到端（`test_e2e_m0.py`）、初始化与数据源、
+- 全部测试在 `tests/`，当前 `pytest --collect-only` 共 218 个用例（含参数化），覆盖：M0 端到端（`test_e2e_m0.py`）、初始化与数据源、
   同步与治理、校验/索引/CodeGraph、富文档解析、Web UI 与提炼队列、技能结构校验、排障评测。
 - 大多数用例是**端到端**的：用 `tmp_path` 建临时工作区、造本地 git 仓库、跑真实 SQLite 与文件系统。
   新增测试请沿用这个模式，**不要把仓库根目录的 `kb/` 当测试夹具**。
