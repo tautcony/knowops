@@ -11,10 +11,11 @@ import yaml
 from typer.testing import CliRunner
 
 from kb_cli.cli import app
-from kb_cli.parsers.code.java import parse_java
-from kb_cli.parsers.code.pkg_prc import parse_pkg_prc
-from kb_cli.parsers.code.shell import parse_shell
-from kb_cli.parsers.code.sql import parse_sql
+from kb_cli.parsers.code.java import JavaCodeParser
+from kb_cli.parsers.code.pkg_prc import PkgPrcCodeParser
+from kb_cli.parsers.code.shell import ShellCodeParser
+from kb_cli.parsers.code.sql import SqlCodeParser
+from kb_cli.parsers.models import ParserContext
 
 runner = CliRunner()
 
@@ -41,7 +42,10 @@ public class AuthService extends BaseService implements Signable {
     }
 }
 """
-    jres = parse_java(java_src, doc_id="d1", repo_id="core", commit_sha="abc1234", file_path="src/AuthService.java")
+    jres = JavaCodeParser().parse_source_text(
+        java_src,
+        ParserContext(doc_id="d1", source_id="core", commit_sha="abc1234", rel_path="src/AuthService.java"),
+    )[0]
     method_ids = [s.symbol_id for s in jres.symbols if s.kind == "method"]
     assert "core::com.example.auth.AuthService.sign(String)" in method_ids
     assert "core::com.example.auth.AuthService.sign(String,long)" in method_ids
@@ -54,7 +58,10 @@ public class AuthService extends BaseService implements Signable {
     sql_src = """CREATE TABLE T_SETTLE_LOG (id INT, status VARCHAR(20));
 INSERT INTO T_SETTLE_LOG SELECT id, status FROM T_TXN_DETAIL;
 """
-    sres = parse_sql(sql_src, doc_id="d2", repo_id="core", commit_sha="abc1234", file_path="db/settle.sql")
+    sres = SqlCodeParser().parse_source_text(
+        sql_src,
+        ParserContext(doc_id="d2", source_id="core", commit_sha="abc1234", rel_path="db/settle.sql"),
+    )[0]
     assert any(s.kind == "table" and s.name == "T_SETTLE_LOG" for s in sres.symbols)
     assert any(e.edge_type == "writes_table" and e.target_name == "T_SETTLE_LOG" for e in sres.edges)
     assert any(e.edge_type == "reads_table" and e.target_name == "T_TXN_DETAIL" for e in sres.edges)
@@ -67,7 +74,10 @@ INSERT INTO T_SETTLE_LOG SELECT id, status FROM T_TXN_DETAIL;
   END RUN_DAILY;
 END PKG_BATCH_SETTLE;
 """
-    pres = parse_pkg_prc(pkg_src, doc_id="d3", repo_id="core", commit_sha="abc1234", file_path="db/pkg_settle.pkg")
+    pres = PkgPrcCodeParser().parse_source_text(
+        pkg_src,
+        ParserContext(doc_id="d3", source_id="core", commit_sha="abc1234", rel_path="db/pkg_settle.pkg"),
+    )[0]
     assert any(s.kind == "package" and s.qualified_name == "PKG_BATCH_SETTLE" for s in pres.symbols)
     assert any(s.kind == "procedure" and s.qualified_name == "PKG_BATCH_SETTLE.RUN_DAILY" for s in pres.symbols)
     assert any(e.edge_type == "writes_table" and e.target_name == "T_BATCH_RES" for e in pres.edges)
@@ -81,7 +91,10 @@ run_job() {
 }
 run_job
 """
-    shres = parse_shell(sh_src, doc_id="d4", repo_id="core", commit_sha="abc1234", file_path="scripts/run.sh")
+    shres = ShellCodeParser().parse_source_text(
+        sh_src,
+        ParserContext(doc_id="d4", source_id="core", commit_sha="abc1234", rel_path="scripts/run.sh"),
+    )[0]
     assert any(s.kind == "script" for s in shres.symbols)
     assert any(s.kind == "function" and s.name == "run_job" for s in shres.symbols)
     assert any(e.edge_type == "uses_config" and e.target_name == "BATCH_HOME" for e in shres.edges)
@@ -511,31 +524,28 @@ def test_doc_relation_suggestions_and_web_crud(tmp_path: Path) -> None:
     code_id = code_meta["doc_id"]
 
     client = TestClient(create_app(ws))
-    # doc2code should already be materialized as draft after pipeline run
+    # doc2code should already be projected as active after pipeline run
     spec_doc = client.get(f"/api/docs/{spec_id}").json()
     assert any(
-        r["target_doc_id"] == code_id and r["status"] == "draft"
+        r["target_doc_id"] == code_id and r["effective_state"] == "active"
         for r in spec_doc["relations"]["outgoing"]
     )
     code_doc = client.get(f"/api/docs/{code_id}").json()
     assert any(
-        r["source_doc_id"] == spec_id and r["status"] == "draft"
+        r["source_doc_id"] == spec_id and r["effective_state"] == "active"
         for r in code_doc["relations"]["incoming"]
     )
     # code2code must NOT appear in suggestions
     code_sugs = client.get(f"/api/docs/{code_id}/relations/suggestions").json()["suggestions"]
     assert all(s.get("category") != "code" for s in code_sugs)
 
-    # Review is an explicit edge transition; the legacy add route cannot promote it.
     draft_edge = next(r for r in spec_doc["relations"]["outgoing"] if r["target_doc_id"] == code_id and r["relation_type"] == "references")
-    review_res = client.post("/api/knowledge/edges", json={
-        "edge_id": draft_edge["edge_id"], "predicate": "references",
-        "action": "confirm", "expected_revision": spec_doc["meta"]["governance"]["revision"],
+    del_res = client.post("/api/knowledge/edges", json={
+        "edge_id": draft_edge["edge_id"],
+        "predicate": "references",
+        "action": "delete",
+        "expected_revision": spec_doc["meta"]["governance"]["revision"],
     })
-    assert review_res.status_code == 200, review_res.text
-    reviewed_doc = client.get(f"/api/docs/{spec_id}").json()
-    assert any(r["target_doc_id"] == code_id and r.get("status") == "confirmed" for r in reviewed_doc["relations"]["outgoing"])
-
-    del_res = client.delete(f"/api/docs/{spec_id}/relations?target_doc_id={code_id}&relation_type=references&expected_revision={reviewed_doc['meta']['governance']['revision']}")
-    assert del_res.status_code == 200
-    assert del_res.json()["relations"] == []
+    assert del_res.status_code == 200, del_res.text
+    after_doc = client.get(f"/api/docs/{spec_id}").json()
+    assert not any(r["target_doc_id"] == code_id and r["relation_type"] == "references" for r in after_doc["relations"]["outgoing"])

@@ -7,24 +7,10 @@ import re
 from pathlib import Path
 from typing import Any
 
-from kb_cli.core.doc_utils import find_doc_dir, staging_dir
+from kb_cli.core.doc_utils import find_doc_dir, staging_dir, utc_now_iso
+from kb_cli.core.io_utils import atomic_write_json, atomic_write_text
 from kb_cli.core.pipeline.sources import load_sync_state
-
-_EXT_LANG_MAP = {
-    ".java": "java",
-    ".sql": "sql",
-    ".sh": "bash",
-    ".pkg": "plsql",
-    ".prc": "plsql",
-    ".yaml": "yaml",
-    ".yml": "yaml",
-    ".json": "json",
-    ".xml": "xml",
-    ".properties": "properties",
-    ".csv": "csv",
-    ".log": "text",
-    ".txt": "text",
-}
+from kb_cli.parsers import ensure_builtin_parsers_registered, resolve_extension_language
 
 
 def normalize_markdown_body(raw_md: str, title: str) -> str:
@@ -188,7 +174,8 @@ def _render_structured_plain_doc(payload: dict[str, Any]) -> str:
     category = payload["category"]
     scenario = payload["scenario"]
     ext = Path(rel_path).suffix.lower()
-    lang = _EXT_LANG_MAP.get(ext, "text")
+    ensure_builtin_parsers_registered()
+    lang = resolve_extension_language(ext, payload.get("parser_name"))
 
     lines = [
         f"# {title}",
@@ -216,12 +203,10 @@ def normalize_doc_payload(payload: dict[str, Any]) -> str:
     ext = Path(rel_path).suffix.lower()
     title = payload["parse_result"]["title"]
 
-    if category == "code":
+    if category == "code" or payload.get("content_kind") == "code_source":
         return _render_code_doc(payload)
-    if payload.get("body_format") == "markdown":
+    if payload.get("content_kind") == "markdown":
         return normalize_markdown_body(payload["redacted_text"], title)
-    if payload.get("markdown_body"):
-        return normalize_markdown_body(payload["markdown_body"], title)
     if ext == ".md":
         return normalize_markdown_body(payload["redacted_text"], title)
     return _render_structured_plain_doc(payload)
@@ -258,8 +243,7 @@ def normalize_items(
     proposed_ids: list[str] = []
 
     if reprocess:
-        import os
-        from kb_cli.core.pipeline.meta import extract_sections
+        from kb_cli.core.pipeline.meta import apply_meta_items
 
         docs_root = root / "kb" / "docs"
         if not docs_root.is_dir():
@@ -271,6 +255,8 @@ def normalize_items(
         else:
             doc_dirs = sorted(p.parent for p in docs_root.glob("*/*/*/doc.meta.json"))
 
+        reprocess_root = staging_root or staging_dir(root, "")
+        reprocess_ids: list[str] = []
         for ddir in doc_dirs:
             meta_path = ddir / "doc.meta.json"
             md_path = ddir / "doc.md"
@@ -283,47 +269,69 @@ def normalize_items(
 
             existing_md = md_path.read_text(encoding="utf-8")
             base_existing, enh_block = split_extraction_section(existing_md)
-            sdir = staging_dir(root, did)
+            sdir = reprocess_root / did
+            sdir.mkdir(parents=True, exist_ok=True)
             ingested_file = sdir / "ingested.json"
             if ingested_file.is_file():
                 payload = json.loads(ingested_file.read_text(encoding="utf-8"))
                 norm_base = normalize_doc_payload(payload)
             else:
                 norm_base = normalize_markdown_body(base_existing, meta["title"])
+                src = meta.get("source") or {}
+                git_obj = src.get("git") if isinstance(src.get("git"), dict) else {}
+                synth_payload = {
+                    "doc_id": did,
+                    "source_id": src.get("source_id") or "manual",
+                    "source_type": src.get("source_type") or "local_dir",
+                    "source_key": src.get("source_key") or f"manual:{did}",
+                    "source_section": src.get("source_section"),
+                    "raw_path": src.get("raw_path") or "",
+                    "rel_path": git_obj.get("file_path") or Path(src.get("raw_path") or f"{did}.md").name,
+                    "category": meta.get("category") or "other",
+                    "scenario": meta.get("scenario") or "config_files",
+                    "owner": (meta.get("governance") or {}).get("owner"),
+                    "standard_source": src.get("standard_source"),
+                    "commit_sha": git_obj.get("commit_sha"),
+                    "commit_time": git_obj.get("commit_time"),
+                    "repo_url": git_obj.get("repo_url"),
+                    "branch": git_obj.get("branch"),
+                    "content_hash": src.get("content_hash") or "",
+                    "pipeline_version": src.get("pipeline_version") or "",
+                    "parser_name": "text",
+                    "redacted_count": 0,
+                    "redacted_text": base_existing,
+                    "content_kind": "markdown",
+                    "has_assets": (ddir / "assets").is_dir(),
+                    "parse_result": {
+                        "title": meta.get("title") or did,
+                        "summary": meta.get("summary") or "",
+                        "tags": list(meta.get("tags") or []),
+                        "entities": list(meta.get("entities") or []),
+                        "symbols": [],
+                        "edges": [],
+                    },
+                    "ingested_at": src.get("ingested_at") or utc_now_iso(),
+                }
+                atomic_write_json(ingested_file, synth_payload)
 
             norm_md = f"{norm_base.rstrip()}\n\n{enh_block}\n" if enh_block else norm_base
-            sdir.mkdir(parents=True, exist_ok=True)
-            (sdir / "normalized.md").write_text(norm_md, encoding="utf-8")
+            atomic_write_text(sdir / "normalized.md", norm_md)
+            reprocess_ids.append(did)
 
-            is_locked = bool((meta.get("governance") or {}).get("lock_human_edits"))
-            if is_locked:
-                if norm_md != existing_md:
-                    prop_meta = json.loads(json.dumps(meta))
-                    prop_meta["sections"] = extract_sections(norm_md)
-                    new_rev = int((meta.get("governance") or {}).get("revision", 1)) + 1
-                    prop_meta["governance"]["revision"] = new_rev
-                    (ddir / "doc.md.proposed").write_text(norm_md, encoding="utf-8")
-                    (ddir / "doc.meta.proposed.json").write_text(
-                        json.dumps(prop_meta, ensure_ascii=False, indent=2), encoding="utf-8"
-                    )
-                    meta["governance"]["revision"] = new_rev
-                    tmp_m = ddir / "doc.meta.json.tmp"
-                    tmp_m.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-                    os.replace(tmp_m, meta_path)
-                    proposed_ids.append(did)
-            else:
-                if norm_md != existing_md:
-                    meta["sections"] = extract_sections(norm_md)
-                    meta["governance"]["revision"] = int((meta.get("governance") or {}).get("revision", 1)) + 1
-                    tmp_m = ddir / "doc.meta.json.tmp"
-                    tmp_md = ddir / "doc.md.tmp"
-                    tmp_m.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-                    tmp_md.write_text(norm_md, encoding="utf-8")
-                    os.replace(tmp_m, meta_path)
-                    os.replace(tmp_md, md_path)
-                normalized_ids.append(did)
+        if not reprocess_ids:
+            return {"normalized": 0, "doc_ids": [], "proposed": []}
 
-        return {"normalized": len(normalized_ids), "doc_ids": normalized_ids, "proposed": proposed_ids}
+        meta_rep = apply_meta_items(
+            root,
+            doc_ids=set(reprocess_ids),
+            staging_root=reprocess_root,
+            validate=True,
+        )
+        return {
+            "normalized": len(meta_rep["updated"]),
+            "doc_ids": meta_rep["updated"],
+            "proposed": meta_rep["proposed"],
+        }
 
     staging_root = staging_root or staging_dir(root, "")
     if not staging_root.is_dir():
@@ -336,9 +344,14 @@ def normalize_items(
         state = load_sync_state(root)
         target_ids = set()
         for src_state in (state.get("sources") or {}).values():
-            for item in (src_state.get("items") or {}).values():
-                if item.get("status") in ("pending", "committing"):
-                    target_ids.add(item["doc_id"])
+            for frec in (src_state.get("files") or {}).values():
+                units = frec.get("units") or {}
+                if units:
+                    for urec in units.values():
+                        if urec.get("status") in ("pending", "committing") and urec.get("doc_id"):
+                            target_ids.add(urec["doc_id"])
+                elif frec.get("status") in ("pending", "committing") and frec.get("doc_id"):
+                    target_ids.add(frec["doc_id"])
 
     for sdir in sorted(staging_root.iterdir()):
         if not sdir.is_dir():

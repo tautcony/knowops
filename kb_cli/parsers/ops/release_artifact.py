@@ -10,9 +10,8 @@ from typing import Any
 import yaml
 
 from kb_cli.core.doc_utils import sha256_text
-from kb_cli.core.redact import redact_text
 from kb_cli.parsers.base import BaseParser, clamp_summary
-from kb_cli.parsers.docs.table import _rows_to_markdown
+from kb_cli.parsers.common import rows_to_markdown
 from kb_cli.parsers.models import ParsedUnit, ParserContext
 
 
@@ -24,14 +23,13 @@ class ReleaseArtifactParser(BaseParser):
 
     def parse(self, raw_path: Path, context: ParserContext) -> list[ParsedUnit]:
         raw_text = raw_path.read_text(encoding="utf-8", errors="replace")
-        redacted, redactions = redact_text(raw_text)
         ext = raw_path.suffix.lower()
         title = raw_path.stem.replace("_", " ").replace("-", " ").strip() or raw_path.name
 
         artifacts: list[tuple[str, str, str]] = []
         if ext in (".json", ".yaml", ".yml"):
             try:
-                loaded = json.loads(redacted) if ext == ".json" else yaml.safe_load(redacted)
+                loaded = json.loads(raw_text) if ext == ".json" else yaml.safe_load(raw_text)
                 items: list[Any] = []
                 if isinstance(loaded, list):
                     items = loaded
@@ -51,18 +49,18 @@ class ReleaseArtifactParser(BaseParser):
             except Exception:
                 pass
         elif ext == ".csv":
-            rows = list(csv.reader(redacted.splitlines()))
-            tbl = _rows_to_markdown(rows)
+            rows = list(csv.reader(raw_text.splitlines()))
+            tbl = rows_to_markdown(rows)
             md = f"## 1. 制品清单\n\n{tbl}\n"
             return [
                 ParsedUnit(
                     sub_key=None,
                     title=title[:180],
                     summary=clamp_summary(f"{title}: {max(0, len(rows) - 1)} artifact entries"),
-                    markdown_body=md,
+                    content=md,
                     content_hash=sha256_text(raw_text),
+                    content_kind="markdown",
                     tags=[context.category, context.scenario, "artifact"],
-                    extra={"redacted_count": redactions},
                 )
             ]
 
@@ -80,7 +78,7 @@ class ReleaseArtifactParser(BaseParser):
                 lines.append(f"| `{name}` | `{ver}` | `{digest}` |")
             lines.append("")
         else:
-            lines.extend(["## 2. 原文内容", "", "```text", redacted.rstrip(), "```", ""])
+            lines.extend(["## 2. 原文内容", "", "```text", raw_text.rstrip(), "```", ""])
 
         entities = list(dict.fromkeys(name for name, _, _ in artifacts))[:40]
         return [
@@ -88,10 +86,10 @@ class ReleaseArtifactParser(BaseParser):
                 sub_key=None,
                 title=title[:180],
                 summary=clamp_summary(f"{title}: {len(artifacts)} artifact version record(s)"),
-                markdown_body="\n".join(lines),
+                content="\n".join(lines),
                 content_hash=sha256_text(raw_text),
+                content_kind="markdown",
                 tags=[context.category, context.scenario, "artifact"],
                 entities=entities,
-                extra={"redacted_count": redactions},
             )
         ]

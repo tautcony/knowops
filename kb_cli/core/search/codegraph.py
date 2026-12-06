@@ -11,6 +11,7 @@ from typing import Any
 from kb_cli.core.doc_utils import find_doc_dir
 
 from kb_cli.core.envelope import EXIT_ERROR, KBError
+from kb_cli.core.search.knowledge_graph import require_graph_projection_ready
 from kb_cli.core.search.query import _open_readonly_db, resolve_include_needs_review
 
 
@@ -23,6 +24,8 @@ def query_codegraph(
     lang: str | None = None,
     depth: int = 2,
     include_needs_review: bool | None = None,
+    include_deprecated: bool = False,
+    include_rejected: bool = False,
 ) -> tuple[dict[str, Any], int | None]:
     valid_modes = ("symbol", "callers", "callees", "refs", "tables", "config")
     if mode not in valid_modes:
@@ -31,6 +34,7 @@ def query_codegraph(
     inc_nr = resolve_include_needs_review(root, include_needs_review)
     conn, gen_id = _open_readonly_db(root)
     try:
+        require_graph_projection_ready(conn)
         sym_total = conn.execute("SELECT COUNT(*) FROM code_symbols").fetchone()[0]
         if sym_total == 0:
             raise KBError(
@@ -40,6 +44,19 @@ def query_codegraph(
             )
 
         nr_filter = "" if inc_nr else "AND (d.update_state IS NULL OR d.update_state != 'needs_review')"
+        dep_filter = "" if include_deprecated else "AND (d.status IS NULL OR d.status != 'deprecated')"
+        target_dep_filter = "" if include_deprecated else "AND (td.status IS NULL OR td.status != 'deprecated')"
+        rejected_filter = (
+            ""
+            if include_rejected
+            else (
+                "AND NOT EXISTS (SELECT 1 FROM graph_edges ge "
+                "WHERE ge.source_node_id = ('sym:' || e.source_symbol_id) "
+                "AND ge.predicate = e.edge_type "
+                "AND ge.target_node_id = COALESCE('sym:' || NULLIF(e.target_symbol_id, ''), 'table:' || s.repo_id || ':' || e.target_name) "
+                "AND ge.effective_state = 'rejected')"
+            )
+        )
         repo_filter = "AND s.repo_id = ?" if repo_id else ""
         lang_filter = "AND s.lang = ?" if lang else ""
         extra_params: list[Any] = []
@@ -90,7 +107,7 @@ def query_codegraph(
                 LEFT JOIN docs_meta d ON s.doc_id = d.doc_id
                 WHERE e.edge_type IN ({placeholders})
                   AND UPPER(e.target_name) LIKE UPPER(?)
-                  {repo_filter} {lang_filter} {nr_filter}
+                  {repo_filter} {lang_filter} {nr_filter} {dep_filter} {rejected_filter}
                 ORDER BY e.file_path, e.line_no, e.col_no
                 """,
                 [*edge_types, f"%{query}%", *extra_params],
@@ -120,7 +137,7 @@ def query_codegraph(
                 OR UPPER(s.file_path) LIKE UPPER(?)
                 OR s.symbol_id = ?
             )
-              {repo_filter} {lang_filter} {nr_filter}
+              {repo_filter} {lang_filter} {nr_filter} {dep_filter}
             ORDER BY s.qualified_name, s.start_line
             """,
             [f"%{query}%", f"%{query}%", f"%{query}%", query, *extra_params],
@@ -154,8 +171,10 @@ def query_codegraph(
                         SELECT e.* FROM code_edges e
                         JOIN code_symbols s ON e.source_symbol_id = s.symbol_id
                         LEFT JOIN docs_meta d ON s.doc_id = d.doc_id
+                        LEFT JOIN code_symbols ts ON e.target_symbol_id = ts.symbol_id
+                        LEFT JOIN docs_meta td ON ts.doc_id = td.doc_id
                         WHERE (e.target_symbol_id IN ({ph}) OR UPPER(e.target_name) LIKE UPPER(?))
-                          {repo_filter} {lang_filter} {nr_filter}
+                          {repo_filter} {lang_filter} {nr_filter} {dep_filter} {target_dep_filter} {rejected_filter}
                         """,
                         [*frontier, f"%{query}%", *extra_params],
                     ).fetchall()
@@ -165,8 +184,10 @@ def query_codegraph(
                         SELECT e.* FROM code_edges e
                         JOIN code_symbols s ON e.source_symbol_id = s.symbol_id
                         LEFT JOIN docs_meta d ON s.doc_id = d.doc_id
+                        LEFT JOIN code_symbols ts ON e.target_symbol_id = ts.symbol_id
+                        LEFT JOIN docs_meta td ON ts.doc_id = td.doc_id
                         WHERE UPPER(e.target_name) LIKE UPPER(?)
-                          {repo_filter} {lang_filter} {nr_filter}
+                          {repo_filter} {lang_filter} {nr_filter} {dep_filter} {target_dep_filter} {rejected_filter}
                         """,
                         [f"%{query}%", *extra_params],
                     ).fetchall()
@@ -186,8 +207,10 @@ def query_codegraph(
                     SELECT e.* FROM code_edges e
                     JOIN code_symbols s ON e.source_symbol_id = s.symbol_id
                     LEFT JOIN docs_meta d ON s.doc_id = d.doc_id
+                    LEFT JOIN code_symbols ts ON e.target_symbol_id = ts.symbol_id
+                    LEFT JOIN docs_meta td ON ts.doc_id = td.doc_id
                     WHERE e.source_symbol_id IN ({ph})
-                      {repo_filter} {lang_filter} {nr_filter}
+                      {repo_filter} {lang_filter} {nr_filter} {dep_filter} {target_dep_filter} {rejected_filter}
                     """,
                     [*frontier, *extra_params],
                 ).fetchall()
@@ -223,6 +246,7 @@ def get_doc_codegraph(root: Path, doc_id: str) -> tuple[dict[str, Any], int | No
     """Return all CodeGraph symbols, outgoing edges, and incoming caller/ref edges for a doc_id."""
     conn, gen_id = _open_readonly_db(root)
     try:
+        require_graph_projection_ready(conn)
         srows = conn.execute(
             "SELECT * FROM code_symbols WHERE doc_id = ? ORDER BY start_line, qualified_name",
             (doc_id,),
@@ -252,8 +276,18 @@ def get_doc_codegraph(root: Path, doc_id: str) -> tuple[dict[str, Any], int | No
                 f"""
                 SELECT e.*, ts.doc_id AS target_doc_id, ts.qualified_name AS target_qname
                 FROM code_edges e
+                JOIN code_symbols ss ON e.source_symbol_id = ss.symbol_id
                 LEFT JOIN code_symbols ts ON e.target_symbol_id = ts.symbol_id
+                LEFT JOIN docs_meta td ON ts.doc_id = td.doc_id
                 WHERE e.source_symbol_id IN ({ph})
+                  AND (td.status IS NULL OR td.status != 'deprecated')
+                  AND NOT EXISTS (
+                    SELECT 1 FROM graph_edges ge
+                    WHERE ge.source_node_id = ('sym:' || e.source_symbol_id)
+                      AND ge.predicate = e.edge_type
+                      AND ge.target_node_id = COALESCE('sym:' || NULLIF(e.target_symbol_id, ''), 'table:' || ss.repo_id || ':' || e.target_name)
+                      AND ge.effective_state = 'rejected'
+                  )
                 ORDER BY e.line_no, e.col_no
                 """,
                 sym_ids,
@@ -279,7 +313,16 @@ def get_doc_codegraph(root: Path, doc_id: str) -> tuple[dict[str, Any], int | No
                 SELECT e.*, ss.doc_id AS source_doc_id, ss.qualified_name AS source_qname
                 FROM code_edges e
                 JOIN code_symbols ss ON e.source_symbol_id = ss.symbol_id
+                LEFT JOIN docs_meta sd ON ss.doc_id = sd.doc_id
                 WHERE e.target_symbol_id IN ({ph}) AND ss.doc_id != ?
+                  AND (sd.status IS NULL OR sd.status != 'deprecated')
+                  AND NOT EXISTS (
+                    SELECT 1 FROM graph_edges ge
+                    WHERE ge.source_node_id = ('sym:' || e.source_symbol_id)
+                      AND ge.predicate = e.edge_type
+                      AND ge.target_node_id = ('sym:' || e.target_symbol_id)
+                      AND ge.effective_state = 'rejected'
+                  )
                 ORDER BY ss.file_path, e.line_no
                 """,
                 [*sym_ids, doc_id],
@@ -439,138 +482,6 @@ def _collect_shared_entity_matches(
     return matches
 
 
-def materialize_draft_relations(root: Path, doc_id: str | None = None, *, limit_per_doc: int = 15) -> int:
-    """Auto-materialize inferred doc <-> code and doc <-> doc relations as `draft` in doc.meta.json & doc_relations."""
-    from kb_cli.core.db import index_db_file, open_index_db
-    from kb_cli.core.search.knowledge_graph import project_graph_in_tx
-
-    if not index_db_file(root).is_file():
-        return 0
-    conn, _ = open_index_db(root)
-    added = 0
-    try:
-        doc_rows = {
-            r["doc_id"]: dict(r)
-            for r in conn.execute(
-                "SELECT doc_id, path, title, category, scenario, status FROM docs_meta WHERE status != 'deprecated'"
-            ).fetchall()
-        }
-        if not doc_rows:
-            return 0
-        sym_rows = conn.execute(
-            "SELECT doc_id, file_path, name, qualified_name, kind FROM code_symbols"
-        ).fetchall()
-        doc_texts: dict[str, str] = {}
-        derived_targets: dict[str, set[str]] = {}
-        for src_id, target_id in conn.execute(
-            "SELECT source_doc_id, target_doc_id FROM doc_relations WHERE origin != 'metadata'"
-        ):
-            derived_targets.setdefault(src_id, set()).add(target_id)
-
-        target_ids = [doc_id] if (doc_id and doc_id in doc_rows) else list(doc_rows.keys())
-        for did in target_ids:
-            info = doc_rows[did]
-            ddir = root / info["path"]
-            meta_path = ddir / "doc.meta.json"
-            if not meta_path.is_file():
-                continue
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            existing_rels = list(meta.get("relations") or [])
-            existing_targets = {
-                str(r.get("target_doc_id") or "")
-                for r in existing_rels
-                if r.get("target_doc_id")
-            }
-            existing_targets.add(did)
-            existing_targets.update(derived_targets.get(did, ()))
-
-            doc_text_parts = []
-            for fname in ("doc.md", "extraction.md"):
-                fp = ddir / fname
-                if fp.is_file():
-                    doc_text_parts.append(fp.read_text(encoding="utf-8", errors="replace"))
-            doc_text = "\n".join(doc_text_parts)
-
-            candidates: dict[str, tuple[str, float, str]] = {}
-
-            def _record(tid: str, rel_type: str, score: float, reason: str) -> None:
-                cur = candidates.get(tid)
-                if cur is None or score > cur[1]:
-                    candidates[tid] = (rel_type, score, reason)
-
-            cur_cat = info.get("category")
-            if cur_cat != "code" and sym_rows and doc_text.strip():
-                for tid, (score, reason) in _collect_doc_to_code_matches(
-                    conn,
-                    doc_text=doc_text,
-                    doc_rows=doc_rows,
-                    existing_targets=existing_targets,
-                    sym_rows=sym_rows,
-                ).items():
-                    _record(tid, "references", score, reason)
-            elif cur_cat == "code" and sym_rows:
-                for tid, (rel_type, score, reason) in _collect_code_to_doc_matches(
-                    conn,
-                    root=root,
-                    doc_id=did,
-                    doc_rows=doc_rows,
-                    existing_targets=existing_targets,
-                    doc_texts=doc_texts,
-                ).items():
-                    _record(tid, rel_type, score, reason)
-
-            for tid, (rel_type, score, reason) in _collect_shared_entity_matches(
-                conn,
-                doc_id=did,
-                cur_cat=cur_cat,
-                doc_rows=doc_rows,
-                existing_targets=existing_targets,
-            ).items():
-                _record(tid, rel_type, score, reason)
-
-            if not candidates:
-                continue
-
-            ranked = sorted(candidates.items(), key=lambda item: (-item[1][1], item[0]))[:limit_per_doc]
-            for tid, (rel_type, _score, reason) in ranked:
-                existing_rels.append(
-                    {
-                        "type": rel_type,
-                        "target_doc_id": tid,
-                        "status": "draft",
-                        "note": reason,
-                    }
-                )
-                conn.execute(
-                    "INSERT OR IGNORE INTO doc_relations (source_doc_id, relation_type, target_doc_id, note, status) VALUES (?, ?, ?, ?, ?)",
-                    (did, rel_type, tid, reason, "draft"),
-                )
-                added += 1
-
-            # Draft suggestions are not authoritative content edits: keep `governance.revision`
-            # untouched so optimistic-lock callers do not see a revision bump on every index.
-            meta["relations"] = existing_rels
-            meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-
-        if added:
-            generation_row = conn.execute("SELECT value FROM index_meta WHERE key='generation_id'").fetchone()
-            generation_id = int(generation_row[0]) + 1 if generation_row else 1
-            project_graph_in_tx(conn, root)
-            conn.execute("INSERT OR REPLACE INTO index_meta(key,value) VALUES('generation_id',?)", (str(generation_id),))
-            conn.commit()
-            from kb_cli.core.search.index import _export_catalog
-
-            _export_catalog(conn, root, generation_id)
-    finally:
-        conn.close()
-    return added
-
-
-def materialize_doc2code_draft_relations(root: Path) -> int:
-    """Auto-link docs to related code/docs as `draft` relations in doc.meta.json & doc_relations."""
-    return materialize_draft_relations(root)
-
-
 def suggest_doc_relations(root: Path, doc_id: str, limit: int = 15) -> list[dict[str, Any]]:
     """Suggest document <-> code and doc <-> doc (non-code2code) relations for doc_id."""
     ddir = find_doc_dir(root, doc_id)
@@ -594,10 +505,10 @@ def suggest_doc_relations(root: Path, doc_id: str, limit: int = 15) -> list[dict
     conn, _ = _open_readonly_db(root)
     try:
         existing_targets.update(
-            row[0]
+            str(row[0])[4:]
             for row in conn.execute(
-                "SELECT target_doc_id FROM doc_relations WHERE source_doc_id = ? AND origin != 'metadata'",
-                (doc_id,),
+                "SELECT target_node_id FROM graph_edges WHERE source_node_id = ? AND target_node_id LIKE 'doc:%' AND effective_state = 'active'",
+                (f"doc:{doc_id}",),
             )
         )
         doc_rows = {

@@ -86,20 +86,7 @@ CREATE TABLE IF NOT EXISTS doc_entities (
 
 CREATE INDEX IF NOT EXISTS idx_doc_entities_lower ON doc_entities(entity_lower);
 
--- 4. 文档关联图边表（包括元数据关系和可解析的正文链接）
-CREATE TABLE IF NOT EXISTS doc_relations (
-    source_doc_id   TEXT NOT NULL,
-    relation_type   TEXT NOT NULL,
-    target_doc_id   TEXT NOT NULL,
-    note            TEXT,
-    status          TEXT NOT NULL DEFAULT 'confirmed', -- confirmed | draft | resolved
-    origin          TEXT NOT NULL DEFAULT 'metadata',  -- metadata | markdown
-    PRIMARY KEY (source_doc_id, relation_type, target_doc_id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_rel_target ON doc_relations(target_doc_id);
-
--- Unified knowledge graph projection (derived from kb/docs, code_edges, and kb/edge-reviews.json).
+-- 4. Unified knowledge graph projection (derived from kb/docs, code_edges, and kb/edge-reviews.json).
 CREATE TABLE IF NOT EXISTS graph_nodes (
     node_id          TEXT PRIMARY KEY,
     node_type        TEXT NOT NULL,

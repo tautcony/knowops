@@ -13,7 +13,7 @@ from typing import Any
 from kb_cli.core.doc_utils import find_doc_dir, sha256_file, utc_now_iso
 from kb_cli.core.envelope import EXIT_ERROR, EXIT_MERGE_CONFLICT, KBError
 from kb_cli.core.search.index import run_index
-from kb_cli.core.pipeline.ingest import ingest_items
+from kb_cli.core.pipeline.ingest import SourceOrigin, ingest_items
 from kb_cli.core.pipeline.meta import apply_meta_items
 from kb_cli.core.pipeline.normalize import normalize_items
 from kb_cli.core.pipeline.sources import load_sync_state, save_sync_state
@@ -46,21 +46,34 @@ def update_document(
 
     original_state = load_sync_state(root)
     state = deepcopy(original_state)
-    tracked_item = next(
-        (
-            item
-            for src_state in state["sources"].values()
-            for item in (src_state.get("items") or {}).values()
-            if item.get("doc_id") == doc_id
-        ),
-        None,
-    )
-    found_in_state = tracked_item is not None
-    if tracked_item is not None:
-        tracked_item.update(
-            raw_path=str(src_file), rel_path=src_file.name, content_hash=sha256_file(src_file),
-            status="pending", error=None, updated_at=utc_now_iso(),
+    tracked_file = None
+    tracked_unit = None
+    for src_state in (state.get("sources") or {}).values():
+        for frec in (src_state.get("files") or {}).values():
+            for urec in (frec.get("units") or {}).values():
+                if urec.get("doc_id") == doc_id:
+                    tracked_file = frec
+                    tracked_unit = urec
+                    break
+            if tracked_file is None and frec.get("doc_id") == doc_id:
+                tracked_file = frec
+            if tracked_file is not None:
+                break
+        if tracked_file is not None:
+            break
+    found_in_state = tracked_file is not None
+    if tracked_file is not None:
+        now = utc_now_iso()
+        tracked_file.update(
+            raw_path=str(src_file),
+            rel_path=src_file.name,
+            content_hash=sha256_file(src_file),
+            status="pending",
+            error=None,
+            updated_at=now,
         )
+        if tracked_unit is not None:
+            tracked_unit.update(status="pending", error=None, updated_at=now)
         save_sync_state(root, state)
 
     scratch_parent = root / ".kb-cli"
@@ -72,13 +85,19 @@ def update_document(
                 ingest_result = ingest_items(root, doc_id=doc_id, staging_root=staging_root, defer_deprecation=True)
             else:
                 doc_type = f"{existing_meta['category']}/{existing_meta['scenario']}"
-                ingest_result = ingest_items(root, doc_id=doc_id, path=src_file, doc_type=doc_type, staging_root=staging_root)
-                ing_file = staging_root / doc_id / "ingested.json"
-                if ing_file.is_file():
-                    payload = json.loads(ing_file.read_text(encoding="utf-8"))
-                    for key in ("source_id", "source_type", "source_key"):
-                        payload[key] = old_src.get(key, payload[key])
-                    ing_file.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+                origin = SourceOrigin(
+                    source_id=old_src.get("source_id") or "manual",
+                    source_type=old_src.get("source_type") or "local_dir",
+                    source_key=old_src.get("source_key") or f"manual:{src_file.name}",
+                )
+                ingest_result = ingest_items(
+                    root,
+                    doc_id=doc_id,
+                    path=src_file,
+                    doc_type=doc_type,
+                    source_origin=origin,
+                    staging_root=staging_root,
+                )
 
             if doc_id not in ingest_result["doc_ids"]:
                 failures = ingest_result["failed"]
@@ -117,11 +136,16 @@ def update_document(
     if doc_id in proposed_set:
         if found_in_state:
             state = load_sync_state(root)
+            now = utc_now_iso()
             for src_state in (state.get("sources") or {}).values():
-                for item in (src_state.get("items") or {}).values():
-                    if item.get("doc_id") == doc_id:
-                        item["status"] = "pending_merge"
-                        item["updated_at"] = utc_now_iso()
+                for frec in (src_state.get("files") or {}).values():
+                    for urec in (frec.get("units") or {}).values():
+                        if urec.get("doc_id") == doc_id:
+                            urec["status"] = "pending_merge"
+                            urec["updated_at"] = now
+                    if frec.get("doc_id") == doc_id:
+                        frec["status"] = "pending_merge"
+                        frec["updated_at"] = now
             save_sync_state(root, state)
         raise KBError(
             code="HUMAN_LOCK_CONFLICT",
@@ -140,12 +164,18 @@ def update_document(
     index_rep = run_index(root, doc_id=doc_id, rebuild=False)
     if found_in_state:
         state = load_sync_state(root)
+        now = utc_now_iso()
         for src_state in (state.get("sources") or {}).values():
-            for item in (src_state.get("items") or {}).values():
-                if item.get("doc_id") == doc_id:
-                    item["status"] = "done"
-                    item["error"] = None
-                    item["updated_at"] = utc_now_iso()
+            for frec in (src_state.get("files") or {}).values():
+                for urec in (frec.get("units") or {}).values():
+                    if urec.get("doc_id") == doc_id:
+                        urec["status"] = "done"
+                        urec["error"] = None
+                        urec["updated_at"] = now
+                if frec.get("doc_id") == doc_id:
+                    frec["status"] = "done"
+                    frec["error"] = None
+                    frec["updated_at"] = now
         save_sync_state(root, state)
 
     return {

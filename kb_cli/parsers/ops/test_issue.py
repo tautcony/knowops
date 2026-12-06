@@ -8,9 +8,8 @@ import re
 from pathlib import Path
 
 from kb_cli.core.doc_utils import sha256_text
-from kb_cli.core.redact import redact_text
 from kb_cli.parsers.base import BaseParser, clamp_summary
-from kb_cli.parsers.docs.table import _rows_to_markdown
+from kb_cli.parsers.common import rows_to_markdown
 from kb_cli.parsers.models import ParsedUnit, ParserContext
 
 _ISSUE_ENTITY_RE = re.compile(r"\b(?:[A-Z]{2,6}[-_][A-Z0-9_-]{2,}|BUG[-_]\d+|INC[-_]\d+)\b")
@@ -35,7 +34,7 @@ class TestIssueParser(BaseParser):
                 for sname in wb.sheetnames:
                     ws = wb[sname]
                     rows = [[str(c if c is not None else "") for c in r] for r in ws.iter_rows(values_only=True)]
-                    md_tbl = _rows_to_markdown(rows)
+                    md_tbl = rows_to_markdown(rows)
                     if md_tbl:
                         parts.append(f"### {sname}\n\n{md_tbl}")
                 raw_text = "\n\n".join(parts)
@@ -44,40 +43,39 @@ class TestIssueParser(BaseParser):
         elif ext == ".csv":
             txt = raw_path.read_text(encoding="utf-8", errors="replace")
             rows = list(csv.reader(txt.splitlines()))
-            raw_text = _rows_to_markdown(rows) or txt
+            raw_text = rows_to_markdown(rows) or txt
         else:
             raw_text = raw_path.read_text(encoding="utf-8", errors="replace")
 
-        redacted, redactions = redact_text(raw_text)
-        for line in redacted.splitlines():
+        for line in raw_text.splitlines():
             m = re.match(r"^#\s+(.+)$", line.strip())
             if m:
                 title = m.group(1).strip()
                 break
 
-        entities = list(dict.fromkeys(_ISSUE_ENTITY_RE.findall(redacted)))[:40]
+        entities = list(dict.fromkeys(_ISSUE_ENTITY_RE.findall(raw_text)))[:40]
         if ext == ".md":
-            body = redacted
+            body = raw_text
         elif ext == ".json":
             try:
-                loaded = json.loads(redacted)
+                loaded = json.loads(raw_text)
                 body = f"## 1. 问题记录\n\n```json\n{json.dumps(loaded, ensure_ascii=False, indent=2)}\n```\n"
             except Exception:
-                body = f"## 1. 问题记录\n\n```text\n{redacted.rstrip()}\n```\n"
+                body = f"## 1. 问题记录\n\n```text\n{raw_text.rstrip()}\n```\n"
         elif ext in (".xlsx", ".csv"):
-            body = f"## 1. 问题明细\n\n{redacted}\n"
+            body = f"## 1. 问题明细\n\n{raw_text}\n"
         else:
-            body = f"## 1. 问题记录\n\n```text\n{redacted.rstrip()}\n```\n"
+            body = f"## 1. 问题记录\n\n```text\n{raw_text.rstrip()}\n```\n"
 
         return [
             ParsedUnit(
                 sub_key=None,
                 title=title[:180],
-                summary=clamp_summary(redacted[:240], fallback=f"Issue report {raw_path.name}"),
-                markdown_body=body,
+                summary=clamp_summary(raw_text[:240], fallback=f"Issue report {raw_path.name}"),
+                content=body,
                 content_hash=sha256_text(raw_text),
+                content_kind="markdown",
                 tags=[context.category, context.scenario, "issue"],
                 entities=entities,
-                extra={"redacted_count": redactions},
             )
         ]

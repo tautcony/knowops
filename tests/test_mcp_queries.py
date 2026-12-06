@@ -112,9 +112,9 @@ def test_mcp_tools_match_cli_over_stdio(workspace: Path) -> None:
         rejected = http.post("/api/knowledge/edges", json={
             "edge_id": added.json()["edge_id"],
             "predicate": "depends_on",
-            "action": "reject",
+            "action": "delete",
             "expected_revision": added.json()["revision"],
-            "reason": "MCP fixture rejection",
+            "reason": "MCP fixture deletion",
         })
         assert rejected.status_code == 200, rejected.text
         revision = http.get(f"/api/docs/{doc_id}").json()["meta"]["governance"]["revision"]

@@ -5,12 +5,9 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Callable
 
-from kb_cli.core.doc_utils import sha256_text
 from kb_cli.core.envelope import EXIT_ERROR, KBError
-from kb_cli.core.redact import redact_text
-from kb_cli.parsers.models import ParsedUnit, ParserContext, ParseResult
+from kb_cli.parsers.models import ParsedUnit, ParserContext
 
 
 def clamp_summary(text: str, fallback: str = "Structured document summary.") -> str:
@@ -28,6 +25,7 @@ class BaseParser(ABC):
 
     name: str = "base"
     supported_extensions: tuple[str, ...] = ()
+    extension_languages: dict[str, str] = {}
 
     @abstractmethod
     def parse(self, raw_path: Path, context: ParserContext) -> list[ParsedUnit]:
@@ -37,66 +35,23 @@ class BaseParser(ABC):
         """Parse a text source recovered from a committed revision."""
         with TemporaryDirectory(prefix="kb-parser-") as directory:
             source_path = Path(directory) / (Path(context.rel_path).name or "source.txt")
-            redacted, _ = redact_text(text)
-            source_path.write_text(redacted, encoding="utf-8")
+            source_path.write_text(text, encoding="utf-8")
             return self.parse(source_path, context)
 
 
-class TextFunctionParserAdapter(BaseParser):
-    """Adapt legacy text-based parse_* functions to BaseParser."""
-
-    def __init__(
-        self,
-        name: str,
-        fn: Callable[..., ParseResult],
-        supported_extensions: tuple[str, ...] = (),
-        mode: str = "code",
-    ) -> None:
-        self.name = name
-        self._fn = fn
-        self.supported_extensions = supported_extensions
-        self._mode = mode
+class TextBaseParser(BaseParser, ABC):
+    """Base parser for UTF-8 text and source-code files."""
 
     def parse(self, raw_path: Path, context: ParserContext) -> list[ParsedUnit]:
         raw_text = raw_path.read_text(encoding="utf-8", errors="replace")
-        return self._parse_text(raw_text, context, context.rel_path or raw_path.name)
+        return self.parse_text(raw_text, context)
 
     def parse_source_text(self, text: str, context: ParserContext) -> list[ParsedUnit]:
-        return self._parse_text(text, context, context.rel_path or "source.txt")
+        return self.parse_text(text, context)
 
-    def _parse_text(self, raw_text: str, context: ParserContext, file_path: str) -> list[ParsedUnit]:
-        redacted_text, redactions = redact_text(raw_text)
-        if self._mode == "code":
-            res = self._fn(
-                redacted_text,
-                doc_id=context.doc_id,
-                repo_id=context.source_id,
-                commit_sha=context.commit_sha,
-                file_path=file_path,
-            )
-        else:
-            res = self._fn(
-                redacted_text,
-                category=context.category,
-                scenario=context.scenario,
-                file_path=file_path,
-            )
-        return [
-            ParsedUnit(
-                sub_key=None,
-                title=res.title,
-                summary=clamp_summary(res.summary),
-                markdown_body=redacted_text,
-                content_hash=sha256_text(raw_text),
-                tags=list(res.tags),
-                entities=list(res.entities),
-                symbols=list(res.symbols),
-                edges=list(res.edges),
-                sections_hint=list(res.sections_hint),
-                extra={"redacted_count": redactions},
-                body_format="source_text",
-            )
-        ]
+    @abstractmethod
+    def parse_text(self, raw_text: str, context: ParserContext) -> list[ParsedUnit]:
+        """Parse raw UTF-8 text into one or more ParsedUnit items."""
 
 
 _PARSER_REGISTRY: dict[str, BaseParser] = {}
@@ -123,3 +78,18 @@ def require_parser(name: str) -> BaseParser:
 def list_registered_parsers() -> dict[str, BaseParser]:
     """Return a copy of the registered parsers map."""
     return dict(_PARSER_REGISTRY)
+
+
+def resolve_extension_language(ext: str, parser_name: str | None = None) -> str:
+    """Resolve fenced code block language for a file extension from registered parsers."""
+    norm = ext.lower() if ext.startswith(".") else f".{ext.lower()}" if ext else ""
+    if not norm:
+        return "text"
+    if parser_name:
+        parser = get_parser(parser_name)
+        if parser and norm in parser.extension_languages:
+            return parser.extension_languages[norm]
+    for parser in _PARSER_REGISTRY.values():
+        if norm in parser.extension_languages:
+            return parser.extension_languages[norm]
+    return "text"

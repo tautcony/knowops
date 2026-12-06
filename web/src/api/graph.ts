@@ -34,13 +34,14 @@ export interface GraphNode {
 
 export interface GraphEdge {
   id: string
+  edge_id?: string
   source: string
   target: string
   type: string
   scope: 'doc' | 'code'
-  status: string
-  review_state?: string
-  origin: 'metadata' | 'markdown' | 'codegraph'
+  effective_state?: string
+  origins?: string[]
+  origin: 'metadata' | 'markdown' | 'codegraph' | 'inferred'
   readonly: boolean
   weight: number
   note?: string | null
@@ -127,7 +128,6 @@ export interface KnowledgeEdge {
   target_node_id: string
   resolution_state: string
   effective_state: string
-  review_state: string
   origins: string[]
   updated_at?: string | null
   evidence: KnowledgeEvidence[]
@@ -136,7 +136,6 @@ export interface KnowledgeEdge {
 }
 
 export interface KnowledgeEdgesPayload {
-  allow_draft_unlock?: boolean
   edges: KnowledgeEdge[]
   /** Non-empty when stored review decisions were unreadable and got ignored. */
   warnings?: string[]

@@ -48,5 +48,5 @@ kb-cli search "timeout" --related-to <doc_id> --related-origin metadata --json
    - 若因 Agent 自行推断的过滤条件（如 `--category`、`--scenario`、`--tags`、`--preset`）导致零命中，可逐步放宽这些推断条件重查。
    - 若过滤条件是**用户显式指定**的，**严禁丢弃**，应如实报告零命中。
 4. **缺口披露**：无论是否命中，均需检查响应顶层的 `degraded_sources`（`failed_count`、`unsupported_count`、`last_error`）。
-5. **不可用时处理**：如遇 `INDEX_NOT_READY`、`INDEX_REBUILDING` 或 `RG_NOT_FOUND`，如实报告错误，禁止自行写入或修改工作区。
-6. **图查询的参数与截断**：`kb-cli graph` 的 `--direction`（`out|in|both`）、`--effective-state`（`active|rejected|needs_review|any`）、`--review-state`（`draft|confirmed|rejected`）与 `--since` / `--until`（ISO 8601）取值非法时返回 `INVALID_*` 错误码（exit 1），必须如实报告，不能当作"没有关系"。响应的 `truncated` 为 `true` 表示结果被上限截断（边模式最多 5000 条；路径模式的返回数达到 `--budget`），应改用 `--type`、`--origin`、`--direction` 缩小范围或加大 `--budget` 后再下结论。
+5. **不可用时处理**：如遇 `INDEX_NOT_READY`、`INDEX_REBUILDING`、`INDEX_REBUILD_REQUIRED`、`GRAPH_PROJECTION_PENDING` 或 `RG_NOT_FOUND`，如实报告错误，禁止自行写入或修改工作区。
+6. **图查询的参数与截断**：`kb-cli graph` 的 `--direction`（`out|in|both`）、`--effective-state`（`active|rejected|needs_review|any`）与 `--since` / `--until`（ISO 8601）取值非法时返回 `INVALID_*` 错误码（exit 1），必须如实报告，不能当作"没有关系"。默认只返回未 `deprecated` 节点的关系（诊断时可用 `--include-deprecated`）。响应的 `truncated` 为 `true` 表示结果被上限截断（边模式最多 5000 条；路径模式的返回数达到 `--budget`），应改用 `--type`、`--origin`、`--direction` 缩小范围或加大 `--budget` 后再下结论。

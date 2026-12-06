@@ -116,37 +116,3 @@ def resolve_markdown_relations(conn: sqlite3.Connection) -> dict[tuple[str, str]
             if target_id and target_id != doc_id:
                 resolved[(doc_id, path)] = target_id
     return resolved
-
-
-def refresh_markdown_relations_in_tx(conn: sqlite3.Connection) -> None:
-    """Reconcile the derived link relationships with the current committed document set."""
-    resolved = {
-        (doc_id, target_id)
-        for (doc_id, _destination), target_id in resolve_markdown_relations(conn).items()
-    }
-
-    # Compare plain tuples on both sides: the index connection yields sqlite3.Row,
-    # which never equals the tuples in `resolved`.
-    existing = {
-        (source_doc_id, target_doc_id)
-        for source_doc_id, target_doc_id in conn.execute(
-            """
-            SELECT source_doc_id, target_doc_id FROM doc_relations
-            WHERE relation_type = 'references' AND origin = 'markdown'
-            """
-        )
-    }
-    conn.executemany(
-        """
-        DELETE FROM doc_relations
-        WHERE source_doc_id = ? AND target_doc_id = ? AND relation_type = 'references' AND origin = 'markdown'
-        """,
-        sorted(existing - resolved),
-    )
-    conn.executemany(
-        """
-        INSERT OR IGNORE INTO doc_relations (source_doc_id, target_doc_id, relation_type, status, origin)
-        VALUES (?, ?, 'references', 'resolved', 'markdown')
-        """,
-        sorted(resolved - existing),
-    )

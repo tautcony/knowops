@@ -232,12 +232,12 @@ def test_task_1_1_and_1_2_multisheet_incremental_split_and_soft_delete(tmp_path:
     assert p1["data"]["index"]["indexed_docs"] == 3
 
     state = json.loads((ws / "kb" / "sources" / "sync-state.json").read_text(encoding="utf-8"))
-    items = state["sources"]["dict-src"]["items"]
-    child_keys = [k for k in items if "::" in k]
-    assert len(child_keys) == 3
-    sheet1_doc_id = next(v["doc_id"] for k, v in items.items() if k.endswith("::sheet1"))
-    sheet2_doc_id = next(v["doc_id"] for k, v in items.items() if k.endswith("::sheet2"))
-    sheet3_doc_id = next(v["doc_id"] for k, v in items.items() if k.endswith("::sheet3"))
+    parent_file = next(iter(state["sources"]["dict-src"]["files"].values()))
+    units = parent_file["units"]
+    assert len(units) == 3
+    sheet1_doc_id = units["sheet1"]["doc_id"]
+    sheet2_doc_id = units["sheet2"]["doc_id"]
+    sheet3_doc_id = units["sheet3"]["doc_id"]
 
     # Modify ONLY Sheet2 and remove Sheet3
     wb2 = openpyxl.Workbook()
@@ -281,13 +281,13 @@ def test_task_1_2_doc_office_docx_and_pdf(tmp_path: Path) -> None:
     assert len(units) == 2
     assert units[0].sub_key is not None
     assert "KP_REIMB_001" in units[0].entities
-    assert "MaxAmount" in units[1].markdown_body
+    assert "MaxAmount" in units[1].content
 
     pdf_path = tmp_path / "design.pdf"
     pdf_path.write_bytes(_make_minimal_pdf("Architecture design ORA-01555"))
     pdf_units = parser.parse(pdf_path, ParserContext(category="product_doc", scenario="tech_design"))
     assert len(pdf_units) == 1
-    assert "ORA-01555" in pdf_units[0].markdown_body
+    assert "ORA-01555" in pdf_units[0].content
 
     # Empty/scanned PDF should raise clear ValueError
     empty_pdf = tmp_path / "scanned.pdf"
@@ -320,7 +320,7 @@ def test_task_1_3_doc_api_and_doc_diagram(tmp_path: Path) -> None:
     api_path.write_text(json.dumps(spec), encoding="utf-8")
     api_units = DocApiParser().parse(api_path, ParserContext(category="product_doc", scenario="online_api"))
     assert len(api_units) == 1
-    assert "/orders/{id}" in api_units[0].markdown_body
+    assert "/orders/{id}" in api_units[0].content
     assert "KP_ORD_404" in api_units[0].entities
 
     # Diagram localization end-to-end
@@ -358,16 +358,20 @@ def test_task_1_3_doc_api_and_doc_diagram(tmp_path: Path) -> None:
 
 
 def test_task_1_4_domain_parsers_and_normalize_reprocess(tmp_path: Path) -> None:
+    from kb_cli.core.pipeline.ingest import _redact_unit
+
     log_f = tmp_path / "app.log"
     log_f.write_text("2026-01-01 ERROR KP_TX_900 password=Secret999! NullPointerException\n", encoding="utf-8")
-    lu = LogPatternParser().parse(log_f, ParserContext(category="log", scenario="online_log"))[0]
-    assert "Secret999!" not in lu.markdown_body
+    lu = _redact_unit(LogPatternParser().parse(log_f, ParserContext(category="log", scenario="online_log"))[0])
+    assert "Secret999!" not in lu.content
+    assert lu.redacted_count >= 1
     assert "KP_TX_900" in lu.entities
 
     cfg_f = tmp_path / "app.properties"
     cfg_f.write_text("db.host=10.0.0.1\ndb.password=MyPass123\n", encoding="utf-8")
-    cu = ConfigKvParser().parse(cfg_f, ParserContext(category="other", scenario="config_files"))[0]
-    assert "MyPass123" not in cu.markdown_body
+    cu = _redact_unit(ConfigKvParser().parse(cfg_f, ParserContext(category="other", scenario="config_files"))[0])
+    assert "MyPass123" not in cu.content
+    assert cu.redacted_count >= 1
     assert "db.host" in cu.entities
 
     tc_f = tmp_path / "cases.csv"
@@ -382,9 +386,10 @@ def test_task_1_4_domain_parsers_and_normalize_reprocess(tmp_path: Path) -> None
 
     rel_log = tmp_path / "deploy.log"
     rel_log.write_text("Deploying v2.3.1 FAILED\ntoken=tok_abc123456789\n", encoding="utf-8")
-    rlu = ReleaseLogParser().parse(rel_log, ParserContext(category="release", scenario="deploy_log"))[0]
+    rlu = _redact_unit(ReleaseLogParser().parse(rel_log, ParserContext(category="release", scenario="deploy_log"))[0])
     assert "v2.3.1" in rlu.entities
-    assert "tok_abc123456789" not in rlu.markdown_body
+    assert "tok_abc123456789" not in rlu.content
+    assert rlu.redacted_count >= 1
 
     art_f = tmp_path / "bom.json"
     art_f.write_text(json.dumps({"artifacts": [{"name": "core-api", "version": "1.2.0"}]}), encoding="utf-8")

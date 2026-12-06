@@ -6,38 +6,17 @@ import re
 from pathlib import Path
 
 from kb_cli.core.doc_utils import sha256_text
-from kb_cli.core.redact import redact_text
 from kb_cli.parsers.base import BaseParser, clamp_summary
+from kb_cli.parsers.common import slugify_unit_key, table_rows_to_markdown_lines
 from kb_cli.parsers.models import ParsedUnit, ParserContext
 
 _ERROR_CODE_RE = re.compile(r"\b[A-Z]{2,6}[-_][A-Z0-9_-]{2,}\b")
 _SPLIT_CHAR_THRESHOLD = 2500
 
 
-def _slugify_sub_key(text: str, index: int) -> str:
-    slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
-    if not slug:
-        slug = f"sec-{index}"
-    return slug[:40]
-
-
 def _extract_entities(text: str) -> list[str]:
     found = list(dict.fromkeys(_ERROR_CODE_RE.findall(text)))
     return found[:30]
-
-
-def _table_to_markdown(rows: list[list[str]]) -> list[str]:
-    if not rows:
-        return []
-    width = max(len(r) for r in rows)
-    norm_rows = [r + [""] * (width - len(r)) for r in rows]
-    header = "| " + " | ".join(c.replace("|", "\\|").replace("\n", " ") for c in norm_rows[0]) + " |"
-    sep = "| " + " | ".join(["---"] * width) + " |"
-    body = [
-        "| " + " | ".join(c.replace("|", "\\|").replace("\n", " ") for c in row) + " |"
-        for row in norm_rows[1:]
-    ]
-    return [header, sep, *body]
 
 
 class DocOfficeParser(BaseParser):
@@ -54,9 +33,8 @@ class DocOfficeParser(BaseParser):
             return self._parse_pdf(raw_path, context)
         # Fallback for plain text/markdown routed to doc_office
         raw_text = raw_path.read_text(encoding="utf-8", errors="replace")
-        redacted, redactions = redact_text(raw_text)
         title = raw_path.stem.replace("_", " ").replace("-", " ").strip() or raw_path.name
-        for line in redacted.splitlines():
+        for line in raw_text.splitlines():
             m = re.match(r"^#\s+(.+)$", line.strip())
             if m:
                 title = m.group(1).strip()
@@ -65,12 +43,12 @@ class DocOfficeParser(BaseParser):
             ParsedUnit(
                 sub_key=None,
                 title=title,
-                summary=clamp_summary(redacted[:240], fallback=f"{title} ({context.category}/{context.scenario})"),
-                markdown_body=redacted,
+                summary=clamp_summary(raw_text[:240], fallback=f"{title} ({context.category}/{context.scenario})"),
+                content=raw_text,
                 content_hash=sha256_text(raw_text),
+                content_kind="markdown",
                 tags=[context.category, context.scenario, "office"],
-                entities=_extract_entities(redacted),
-                extra={"redacted_count": redactions},
+                entities=_extract_entities(raw_text),
             )
         ]
 
@@ -116,7 +94,7 @@ class DocOfficeParser(BaseParser):
             elif child in table_map:
                 tbl = table_map[child]
                 rows = [[cell.text.strip() for cell in row.cells] for row in tbl.rows]
-                md_tbl = _table_to_markdown(rows)
+                md_tbl = table_rows_to_markdown_lines(rows)
                 if md_tbl:
                     current_lines.extend(md_tbl)
                     current_lines.append("")
@@ -132,20 +110,19 @@ class DocOfficeParser(BaseParser):
             units: list[ParsedUnit] = []
             for idx, (sec_title, sec_lines) in enumerate(sections, start=1):
                 raw_sec = "\n".join(sec_lines).strip()
-                redacted, redactions = redact_text(raw_sec)
-                sub_key = _slugify_sub_key(sec_title, idx)
-                body = f"## {sec_title}\n\n{redacted}\n"
+                sub_key = slugify_unit_key(sec_title, idx, fallback_prefix="sec")
+                body = f"## {sec_title}\n\n{raw_sec}\n"
                 units.append(
                     ParsedUnit(
                         sub_key=sub_key,
                         title=f"{doc_title} - {sec_title}"[:180],
-                        summary=clamp_summary(redacted[:240], fallback=f"{doc_title}: {sec_title}"),
-                        markdown_body=body,
+                        summary=clamp_summary(raw_sec[:240], fallback=f"{doc_title}: {sec_title}"),
+                        content=body,
                         content_hash=sha256_text(f"{sec_title}\n{raw_sec}"),
+                        content_kind="markdown",
                         tags=[context.category, context.scenario, "docx"],
-                        entities=_extract_entities(redacted),
+                        entities=_extract_entities(raw_sec),
                         source_section=sec_title,
-                        extra={"redacted_count": redactions},
                     )
                 )
             return units
@@ -158,17 +135,16 @@ class DocOfficeParser(BaseParser):
                 merged_lines.append("")
             merged_lines.extend(sec_lines)
         raw_merged = "\n".join(merged_lines).strip()
-        redacted, redactions = redact_text(raw_merged)
         return [
             ParsedUnit(
                 sub_key=None,
                 title=doc_title[:180],
-                summary=clamp_summary(redacted[:240], fallback=f"Word document {raw_path.name}"),
-                markdown_body=redacted,
+                summary=clamp_summary(raw_merged[:240], fallback=f"Word document {raw_path.name}"),
+                content=raw_merged,
                 content_hash=sha256_text(raw_merged),
+                content_kind="markdown",
                 tags=[context.category, context.scenario, "docx"],
-                entities=_extract_entities(redacted),
-                extra={"redacted_count": redactions},
+                entities=_extract_entities(raw_merged),
             )
         ]
 
@@ -187,16 +163,16 @@ class DocOfficeParser(BaseParser):
 
         doc_title = raw_path.stem.replace("_", " ").replace("-", " ").strip() or raw_path.name
         raw_merged = "\n\n".join(pages_text)
-        redacted, redactions = redact_text(raw_merged)
         return [
             ParsedUnit(
                 sub_key=None,
                 title=doc_title[:180],
-                summary=clamp_summary(redacted[:240], fallback=f"PDF document {raw_path.name} ({len(reader.pages)} pages)"),
-                markdown_body=redacted,
+                summary=clamp_summary(raw_merged[:240], fallback=f"PDF document {raw_path.name} ({len(reader.pages)} pages)"),
+                content=raw_merged,
                 content_hash=sha256_text(raw_merged),
+                content_kind="markdown",
                 tags=[context.category, context.scenario, "pdf"],
-                entities=_extract_entities(redacted),
-                extra={"redacted_count": redactions, "page_count": len(reader.pages)},
+                entities=_extract_entities(raw_merged),
+                extra={"page_count": len(reader.pages)},
             )
         ]

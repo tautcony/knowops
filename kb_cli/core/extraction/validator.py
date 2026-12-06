@@ -9,21 +9,10 @@ from typing import Any
 from kb_cli.core.extraction.state import ENH_END, ENH_START
 from kb_cli.core.envelope import EXIT_VALIDATION_FAILED, KBError
 from kb_cli.core.redact import detect_unredacted_secrets
+from kb_cli.core.search.knowledge_graph import VALID_RELATION_TYPES
 from kb_cli.core.tags import normalize_tag, validate_tag
 
 _VALID_KINDS = {"fact", "conflict", "open_question"}
-VALID_RELATION_TYPES = {
-    "implements",
-    "depends_on",
-    "references",
-    "uses_config",
-    "reads_table",
-    "writes_table",
-    "tests",
-    "causes",
-    "resolves",
-    "supersedes",
-}
 
 
 def _norm_ws(text: str) -> str:

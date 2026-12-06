@@ -103,8 +103,15 @@ def _load_relation_context(
             related = [
                 str(row[0])
                 for row in conn.execute(
-                    "SELECT source_doc_id FROM doc_relations WHERE target_doc_id = ? AND status = 'confirmed'",
-                    (doc_id,),
+                    """
+                    SELECT substr(source_node_id, 5)
+                    FROM graph_edges
+                    WHERE target_node_id = ?
+                      AND effective_state = 'active'
+                      AND origins_json LIKE '%"metadata"%'
+                      AND source_node_id LIKE 'doc:%'
+                    """,
+                    (f"doc:{doc_id}",),
                 ).fetchall()
             ]
             ids = sorted({str(i) for i in known_ids if i} | set(related))

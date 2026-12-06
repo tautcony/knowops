@@ -223,7 +223,7 @@ function draw(): void {
     }
 
     ctx.beginPath()
-    ctx.setLineDash(edge.status === 'draft' ? [4 / Math.max(k, 0.35), 3 / Math.max(k, 0.35)] : [])
+    ctx.setLineDash(edge.origin === 'inferred' ? [4 / Math.max(k, 0.35), 3 / Math.max(k, 0.35)] : [])
     ctx.moveTo(source.x, source.y)
     if (curved) {
       ctx.quadraticCurveTo(ctrlX, ctrlY, target.x, target.y)

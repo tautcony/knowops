@@ -8,9 +8,8 @@ from pathlib import Path
 from typing import Any
 
 from kb_cli.core.doc_utils import sha256_text
-from kb_cli.core.redact import redact_text
 from kb_cli.parsers.base import BaseParser, clamp_summary
-from kb_cli.parsers.docs.table import _rows_to_markdown
+from kb_cli.parsers.common import rows_to_markdown
 from kb_cli.parsers.models import ParsedUnit, ParserContext
 
 
@@ -22,14 +21,13 @@ class ReleaseScanParser(BaseParser):
 
     def parse(self, raw_path: Path, context: ParserContext) -> list[ParsedUnit]:
         raw_text = raw_path.read_text(encoding="utf-8", errors="replace")
-        redacted, redactions = redact_text(raw_text)
         ext = raw_path.suffix.lower()
         title = raw_path.stem.replace("_", " ").replace("-", " ").strip() or raw_path.name
 
         findings: list[tuple[str, str, str, str]] = []
         if ext in (".json", ".sarif"):
             try:
-                loaded = json.loads(redacted)
+                loaded = json.loads(raw_text)
                 if isinstance(loaded, dict) and "runs" in loaded:
                     for run in loaded.get("runs") or []:
                         for res in run.get("results") or []:
@@ -59,17 +57,17 @@ class ReleaseScanParser(BaseParser):
             except Exception:
                 pass
         elif ext == ".csv":
-            rows = list(csv.reader(redacted.splitlines()))
-            tbl = _rows_to_markdown(rows)
+            rows = list(csv.reader(raw_text.splitlines()))
+            tbl = rows_to_markdown(rows)
             return [
                 ParsedUnit(
                     sub_key=None,
                     title=title[:180],
                     summary=clamp_summary(f"{title}: {max(0, len(rows) - 1)} scan finding(s)"),
-                    markdown_body=f"## 1. 流水线扫描问题\n\n{tbl}\n",
+                    content=f"## 1. 流水线扫描问题\n\n{tbl}\n",
                     content_hash=sha256_text(raw_text),
+                    content_kind="markdown",
                     tags=[context.category, context.scenario, "scan"],
-                    extra={"redacted_count": redactions},
                 )
             ]
 
@@ -88,7 +86,7 @@ class ReleaseScanParser(BaseParser):
                 lines.append(f"| `{rule_id}` | `{sev}` | `{loc}` | {safe_msg} |")
             lines.append("")
         else:
-            lines.extend(["## 2. 扫描原文", "", "```text", redacted.rstrip(), "```", ""])
+            lines.extend(["## 2. 扫描原文", "", "```text", raw_text.rstrip(), "```", ""])
 
         entities = list(dict.fromkeys(r for r, _, _, _ in findings if r))[:40]
         return [
@@ -96,10 +94,10 @@ class ReleaseScanParser(BaseParser):
                 sub_key=None,
                 title=title[:180],
                 summary=clamp_summary(f"{title}: {len(findings)} scan issue(s) extracted"),
-                markdown_body="\n".join(lines),
+                content="\n".join(lines),
                 content_hash=sha256_text(raw_text),
+                content_kind="markdown",
                 tags=[context.category, context.scenario, "scan"],
                 entities=entities,
-                extra={"redacted_count": redactions},
             )
         ]

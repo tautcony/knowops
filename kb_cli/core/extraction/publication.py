@@ -28,14 +28,9 @@ from kb_cli.core.extraction.validator import (
     render_extraction_section,
 )
 from kb_cli.core.pipeline.meta import extract_sections
+from kb_cli.core.io_utils import atomic_write_text
 from kb_cli.core.redact import detect_unredacted_secrets
 from kb_cli.core.search.index import run_index
-
-
-def _atomic_write_text(path: Path, text: str) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
 
 
 def _apply_suggested_relations(
@@ -287,10 +282,10 @@ def apply_validated_candidate(
     meta["extraction"]["last_applied"]["references"] = cited
 
     if base_md != cur_md:
-        _atomic_write_text(md_path, base_md)
-    _atomic_write_text(ddir / "extraction.md", extraction_md)
-    _atomic_write_text(ddir / "extraction.json", json.dumps(extraction_json_payload, ensure_ascii=False, indent=2))
-    _atomic_write_text(meta_path, json.dumps(meta, ensure_ascii=False, indent=2))
+        atomic_write_text(md_path, base_md)
+    atomic_write_text(ddir / "extraction.md", extraction_md)
+    atomic_write_text(ddir / "extraction.json", json.dumps(extraction_json_payload, ensure_ascii=False, indent=2))
+    atomic_write_text(meta_path, json.dumps(meta, ensure_ascii=False, indent=2))
     return _finish_publication(root, doc_id, job["job_id"], cur_rev + 1)
 
 

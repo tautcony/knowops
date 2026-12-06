@@ -5,8 +5,10 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from kb_cli.core.doc_utils import sha256_text
+from kb_cli.parsers.base import TextBaseParser, clamp_summary
 from kb_cli.parsers.code.hints import annotate_hints
-from kb_cli.parsers.models import CodeEdge, CodeSymbol, ParseResult
+from kb_cli.parsers.models import CodeEdge, CodeSymbol, ParsedUnit, ParserContext
 
 _IGNORED_CALLS = frozenset(
     {
@@ -87,14 +89,14 @@ def _format_args(args: ast.arguments) -> str:
     return ", ".join(names)
 
 
-def parse_python(
+def _parse_python_text(
     text: str,
     *,
     doc_id: str,
     repo_id: str,
     commit_sha: str,
     file_path: str,
-) -> ParseResult:
+) -> ParsedUnit:
     """Parse Python source into CodeSymbols, CodeEdges, entities, and summary."""
     lines = text.splitlines()
     total_lines = max(1, len(lines))
@@ -120,19 +122,21 @@ def parse_python(
     ]
     edges: list[CodeEdge] = []
     entities: list[str] = [mod_name]
-    sections_hint: list[str] = []
 
     try:
         tree = ast.parse(text)
     except SyntaxError:
-        return ParseResult(
+        return ParsedUnit(
+            sub_key=None,
             title=file_name,
-            summary=f"Python module {mod_name} ({total_lines} lines, syntax fallback).",
+            summary=clamp_summary(f"Python module {mod_name} ({total_lines} lines, syntax fallback)."),
+            content=text,
+            content_hash=sha256_text(text),
+            content_kind="code_source",
             tags=["code", "python"],
             entities=entities,
             symbols=symbols,
             edges=edges,
-            sections_hint=sections_hint,
         )
 
     def _visit_calls_and_configs(node: ast.AST, scope_sym_id: str) -> None:
@@ -250,7 +254,6 @@ def parse_python(
                     )
                 )
                 entities.append(stmt.name)
-                sections_hint.append(cqname)
                 for b in bases:
                     edges.append(
                         CodeEdge(
@@ -288,7 +291,6 @@ def parse_python(
                     )
                 )
                 entities.append(stmt.name)
-                sections_hint.append(fqname)
                 _visit_calls_and_configs(stmt, fsym_id)
             else:
                 _visit_calls_and_configs(stmt, parent_sym_id)
@@ -299,12 +301,34 @@ def parse_python(
     cls_count = sum(1 for s in symbols if s.kind == "class")
     fn_count = sum(1 for s in symbols if s.kind in ("function", "method"))
     summary = f"Python module {mod_name}: {cls_count} class(es), {fn_count} function(s)/method(s), {len(edges)} edge(s)."
-    return ParseResult(
+    return ParsedUnit(
+        sub_key=None,
         title=file_name,
-        summary=summary,
+        summary=clamp_summary(summary),
+        content=text,
+        content_hash=sha256_text(text),
+        content_kind="code_source",
         tags=["code", "python"],
         entities=list(dict.fromkeys(entities)),
         symbols=symbols,
         edges=edges,
-        sections_hint=sections_hint,
     )
+
+
+class PythonCodeParser(TextBaseParser):
+    """Parse Python source files into CodeSymbols and CodeEdges."""
+
+    name = "code_python"
+    supported_extensions = (".py",)
+    extension_languages = {".py": "python"}
+
+    def parse_text(self, raw_text: str, context: ParserContext) -> list[ParsedUnit]:
+        return [
+            _parse_python_text(
+                raw_text,
+                doc_id=context.doc_id,
+                repo_id=context.source_id,
+                commit_sha=context.commit_sha,
+                file_path=context.rel_path or "module.py",
+            )
+        ]

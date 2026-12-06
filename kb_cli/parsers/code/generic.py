@@ -5,8 +5,31 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from kb_cli.core.doc_utils import GENERIC_CODE_EXT_LANG, GENERIC_CODE_EXTENSIONS
-from kb_cli.parsers.models import CodeEdge, CodeSymbol, ParseResult
+from kb_cli.core.doc_utils import sha256_text
+from kb_cli.parsers.base import TextBaseParser, clamp_summary
+from kb_cli.parsers.models import CodeEdge, CodeSymbol, ParsedUnit, ParserContext
+
+_GENERIC_CODE_EXT_LANG: dict[str, str] = {
+    ".go": "go",
+    ".rs": "rust",
+    ".c": "c",
+    ".h": "c",
+    ".cc": "cpp",
+    ".cpp": "cpp",
+    ".cxx": "cpp",
+    ".hpp": "cpp",
+    ".hh": "cpp",
+    ".kt": "kotlin",
+    ".kts": "kotlin",
+    ".scala": "scala",
+    ".rb": "ruby",
+    ".php": "php",
+    ".cs": "csharp",
+    ".swift": "swift",
+    ".lua": "lua",
+    ".r": "r",
+    ".groovy": "groovy",
+}
 
 _TYPE_DEF_RE = re.compile(
     r"^\s*(?:export\s+(?:default\s+)?)?(?:public\s+|private\s+|protected\s+|internal\s+|abstract\s+|final\s+|sealed\s+|open\s+|data\s+)*"
@@ -84,17 +107,17 @@ _IGNORED_KEYWORDS = frozenset(
 
 def detect_code_lang(file_path: str) -> str:
     ext = Path(file_path).suffix.lower()
-    return GENERIC_CODE_EXT_LANG.get(ext, ext.lstrip(".") or "code")
+    return _GENERIC_CODE_EXT_LANG.get(ext, ext.lstrip(".") or "code")
 
 
-def parse_generic_code(
+def _parse_generic_code_text(
     text: str,
     *,
     doc_id: str,
     repo_id: str,
     commit_sha: str,
     file_path: str,
-) -> ParseResult:
+) -> ParsedUnit:
     """Best-effort generic code parser extracting module/type/function symbols and edges."""
     lines = text.splitlines()
     total_lines = max(1, len(lines))
@@ -120,7 +143,6 @@ def parse_generic_code(
     ]
     edges: list[CodeEdge] = []
     entities: list[str] = [file_name]
-    sections_hint: list[str] = []
 
     current_sym_id = mod_sym_id
     current_fn_name = ""
@@ -191,7 +213,6 @@ def parse_generic_code(
                 )
             )
             entities.append(tname)
-            sections_hint.append(tname)
             continue
 
         go_tm = _GO_TYPE_RE.match(line) or _TS_TYPE_RE.match(line)
@@ -215,7 +236,6 @@ def parse_generic_code(
                 )
             )
             entities.append(tname)
-            sections_hint.append(tname)
             continue
 
         # Function definitions
@@ -245,7 +265,6 @@ def parse_generic_code(
                 )
             )
             entities.append(matched_fn)
-            sections_hint.append(matched_fn)
             current_sym_id = fsym_id
             current_fn_name = matched_fn
             continue
@@ -272,12 +291,34 @@ def parse_generic_code(
     type_count = sum(1 for s in symbols if s.kind in ("class", "interface"))
     fn_count = sum(1 for s in symbols if s.kind == "function")
     summary = f"{lang} file {file_name}: {type_count} type(s), {fn_count} function(s), {len(edges)} edge(s)."
-    return ParseResult(
+    return ParsedUnit(
+        sub_key=None,
         title=file_name,
-        summary=summary,
+        summary=clamp_summary(summary),
+        content=text,
+        content_hash=sha256_text(text),
+        content_kind="code_source",
         tags=["code", lang],
         entities=list(dict.fromkeys(entities)),
         symbols=symbols,
         edges=edges,
-        sections_hint=list(dict.fromkeys(sections_hint)),
     )
+
+
+class GenericCodeParser(TextBaseParser):
+    """Best-effort generic code parser for languages without dedicated AST parsers."""
+
+    name = "code_generic"
+    supported_extensions = tuple(sorted(_GENERIC_CODE_EXT_LANG.keys()))
+    extension_languages = dict(_GENERIC_CODE_EXT_LANG)
+
+    def parse_text(self, raw_text: str, context: ParserContext) -> list[ParsedUnit]:
+        return [
+            _parse_generic_code_text(
+                raw_text,
+                doc_id=context.doc_id,
+                repo_id=context.source_id,
+                commit_sha=context.commit_sha,
+                file_path=context.rel_path or "source.go",
+            )
+        ]

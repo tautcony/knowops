@@ -11,92 +11,26 @@ from glob import escape
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-CODE_LANGUAGE_SPECS: dict[str, tuple[str, tuple[str, ...]]] = {
-    "java": ("code_java", (".java",)),
-    "js_ts": ("code_js_ts", (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")),
-    "vue": ("code_js_ts", (".vue",)),
-    "python": ("code_python", (".py",)),
-    "shell": ("code_shell", (".sh", ".bash")),
-    "sql": ("code_sql", (".sql",)),
-    "db_pkg_prc": ("code_pkg_prc", (".pkg", ".prc")),
-}
+def _entry_formats(entry: dict[str, Any]) -> list[str]:
+    """Resolve normalized extensions for a taxonomy parsers[] entry."""
+    explicit = entry.get("formats") or []
+    if explicit:
+        return [
+            str(f).lower() if str(f).startswith(".") else f".{str(f).lower()}"
+            for f in explicit
+        ]
+    parser_name = entry.get("parser")
+    if parser_name:
+        from kb_cli.parsers import ensure_builtin_parsers_registered, get_parser
 
-CODE_EXT_TO_SCENARIO: dict[str, str] = {
-    ext: scenario
-    for scenario, (_, exts) in CODE_LANGUAGE_SPECS.items()
-    for ext in exts
-}
-
-CODE_EXT_TO_PARSER: dict[str, str] = {
-    ext: parser_name
-    for _, (parser_name, exts) in CODE_LANGUAGE_SPECS.items()
-    for ext in exts
-}
-
-JS_TS_EXTENSIONS: tuple[str, ...] = CODE_LANGUAGE_SPECS["js_ts"][1]
-VUE_EXTENSIONS: tuple[str, ...] = CODE_LANGUAGE_SPECS["vue"][1]
-
-GENERIC_CODE_EXT_LANG: dict[str, str] = {
-    ".go": "go",
-    ".rs": "rust",
-    ".c": "c",
-    ".h": "c",
-    ".cc": "cpp",
-    ".cpp": "cpp",
-    ".cxx": "cpp",
-    ".hpp": "cpp",
-    ".hh": "cpp",
-    ".kt": "kotlin",
-    ".kts": "kotlin",
-    ".scala": "scala",
-    ".rb": "ruby",
-    ".php": "php",
-    ".cs": "csharp",
-    ".swift": "swift",
-    ".lua": "lua",
-    ".r": "r",
-    ".groovy": "groovy",
-}
-
-GENERIC_CODE_EXTENSIONS: tuple[str, ...] = tuple(sorted(GENERIC_CODE_EXT_LANG.keys()))
-
-CODE_SPECIFIC_EXTENSIONS = set(CODE_EXT_TO_SCENARIO.keys())
-
-ALL_CODE_EXTENSIONS = CODE_SPECIFIC_EXTENSIONS | set(GENERIC_CODE_EXTENSIONS)
-
-ALLOWED_PLAIN_EXTENSIONS = {
-    ".md",
-    ".txt",
-    ".yaml",
-    ".yml",
-    ".json",
-    ".properties",
-    ".xml",
-    ".csv",
-    ".log",
-    *ALL_CODE_EXTENSIONS,
-}
-
-ALLOWED_RICH_EXTENSIONS = ALLOWED_PLAIN_EXTENSIONS | {
-    ".docx",
-    ".pdf",
-    ".xlsx",
-    ".xlsm",
-    ".png",
-    ".jpg",
-    ".jpeg",
-    ".svg",
-    ".drawio",
-    ".puml",
-    ".mmd",
-    ".mermaid",
-    ".out",
-    ".err",
-    ".conf",
-    ".ini",
-    ".env",
-    ".toml",
-}
+        ensure_builtin_parsers_registered()
+        parser = get_parser(str(parser_name))
+        if parser is not None:
+            return [
+                str(f).lower() if str(f).startswith(".") else f".{str(f).lower()}"
+                for f in parser.supported_extensions
+            ]
+    return []
 
 
 def is_supported_extension(
@@ -105,12 +39,13 @@ def is_supported_extension(
     category: str | None = None,
     scenario: str | None = None,
 ) -> bool:
-    """Check whether file extension is supported by built-in parsers or taxonomy parsers[].formats."""
+    """Check whether file extension is supported by taxonomy parsers[] or registered parsers."""
     norm = ext.lower() if ext.startswith(".") else f".{ext.lower()}" if ext else ""
     if not norm:
         return False
-    if norm in ALLOWED_RICH_EXTENSIONS:
-        return True
+    from kb_cli.parsers import ensure_builtin_parsers_registered, list_registered_parsers
+
+    ensure_builtin_parsers_registered()
     if taxonomy and category and scenario:
         scn_cfg = (
             (taxonomy.get("categories") or {})
@@ -118,15 +53,17 @@ def is_supported_extension(
             .get("scenarios", {})
             .get(scenario, {})
         )
-        for entry in scn_cfg.get("parsers") or []:
-            if not isinstance(entry, dict):
-                continue
-            formats = [
-                str(f).lower() if str(f).startswith(".") else f".{str(f).lower()}"
-                for f in (entry.get("formats") or [])
-            ]
-            if norm in formats:
-                return True
+        entries = scn_cfg.get("parsers") or []
+        if entries:
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                if norm in _entry_formats(entry):
+                    return True
+            return False
+    for parser in list_registered_parsers().values():
+        if norm in {f.lower() for f in parser.supported_extensions}:
+            return True
     return False
 
 DEFAULT_NORMALIZE_PATTERNS = [
@@ -202,37 +139,32 @@ def resolve_code_scenario_by_ext(
     rel_path: str,
     taxonomy: dict[str, Any] | None = None,
 ) -> str | None:
-    """Resolve a code scenario under categories.code from file extension."""
+    """Resolve a code scenario under categories.code from file extension via taxonomy parsers[]."""
     ext = Path(rel_path).suffix.lower()
     if not ext:
         return None
     code_scenarios = ((taxonomy or {}).get("categories") or {}).get("code", {}).get("scenarios") or {}
 
-    # 1. Check explicit scenario parsers[].formats in taxonomy (excluding general/auto)
+    # 1. Check explicit scenario parsers[] in taxonomy (excluding general/auto/*)
     for scn_key, scn_cfg in code_scenarios.items():
         if scn_key in ("general", "auto", "*"):
             continue
         for entry in (scn_cfg or {}).get("parsers") or []:
             if not isinstance(entry, dict):
                 continue
-            formats = [
-                str(f).lower() if str(f).startswith(".") else f".{str(f).lower()}"
-                for f in (entry.get("formats") or [])
-            ]
-            if ext in formats:
+            if ext in _entry_formats(entry):
                 return scn_key
 
-    # 2. Built-in specific extension -> scenario fallback
-    scn = CODE_EXT_TO_SCENARIO.get(ext)
-    if scn and (not code_scenarios or scn in code_scenarios):
-        return scn
-
-    # 3. Fallback general code scenario for other recognized code extensions
-    if ext in ALL_CODE_EXTENSIONS:
-        if not code_scenarios or "general" in code_scenarios:
-            return "general"
-        if "other" in code_scenarios:
-            return "other"
+    # 2. Check fallback general/other code scenarios in taxonomy
+    for fallback_key in ("general", "other"):
+        scn_cfg = code_scenarios.get(fallback_key)
+        if not isinstance(scn_cfg, dict):
+            continue
+        for entry in scn_cfg.get("parsers") or []:
+            if not isinstance(entry, dict):
+                continue
+            if ext in _entry_formats(entry):
+                return fallback_key
     return None
 
 
@@ -470,7 +402,7 @@ def resolve_parser_name(
     scenario: str,
     file_path: str,
 ) -> str:
-    """Resolve parser name from taxonomy.yaml parsers[].formats or fallback parser."""
+    """Resolve parser name from taxonomy.yaml parsers[] or registered parser fallback."""
     scn_cfg = (
         (taxonomy.get("categories") or {})
         .get(category, {})
@@ -481,17 +413,15 @@ def resolve_parser_name(
     for entry in scn_cfg.get("parsers") or []:
         if not isinstance(entry, dict):
             continue
-        formats = [str(f).lower() if str(f).startswith(".") else f".{str(f).lower()}" for f in (entry.get("formats") or [])]
-        if ext in formats and entry.get("parser"):
+        if ext in _entry_formats(entry) and entry.get("parser"):
             return str(entry["parser"])
-    if scn_cfg.get("parser"):
-        return str(scn_cfg["parser"])
-    # Fallback by extension for code category
-    if category == "code":
-        if ext in CODE_EXT_TO_PARSER:
-            return CODE_EXT_TO_PARSER[ext]
-        if ext in GENERIC_CODE_EXT_LANG:
-            return "code_generic"
+    if category == "code" and ext:
+        from kb_cli.parsers import ensure_builtin_parsers_registered, list_registered_parsers
+
+        ensure_builtin_parsers_registered()
+        for parser in list_registered_parsers().values():
+            if parser.name.startswith("code_") and ext in {f.lower() for f in parser.supported_extensions}:
+                return parser.name
     return "text"
 
 
@@ -529,9 +459,12 @@ def compute_pipeline_version(
     h.update(f"{category}/{scenario}:{parser_name}".encode("utf-8"))
     h.update(b"|")
     h.update(template_bytes)
-    for rule_name in ("taxonomy.yaml", "meta.schema.json"):
-        rp = root / "rules" / rule_name
-        if rp.is_file():
-            h.update(b"|")
-            h.update(rp.read_bytes())
+    taxonomy_path = root / "rules" / "taxonomy.yaml"
+    if taxonomy_path.is_file():
+        h.update(b"|")
+        h.update(taxonomy_path.read_bytes())
+    bundled_schema = Path(__file__).resolve().parent.parent / "resources" / "contracts" / "meta.schema.json"
+    if bundled_schema.is_file():
+        h.update(b"|")
+        h.update(bundled_schema.read_bytes())
     return f"{cli_version}+{h.hexdigest()[:12]}"

@@ -510,6 +510,37 @@ def cmd_index(
     _run_command(command_name="index", json_mode=json_mode, fn=_exec, warnings=warnings)
 
 
+@app.command("migrate-relations")
+def cmd_migrate_relations(
+    ctx: typer.Context,
+    drop_legacy_drafts: bool = typer.Option(False, "--drop-legacy-drafts", help="Drop legacy unconfirmed status='draft' entries from doc.meta.json relations[]."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview migration changes without modifying files."),
+    root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
+    json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
+) -> None:
+    """Strip legacy status fields (and optional draft entries) from doc.meta.json relations[]."""
+    root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
+
+    def _exec() -> tuple[dict[str, Any], str]:
+        from kb_cli.core.search.knowledge_graph import migrate_legacy_relations
+
+        ws = require_workspace(root)
+        if dry_run:
+            with workspace_lock(ws, exclusive=False):
+                rep = migrate_legacy_relations(ws, drop_legacy_drafts=drop_legacy_drafts, dry_run=True)
+        else:
+            with workspace_lock(ws, exclusive=True):
+                rep = migrate_legacy_relations(ws, drop_legacy_drafts=drop_legacy_drafts, dry_run=False)
+        prefix = "[DRY-RUN] " if dry_run else ""
+        return (
+            rep,
+            f"{prefix}Migrated {rep['modified_docs']}/{rep['scanned_docs']} doc(s): "
+            f"stripped_status={rep['stripped_status_count']}, dropped_drafts={rep['dropped_draft_count']}",
+        )
+
+    _run_command(command_name="migrate-relations", json_mode=json_mode, fn=_exec)
+
+
 @pipeline_app.command("run")
 def cmd_pipeline_run(
     ctx: typer.Context,
@@ -1076,6 +1107,7 @@ def cmd_expand(
     include_entity_candidates: bool = typer.Option(False, "--include-entity-candidates", help="Include shared-entity candidates."),
     include_needs_review: bool = typer.Option(False, "--include-needs-review", help="Include needs_review docs."),
     exclude_needs_review: bool = typer.Option(False, "--exclude-needs-review", help="Exclude needs_review docs."),
+    include_deprecated: bool = typer.Option(False, "--include-deprecated", help="Include deprecated documents (diagnostic override)."),
     root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
     json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
 ) -> None:
@@ -1097,6 +1129,7 @@ def cmd_expand(
                 include_rejected=include_rejected,
                 include_entity_candidates=include_entity_candidates,
                 include_needs_review=nr,
+                include_deprecated=include_deprecated,
             )
         text = f"Explicit relations: {len(data['explicit_relations'])}, Entity candidates: {len(data['shared_entity_candidates'])}"
         emit_response(
@@ -1188,9 +1221,9 @@ def cmd_graph(
     actor_id: str | None = typer.Option(None, "--actor", help="Filter relationships reviewed by this actor ID."),
     since: str | None = typer.Option(None, "--since", help="Filter evidence updated at or after this ISO 8601 time (a value without an offset is read as UTC)."),
     until: str | None = typer.Option(None, "--until", help="Filter evidence updated at or before this ISO 8601 time (a value without an offset is read as UTC)."),
-    review_state: str | None = typer.Option(None, "--review-state", help="Filter by review state: draft|confirmed|rejected."),
     effective_state: str = typer.Option("active", "--effective-state", help="active|rejected|needs_review|any"),
     include_unresolved: bool = typer.Option(False, "--include-unresolved", help="Include pending unresolved references."),
+    include_deprecated: bool = typer.Option(False, "--include-deprecated", help="Include deprecated documents (diagnostic override)."),
     root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
     json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
 ) -> None:
@@ -1208,7 +1241,6 @@ def cmd_graph(
             since, until = validate_graph_query(
                 direction=direction,
                 effective_state=effective_state,
-                review_state=review_state,
                 since=since,
                 until=until,
             )
@@ -1223,6 +1255,7 @@ def cmd_graph(
                         direction=direction,
                         max_depth=depth,
                         budget=budget,
+                        include_deprecated=include_deprecated,
                     )
                 else:
                     data = query_edges(
@@ -1234,8 +1267,8 @@ def cmd_graph(
                         actor_id=actor_id,
                         since=since,
                         until=until,
-                        review_state=review_state,
                         effective_state=effective_state,
+                        include_deprecated=include_deprecated,
                     )
                 data["degraded_sources"] = degraded
                 if include_unresolved:

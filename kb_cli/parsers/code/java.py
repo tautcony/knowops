@@ -8,9 +8,11 @@ from typing import Any
 import tree_sitter
 import tree_sitter_java
 
+from kb_cli.core.doc_utils import sha256_text
+from kb_cli.parsers.base import TextBaseParser, clamp_summary
 from kb_cli.parsers.code.hints import annotate_hints
 from kb_cli.parsers.code.sql import _extract_sql_edges
-from kb_cli.parsers.models import CodeEdge, CodeSymbol, ParseResult
+from kb_cli.parsers.models import CodeEdge, CodeSymbol, ParsedUnit, ParserContext
 
 _JAVA_LANGUAGE = tree_sitter.Language(tree_sitter_java.language())
 _ERROR_CODE_RE = re.compile(r"\b[A-Z]{2,6}_[A-Z0-9_]{2,}\b")
@@ -46,14 +48,14 @@ def _walk(node: tree_sitter.Node) -> list[tree_sitter.Node]:
     return out
 
 
-def parse_java(
+def _parse_java_text(
     text: str,
     *,
     doc_id: str,
     repo_id: str,
     commit_sha: str,
     file_path: str,
-) -> ParseResult:
+) -> ParsedUnit:
     src = text.encode("utf-8")
     parser = tree_sitter.Parser(_JAVA_LANGUAGE)
     tree = parser.parse(src)
@@ -361,11 +363,34 @@ def parse_java(
     dedup_entities = list(dict.fromkeys(e for e in entities if e))
 
     annotate_hints(symbols, text, "java")
-    return ParseResult(
+    return ParsedUnit(
+        sub_key=None,
         title=title,
-        summary=summary,
+        summary=clamp_summary(summary),
+        content=text,
+        content_hash=sha256_text(text),
+        content_kind="code_source",
         tags=["java", "code"],
         entities=dedup_entities,
         symbols=symbols,
         edges=edges,
     )
+
+
+class JavaCodeParser(TextBaseParser):
+    """Parse Java source files into CodeSymbols and CodeEdges."""
+
+    name = "code_java"
+    supported_extensions = (".java",)
+    extension_languages = {".java": "java"}
+
+    def parse_text(self, raw_text: str, context: ParserContext) -> list[ParsedUnit]:
+        return [
+            _parse_java_text(
+                raw_text,
+                doc_id=context.doc_id,
+                repo_id=context.source_id,
+                commit_sha=context.commit_sha,
+                file_path=context.rel_path or "Source.java",
+            )
+        ]

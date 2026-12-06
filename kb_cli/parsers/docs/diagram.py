@@ -8,7 +8,6 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from kb_cli.core.doc_utils import sha256_bytes, sha256_text
-from kb_cli.core.redact import redact_text
 from kb_cli.parsers.base import BaseParser, clamp_summary
 from kb_cli.parsers.models import ParsedUnit, ParserContext
 
@@ -53,8 +52,7 @@ class DocDiagramParser(BaseParser):
 
         if ext == ".md":
             raw_text = raw_path.read_text(encoding="utf-8", errors="replace")
-            redacted, redactions = redact_text(raw_text)
-            for line in redacted.splitlines():
+            for line in raw_text.splitlines():
                 m = re.match(r"^#\s+(.+)$", line.strip())
                 if m:
                     title = m.group(1).strip()
@@ -63,11 +61,11 @@ class DocDiagramParser(BaseParser):
                 ParsedUnit(
                     sub_key=None,
                     title=title[:180],
-                    summary=clamp_summary(redacted[:240], fallback=f"Diagram documentation {rel_path}"),
-                    markdown_body=redacted,
+                    summary=clamp_summary(raw_text[:240], fallback=f"Diagram documentation {rel_path}"),
+                    content=raw_text,
                     content_hash=sha256_text(raw_text),
+                    content_kind="markdown",
                     tags=[context.category, context.scenario, "diagram"],
-                    extra={"redacted_count": redactions},
                 )
             ]
 
@@ -89,12 +87,10 @@ class DocDiagramParser(BaseParser):
         ]
 
         entities: list[str] = []
-        redactions = 0
 
         if ext in (".svg", ".drawio"):
             text_content = raw_bytes.decode("utf-8", errors="replace")
-            redacted_src, redactions = redact_text(text_content)
-            labels = _extract_xml_labels(redacted_src)
+            labels = _extract_xml_labels(text_content)
             if labels:
                 lines.append("### 识别节点与标签")
                 lines.append("")
@@ -105,9 +101,8 @@ class DocDiagramParser(BaseParser):
                 lines.append(f"- XML/矢量图文件 `{safe_asset_name}`（{len(raw_bytes)} 字节）。")
         elif ext in (".puml", ".mmd", ".mermaid"):
             text_content = raw_bytes.decode("utf-8", errors="replace")
-            redacted_src, redactions = redact_text(text_content)
             fence_lang = "mermaid" if ext in (".mmd", ".mermaid") else "text"
-            lines.extend([f"```{fence_lang}", redacted_src.rstrip(), "```"])
+            lines.extend([f"```{fence_lang}", text_content.rstrip(), "```"])
         else:
             dims = _png_dimensions(raw_bytes) if ext == ".png" else None
             dim_str = f"{dims[0]}x{dims[1]}" if dims else "unknown"
@@ -120,11 +115,11 @@ class DocDiagramParser(BaseParser):
                 sub_key=None,
                 title=title[:180],
                 summary=clamp_summary(f"{title}: localized diagram asset ./assets/{safe_asset_name}"),
-                markdown_body=md_body,
+                content=md_body,
                 content_hash=sha256_bytes(raw_bytes),
+                content_kind="markdown",
                 tags=[context.category, context.scenario, "diagram"],
                 entities=entities,
                 assets=assets,
-                extra={"redacted_count": redactions},
             )
         ]

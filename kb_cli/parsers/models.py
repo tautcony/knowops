@@ -40,17 +40,6 @@ class CodeEdge:
 
 
 @dataclass
-class ParseResult:
-    title: str
-    summary: str
-    tags: list[str] = field(default_factory=list)
-    entities: list[str] = field(default_factory=list)
-    symbols: list[CodeSymbol] = field(default_factory=list)
-    edges: list[CodeEdge] = field(default_factory=list)
-    sections_hint: list[tuple[str, str]] = field(default_factory=list)
-
-
-@dataclass
 class ParserContext:
     """Context passed to BaseParser.parse()."""
 
@@ -63,7 +52,6 @@ class ParserContext:
     category: str = "other"
     scenario: str = "config_files"
     commit_sha: str = "local"
-    redact_sensitive: bool = True
 
 
 @dataclass
@@ -71,22 +59,21 @@ class ParsedUnit:
     """Single parsed unit returned by BaseParser.parse().
 
     For single-document files, sub_key is None.
-    For split multi-section / multi-sheet files, sub_key is a non-empty identifier
-    used to form ``source_key + "::" + sub_key``.
+    For split multi-section / multi-sheet files, sub_key is a non-empty identifier.
     """
 
     sub_key: str | None
     title: str
     summary: str
-    markdown_body: str
+    content: str
     content_hash: str
+    content_kind: Literal["markdown", "plain_text", "code_source"] = "markdown"
+    redacted_count: int = 0
     tags: list[str] = field(default_factory=list)
     entities: list[str] = field(default_factory=list)
     symbols: list[CodeSymbol] = field(default_factory=list)
     edges: list[CodeEdge] = field(default_factory=list)
-    sections_hint: list[tuple[str, str]] = field(default_factory=list)
     assets: list[tuple[str, bytes]] = field(default_factory=list)
     source_section: str | None = None
     extra: dict[str, Any] = field(default_factory=dict)
-    body_format: Literal["markdown", "source_text"] = "markdown"
 

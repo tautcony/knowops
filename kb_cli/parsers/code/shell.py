@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import re
 
+from kb_cli.core.doc_utils import sha256_text
+from kb_cli.parsers.base import TextBaseParser, clamp_summary
 from kb_cli.parsers.code.sql import _extract_sql_edges
 from kb_cli.parsers.code.hints import annotate_hints
-from kb_cli.parsers.models import CodeEdge, CodeSymbol, ParseResult
+from kb_cli.parsers.models import CodeEdge, CodeSymbol, ParsedUnit, ParserContext
 
 _FUNC_DEF_RE = re.compile(r"^\s*(?:function\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)\s*\{?|^\s*function\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{?")
 _ENV_VAR_RE = re.compile(r"\$\{?([A-Z][A-Z0-9_]{2,})\}?")
@@ -19,14 +21,14 @@ _PLSQL_HEREDOC_CALL_RE = re.compile(r"(?i)^\s*(?:EXEC(?:UTE)?\s+|CALL\s+)?([A-Za
 _HEREDOC_START_RE = re.compile(r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?")
 
 
-def parse_shell(
+def _parse_shell_text(
     text: str,
     *,
     doc_id: str,
     repo_id: str,
     commit_sha: str,
     file_path: str,
-) -> ParseResult:
+) -> ParsedUnit:
     lines = text.splitlines()
     total_lines = max(1, len(lines))
     script_name = file_path.rsplit("/", 1)[-1]
@@ -298,11 +300,34 @@ def parse_shell(
 
     annotate_hints(symbols, text, "shell")
     summary = f"Shell 脚本 {file_path}，包含 {len(symbols)} 个符号与 {len(edges)} 条调用/配置引用边。"
-    return ParseResult(
+    return ParsedUnit(
+        sub_key=None,
         title=script_name,
-        summary=summary,
+        summary=clamp_summary(summary),
+        content=text,
+        content_hash=sha256_text(text),
+        content_kind="code_source",
         tags=["shell", "code"],
         entities=list(dict.fromkeys(entities)),
         symbols=symbols,
         edges=edges,
     )
+
+
+class ShellCodeParser(TextBaseParser):
+    """Parse Shell scripts into CodeSymbols and call/config CodeEdges."""
+
+    name = "code_shell"
+    supported_extensions = (".sh", ".bash")
+    extension_languages = {".sh": "bash", ".bash": "bash"}
+
+    def parse_text(self, raw_text: str, context: ParserContext) -> list[ParsedUnit]:
+        return [
+            _parse_shell_text(
+                raw_text,
+                doc_id=context.doc_id,
+                repo_id=context.source_id,
+                commit_sha=context.commit_sha,
+                file_path=context.rel_path or "script.sh",
+            )
+        ]

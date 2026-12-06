@@ -296,27 +296,14 @@
               >
                 <span class="neighbor-arrow">{{ item.direction === 'out' ? '→' : '←' }}</span>
                 <span class="neighbor-label">{{ item.node.label }}</span>
-                <span v-if="item.edge.status === 'draft'" class="neighbor-draft">draft</span>
-                <span v-else-if="item.edge.status === 'confirmed'" class="neighbor-kind">已审阅</span>
                 <span v-if="item.edge.origin === 'markdown'" class="neighbor-kind">正文链接</span>
                 <span class="neighbor-kind">{{ groupLabel(item.node.kind, item.node.group) }}</span>
               </button>
-              <div v-if="!item.edge.readonly || item.edge.review_state === 'draft' || item.edge.status === 'draft'" class="neighbor-ops">
+              <div v-if="item.edge.effective_state !== 'rejected'" class="neighbor-ops">
                 <button
-                  v-if="item.edge.review_state === 'draft' || item.edge.status === 'draft'"
-                  type="button"
-                  class="neighbor-op is-confirm"
-                  :disabled="!allowDraftUnlock"
-                  title="将此关联标记为已审阅"
-                  @click.stop="confirmEdge(item)"
-                >
-                  审阅
-                </button>
-                <button
-                  v-if="!item.edge.readonly"
                   type="button"
                   class="neighbor-op is-delete"
-                  title="撤销/删除关联"
+                  title="删除关联"
                   @click.stop="deleteEdge(item)"
                 >
                   删除
@@ -372,13 +359,10 @@
               <div class="evidence-card__badges">
                 <span class="evidence-pred">{{ edgeLabel(edge.predicate) }}</span>
                 <span
-                  class="evidence-state"
-                  :class="{
-                    'is-confirmed': edge.review_state === 'confirmed',
-                    'is-rejected': edge.review_state === 'rejected',
-                  }"
+                  v-if="edge.effective_state === 'rejected'"
+                  class="evidence-state is-rejected"
                 >
-                  {{ edge.review_state === 'confirmed' ? '已审阅' : edge.review_state === 'rejected' ? '已驳回' : 'draft' }}
+                  已排除
                 </span>
               </div>
             </div>
@@ -597,7 +581,6 @@ const knowledgeEdgesReady = ref(false)
 const knowledgeEdgesStatus = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
 const knowledgeEdgesError = ref('')
 let knowledgeEdgesRequestGeneration = 0
-const allowDraftUnlock = ref(true)
 const showAllEvidence = ref(false)
 const displayKnowledgeEdges = computed(() => knowledgeEdges.value.filter((edge) => edge.effective_state !== 'rejected'))
 const visibleKnowledgeEdges = computed(() =>
@@ -747,7 +730,6 @@ async function loadKnowledgeEdges(nodeId: string): Promise<void> {
     knowledgeEdges.value = result.edges
     knowledgeEdgesReady.value = true
     knowledgeNodeVersion.value = result.node_version
-    allowDraftUnlock.value = result.allow_draft_unlock ?? true
     knowledgeEdgesStatus.value = 'ready'
   } catch (error) {
     if (generation !== knowledgeEdgesRequestGeneration || selectedId.value !== nodeId) return
@@ -845,44 +827,24 @@ async function handleEdgeMutationError(error: unknown, fallback: string): Promis
   if (conflict) await refreshSelectedNodeAfterMutation()
 }
 
-async function confirmEdge(item: NeighborEntry): Promise<void> {
-  if (!selectedNode.value) return
-  try {
-    const existing = knowledgeEdges.value.find((edge) => edge.source_node_id === item.edge.source && edge.target_node_id === item.edge.target && edge.predicate === item.edge.type)
-    if (!knowledgeEdgesReady.value || !existing) throw new Error('Relationship version is not loaded. Refresh this graph node and retry.')
-    const result = await apiFetch<{ revision?: number | null }>('/api/knowledge/edges', {
-      method: 'POST',
-      body: JSON.stringify({
-        edge_id: existing.edge_id,
-        predicate: item.edge.type,
-        action: 'confirm',
-        expected_revision: edgeExpectedRevision(existing),
-      }),
-    })
-    applyEdgeMutation(existing, result.revision)
-    message.success('已标记为已审阅')
-    await refreshSelectedNodeAfterMutation()
-  } catch (error) {
-    await handleEdgeMutationError(error, '确认关联失败')
-  }
-}
-
 async function deleteEdge(item: NeighborEntry): Promise<void> {
   if (!selectedNode.value) return
   try {
     const existing = knowledgeEdges.value.find((edge) => edge.source_node_id === item.edge.source && edge.target_node_id === item.edge.target && edge.predicate === item.edge.type)
     if (!knowledgeEdgesReady.value || !existing) throw new Error('Relationship version is not loaded. Refresh this graph node and retry.')
+    const expectedRevision = edgeExpectedRevision(existing)
+    const body: Record<string, unknown> = {
+      edge_id: existing.edge_id,
+      predicate: item.edge.type,
+      action: 'delete',
+    }
+    if (typeof expectedRevision === 'number') body.expected_revision = expectedRevision
     const result = await apiFetch<{ revision?: number | null }>('/api/knowledge/edges', {
       method: 'POST',
-      body: JSON.stringify({
-        edge_id: existing.edge_id,
-        predicate: item.edge.type,
-        action: 'withdraw',
-        expected_revision: edgeExpectedRevision(existing),
-      }),
+      body: JSON.stringify(body),
     })
     applyEdgeMutation(existing, result.revision)
-    message.success('已删除元数据关联')
+    message.success('已删除关联')
     await refreshSelectedNodeAfterMutation()
   } catch (error) {
     await handleEdgeMutationError(error, '删除关联失败')

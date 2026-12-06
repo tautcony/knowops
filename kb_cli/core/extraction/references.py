@@ -129,14 +129,19 @@ def _candidate_anchors(conn: Any, doc_id: str) -> dict[str, dict[str, Any]]:
         if anchor and anchor not in entry["anchors"]:
             entry["anchors"].append(anchor)
 
-    # Priority 1: one-hop confirmed document relations (either direction).
+    # Priority 1: one-hop active metadata/confirmed document relations (either direction).
+    doc_node = f"doc:{doc_id}"
     for row in conn.execute(
         """
-        SELECT CASE WHEN source_doc_id = ? THEN target_doc_id ELSE source_doc_id END AS other_doc_id
-        FROM doc_relations
-        WHERE status = 'confirmed' AND (source_doc_id = ? OR target_doc_id = ?)
+        SELECT CASE WHEN source_node_id = ? THEN substr(target_node_id, 5) ELSE substr(source_node_id, 5) END AS other_doc_id
+        FROM graph_edges
+        WHERE effective_state = 'active'
+          AND origins_json LIKE '%"metadata"%'
+          AND source_node_id LIKE 'doc:%'
+          AND target_node_id LIKE 'doc:%'
+          AND (source_node_id = ? OR target_node_id = ?)
         """,
-        (doc_id, doc_id, doc_id),
+        (doc_node, doc_node, doc_node),
     ).fetchall():
         _add(str(row["other_doc_id"]), 1, "", "confirmed relation")
 
@@ -177,14 +182,18 @@ def _candidate_anchors(conn: Any, doc_id: str) -> dict[str, dict[str, Any]]:
     ).fetchall():
         _add(str(row["other_doc_id"]), 2, str(row["anchor"] or ""), "codegraph edge")
 
-    # Priority 3: existing draft relations.
+    # Priority 3: existing active non-metadata (inferred/markdown/extraction) relations.
     for row in conn.execute(
         """
-        SELECT CASE WHEN source_doc_id = ? THEN target_doc_id ELSE source_doc_id END AS other_doc_id
-        FROM doc_relations
-        WHERE status = 'draft' AND (source_doc_id = ? OR target_doc_id = ?)
+        SELECT CASE WHEN source_node_id = ? THEN substr(target_node_id, 5) ELSE substr(source_node_id, 5) END AS other_doc_id
+        FROM graph_edges
+        WHERE effective_state = 'active'
+          AND origins_json NOT LIKE '%"metadata"%'
+          AND source_node_id LIKE 'doc:%'
+          AND target_node_id LIKE 'doc:%'
+          AND (source_node_id = ? OR target_node_id = ?)
         """,
-        (doc_id, doc_id, doc_id),
+        (doc_node, doc_node, doc_node),
     ).fetchall():
         _add(str(row["other_doc_id"]), 3, "", "draft relation")
 

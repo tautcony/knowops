@@ -31,8 +31,10 @@ def _status_for_kb_error(exc: KBError) -> int:
     if "NOT_FOUND" in code:
         return 404
     # A damaged decision store conflicts with the write just like a stale revision.
-    if "CONFLICT" in code or code == "EDGE_REVIEWS_CORRUPT":
+    if "CONFLICT" in code or code in ("EDGE_REVIEWS_CORRUPT", "REVISION_MISMATCH", "DOC_DEPRECATED"):
         return 409
+    if code == "REVISION_REQUIRED":
+        return 422
     if code in ("INDEX_NOT_READY", "CODEGRAPH_NOT_READY", "NO_PROPOSED_CHANGES", "INVALID_ARGUMENTS", "INVALID_STATUS", "INVALID_MODE", "PLAINTEXT_SECRET_FORBIDDEN"):
         return 400
     return 400

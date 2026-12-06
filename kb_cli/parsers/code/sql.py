@@ -7,7 +7,9 @@ import re
 import sqlglot
 from sqlglot import exp
 
-from kb_cli.parsers.models import CodeEdge, CodeSymbol, ParseResult
+from kb_cli.core.doc_utils import sha256_text
+from kb_cli.parsers.base import TextBaseParser, clamp_summary
+from kb_cli.parsers.models import CodeEdge, CodeSymbol, ParsedUnit, ParserContext
 
 _WRITE_TYPES = (exp.Insert, exp.Update, exp.Delete, exp.Merge)
 
@@ -122,14 +124,14 @@ def _extract_sql_edges(
     return edges, reads, writes
 
 
-def parse_sql(
+def _parse_sql_text(
     text: str,
     *,
     doc_id: str,
     repo_id: str,
     commit_sha: str,
     file_path: str,
-) -> ParseResult:
+) -> ParsedUnit:
     lines = text.splitlines()
     total_lines = max(1, len(lines))
     script_sym_id = f"{repo_id}::{file_path}()"
@@ -184,11 +186,34 @@ def parse_sql(
 
     title = file_path.rsplit("/", 1)[-1]
     summary = f"SQL 脚本 {file_path}，包含 {len(symbols)} 个符号与 {len(edges)} 条表读写关系。"
-    return ParseResult(
+    return ParsedUnit(
+        sub_key=None,
         title=title,
-        summary=summary,
+        summary=clamp_summary(summary),
+        content=text,
+        content_hash=sha256_text(text),
+        content_kind="code_source",
         tags=["sql", "code"],
         entities=list(dict.fromkeys(entities)),
         symbols=symbols,
         edges=edges,
     )
+
+
+class SqlCodeParser(TextBaseParser):
+    """Parse SQL scripts into CodeSymbols and table read/write CodeEdges."""
+
+    name = "code_sql"
+    supported_extensions = (".sql",)
+    extension_languages = {".sql": "sql"}
+
+    def parse_text(self, raw_text: str, context: ParserContext) -> list[ParsedUnit]:
+        return [
+            _parse_sql_text(
+                raw_text,
+                doc_id=context.doc_id,
+                repo_id=context.source_id,
+                commit_sha=context.commit_sha,
+                file_path=context.rel_path or "script.sql",
+            )
+        ]

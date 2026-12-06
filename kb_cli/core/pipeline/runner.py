@@ -23,43 +23,56 @@ from kb_cli.core.pipeline.ingest import ingest_items
 from kb_cli.core.pipeline.meta import apply_meta_items
 from kb_cli.core.pipeline.normalize import normalize_items
 from kb_cli.core.pipeline.sources import load_sync_state, save_sync_state
-from kb_cli.core.pipeline.sync import apply_pending_deprecation, sync_sources
+from kb_cli.core.pipeline.sync import apply_pending_deprecations, sync_sources
 
 
-def process_sync_chunk(
+def process_batch(
     root: Path,
     *,
     source_id: str | None = None,
-    source_keys: list[str],
+    source_keys: list[str] | None = None,
+    full: bool = False,
 ) -> dict[str, Any]:
-    """Process one chunk of source_keys: ingest -> normalize (parallel) -> meta/validate (locked)."""
+    """Process a batch of source_keys: ingest -> normalize -> meta/validate (locked)."""
     scratch_parent = root / ".kb-cli"
     scratch_parent.mkdir(exist_ok=True)
     with TemporaryDirectory(prefix="sync-chunk-", dir=scratch_parent) as work_dir:
         staging_root = Path(work_dir)
-        source_item_updates: dict[str, dict[str, Any]] = {}
+        source_file_updates: dict[str, dict[str, Any]] = {}
         ingest_rep = ingest_items(
             root,
             source_id=source_id,
-            source_keys=set(source_keys),
+            source_keys=set(source_keys) if source_keys is not None else None,
+            full=full,
             staging_root=staging_root,
             defer_deprecation=True,
             save_state=False,
-            source_item_updates=source_item_updates,
+            source_file_updates=source_file_updates,
         )
         norm_rep = normalize_items(root, doc_ids=set(ingest_rep["doc_ids"]), staging_root=staging_root)
         with workspace_lock(root, exclusive=True):
             state = load_sync_state(root)
-            for sid, items in source_item_updates.items():
-                state["sources"][sid]["items"].update(items)
+            for sid, files in source_file_updates.items():
+                state["sources"][sid].setdefault("files", {}).update(files)
             save_sync_state(root, state)
-            meta_rep = apply_meta_items(
-                root,
-                doc_ids=set(norm_rep["doc_ids"]),
-                staging_root=staging_root,
-                mark_committing=True,
-                validate=True,
-            )
+            try:
+                meta_rep = apply_meta_items(
+                    root,
+                    doc_ids=set(norm_rep["doc_ids"]),
+                    staging_root=staging_root,
+                    mark_committing=True,
+                    validate=True,
+                )
+            except KBError as exc:
+                if exc.code == "VALIDATION_FAILED":
+                    _record_sync_error(root, source_id, exc.message)
+                    exc.details = {
+                        **(exc.details or {}),
+                        "ingest": ingest_rep,
+                        "normalize": norm_rep,
+                        "validate": exc.details,
+                    }
+                raise
         validation = meta_rep.pop("validation")
         return {
             "ingest": ingest_rep,
@@ -69,18 +82,25 @@ def process_sync_chunk(
         }
 
 
+process_sync_chunk = process_batch
+
+
 def _collect_pending_source_keys(root: Path, *, source_id: str | None) -> list[str]:
     state = load_sync_state(root)
     keys: list[str] = []
     for sid, src_state in (state.get("sources") or {}).items():
         if source_id is not None and sid != source_id:
             continue
-        for skey, item in (src_state.get("items") or {}).items():
-            if item.get("parent_source_key"):
+        for skey, frec in (src_state.get("files") or {}).items():
+            if frec.get("status") == "deleted":
                 continue
-            if item.get("status") not in ("pending", "committing", "failed"):
-                continue
-            keys.append(skey)
+            units = frec.get("units") or {}
+            has_incomplete_unit = any(
+                u.get("status") in ("pending", "committing", "failed")
+                for u in units.values()
+            )
+            if frec.get("status") in ("pending", "committing", "failed") or has_incomplete_unit:
+                keys.append(skey)
     return keys
 
 
@@ -88,7 +108,8 @@ def _merge_chunk_reports(chunk_results: list[dict[str, Any]]) -> tuple[dict[str,
     ingest_rep: dict[str, Any] = {"processed": 0, "redactions": 0, "doc_ids": [], "failed": [], "skipped_units": 0, "deprecated_units": 0}
     norm_rep: dict[str, Any] = {"normalized": 0, "doc_ids": []}
     meta_rep: dict[str, Any] = {"updated": [], "proposed": []}
-    val_rep: dict[str, Any] = {"errors": [], "warnings": [], "checked": 0}
+    violations: list[dict[str, Any]] = []
+    checked_docs = 0
     for res in chunk_results:
         ing = res.get("ingest") or {}
         ingest_rep["processed"] += int(ing.get("processed") or 0)
@@ -104,9 +125,14 @@ def _merge_chunk_reports(chunk_results: list[dict[str, Any]]) -> tuple[dict[str,
         meta_rep["updated"].extend(m.get("updated") or [])
         meta_rep["proposed"].extend(m.get("proposed") or [])
         v = res.get("validate") or {}
-        val_rep["errors"].extend(v.get("errors") or [])
-        val_rep["warnings"].extend(v.get("warnings") or [])
-        val_rep["checked"] += int(v.get("checked") or 0)
+        violations.extend(v.get("violations") or [])
+        checked_docs += int(v.get("checked_docs") or 0)
+    val_rep: dict[str, Any] = {
+        "checked_docs": checked_docs,
+        "passed": len(violations) == 0,
+        "violation_count": len(violations),
+        "violations": violations,
+    }
     return ingest_rep, norm_rep, meta_rep, val_rep
 
 
@@ -215,7 +241,7 @@ def run_pipeline(
         else:
             _emit("ingest", 25, f"已切分为 {total_chunks} 个分块（每块 {chunk_size} 条），本地并行处理...", {"chunks": total_chunks, "chunk_size": chunk_size})
             with ThreadPoolExecutor(max_workers=min(4, total_chunks)) as pool:
-                futs = [pool.submit(process_sync_chunk, root, source_id=source_id, source_keys=c) for c in chunks]
+                futs = [pool.submit(process_batch, root, source_id=source_id, source_keys=c, full=full) for c in chunks]
                 done_cnt = 0
                 for fut in as_completed(futs):
                     chunk_results.append(fut.result())
@@ -230,41 +256,18 @@ def run_pipeline(
         result["validate"] = val_rep
         result["meta"] = meta_rep
     else:
-        scratch_parent = root / ".kb-cli"
-        scratch_parent.mkdir(exist_ok=True)
-        with TemporaryDirectory(prefix="sync-stage-", dir=scratch_parent) as work_dir:
-            staging_root = Path(work_dir)
-            with workspace_lock(root, exclusive=True):
-                _emit("ingest", 25, "开始解析文档与代码符号...", None)
-                ingest_rep = ingest_items(
-                    root, source_id=source_id, staging_root=staging_root, defer_deprecation=True,
-                )
-                result["ingest"] = ingest_rep
-                failed_count = len(ingest_rep["failed"])
-                _emit("ingest", 45, f"文档解析完成：生成 {ingest_rep['processed']} 篇，失败 {failed_count} 个文件", ingest_rep)
-
-                _emit("normalize", 50, "开始内容标准化...", None)
-                norm_rep = normalize_items(root, doc_ids=set(ingest_rep["doc_ids"]), staging_root=staging_root)
-                result["normalize"] = norm_rep
-                _emit("normalize", 60, "内容标准化完成", norm_rep)
-
-                _emit("validate", 65, "校验待提交文档及知识库...", None)
-                try:
-                    meta_rep = apply_meta_items(
-                        root, doc_ids=set(norm_rep["doc_ids"]), staging_root=staging_root,
-                        mark_committing=True, validate=True,
-                    )
-                except KBError as exc:
-                    if exc.code == "VALIDATION_FAILED":
-                        state = load_sync_state(root)
-                        for sid, src_state in state["sources"].items():
-                            if source_id is None or sid == source_id:
-                                src_state["last_error"] = exc.message
-                        save_sync_state(root, state)
-                        exc.details = {**exc.details, **result, "validate": exc.details}
-                    raise
-                result["validate"] = meta_rep.pop("validation")
-                result["meta"] = meta_rep
+        _emit("ingest", 25, "开始解析文档与代码符号...", None)
+        batch_res = (
+            process_batch(root, source_id=source_id, source_keys=pending_keys, full=full)
+            if pending_keys
+            else None
+        )
+        ingest_rep, norm_rep, meta_rep, val_rep = _merge_chunk_reports([batch_res] if batch_res else [])
+        failed_count = len(ingest_rep["failed"])
+        result["ingest"] = ingest_rep
+        result["normalize"] = norm_rep
+        result["validate"] = val_rep
+        result["meta"] = meta_rep
 
     _emit("meta", 82, f"通过校验：更新 {len(meta_rep['updated'])} 篇，待合并 {len(meta_rep['proposed'])} 篇", meta_rep)
 
@@ -276,9 +279,7 @@ def run_pipeline(
         }
         deprecated = 0
         for src_state in sources.values():
-            for item in (src_state.get("items") or {}).values():
-                if item.get("deprecation_pending") and (item.get("status") == "deleted" or item.get("is_split_parent")):
-                    deprecated += apply_pending_deprecation(root, item)
+            deprecated += apply_pending_deprecations(root, src_state)
         meta_rep["deprecated"] = deprecated
         if failed_count and not (meta_rep["updated"] or meta_rep["proposed"] or deprecated):
             raise KBError(code="INGEST_FAILED", message=f"{failed_count} input file(s) failed to parse.", details=result)
@@ -290,26 +291,45 @@ def run_pipeline(
         proposed_set = set(meta_rep["proposed"])
         updated_set = set(meta_rep["updated"])
         pending_statuses = ("pending", "committing", "failed")
+        now = utc_now_iso()
         for src_state in sources.values():
-            items = src_state.get("items") or {}
-            pending_parents = set()
-            for item in items.values():
-                did = item.get("doc_id")
-                if did in proposed_set:
-                    item["status"] = "pending_merge"
-                    item["updated_at"] = utc_now_iso()
-                elif item.get("status") == "committing" and did in updated_set:
-                    item["status"] = "done"
-                    item["error"] = None
-                    item["updated_at"] = utc_now_iso()
-                parent_key = item.get("parent_source_key")
-                if parent_key and item.get("status") in pending_statuses:
-                    pending_parents.add(parent_key)
+            files_map = src_state.get("files") or {}
+            for frec in files_map.values():
+                units = frec.get("units") or {}
+                for urec in units.values():
+                    did = urec.get("doc_id")
+                    if did in proposed_set:
+                        urec["status"] = "pending_merge"
+                        urec["updated_at"] = now
+                    elif urec.get("status") == "committing" and did in updated_set:
+                        urec["status"] = "done"
+                        urec["error"] = None
+                        urec["updated_at"] = now
 
-            for key, item in items.items():
-                if item.get("is_split_parent") and item.get("status") == "pending" and key not in pending_parents:
-                    item["status"] = "done"
-            has_pending = any(item.get("status") in pending_statuses for item in items.values())
+                if units:
+                    unit_statuses = [u.get("status") for u in units.values()]
+                    if any(st == "pending_merge" for st in unit_statuses):
+                        frec["status"] = "pending_merge"
+                        frec["updated_at"] = now
+                    elif frec.get("status") != "deleted" and not any(st in pending_statuses for st in unit_statuses):
+                        frec["status"] = "done"
+                        frec["error"] = None
+                        frec["updated_at"] = now
+                else:
+                    did = frec.get("doc_id")
+                    if did in proposed_set:
+                        frec["status"] = "pending_merge"
+                        frec["updated_at"] = now
+                    elif frec.get("status") == "committing" and did in updated_set:
+                        frec["status"] = "done"
+                        frec["error"] = None
+                        frec["updated_at"] = now
+
+            has_pending = any(
+                frec.get("status") in pending_statuses
+                or any(u.get("status") in pending_statuses for u in (frec.get("units") or {}).values())
+                for frec in files_map.values()
+            )
             if not has_pending and src_state.get("fetched_commit_sha"):
                 src_state["processed_commit_sha"] = src_state["fetched_commit_sha"]
 
@@ -323,11 +343,10 @@ def run_pipeline(
         for sid, src_state in (state.get("sources") or {}).items():
             if source_id and sid != source_id:
                 continue
-            for item in (src_state.get("items") or {}).values():
-                if item.get("is_split_parent"):
-                    continue
-                if item.get("status") == "done" and item.get("doc_id"):
-                    candidate_doc_ids.append(item["doc_id"])
+            for frec in (src_state.get("files") or {}).values():
+                for urec in (frec.get("units") or {}).values():
+                    if urec.get("status") == "done" and urec.get("doc_id"):
+                        candidate_doc_ids.append(urec["doc_id"])
 
         enh_results: list[dict[str, Any]] = []
         submitted_count = 0

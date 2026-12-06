@@ -225,3 +225,143 @@ def test_init_no_skills_flag(tmp_path: Path) -> None:
     assert data["agents_md"] is None
     assert not (ws / ".agents").exists()
     assert not (ws / "AGENTS.md").exists()
+
+
+def test_sync_state_store_legacy_conversion_and_recovery_priority(tmp_path: Path) -> None:
+    from kb_cli.core.pipeline.sources import SyncStateStore
+    from kb_cli.core.pipeline.sync import sync_sources
+
+    ws = tmp_path / "ws-legacy"
+    assert runner.invoke(app, ["init", "--dir", str(ws)]).exit_code == 0
+
+    src_dir = ws / "kb" / "sources" / "files" / "up"
+    src_dir.mkdir(parents=True)
+    (src_dir / "guide.md").write_text("# Guide\n\nBody.\n", encoding="utf-8")
+
+    # Add an upload source and verify source_type: "upload" is preserved
+    assert runner.invoke(
+        app,
+        ["--root", str(ws), "source", "add", "--id", "up-src", "--type", "upload", "--path", "kb/sources/files/up", "--category", "product_doc", "--scenario", "tech_design", "--glob", "**/*"],
+    ).exit_code == 0
+
+    # Write legacy flat items with is_split_parent and parent_source_key
+    legacy_state = {
+        "version": "1.1",
+        "sources": {
+            "up-src": {
+                "source_type": "upload",
+                "items": {
+                    "up-src:book.xlsx": {
+                        "source_key": "up-src:book.xlsx",
+                        "doc_id": "up-src-book-xlsx-0001",
+                        "raw_path": str(src_dir / "book.xlsx"),
+                        "rel_path": "book.xlsx",
+                        "category": "product_doc",
+                        "scenario": "data_dictionary",
+                        "content_hash": "sha256:abc",
+                        "status": "done",
+                        "is_split_parent": True,
+                    },
+                    "up-src:book.xlsx::sheet1": {
+                        "source_key": "up-src:book.xlsx::sheet1",
+                        "parent_source_key": "up-src:book.xlsx",
+                        "doc_id": "up-src-book-s1",
+                        "raw_path": str(src_dir / "book.xlsx"),
+                        "rel_path": "book.xlsx",
+                        "category": "product_doc",
+                        "scenario": "data_dictionary",
+                        "content_hash": "sha256:s1",
+                        "status": "committing",
+                    },
+                    "up-src:guide.md": {
+                        "source_key": "up-src:guide.md",
+                        "doc_id": "up-src-guide-md-0002",
+                        "raw_path": str(src_dir / "guide.md"),
+                        "rel_path": "guide.md",
+                        "category": "product_doc",
+                        "scenario": "tech_design",
+                        "content_hash": "sha256:guide",
+                        "status": "committing",
+                    },
+                },
+            }
+        },
+    }
+    state_path = ws / "kb" / "sources" / "sync-state.json"
+    state_path.write_text(json.dumps(legacy_state), encoding="utf-8")
+
+    store = SyncStateStore.load(ws)
+    files = store.data["sources"]["up-src"]["files"]
+    assert "items" not in store.data["sources"]["up-src"]
+    assert files["up-src:book.xlsx"]["units"]["sheet1"]["doc_id"] == "up-src-book-s1"
+    assert files["up-src:book.xlsx"]["units"]["sheet1"]["status"] == "committing"
+    assert files["up-src:guide.md"]["units"]["_default"]["doc_id"] == "up-src-guide-md-0002"
+    store.save()
+
+    persisted = json.loads(state_path.read_text(encoding="utf-8"))
+    assert "items" not in persisted["sources"]["up-src"]
+    assert "files" in persisted["sources"]["up-src"]
+
+    # committing record must NOT be skipped by sync_sources (recovery priority)
+    rep = sync_sources(ws, source_id="up-src", defer_doc_writes=True)
+    assert rep["sources"][0]["source_type"] == "upload"
+    assert rep["sources"][0]["queued"] >= 1
+
+
+def test_split_unit_pipeline_version_bump_and_full_refresh(tmp_path: Path) -> None:
+    import openpyxl
+    import yaml
+
+    ws = tmp_path / "ws-split-pver"
+    assert runner.invoke(app, ["init", "--dir", str(ws)]).exit_code == 0
+    src_dir = ws / "kb" / "sources" / "files" / "dict"
+    src_dir.mkdir(parents=True)
+    xlsx_path = src_dir / "tables.xlsx"
+    wb = openpyxl.Workbook()
+    s1 = wb.active
+    s1.title = "Users"
+    s1.append(["Field", "Type"])
+    s1.append(["id", "INT"])
+    s2 = wb.create_sheet("Orders")
+    s2.append(["Field", "Type"])
+    s2.append(["order_id", "BIGINT"])
+    wb.save(xlsx_path)
+
+    reg = {
+        "version": "1.1",
+        "sources": [
+            {
+                "source_id": "dict",
+                "source_type": "local_dir",
+                "path": "kb/sources/files/dict",
+                "path_mappings": [{"glob": "**/*.xlsx", "category": "product_doc", "scenario": "data_dictionary"}],
+            }
+        ],
+    }
+    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
+
+    r1 = json.loads(runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all", "--json"]).output)["data"]
+    assert r1["ingest"]["processed"] == 2
+    state1 = json.loads((ws / "kb" / "sources" / "sync-state.json").read_text(encoding="utf-8"))
+    units1 = next(iter(state1["sources"]["dict"]["files"].values()))["units"]
+    doc_ids_before = {k: v["doc_id"] for k, v in units1.items()}
+
+    # Bump pipeline_version via template edit without touching xlsx bytes
+    tpl = ws / "rules" / "templates" / "doc_product.md"
+    tpl.write_text(tpl.read_text(encoding="utf-8") + "\n<!-- v2 -->\n", encoding="utf-8")
+    r2 = json.loads(runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all", "--json"]).output)["data"]
+    assert r2["sync"]["total_queued"] == 1
+    assert r2["ingest"]["processed"] == 2
+    assert r2["ingest"]["skipped_units"] == 0
+
+    state2 = json.loads((ws / "kb" / "sources" / "sync-state.json").read_text(encoding="utf-8"))
+    units2 = next(iter(state2["sources"]["dict"]["files"].values()))["units"]
+    assert {k: v["doc_id"] for k, v in units2.items()} == doc_ids_before
+
+    # --full on unchanged bytes and unchanged pipeline_version also reprocesses all units and preserves doc_ids
+    r3 = json.loads(runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all", "--full", "--json"]).output)["data"]
+    assert r3["ingest"]["processed"] == 2
+    assert r3["ingest"]["skipped_units"] == 0
+    state3 = json.loads((ws / "kb" / "sources" / "sync-state.json").read_text(encoding="utf-8"))
+    units3 = next(iter(state3["sources"]["dict"]["files"].values()))["units"]
+    assert {k: v["doc_id"] for k, v in units3.items()} == doc_ids_before

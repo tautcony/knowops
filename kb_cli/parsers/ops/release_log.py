@@ -6,7 +6,6 @@ import re
 from pathlib import Path
 
 from kb_cli.core.doc_utils import sha256_text
-from kb_cli.core.redact import redact_text
 from kb_cli.parsers.base import BaseParser, clamp_summary
 from kb_cli.parsers.models import ParsedUnit, ParserContext
 
@@ -19,16 +18,24 @@ class ReleaseLogParser(BaseParser):
 
     name = "release_log"
     supported_extensions = (".log", ".out", ".err", ".txt", ".md", ".json", ".yaml", ".yml")
+    extension_languages = {
+        ".log": "text",
+        ".out": "text",
+        ".err": "text",
+        ".txt": "text",
+        ".json": "json",
+        ".yaml": "yaml",
+        ".yml": "yaml",
+    }
 
     def parse(self, raw_path: Path, context: ParserContext) -> list[ParsedUnit]:
         raw_text = raw_path.read_text(encoding="utf-8", errors="replace")
-        redacted, redactions = redact_text(raw_text)
         title = raw_path.stem.replace("_", " ").replace("-", " ").strip() or raw_path.name
-        versions = list(dict.fromkeys(_VERSION_RE.findall(redacted)))
-        errors = list(dict.fromkeys(_ERROR_CODE_RE.findall(redacted)))
+        versions = list(dict.fromkeys(_VERSION_RE.findall(raw_text)))
+        errors = list(dict.fromkeys(_ERROR_CODE_RE.findall(raw_text)))
         entities = list(dict.fromkeys(versions + errors))[:30]
 
-        has_failure = bool(re.search(r"\b(FAILED|ERROR|ROLLBACK)\b", redacted, re.IGNORECASE))
+        has_failure = bool(re.search(r"\b(FAILED|ERROR|ROLLBACK)\b", raw_text, re.IGNORECASE))
         status_str = "异常/回滚" if has_failure else "正常/完成"
 
         md = "\n".join(
@@ -43,7 +50,7 @@ class ReleaseLogParser(BaseParser):
                 "## 2. 脱敏部署日志",
                 "",
                 "```text",
-                redacted.rstrip(),
+                raw_text.rstrip(),
                 "```",
                 "",
             ]
@@ -53,10 +60,10 @@ class ReleaseLogParser(BaseParser):
                 sub_key=None,
                 title=title[:180],
                 summary=clamp_summary(f"{title}: deploy log ({status_str}), versions={','.join(versions[:3]) or 'n/a'}"),
-                markdown_body=md,
+                content=md,
                 content_hash=sha256_text(raw_text),
+                content_kind="markdown",
                 tags=[context.category, context.scenario, "release", "deploy"],
                 entities=entities,
-                extra={"redacted_count": redactions},
             )
         ]

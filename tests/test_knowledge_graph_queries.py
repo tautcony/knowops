@@ -268,5 +268,5 @@ def test_edge_results_match_across_cli_and_web(tmp_path: Path) -> None:
     assert [edge_key(edge) for edge in cli_data["edges"]] == [edge_key(edge) for edge in web["edges"]]
     assert len(cli_data["edges"]) == 2
     assert {"edges", "truncated", "degraded_sources"} <= set(cli_data)
-    assert {"edges", "truncated", "degraded_sources", "warnings", "node_version", "allow_draft_unlock"} <= set(web)
+    assert {"edges", "truncated", "degraded_sources", "warnings", "node_version"} <= set(web)
     assert (cli_data["truncated"], web["truncated"]) == (False, False)

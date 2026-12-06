@@ -83,7 +83,7 @@ def test_sync_idempotent_and_unsupported_does_not_block(tmp_path: Path) -> None:
     # Mark item done to simulate completed pipeline
     state_path = ws / "kb" / "sources" / "sync-state.json"
     state = json.loads(state_path.read_text(encoding="utf-8"))
-    for it in state["sources"]["local-docs"]["items"].values():
+    for it in state["sources"]["local-docs"]["files"].values():
         it["status"] = "done"
     state_path.write_text(json.dumps(state), encoding="utf-8")
 

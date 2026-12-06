@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import re
 
+from kb_cli.core.doc_utils import sha256_text
+from kb_cli.parsers.base import TextBaseParser, clamp_summary
 from kb_cli.parsers.code.sql import _extract_sql_edges
-from kb_cli.parsers.models import CodeEdge, CodeSymbol, ParseResult
+from kb_cli.parsers.models import CodeEdge, CodeSymbol, ParsedUnit, ParserContext
 
 _PKG_RE = re.compile(
     r"(?im)^\s*CREATE\s+(?:OR\s+REPLACE\s+)?PACKAGE\s+(?:BODY\s+)?([A-Za-z0-9_.$]+)"
@@ -51,14 +53,14 @@ def _parse_plsql_param_types(raw_params: str | None) -> str:
     return ",".join(types)
 
 
-def parse_pkg_prc(
+def _parse_pkg_prc_text(
     text: str,
     *,
     doc_id: str,
     repo_id: str,
     commit_sha: str,
     file_path: str,
-) -> ParseResult:
+) -> ParsedUnit:
     lines = text.splitlines()
     total_lines = max(1, len(lines))
     symbols: list[CodeSymbol] = []
@@ -208,11 +210,34 @@ def parse_pkg_prc(
 
     title = pkg_name or (proc_starts[0][2] if proc_starts else file_path.rsplit("/", 1)[-1])
     summary = f"PL/SQL 存储过程/包 {file_path}，包含 {len(symbols)} 个符号与 {len(edges)} 条依赖边。"
-    return ParseResult(
+    return ParsedUnit(
+        sub_key=None,
         title=title,
-        summary=summary,
+        summary=clamp_summary(summary),
+        content=text,
+        content_hash=sha256_text(text),
+        content_kind="code_source",
         tags=["plsql", "db_pkg_prc", "code"],
         entities=list(dict.fromkeys(entities)),
         symbols=symbols,
         edges=edges,
     )
+
+
+class PkgPrcCodeParser(TextBaseParser):
+    """Parse PL/SQL package/procedure files into CodeSymbols and CodeEdges."""
+
+    name = "code_pkg_prc"
+    supported_extensions = (".pkg", ".prc", ".sql")
+    extension_languages = {".pkg": "plsql", ".prc": "plsql", ".sql": "plsql"}
+
+    def parse_text(self, raw_text: str, context: ParserContext) -> list[ParsedUnit]:
+        return [
+            _parse_pkg_prc_text(
+                raw_text,
+                doc_id=context.doc_id,
+                repo_id=context.source_id,
+                commit_sha=context.commit_sha,
+                file_path=context.rel_path or "package.pkg",
+            )
+        ]

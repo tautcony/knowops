@@ -5,8 +5,10 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from kb_cli.core.doc_utils import sha256_text
+from kb_cli.parsers.base import TextBaseParser, clamp_summary
 from kb_cli.parsers.code.hints import annotate_hints
-from kb_cli.parsers.models import CodeEdge, CodeSymbol, ParseResult
+from kb_cli.parsers.models import CodeEdge, CodeSymbol, ParsedUnit, ParserContext
 
 _VUE_SCRIPT_RE = re.compile(r"<script\b[^>]*>(.*?)</script>", re.DOTALL | re.IGNORECASE)
 
@@ -91,14 +93,14 @@ def _detect_js_ts_lang(file_path: str) -> str:
     return "javascript"
 
 
-def parse_js_ts(
+def _parse_js_ts_text(
     text: str,
     *,
     doc_id: str,
     repo_id: str,
     commit_sha: str,
     file_path: str,
-) -> ParseResult:
+) -> ParsedUnit:
     """Parse JS/TS/Vue source into CodeSymbols, CodeEdges, entities, and summary."""
     lines = text.splitlines()
     total_lines = max(1, len(lines))
@@ -134,7 +136,6 @@ def parse_js_ts(
     ]
     edges: list[CodeEdge] = []
     entities: list[str] = [file_name]
-    sections_hint: list[str] = []
 
     current_class: str | None = None
     current_sym_id = mod_sym_id
@@ -210,7 +211,7 @@ def parse_js_ts(
                 )
             )
             entities.append(cname)
-            sections_hint.append(cname)
+            sections_hint_unused = None
             if ext_name:
                 edges.append(
                     CodeEdge(
@@ -270,7 +271,7 @@ def parse_js_ts(
                 )
             )
             entities.append(iname)
-            sections_hint.append(iname)
+            pass
             if ext_raw:
                 for ext_i in ext_raw.split(","):
                     en = ext_i.strip().split("<")[0].strip()
@@ -312,7 +313,7 @@ def parse_js_ts(
                 )
             )
             entities.append(tname)
-            sections_hint.append(tname)
+            pass
             brace_depth += line.count("{") - line.count("}")
             continue
 
@@ -348,7 +349,7 @@ def parse_js_ts(
                 )
             )
             entities.append(fn_name)
-            sections_hint.append(fqname)
+            pass
             current_sym_id = fsym_id
             current_fn_name = fn_name
             brace_depth += line.count("{") - line.count("}")
@@ -383,12 +384,42 @@ def parse_js_ts(
     type_count = sum(1 for s in symbols if s.kind in ("class", "interface"))
     fn_count = sum(1 for s in symbols if s.kind in ("function", "method"))
     summary = f"{lang} module {file_name}: {type_count} type(s), {fn_count} function(s)/method(s), {len(edges)} edge(s)."
-    return ParseResult(
+    return ParsedUnit(
+        sub_key=None,
         title=file_name,
-        summary=summary,
+        summary=clamp_summary(summary),
+        content=text,
+        content_hash=sha256_text(text),
+        content_kind="code_source",
         tags=["code", lang],
         entities=list(dict.fromkeys(entities)),
         symbols=symbols,
         edges=edges,
-        sections_hint=list(dict.fromkeys(sections_hint)),
     )
+
+
+class JsTsCodeParser(TextBaseParser):
+    """Parse JS/TS/Vue source files into CodeSymbols and CodeEdges."""
+
+    name = "code_js_ts"
+    supported_extensions = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".vue")
+    extension_languages = {
+        ".js": "javascript",
+        ".jsx": "jsx",
+        ".ts": "typescript",
+        ".tsx": "tsx",
+        ".mjs": "javascript",
+        ".cjs": "javascript",
+        ".vue": "vue",
+    }
+
+    def parse_text(self, raw_text: str, context: ParserContext) -> list[ParsedUnit]:
+        return [
+            _parse_js_ts_text(
+                raw_text,
+                doc_id=context.doc_id,
+                repo_id=context.source_id,
+                commit_sha=context.commit_sha,
+                file_path=context.rel_path or "module.ts",
+            )
+        ]

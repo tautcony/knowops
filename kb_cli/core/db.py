@@ -90,9 +90,6 @@ def migrate_index_db_in_tx(
                     state = "not_processed"
                 conn.execute("UPDATE docs_meta SET llm_processing_state = ? WHERE doc_id = ?", (state, did))
 
-    ensure_column(conn, "doc_relations", "status", "TEXT NOT NULL DEFAULT 'confirmed'")
-    if ensure_column(conn, "doc_relations", "origin", "TEXT NOT NULL DEFAULT 'metadata'"):
-        conn.execute("UPDATE doc_relations SET status = 'resolved', origin = 'markdown' WHERE status = 'linked'")
     ensure_column(conn, "docs_meta", "source_file_path", "TEXT")
     ensure_column(conn, "docs_meta", "markdown_links_json", "TEXT NOT NULL DEFAULT '[]'")
 
@@ -114,12 +111,7 @@ def migrate_index_db_in_tx(
         is not None
         for table in ("graph_nodes", "graph_edges", "graph_evidence")
     )
-    if graph_schema_reset or (
-        projection_state is None
-        and graph_tables_exist
-        and conn.execute("SELECT 1 FROM doc_relations LIMIT 1").fetchone()
-        and not conn.execute("SELECT 1 FROM graph_edges LIMIT 1").fetchone()
-    ):
+    if graph_schema_reset or (projection_state is None and graph_tables_exist and not conn.execute("SELECT 1 FROM graph_edges LIMIT 1").fetchone()):
         conn.execute(
             "INSERT OR REPLACE INTO index_meta(key, value) VALUES('graph_projection_state', 'pending')"
         )
@@ -246,9 +238,18 @@ def open_index_db(
         if create:
             ensure_index_schema(conn, root)
         else:
+            has_legacy_doc_relations = (
+                conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'doc_relations'").fetchone()
+                is not None
+            )
+            if has_legacy_doc_relations:
+                raise KBError(
+                    code="INDEX_REBUILD_REQUIRED",
+                    message="Legacy index schema detected (contains deprecated 'doc_relations' table). Run 'kb-cli index --rebuild' to upgrade.",
+                    exit_code=EXIT_ERROR,
+                )
             # Fast-path check: only run DDL/migrations if any expected column/table is missing
             docs_cols = {r[1] for r in conn.execute("PRAGMA table_info(docs_meta)").fetchall()}
-            rel_cols = {r[1] for r in conn.execute("PRAGMA table_info(doc_relations)").fetchall()}
             tag_cols = {r[1] for r in conn.execute("PRAGMA table_info(doc_tags)").fetchall()}
             has_symbol_tags = (
                 conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'symbol_tags'").fetchone()
@@ -272,7 +273,6 @@ def open_index_db(
             if (
                 "llm_processing_state" not in docs_cols
                 or "base_fingerprint" not in docs_cols
-                or not {"status", "origin"} <= rel_cols
                 or not {"namespace", "origin", "confidence"} <= tag_cols
                 or not has_symbol_tags
                 or not has_reference_deps

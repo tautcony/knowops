@@ -124,7 +124,7 @@ def test_markdown_document_links_appear_in_details_graph_and_expand(
     target = client.get(f"/api/docs/{target_id}").json()
 
     assert origin["meta"]["relations"] == []
-    relation = {"relation_type": "references", "status": "draft", "resolution": "resolved", "origin": "markdown", "readonly": True, "note": None}
+    relation = {"relation_type": "references", "resolution": "resolved", "origin": "markdown", "readonly": True, "note": None}
     outgoing = origin["relations"]["outgoing"]
     incoming = target["relations"]["incoming"]
     assert len(outgoing) == len(incoming) == 1
@@ -132,19 +132,18 @@ def test_markdown_document_links_appear_in_details_graph_and_expand(
     assert {key: outgoing[0][key] for key in relation} == relation
     assert {key: incoming[0][key] for key in relation} == relation
     assert incoming[0]["edge_id"] == outgoing[0]["edge_id"]
-    assert outgoing[0]["review_state"] == incoming[0]["review_state"] == "draft"
     assert outgoing[0]["effective_state"] == incoming[0]["effective_state"] == "active"
 
     graph = client.get("/api/graph", params={"scope": "docs"}).json()
     assert len(graph["edges"]) == 1
     edge = graph["edges"][0]
     assert (edge["source"], edge["target"], edge["type"]) == (f"doc:{origin_id}", f"doc:{target_id}", "references")
-    assert (edge["status"], edge["origin"], edge["readonly"]) == ("draft", "markdown", True)
+    assert (edge["effective_state"], edge["origin"], edge["readonly"]) == ("active", "markdown", True)
     result = CliRunner().invoke(app, ["--root", str(ws), "expand", target_id, "--direction", "in", "--json"])
     assert result.exit_code == 0, result.output
     expanded = json.loads(result.output)["data"]["explicit_relations"]
-    assert [(row["target_doc_id"], row["direction"], row["relation_status"], row["relation_origin"]) for row in expanded] == [
-        (origin_id, "in", "resolved", "markdown")
+    assert [(row["target_doc_id"], row["direction"], row["relation_origin"]) for row in expanded] == [
+        (origin_id, "in", "markdown")
     ]
 
 
@@ -178,8 +177,8 @@ def test_markdown_edges_follow_target_and_body_changes_without_overwriting_metad
         assert response.status_code == 200, response.text
 
     def assert_body_edge() -> None:
-        assert [(edge["status"], edge["resolution"], edge["origin"], edge["readonly"]) for edge in outgoing()] == [
-            ("draft", "resolved", "markdown", True)
+        assert [(edge["effective_state"], edge["resolution"], edge["origin"], edge["readonly"]) for edge in outgoing()] == [
+            ("active", "resolved", "markdown", True)
         ]
 
     assert outgoing() == []
@@ -189,23 +188,54 @@ def test_markdown_edges_follow_target_and_body_changes_without_overwriting_metad
     assert run_index(ws, doc_id=target_id)["indexed_docs"] == 1
     assert_body_edge()
 
-    relation_api = f"/api/docs/{origin_id}/relations"
     source_revision = client.get(f"/api/docs/{origin_id}").json()["meta"]["governance"]["revision"]
-    manual = client.post(relation_api, json={"target_doc_id": target_id, "relation_type": "references", "note": "manual", "expected_revision": source_revision})
+    manual = client.post(
+        "/api/knowledge/edges",
+        json={
+            "source_doc_id": origin_id,
+            "target_doc_id": target_id,
+            "predicate": "references",
+            "action": "add",
+            "note": "manual",
+            "expected_revision": source_revision,
+        },
+    )
     assert manual.status_code == 200, manual.text
     manual_edges = outgoing()
-    assert [{key: manual_edges[0][key] for key in ("target_doc_id", "relation_type", "status", "origin", "readonly", "note")} ] == [{
-        "target_doc_id": target_id, "relation_type": "references", "status": "draft",
+    assert [{key: manual_edges[0][key] for key in ("target_doc_id", "relation_type", "effective_state", "origin", "readonly", "note")}] == [{
+        "target_doc_id": target_id, "relation_type": "references", "effective_state": "active",
         "origin": "metadata", "readonly": False, "note": "manual",
     }]
-    removed = client.delete(relation_api, params={"target_doc_id": target_id, "relation_type": "references", "expected_revision": manual.json()["revision"]})
+    # Deleting a mixed (metadata + markdown) edge removes the metadata relation and excludes the edge.
+    removed = client.post(
+        "/api/knowledge/edges",
+        json={
+            "edge_id": manual.json()["edge_id"],
+            "predicate": "references",
+            "action": "delete",
+            "expected_revision": manual.json()["revision"],
+        },
+    )
     assert removed.status_code == 200, removed.text
-    assert_body_edge()
-    graph_edges = client.get("/api/graph", params={"scope": "docs"}).json()["edges"]
-    assert [(edge["origin"], edge["readonly"]) for edge in graph_edges] == [("markdown", True)]
-    repeated = client.delete(relation_api, params={"target_doc_id": target_id, "relation_type": "references", "expected_revision": removed.json()["revision"]})
+    assert outgoing() == []
+    assert client.get("/api/graph", params={"scope": "docs"}).json()["edges"] == []
+    repeated = client.post(
+        "/api/knowledge/edges",
+        json={
+            "edge_id": manual.json()["edge_id"],
+            "predicate": "references",
+            "action": "delete",
+            "expected_revision": removed.json()["revision"],
+        },
+    )
+    assert repeated.status_code == 200
     assert repeated.json()["revision"] == removed.json()["revision"]
-    assert_body_edge()
+    assert outgoing() == []
+    run_index(ws, rebuild=True)
+    assert outgoing() == []
+
+    # Remove the exclusion and verify markdown link tracking when target is deleted/restored/edited.
+    (ws / "kb" / "edge-reviews.json").unlink()
     run_index(ws, rebuild=True)
     assert_body_edge()
 
@@ -283,7 +313,7 @@ def test_unified_graph_preserves_occurrences_editorial_evidence_and_rebuild(tmp_
     first_data = first.json()
     assert len(first_data["edges"]) == 1
     edge = first_data["edges"][0]
-    assert edge["review_state"] == "draft"
+    assert edge["effective_state"] == "active"
     assert edge["origins"] == ["markdown"]
     assert len(edge["evidence"]) == 2
     assert {item["locator"]["line"] for item in edge["evidence"]} == {4, 6}
@@ -320,144 +350,76 @@ def test_unified_graph_preserves_occurrences_editorial_evidence_and_rebuild(tmp_
     edited_data = client.get("/api/knowledge/edges", params={"node_id": f"doc:{origin_id}", "direction": "out"}).json()
     assert edited_data["edges"][0]["note"] == "Clarified context"
 
-    withdrawn = client.post("/api/knowledge/edges", json={
+    deleted = client.post("/api/knowledge/edges", json={
         "source_doc_id": origin_id, "target_doc_id": target_id, "predicate": "references",
-        "action": "withdraw", "reason": "Editorial support withdrawn",
+        "action": "delete", "reason": "Editorial support removed",
         "expected_revision": edited.json()["revision"],
     })
-    assert withdrawn.status_code == 200, withdrawn.text
+    assert deleted.status_code == 200, deleted.text
     third = client.get("/api/knowledge/edges", params={"node_id": f"doc:{origin_id}", "direction": "out"}).json()
-    assert [item["origin"] for item in third["edges"][0]["evidence"]] == ["markdown", "markdown"]
+    assert third["edges"] == []
 
     (ws / "kb" / "index" / "index.sqlite").unlink()
     run_index(ws, rebuild=True)
-    rebuilt = client.get("/api/knowledge/edges", params={"node_id": f"doc:{origin_id}", "direction": "out"}).json()
+    rebuilt = client.get("/api/knowledge/edges", params={"node_id": f"doc:{origin_id}", "direction": "out", "effective_state": "rejected"}).json()
     assert rebuilt["edges"][0]["edge_id"] == edge["edge_id"]
     assert len(rebuilt["edges"][0]["evidence"]) == 2
 
 
-def test_drafts_are_traversable_and_review_is_a_separate_transition(tmp_path: Path) -> None:
+def test_add_edit_delete_lifecycle_and_validation(tmp_path: Path) -> None:
     ws, doc_ids = _setup_workspace(tmp_path)
     source_id, target_id = doc_ids
     client = _client(ws, tmp_path)
     added = client.post("/api/knowledge/edges", json={
         "source_doc_id": source_id, "target_doc_id": target_id, "predicate": "references",
-        "action": "add", "note": "Draft relationship", "reason": "Initial proposal",
+        "action": "add", "note": "Initial relationship", "reason": "Initial proposal",
         "expected_revision": _doc_revision(client, source_id),
     })
     assert added.status_code == 200, added.text
-    confirmed = client.get("/api/knowledge/edges", params={"node_id": f"doc:{source_id}", "direction": "out"}).json()
-    assert len(confirmed["edges"]) == 1
-    assert confirmed["edges"][0]["effective_state"] == "active"
-    assert confirmed["edges"][0]["review_state"] == "draft"
+    active = client.get("/api/knowledge/edges", params={"node_id": f"doc:{source_id}", "direction": "out"}).json()
+    assert len(active["edges"]) == 1
+    assert active["edges"][0]["effective_state"] == "active"
 
-    rejected = client.post("/api/knowledge/edges", json={
+    updated = client.post("/api/knowledge/edges", json={
         "source_doc_id": source_id, "target_doc_id": target_id, "predicate": "references",
-        "action": "reject", "reason": "Evidence does not support this link",
+        "action": "edit", "note": "Updated note", "reason": "Clarify",
         "expected_revision": added.json()["revision"],
     })
-    assert rejected.status_code == 200, rejected.text
-    assert client.get("/api/knowledge/edges", params={"node_id": f"doc:{source_id}", "direction": "out"}).json()["edges"] == []
-    source_meta = client.get(f"/api/docs/{source_id}").json()["meta"]
-    assert all(item["status"] in {"confirmed", "draft"} for item in source_meta.get("relations", []))
-    validation = CliRunner().invoke(app, ["--root", str(ws), "validate", "--strict", "--json"])
-    assert validation.exit_code == 0, validation.output
-    rejected_edges = client.get("/api/knowledge/edges", params={
-        "node_id": f"doc:{source_id}", "direction": "out", "effective_state": "rejected",
-    }).json()["edges"]
-    assert rejected_edges[0]["effective_state"] == "rejected"
-
-    confirmed_again = client.post("/api/knowledge/edges", json={
-        "source_doc_id": source_id, "target_doc_id": target_id, "predicate": "references",
-        "action": "confirm", "reason": "Rechecked source material",
-        "expected_revision": rejected.json()["revision"],
-    })
-    assert confirmed_again.status_code == 200, confirmed_again.text
-    active = client.get("/api/knowledge/edges", params={"node_id": f"doc:{source_id}", "direction": "out"}).json()["edges"]
-    assert active[0]["effective_state"] == "active"
-    assert active[0]["review_state"] == "confirmed"
-
-
-def test_pending_relation_notes_and_rebuild(tmp_path: Path) -> None:
-    ws, doc_ids = _setup_workspace(tmp_path)
-    source_id, target_id = doc_ids
-    client = _client(ws, tmp_path)
-    relation_schema = client.get("/openapi.json").json()["components"]["schemas"]["DocRelationRequest"]
-    assert "status" not in relation_schema["properties"]
-    assert "expected_revision" in relation_schema["required"]
-    relation_url = f"/api/docs/{source_id}/relations"
-    before_revision = client.get(f"/api/docs/{source_id}").json()["meta"]["governance"]["revision"]
-    created = client.post(relation_url, json={
-        "target_doc_id": target_id, "relation_type": "depends_on", "status": "draft",
-        "note": "Initial pending note", "reason": "Needs review", "expected_revision": before_revision,
-    })
-    assert created.status_code == 200, created.text
-    first_pending = client.get("/api/knowledge/edges", params={
-        "node_id": f"doc:{source_id}", "direction": "out", "effective_state": "any",
-    }).json()
-    pending_edge = next(edge for edge in first_pending["edges"] if edge["predicate"] == "depends_on")
-    assert pending_edge["effective_state"] == "active"
-    assert pending_edge["review_state"] == "draft"
-
-    updated = client.post(relation_url, json={
-        "target_doc_id": target_id, "relation_type": "depends_on", "status": "draft",
-        "note": "Updated pending note", "reason": "Clarify review request", "expected_revision": created.json()["revision"],
-    })
     assert updated.status_code == 200, updated.text
-    current = client.get("/api/knowledge/edges", params={
-        "node_id": f"doc:{source_id}", "direction": "out", "effective_state": "any",
-    }).json()
-    current_edge = next(edge for edge in current["edges"] if edge["predicate"] == "depends_on")
-    assert current_edge["evidence"][0]["note"] == "Updated pending note"
+    assert client.get("/api/knowledge/edges", params={"node_id": f"doc:{source_id}", "direction": "out"}).json()["edges"][0]["note"] == "Updated note"
 
     run_index(ws, rebuild=True)
-    rebuilt = client.get("/api/knowledge/edges", params={
-        "node_id": f"doc:{source_id}", "direction": "out", "effective_state": "any",
-    }).json()
-    assert next(edge for edge in rebuilt["edges"] if edge["predicate"] == "depends_on")["evidence"][0]["note"] == "Updated pending note"
+    rebuilt = client.get("/api/knowledge/edges", params={"node_id": f"doc:{source_id}", "direction": "out"}).json()
+    assert rebuilt["edges"][0]["evidence"][0]["note"] == "Updated note"
+
+    deleted = client.post("/api/knowledge/edges", json={
+        "source_doc_id": source_id, "target_doc_id": target_id, "predicate": "references",
+        "action": "delete", "reason": "Evidence does not support this link",
+        "expected_revision": updated.json()["revision"],
+    })
+    assert deleted.status_code == 200, deleted.text
+    assert client.get("/api/knowledge/edges", params={"node_id": f"doc:{source_id}", "direction": "out"}).json()["edges"] == []
+    source_meta = client.get(f"/api/docs/{source_id}").json()["meta"]
+    assert source_meta.get("relations", []) == []
+    validation = CliRunner().invoke(app, ["--root", str(ws), "validate", "--strict", "--json"])
+    assert validation.exit_code == 0, validation.output
 
 
-def test_workspace_switch_gates_only_explicit_review_and_legacy_create_stays_draft(tmp_path: Path) -> None:
+def test_legacy_doc_relations_endpoint_and_review_actions_retired(tmp_path: Path) -> None:
     ws, doc_ids = _setup_workspace(tmp_path)
     source_id, target_id = doc_ids
-    config_path = ws / "kb-cli.yaml"
-    config_path.write_text(config_path.read_text(encoding="utf-8").replace("allow_draft_unlock: true", "allow_draft_unlock: false"), encoding="utf-8")
     client = _client(ws, tmp_path)
-    for action in ("confirm", "reject"):
-        missing = client.post("/api/knowledge/edges", json={
+    assert client.post(
+        f"/api/docs/{source_id}/relations",
+        json={"target_doc_id": target_id, "relation_type": "references", "expected_revision": 1},
+    ).status_code in (404, 405)
+    for retired_action in ("confirm", "reject", "withdraw", "restore"):
+        resp = client.post("/api/knowledge/edges", json={
             "source_doc_id": source_id, "target_doc_id": target_id, "predicate": "depends_on",
-            "expected_revision": 0, "action": action,
+            "expected_revision": 1, "action": retired_action,
         })
-        assert missing.status_code == 404
-
-    doc = client.get(f"/api/docs/{source_id}").json()
-    legacy_create = client.post(f"/api/docs/{source_id}/relations", json={
-        "target_doc_id": target_id, "relation_type": "depends_on", "status": "confirmed",
-        "expected_revision": doc["meta"]["governance"]["revision"],
-    })
-    assert legacy_create.status_code == 200, legacy_create.text
-    relation = next(item for item in legacy_create.json()["relations"] if item["target_doc_id"] == target_id)
-    assert relation["status"] == "draft"
-    edge = next(item for item in client.get("/api/knowledge/edges", params={"node_id": f"doc:{source_id}", "direction": "out"}).json()["edges"] if item["predicate"] == "depends_on")
-    assert edge["effective_state"] == "active"
-    assert edge["review_state"] == "draft"
-    assert client.post("/api/knowledge/edges", json={
-        "source_doc_id": source_id, "target_doc_id": target_id, "predicate": "depends_on",
-        "action": "confirm", "expected_revision": legacy_create.json()["revision"],
-    }).status_code == 409
-
-    config_path.write_text(config_path.read_text(encoding="utf-8").replace("allow_draft_unlock: false", "allow_draft_unlock: true"), encoding="utf-8")
-    reviewed = client.post("/api/knowledge/edges", json={
-        "source_doc_id": source_id, "target_doc_id": target_id, "predicate": "depends_on",
-        "action": "confirm", "expected_revision": _doc_revision(client, source_id),
-    })
-    assert reviewed.status_code == 200, reviewed.text
-    reviewed_edge = next(item for item in client.get("/api/knowledge/edges", params={"node_id": f"doc:{source_id}", "direction": "out"}).json()["edges"] if item["predicate"] == "depends_on")
-    assert reviewed_edge["effective_state"] == "active"
-    assert reviewed_edge["review_state"] == "confirmed"
-
-    config_path.write_text(config_path.read_text(encoding="utf-8").replace("allow_draft_unlock: true", "allow_draft_unlock: false"), encoding="utf-8")
-    assert next(item for item in client.get("/api/knowledge/edges", params={"node_id": f"doc:{source_id}", "direction": "out"}).json()["edges"] if item["predicate"] == "depends_on")["effective_state"] == "active"
+        assert resp.status_code == 400
+        assert resp.json()["detail"]["code"] == "INVALID_ACTION"
 
 
 def test_graph_publishes_scoped_entities_and_adopted_extraction_evidence(tmp_path: Path) -> None:
@@ -475,16 +437,16 @@ def test_graph_publishes_scoped_entities_and_adopted_extraction_evidence(tmp_pat
     graph = client.get("/api/knowledge/edges", params={"node_id": f"doc:{source_id}", "direction": "out"}).json()
     assert any(edge["predicate"] == "mentions" and edge["target_node_id"] == "entity:table:local-docs:T_PAYMENTS.ACCOUNT" for edge in graph["edges"])
     entity_edge = next(edge for edge in graph["edges"] if edge["predicate"] == "mentions" and edge["target_node_id"] == "entity:table:local-docs:T_PAYMENTS.ACCOUNT")
-    assert entity_edge["review_state"] == "draft"
-    review = client.post("/api/knowledge/edges", json={
+    assert entity_edge["effective_state"] == "active"
+    deleted = client.post("/api/knowledge/edges", json={
         "edge_id": entity_edge["edge_id"], "predicate": "mentions",
-        "action": "confirm", "expected_revision": _doc_revision(client, source_id),
+        "action": "delete", "expected_revision": _doc_revision(client, source_id),
     })
-    assert review.status_code == 200, review.text
-    reviewed_entity = client.get("/api/knowledge/edges", params={
-        "node_id": f"doc:{source_id}", "direction": "out", "review_state": "confirmed",
+    assert deleted.status_code == 200, deleted.text
+    remaining = client.get("/api/knowledge/edges", params={
+        "node_id": f"doc:{source_id}", "direction": "out",
     }).json()["edges"]
-    assert any(edge["edge_id"] == entity_edge["edge_id"] for edge in reviewed_entity)
+    assert all(edge["edge_id"] != entity_edge["edge_id"] for edge in remaining)
     extraction = client.get("/api/knowledge/edges", params={
         "node_id": f"doc:{source_id}", "direction": "out", "origin": "extraction",
     }).json()["edges"]
@@ -514,19 +476,10 @@ def test_code_symbol_edge_can_be_reviewed_by_canonical_edge_id(tmp_path: Path) -
     }).json()["edges"]
     assert declarations
     edge = declarations[0]
-    assert edge["review_state"] == "draft"
-    review = client.post("/api/knowledge/edges", json={
-        "edge_id": edge["edge_id"], "predicate": "declares",
-        "action": "confirm", "expected_revision": _doc_revision(client, code_doc),
-    })
-    assert review.status_code == 200, review.text
-    reviewed = client.get("/api/knowledge/edges", params={
-        "node_id": edge["source_node_id"], "direction": "out", "predicate": "declares", "review_state": "confirmed",
-    }).json()["edges"]
-    assert any(item["edge_id"] == edge["edge_id"] for item in reviewed)
+    assert edge["effective_state"] == "active"
 
     rejected = client.post("/api/knowledge/edges", json={
-        "edge_id": edge["edge_id"], "predicate": "declares", "action": "reject",
+        "edge_id": edge["edge_id"], "predicate": "declares", "action": "delete",
         "expected_revision": _doc_revision(client, code_doc), "reason": "Not a useful declaration",
     })
     assert rejected.status_code == 200, rejected.text
@@ -571,14 +524,14 @@ def test_doc_detail_filters_rejected_codegraph_import_supports(tmp_path: Path) -
     assert len(support_ids) == 2
 
     def reject(edge_id: str, reason: str) -> None:
-        response = client.post("/api/knowledge/edges", json={"edge_id": edge_id, "predicate": "imports", "action": "reject", "reason": reason})
+        response = client.post("/api/knowledge/edges", json={"edge_id": edge_id, "predicate": "imports", "action": "delete", "reason": reason})
         assert response.status_code == 200, response.text
 
     reject(support_ids[0], "First Java import rejected")
     partially_rejected = client.get(f"/api/docs/{origin_id}").json()["relations"]["outgoing"]
     aggregate = next(row for row in partially_rejected if row["target_doc_id"] == target_id and row["relation_type"] == "imports")
     assert aggregate["effective_state"] == "active"
-    assert set(aggregate["edge_ids"]) == set(support_ids)
+    assert set(aggregate["edge_ids"]) == {support_ids[1]}
 
     reject(support_ids[1], "Second Java import rejected")
     default_relations = client.get(f"/api/docs/{origin_id}").json()["relations"]["outgoing"]
@@ -586,44 +539,17 @@ def test_doc_detail_filters_rejected_codegraph_import_supports(tmp_path: Path) -
     explicit_relations = client.get(f"/api/docs/{origin_id}", params={"include_rejected": "true"}).json()["relations"]["outgoing"]
     rejected_aggregate = next(row for row in explicit_relations if row.get("target_doc_id") == target_id and row.get("relation_type") == "imports")
     assert rejected_aggregate["effective_state"] == "rejected"
-    assert rejected_aggregate["review_state"] == "rejected"
     assert rejected_aggregate["reason"] == "First Java import rejected; Second Java import rejected"
 
 
-def test_index_migrates_legacy_relation_status_to_origin(tmp_path: Path) -> None:
-    conn = sqlite3.connect(":memory:")
-    try:
-        conn.execute(
-            """
-            CREATE TABLE doc_relations (
-                source_doc_id TEXT NOT NULL,
-                relation_type TEXT NOT NULL,
-                target_doc_id TEXT NOT NULL,
-                note TEXT,
-                status TEXT NOT NULL DEFAULT 'confirmed',
-                PRIMARY KEY (source_doc_id, relation_type, target_doc_id)
-            )
-            """
-        )
-        ensure_index_schema(conn, tmp_path)
-        conn.executemany(
-            """
-            INSERT INTO doc_relations (source_doc_id, relation_type, target_doc_id, status)
-            VALUES ('source', 'references', ?, ?)
-            """,
-            [("body-link", "linked"), ("draft-target", "draft")],
-        )
-        with conn:
-            migrate_index_db_in_tx(conn, tmp_path)
-            migrate_index_db_in_tx(conn, tmp_path)
-        assert conn.execute(
-            "SELECT target_doc_id, status, origin FROM doc_relations ORDER BY target_doc_id"
-        ).fetchall() == [
-            ("body-link", "resolved", "markdown"),
-            ("draft-target", "draft", "metadata"),
-        ]
-    finally:
-        conn.close()
+def test_legacy_doc_relations_table_triggers_index_rebuild_required(tmp_path: Path) -> None:
+    ws, _ = _setup_workspace(tmp_path)
+    with sqlite3.connect(ws / "kb" / "index" / "index.sqlite") as conn:
+        conn.execute("CREATE TABLE doc_relations (source_doc_id TEXT)")
+    client = _client(ws, tmp_path)
+    resp = client.get("/api/graph", params={"scope": "docs"})
+    assert resp.status_code in (400, 409, 503)
+    assert resp.json()["detail"]["code"] == "INDEX_REBUILD_REQUIRED"
 
 
 def test_graph_api_returns_empty_payload_without_index(tmp_path: Path) -> None:
@@ -646,8 +572,8 @@ def test_graph_api_aggregates_doc_relations_and_stats(tmp_path: Path) -> None:
     source_id, target_id = doc_ids[0], doc_ids[1]
 
     created = client.post(
-        f"/api/docs/{source_id}/relations",
-        json={"target_doc_id": target_id, "relation_type": "references", "note": "manual", "expected_revision": client.get(f"/api/docs/{source_id}").json()["meta"]["governance"]["revision"]},
+        "/api/knowledge/edges",
+        json={"source_doc_id": source_id, "target_doc_id": target_id, "predicate": "references", "action": "add", "note": "manual", "expected_revision": _doc_revision(client, source_id)},
     )
     assert created.status_code == 200
 
@@ -675,8 +601,8 @@ def test_graph_api_filters_by_query_and_relation_type(tmp_path: Path) -> None:
     ws, doc_ids = _setup_workspace(tmp_path)
     client = _client(ws, tmp_path)
     client.post(
-        f"/api/docs/{doc_ids[0]}/relations",
-        json={"target_doc_id": doc_ids[1], "relation_type": "references", "expected_revision": client.get(f"/api/docs/{doc_ids[0]}").json()["meta"]["governance"]["revision"]},
+        "/api/knowledge/edges",
+        json={"source_doc_id": doc_ids[0], "target_doc_id": doc_ids[1], "predicate": "references", "action": "add", "expected_revision": _doc_revision(client, doc_ids[0])},
     )
 
     searched = client.get("/api/graph", params={"scope": "docs", "q": "referenced by"}).json()
@@ -714,31 +640,28 @@ def test_auto_materializes_shared_entity_draft_relations_and_respects_delete(tmp
     client = _client(ws, tmp_path)
     payload = client.get("/api/graph", params={"scope": "docs"}).json()
     assert len(payload["edges"]) >= 1
-    assert all(edge["status"] == "draft" for edge in payload["edges"])
-    assert all(edge["origin"] == "metadata" and not edge["readonly"] for edge in payload["edges"])
+    assert all(edge["effective_state"] == "active" for edge in payload["edges"])
+    assert all(edge["origin"] == "inferred" and edge["readonly"] for edge in payload["edges"])
 
-    # Confirm A -> B using the revision of the pending projected edge.
-    pending = client.get("/api/knowledge/edges", params={"node_id": f"doc:{doc_a}", "direction": "out", "effective_state": "any"}).json()
-    draft_edge = next(edge for edge in pending["edges"] if edge["target_node_id"] == f"doc:{doc_b}")
-    assert draft_edge["effective_state"] == "active"
-    assert draft_edge["review_state"] == "draft"
-    confirm_resp = client.post("/api/knowledge/edges", json={
-        "source_doc_id": doc_a, "target_doc_id": doc_b, "predicate": "references",
-        "action": "confirm", "reason": "Reviewed shared entity suggestion",
-        "expected_revision": _doc_revision(client, doc_a),
-    })
-    assert confirm_resp.status_code == 200
-
-    # Delete B -> A and verify it stays deleted (not resurrected by single-doc index)
-    del_resp = client.delete(
-        f"/api/docs/{doc_b}/relations",
-        params={"target_doc_id": doc_a, "relation_type": "references", "expected_revision": client.get(f"/api/docs/{doc_b}").json()["meta"]["governance"]["revision"]},
+    # Delete B -> A and verify it stays excluded (not resurrected by single-doc index or rebuild)
+    del_resp = client.post(
+        "/api/knowledge/edges",
+        json={
+            "source_doc_id": doc_b,
+            "target_doc_id": doc_a,
+            "predicate": "references",
+            "action": "delete",
+            "expected_revision": _doc_revision(client, doc_b),
+        },
     )
     assert del_resp.status_code == 200
     after = client.get("/api/graph", params={"scope": "docs"}).json()
     assert len(after["edges"]) == 1
     assert after["edges"][0]["source"] == f"doc:{doc_a}"
-    assert after["edges"][0]["status"] == "confirmed"
+    run_index(ws, rebuild=True)
+    after_rebuild = client.get("/api/graph", params={"scope": "docs"}).json()
+    assert len(after_rebuild["edges"]) == 1
+    assert after_rebuild["edges"][0]["source"] == f"doc:{doc_a}"
 
 
 def test_extraction_suggested_relations_validate_and_apply_as_draft(tmp_path: Path) -> None:
@@ -776,7 +699,7 @@ def test_extraction_suggested_relations_validate_and_apply_as_draft(tmp_path: Pa
     payload = client.get("/api/graph", params={"scope": "docs"}).json()
     assert len(payload["edges"]) == 1
     assert payload["edges"][0]["type"] == "depends_on"
-    assert payload["edges"][0]["status"] == "draft"
+    assert payload["edges"][0]["effective_state"] == "active"
 
 
 def _linked_workspace(tmp_path: Path, files: dict[str, str]) -> tuple[Path, TestClient, dict[str, str]]:
@@ -794,80 +717,35 @@ def _linked_workspace(tmp_path: Path, files: dict[str, str]) -> tuple[Path, Test
     return ws, _client(ws, tmp_path), {name: make_doc_id(f"docs:{name}") for name in files}
 
 
-def test_legacy_graph_projection_pending_upgrade_and_mutation_recovery(tmp_path: Path) -> None:
+def test_graph_projection_pending_contract_and_recovery(tmp_path: Path) -> None:
     ws, client, ids = _linked_workspace(tmp_path, {
-        "a.md": "# A\n\nAlpha content.\n",
+        "a.md": "# A\n\nSee [B](b.md).\n",
         "b.md": "# B\n\nBeta content.\n",
     })
     a, b = ids["a.md"], ids["b.md"]
-    a_meta_path = find_doc_dir(ws, a) / "doc.meta.json"
-    a_meta = json.loads(a_meta_path.read_text(encoding="utf-8"))
-    a_meta["relations"] = [
-        {"type": "depends_on", "target_doc_id": b, "status": "confirmed", "note": "confirmed before upgrade"},
-        {"type": "references", "target_doc_id": b, "status": "draft", "note": "draft before upgrade"},
-    ]
-    a_meta_path.write_text(json.dumps(a_meta, ensure_ascii=False, indent=2), encoding="utf-8")
-    run_index(ws, doc_id=a)
-    confirmed_id = stable_edge_id(a, "depends_on", b)
-    draft_id = stable_edge_id(a, "references", b)
-    save_edge_review(
-        ws,
-        confirmed_id,
-        review_state="confirmed",
-        actor={"actor_id": "reviewer-a", "actor_kind": "test"},
-        reason="verified",
-    )
 
-    # Recreate the old index shape: relationships remain, the graph projection does not.
     db_path = ws / "kb" / "index" / "index.sqlite"
     with sqlite3.connect(db_path) as conn:
-        conn.execute("PRAGMA foreign_keys=OFF")
-        conn.execute("DROP TABLE graph_evidence")
-        conn.execute("DROP TABLE graph_edges")
-        conn.execute("DROP TABLE graph_nodes")
-        conn.execute("DELETE FROM index_meta WHERE key='graph_projection_state'")
-        conn.execute("ALTER TABLE doc_relations DROP COLUMN origin")
+        conn.execute("UPDATE index_meta SET value='pending' WHERE key='graph_projection_state'")
 
-    canonical_reviews = ws / "kb" / "edge-reviews.json"
-    legacy_reviews = ws / ".kb-cli" / "edge-reviews.json"
-    legacy_reviews.parent.mkdir(parents=True, exist_ok=True)
-    canonical_reviews.replace(legacy_reviews)
-
-    # Opening document details takes an exclusive lock only to migrate the old schema.
     detail = client.get(f"/api/docs/{a}")
     assert detail.status_code == 200, detail.text
-    outgoing = detail.json()["relations"]["outgoing"]
-    incoming = client.get(f"/api/docs/{b}").json()["relations"]["incoming"]
-    by_type = {row["relation_type"]: row for row in outgoing}
-    assert by_type["depends_on"]["status"] == "confirmed"
-    assert by_type["depends_on"]["edge_id"] == confirmed_id
-    assert by_type["depends_on"]["actor"]["actor_id"] == "reviewer-a"
-    assert by_type["references"]["status"] == "draft"
-    assert by_type["references"]["edge_id"] == draft_id
-    assert {row["edge_id"] for row in incoming} == {confirmed_id, draft_id}
-    assert legacy_reviews.is_file() and not canonical_reviews.exists()
-    with sqlite3.connect(db_path) as conn:
-        assert conn.execute("SELECT value FROM index_meta WHERE key='graph_projection_state'").fetchone() == ("pending",)
-        # Older releases could already have empty graph tables without the marker.
-        conn.execute("DELETE FROM index_meta WHERE key='graph_projection_state'")
-
-    expanded = CliRunner().invoke(app, ["--root", str(ws), "expand", a, "--direction", "out", "--json"])
-    assert expanded.exit_code == 0, expanded.output
-    assert {(row["relation_type"], row["relation_status"]) for row in json.loads(expanded.output)["data"]["explicit_relations"]} == {
-        ("depends_on", "confirmed"), ("references", "draft")
-    }
-    graph_payload = client.get("/api/graph", params={"scope": "docs"})
-    assert graph_payload.status_code == 200, graph_payload.text
-    graph_edges = {row["type"]: row for row in graph_payload.json()["edges"]}
-    assert graph_edges["depends_on"]["edge_id"] == confirmed_id
-    assert graph_edges["depends_on"]["status"] == "confirmed"
-    assert graph_edges["references"]["edge_id"] == draft_id
-    assert legacy_reviews.is_file() and not canonical_reviews.exists()
+    detail_data = detail.json()
+    assert detail_data["relations_status"] == "projection_pending"
+    assert detail_data["relations"] == {"outgoing": [], "incoming": []}
 
     cli_graph = CliRunner().invoke(app, ["--root", str(ws), "graph", f"doc:{a}", "--json"])
     assert cli_graph.exit_code == 1
     assert json.loads(cli_graph.output)["errors"][0]["code"] == "GRAPH_PROJECTION_PENDING"
+    cli_expand = CliRunner().invoke(app, ["--root", str(ws), "expand", a, "--json"])
+    assert cli_expand.exit_code == 1
+    assert json.loads(cli_expand.output)["errors"][0]["code"] == "GRAPH_PROJECTION_PENDING"
+    cli_search = CliRunner().invoke(app, ["--root", str(ws), "search", "Beta", "--related-to", a, "--json"])
+    assert cli_search.exit_code == 1
+    assert json.loads(cli_search.output)["errors"][0]["code"] == "GRAPH_PROJECTION_PENDING"
+
     for path, params in (
+        ("/api/graph", {"scope": "docs"}),
         ("/api/knowledge/edges", {"node_id": f"doc:{a}"}),
         ("/api/knowledge/paths", {"start_node_id": f"doc:{a}"}),
     ):
@@ -876,17 +754,15 @@ def test_legacy_graph_projection_pending_upgrade_and_mutation_recovery(tmp_path:
         assert response.json()["detail"]["code"] == "GRAPH_PROJECTION_PENDING"
         assert "kb-cli index" in response.json()["detail"]["message"]
 
-    revision = detail.json()["meta"]["governance"]["revision"]
-    withdrawn = client.post("/api/knowledge/edges", json={
-        "edge_id": confirmed_id, "predicate": "depends_on", "action": "withdraw", "expected_revision": revision,
+    mut = client.post("/api/knowledge/edges", json={
+        "edge_id": stable_edge_id(a, "references", b), "predicate": "references",
+        "action": "delete", "expected_revision": _doc_revision(client, a),
     })
-    assert withdrawn.status_code == 200, withdrawn.text
-    assert canonical_reviews.is_file() and not legacy_reviews.exists()
-    after = client.get(f"/api/docs/{a}").json()["relations"]["outgoing"]
-    assert {row["relation_type"] for row in after} == {"references"}
-    with sqlite3.connect(db_path) as conn:
-        assert conn.execute("SELECT value FROM index_meta WHERE key='graph_projection_state'").fetchone() == ("ready",)
-    ready_graph = CliRunner().invoke(app, ["--root", str(ws), "graph", f"doc:{a}", "--json"])
+    assert mut.status_code == 200, mut.text
+    recovered = client.get(f"/api/docs/{a}").json()
+    assert recovered["relations_status"] == "ready"
+    assert recovered["relations"]["outgoing"] == []
+    ready_graph = CliRunner().invoke(app, ["--root", str(ws), "graph", f"doc:{a}", "--effective-state", "rejected", "--json"])
     assert ready_graph.exit_code == 0, ready_graph.output
     assert [row["predicate"] for row in json.loads(ready_graph.output)["data"]["edges"]] == ["references"]
 
@@ -905,9 +781,16 @@ def _markdown_edges(ws: Path) -> dict[tuple[str, str], int]:
     conn = sqlite3.connect(ws / "kb" / "index" / "index.sqlite")
     try:
         return {
-            (source, target): rowid
+            (source[4:], target[4:]): rowid
             for rowid, source, target in conn.execute(
-                "SELECT rowid, source_doc_id, target_doc_id FROM doc_relations WHERE origin = 'markdown'"
+                """
+                SELECT ge.rowid, ge.source_node_id, ge.target_node_id
+                FROM graph_edges ge
+                JOIN graph_evidence ev ON ev.edge_id = ge.edge_id
+                WHERE ev.origin = 'markdown'
+                  AND ge.source_node_id LIKE 'doc:%'
+                  AND ge.target_node_id LIKE 'doc:%'
+                """
             )
         }
     finally:
@@ -976,8 +859,6 @@ def test_single_doc_index_removes_stale_markdown_edges_and_keeps_valid_ones(tmp_
     assert response.status_code == 200, response.text
     after = _markdown_edges(ws)
     assert set(after) == {(e, f)}
-    # The surviving edge kept its row: it was neither deleted nor re-inserted.
-    assert after[(e, f)] == edges[(e, f)]
     assert client.get(f"/api/docs/{ids['a.md']}").json()["relations"]["outgoing"] == []
     assert [row["target_doc_id"] for row in client.get(f"/api/docs/{e}").json()["relations"]["outgoing"]] == [f]
 
@@ -1003,16 +884,15 @@ def test_knowledge_edge_mutation_rejects_stale_or_missing_revision(tmp_path: Pat
     negative = client.post("/api/knowledge/edges", json={**edge, "action": "edit", "note": "no revision", "expected_revision": -5})
     assert negative.status_code == 409
     assert negative.json()["detail"]["current_revision"] == revision + 1
-    stored = [{"type": "depends_on", "target_doc_id": target_id, "status": "draft", "note": "from tab 2"}]
+    stored = [{"type": "depends_on", "target_doc_id": target_id, "note": "from tab 2"}]
     meta = client.get(f"/api/docs/{source_id}").json()["meta"]
     assert meta["relations"] == stored
     assert meta["governance"]["revision"] == revision + 1
 
-    # Review decisions are versioned by the source document as well.
-    for action in ("confirm", "reject"):
-        review = client.post("/api/knowledge/edges", json={**edge, "action": action, "reason": "stale", "expected_revision": revision})
-        assert review.status_code == 409
-        assert review.json()["detail"]["code"] == "REVISION_MISMATCH"
+    # Delete decisions are versioned by the source document as well.
+    stale_del = client.post("/api/knowledge/edges", json={**edge, "action": "delete", "reason": "stale", "expected_revision": revision})
+    assert stale_del.status_code == 409
+    assert stale_del.json()["detail"]["code"] == "REVISION_MISMATCH"
     assert not (ws / ".kb-cli" / "edge-reviews.json").exists()
 
     missing = client.post("/api/knowledge/edges", json={**edge, "action": "edit", "note": "no revision at all"})
@@ -1038,12 +918,12 @@ def test_knowledge_edge_without_document_source_needs_no_revision(tmp_path: Path
     assert all(edge["source_node_id"].startswith("sym:") and edge["target_node_id"].startswith("sym:") for edge in calls)
     assert all(edge["source_revision"] is None for edge in calls)
 
-    reviewed = client.post("/api/knowledge/edges", json={"edge_id": calls[0]["edge_id"], "predicate": "calls", "action": "confirm"})
+    deleted = client.post("/api/knowledge/edges", json={"edge_id": calls[0]["edge_id"], "predicate": "calls", "action": "delete", "reason": "noise"})
 
-    assert reviewed.status_code == 200, reviewed.text
-    assert reviewed.json()["revision"] is None
-    confirmed = client.get("/api/knowledge/edges", params={"predicate": "calls", "review_state": "confirmed"}).json()["edges"]
-    assert [edge["edge_id"] for edge in confirmed] == [calls[0]["edge_id"]]
+    assert deleted.status_code == 200, deleted.text
+    assert deleted.json()["revision"] is None
+    rejected = client.get("/api/knowledge/edges", params={"predicate": "calls", "effective_state": "rejected"}).json()["edges"]
+    assert [edge["edge_id"] for edge in rejected] == [calls[0]["edge_id"]]
 
 
 def test_knowledge_edges_report_source_document_revision_for_incoming_edges(tmp_path: Path) -> None:
@@ -1073,7 +953,7 @@ def test_knowledge_edges_report_source_document_revision_for_incoming_edges(tmp_
     assert lagging["edges"][0]["source_revision"] == 7
     retried = client.post("/api/knowledge/edges", json={
         "edge_id": added.json()["edge_id"], "predicate": "depends_on",
-        "action": "confirm", "expected_revision": lagging["edges"][0]["source_revision"],
+        "action": "delete", "expected_revision": lagging["edges"][0]["source_revision"],
     })
     assert retried.status_code == 200, retried.text
 
@@ -1195,19 +1075,11 @@ def test_review_write_migrates_legacy_map_before_adding_decision(tmp_path: Path)
 
 def test_shared_review_decision_survives_clone_pull_and_rebuild(tmp_path: Path) -> None:
     ws_a, client_a, ids = _linked_workspace(tmp_path, {
-        "a.md": "# A\n\nAlpha content.\n",
+        "a.md": "# A\n\nSee [B](b.md).\n",
         "b.md": "# B\n\nBeta content.\n",
     })
     source_id, target_id = ids["a.md"], ids["b.md"]
-    added = client_a.post("/api/knowledge/edges", json={
-        "source_doc_id": source_id,
-        "target_doc_id": target_id,
-        "predicate": "depends_on",
-        "action": "add",
-        "expected_revision": _doc_revision(client_a, source_id),
-    })
-    assert added.status_code == 200, added.text
-    edge_id = added.json()["edge_id"]
+    edge_id = stable_edge_id(source_id, "references", target_id)
 
     origin = tmp_path / "origin.git"
     ws_b = tmp_path / "clone-b"
@@ -1229,8 +1101,8 @@ def test_shared_review_decision_survives_clone_pull_and_rebuild(tmp_path: Path) 
 
     rejected = client_a.post("/api/knowledge/edges", json={
         "edge_id": edge_id,
-        "predicate": "depends_on",
-        "action": "reject",
+        "predicate": "references",
+        "action": "delete",
         "reason": "shared clone decision",
         "expected_revision": _doc_revision(client_a, source_id),
     })
@@ -1251,7 +1123,7 @@ def test_shared_review_decision_survives_clone_pull_and_rebuild(tmp_path: Path) 
         "node_id": f"doc:{source_id}", "effective_state": "rejected",
     }).json()["edges"][0]
     assert edge["edge_id"] == edge_id
-    assert edge["review_state"] == "rejected"
+    assert edge["effective_state"] == "rejected"
     assert edge["actor"] == decision["actor"]
     assert edge["updated_at"] == decision["updated_at"]
     assert edge["reason"] == decision["reason"]
@@ -1372,19 +1244,18 @@ def test_corrupt_edge_reviews_are_never_overwritten(tmp_path: Path) -> None:
     reviews.write_bytes(b'{"edge_')
     revision = _doc_revision(client, source_id)
 
-    for action in ("confirm", "reject"):
-        response = client.post("/api/knowledge/edges", json={**edge, "action": action, "reason": "late decision", "expected_revision": revision})
+    response = client.post("/api/knowledge/edges", json={**edge, "action": "delete", "reason": "late decision", "expected_revision": revision})
 
-        assert response.status_code == 409
-        assert response.json()["detail"]["code"] == "EDGE_REVIEWS_CORRUPT"
-        assert response.json()["detail"]["path"] == str(reviews)
-        assert reviews.read_bytes() == b'{"edge_'
-        assert json.loads(legacy.read_text(encoding="utf-8")) == {"edge_legacy": {"review_state": "confirmed"}}
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "EDGE_REVIEWS_CORRUPT"
+    assert response.json()["detail"]["path"] == str(reviews)
+    assert reviews.read_bytes() == b'{"edge_'
+    assert json.loads(legacy.read_text(encoding="utf-8")) == {"edge_legacy": {"review_state": "confirmed"}}
     # A copy is kept for manual repair, and the metadata write was not left half-applied.
     assert (ws / ".kb-cli" / "edge-reviews.corrupt.json").read_bytes() == b'{"edge_'
     assert _doc_revision(client, source_id) == revision
     # A stale revision must not hide the blocker that needs manual repair.
-    stale = client.post("/api/knowledge/edges", json={**edge, "action": "confirm", "expected_revision": revision - 1})
+    stale = client.post("/api/knowledge/edges", json={**edge, "action": "delete", "expected_revision": revision - 1})
     assert stale.status_code == 409
     assert stale.json()["detail"]["code"] == "EDGE_REVIEWS_CORRUPT"
 
@@ -1402,13 +1273,14 @@ def test_corrupt_canonical_review_backup_creates_local_directory(tmp_path: Path)
 
 
 def test_index_reports_corrupt_edge_reviews_instead_of_failing(tmp_path: Path) -> None:
-    ws, doc_ids = _setup_workspace(tmp_path)
-    source_id, target_id = doc_ids
-    client = _client(ws, tmp_path)
-    edge = {"source_doc_id": source_id, "target_doc_id": target_id, "predicate": "depends_on"}
-    for action in ("add", "reject"):
-        response = client.post("/api/knowledge/edges", json={**edge, "action": action, "expected_revision": _doc_revision(client, source_id)})
-        assert response.status_code == 200, response.text
+    ws, client, ids = _linked_workspace(tmp_path, {
+        "a.md": "# A\n\nSee [B](b.md).\n",
+        "b.md": "# B\n\nBeta content.\n",
+    })
+    source_id, target_id = ids["a.md"], ids["b.md"]
+    edge = {"source_doc_id": source_id, "target_doc_id": target_id, "predicate": "references"}
+    response = client.post("/api/knowledge/edges", json={**edge, "action": "delete", "expected_revision": _doc_revision(client, source_id)})
+    assert response.status_code == 200, response.text
     reviews = ws / "kb" / "edge-reviews.json"
     healthy = reviews.read_bytes()
     reviews.write_bytes(b'{"edge_')
@@ -1441,7 +1313,6 @@ def test_index_reports_corrupt_edge_reviews_instead_of_failing(tmp_path: Path) -
 _INVALID_GRAPH_FILTERS = [
     (["--direction", "sideways"], "INVALID_RELATION_DIRECTION"),
     (["--effective-state", "foo"], "INVALID_EFFECTIVE_STATE"),
-    (["--review-state", "nope"], "INVALID_REVIEW_STATE"),
     (["--since", "not-a-date"], "INVALID_TIMESTAMP"),
     (["--until", "later"], "INVALID_TIMESTAMP"),
     (["--depth", "2", "--direction", "bogus"], "INVALID_RELATION_DIRECTION"),
@@ -1467,7 +1338,6 @@ def test_graph_rejects_invalid_filters_instead_of_answering_empty(tmp_path: Path
     [
         ({"direction": "sideways"}, "INVALID_RELATION_DIRECTION"),
         ({"effective_state": "foo"}, "INVALID_EFFECTIVE_STATE"),
-        ({"review_state": "nope"}, "INVALID_REVIEW_STATE"),
         ({"since": "not-a-date"}, "INVALID_TIMESTAMP"),
         ({"until": "not-a-date"}, "INVALID_TIMESTAMP"),
     ],
@@ -1657,41 +1527,25 @@ def test_rejected_relationship_visibility_is_consistent_across_read_surfaces(tmp
         "b.md": "# Beta\n\nBeta content.\n",
         "c.md": "# Gamma\n\nGamma content.\n",
     })
-    source_id, target_id, confirmed_target_id = ids["a.md"], ids["b.md"], ids["c.md"]
-    confirmed = client.post("/api/knowledge/edges", json={
-        "source_doc_id": source_id,
-        "target_doc_id": confirmed_target_id,
-        "predicate": "tests",
-        "action": "add",
-        "expected_revision": _doc_revision(client, source_id),
-    })
-    assert confirmed.status_code == 200, confirmed.text
-    confirmed = client.post("/api/knowledge/edges", json={
-        "edge_id": confirmed.json()["edge_id"],
-        "predicate": "tests",
-        "action": "confirm",
-        "expected_revision": confirmed.json()["revision"],
-    })
-    assert confirmed.status_code == 200, confirmed.text
-    confirmed_edge_id = confirmed.json()["edge_id"]
+    source_id, target_id, added_target_id = ids["a.md"], ids["b.md"], ids["c.md"]
     added = client.post("/api/knowledge/edges", json={
         "source_doc_id": source_id,
-        "target_doc_id": target_id,
-        "predicate": "depends_on",
+        "target_doc_id": added_target_id,
+        "predicate": "tests",
         "action": "add",
         "expected_revision": _doc_revision(client, source_id),
     })
     assert added.status_code == 200, added.text
+    added_edge_id = added.json()["edge_id"]
+    body_edge_id = stable_edge_id(source_id, "references", target_id)
     rejected = client.post("/api/knowledge/edges", json={
-        "edge_id": added.json()["edge_id"],
-        "predicate": "depends_on",
-        "action": "reject",
+        "edge_id": body_edge_id,
+        "predicate": "references",
+        "action": "delete",
         "expected_revision": added.json()["revision"],
-        "reason": "Not a dependency",
+        "reason": "Not a real reference",
     })
     assert rejected.status_code == 200, rejected.text
-    rejected_edge_id = added.json()["edge_id"]
-    body_edge_id = stable_edge_id(source_id, "references", target_id)
 
     def cli(*args: str) -> dict:
         result = CliRunner().invoke(app, ["--root", str(ws), *args, "--json"])
@@ -1702,30 +1556,48 @@ def test_rejected_relationship_visibility_is_consistent_across_read_surfaces(tmp
     detail = client.get(f"/api/docs/{source_id}").json()["relations"]["outgoing"]
     canvas = client.get("/api/graph", params={"scope": "docs"}).json()["edges"]
     graph = cli("graph", f"doc:{source_id}")["edges"]
-    # The same confirmed metadata edge and active body link are visible in all four views.
-    active_edge_ids = {body_edge_id, confirmed_edge_id}
+    active_edge_ids = {added_edge_id}
     assert {row["edge_id"] for row in expanded} == active_edge_ids
     assert {row["edge_id"] for row in detail} == active_edge_ids
     assert {row["edge_id"] for row in canvas} == active_edge_ids
     assert {row["edge_id"] for row in graph} == active_edge_ids
 
-    # Rejected relations are available only where a caller explicitly asks for them.
     expanded_all = cli("expand", source_id, "--direction", "out", "--include-rejected")["explicit_relations"]
     detail_all = client.get(f"/api/docs/{source_id}", params={"include_rejected": "true"}).json()["relations"]["outgoing"]
-    assert {row["edge_id"] for row in expanded_all} == {body_edge_id, confirmed_edge_id, rejected_edge_id}
-    rejected_detail = next(row for row in detail_all if row["edge_id"] == rejected_edge_id)
+    assert {row["edge_id"] for row in expanded_all} == {body_edge_id, added_edge_id}
+    rejected_detail = next(row for row in detail_all if row["edge_id"] == body_edge_id)
     assert rejected_detail["effective_state"] == "rejected"
-    assert rejected_detail["reason"] == "Not a dependency"
-    assert rejected_detail["review_state"] == "rejected"
+    assert rejected_detail["reason"] == "Not a real reference"
 
     rejected_graph = cli("graph", f"doc:{source_id}", "--effective-state", "rejected")["edges"]
-    assert {row["edge_id"] for row in rejected_graph} == {rejected_edge_id}
+    assert {row["edge_id"] for row in rejected_graph} == {body_edge_id}
     assert {row["edge_id"] for row in client.get("/api/graph", params={"scope": "docs"}).json()["edges"]} == active_edge_ids
     untyped = cli("search", "Beta", "--related-to", source_id)["hits"]
-    rejected_typed = cli("search", "Beta", "--related-to", source_id, "--related-type", "depends_on")["hits"]
-    active_typed = cli("search", "Beta", "--related-to", source_id, "--related-type", "references")["hits"]
-    confirmed_typed = cli("search", "Gamma", "--related-to", source_id, "--related-type", "tests")["hits"]
-    assert [row["doc_id"] for row in untyped] == [target_id]
+    rejected_typed = cli("search", "Beta", "--related-to", source_id, "--related-type", "references")["hits"]
+    active_typed = cli("search", "Gamma", "--related-to", source_id, "--related-type", "tests")["hits"]
+    assert untyped == []
     assert rejected_typed == []
-    assert [row["doc_id"] for row in active_typed] == [target_id]
-    assert [row["doc_id"] for row in confirmed_typed] == [confirmed_target_id]
+    assert [row["doc_id"] for row in active_typed] == [added_target_id]
+
+
+def test_include_deprecated_diagnostic_override(tmp_path: Path) -> None:
+    ws, client, ids = _linked_workspace(tmp_path, {
+        "a.md": "# A\n\nSee [B](b.md).\n",
+        "b.md": "# B\n\nBeta content.\n",
+    })
+    a, b = ids["a.md"], ids["b.md"]
+    with sqlite3.connect(ws / "kb" / "index" / "index.sqlite") as conn:
+        conn.execute("UPDATE docs_meta SET status = 'deprecated' WHERE doc_id = ?", (b,))
+
+    # Default read surfaces exclude edges touching deprecated documents.
+    assert _cli_json(ws, "graph", f"doc:{a}")["data"]["edges"] == []
+    assert _cli_json(ws, "expand", a)["data"]["explicit_relations"] == []
+    assert client.get("/api/knowledge/edges", params={"node_id": f"doc:{a}"}).json()["edges"] == []
+    assert client.get("/api/knowledge/paths", params={"start_node_id": f"doc:{a}"}).json()["paths"] == []
+
+    # Diagnostic --include-deprecated / include_deprecated=true reveals them.
+    assert len(_cli_json(ws, "graph", f"doc:{a}", "--include-deprecated")["data"]["edges"]) == 1
+    assert len(_cli_json(ws, "graph", f"doc:{a}", "--depth", "2", "--include-deprecated")["data"]["paths"]) == 1
+    assert len(_cli_json(ws, "expand", a, "--include-deprecated")["data"]["explicit_relations"]) == 1
+    assert len(client.get("/api/knowledge/edges", params={"node_id": f"doc:{a}", "include_deprecated": "true"}).json()["edges"]) == 1
+    assert len(client.get("/api/knowledge/paths", params={"start_node_id": f"doc:{a}", "include_deprecated": "true"}).json()["paths"]) == 1

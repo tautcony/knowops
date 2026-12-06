@@ -92,7 +92,7 @@ def test_task_1_1_sync_ref_snapshot_and_full_rescan(tmp_path: Path) -> None:
     state_after = json.loads((ws / "kb" / "sources" / "sync-state.json").read_text(encoding="utf-8"))
     assert state_after["sources"]["core-git"]["fetched_commit_sha"] == main_sha
     assert state_after["sources"]["core-git"]["processed_commit_sha"] == main_sha
-    snap_file = Path(state_after["sources"]["core-git"]["ref_snapshots"]["v1.0.0"]["items"]["core-git:src/ServiceA.java"]["raw_path"])
+    snap_file = Path(state_after["sources"]["core-git"]["ref_snapshots"]["v1.0.0"]["files"]["core-git:src/ServiceA.java"]["raw_path"])
     assert "v1()" in snap_file.read_text(encoding="utf-8")
 
     # Sync --full rescans all files on main
@@ -206,7 +206,7 @@ def test_task_1_3_nongit_normalization_and_conflict_policy(tmp_path: Path) -> No
     assert data["total_queued"] == 1
     assert len(data["warnings"]) == 1
     state = json.loads((ws / "kb" / "sources" / "sync-state.json").read_text(encoding="utf-8"))
-    item = state["sources"]["local-api"]["items"]["local-api:online_pay.md"]
+    item = state["sources"]["local-api"]["files"]["local-api:online_pay.md"]
     assert item["rel_path"] == "online_pay_v1.3.md"
 
 
@@ -556,3 +556,158 @@ def test_task_2_2_incremental_codegraph_invalidation(tmp_path: Path) -> None:
     ).fetchone()
     assert edge_pong == ("core::p.Target.pong()", "resolved")
     conn.close()
+
+
+def test_chunked_validation_report_aggregation(tmp_path: Path) -> None:
+    ws = tmp_path / "ws-chunk-val"
+    assert runner.invoke(app, ["init", "--dir", str(ws)]).exit_code == 0
+
+    # Force chunk_size=1 so multi-doc run uses chunked execution
+    cfg_path = ws / "kb-cli.yaml"
+    cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    cfg.setdefault("pipeline", {})["chunk_size"] = 1
+    cfg_path.write_text(yaml.safe_dump(cfg, allow_unicode=True), encoding="utf-8")
+
+    docs_dir = ws / "kb" / "sources" / "files" / "docs"
+    docs_dir.mkdir(parents=True)
+    (docs_dir / "a.md").write_text("# Doc A\n\n## 1. Overview\n\nValid doc A.\n", encoding="utf-8")
+    (docs_dir / "b.md").write_text("# Doc B\n\n## 1. Overview\n\nValid doc B.\n", encoding="utf-8")
+
+    reg = {
+        "version": "1.1",
+        "sources": [
+            {
+                "source_id": "docs",
+                "source_type": "local_dir",
+                "path": "kb/sources/files/docs",
+                "path_mappings": [{"glob": "**/*.md", "category": "product_doc", "scenario": "tech_design"}],
+            }
+        ],
+    }
+    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
+
+    res = runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all", "--json"])
+    assert res.exit_code == 0, res.output
+    val = json.loads(res.output)["data"]["validate"]
+    assert val["checked_docs"] >= 2
+    assert val["passed"] is True
+    assert val["violation_count"] == 0
+    assert val["violations"] == []
+
+
+def test_index_read_only_and_migrate_relations(tmp_path: Path) -> None:
+    import sqlite3
+
+    ws = tmp_path / "ws-rel-sot"
+    assert runner.invoke(app, ["init", "--dir", str(ws)]).exit_code == 0
+
+    src_dir = ws / "kb" / "sources" / "files" / "src"
+    src_dir.mkdir(parents=True)
+    (src_dir / "OrderService.java").write_text(
+        "package com.acme;\npublic class OrderService { public void createOrder() {} }\n",
+        encoding="utf-8",
+    )
+    docs_dir = ws / "kb" / "sources" / "files" / "docs"
+    docs_dir.mkdir(parents=True)
+    (docs_dir / "order_spec.md").write_text(
+        "# Order Spec\n\n## 1. Overview\n\nCalls OrderService.createOrder for order creation.\n",
+        encoding="utf-8",
+    )
+
+    reg = {
+        "version": "1.1",
+        "sources": [
+            {
+                "source_id": "code-src",
+                "source_type": "local_dir",
+                "path": "kb/sources/files/src",
+                "path_mappings": [{"glob": "**/*.java", "category": "code", "scenario": "java"}],
+            },
+            {
+                "source_id": "doc-src",
+                "source_type": "local_dir",
+                "path": "kb/sources/files/docs",
+                "path_mappings": [{"glob": "**/*.md", "category": "product_doc", "scenario": "tech_design"}],
+            },
+        ],
+    }
+    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
+    assert runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all"]).exit_code == 0
+
+    # Snapshot all kb/docs files before index --rebuild
+    docs_root = ws / "kb" / "docs"
+    before_bytes = {
+        p.relative_to(docs_root): p.read_bytes()
+        for p in sorted(docs_root.rglob("*"))
+        if p.is_file()
+    }
+    reb = runner.invoke(app, ["--root", str(ws), "index", "--rebuild", "--json"])
+    assert reb.exit_code == 0, reb.output
+    after_bytes = {
+        p.relative_to(docs_root): p.read_bytes()
+        for p in sorted(docs_root.rglob("*"))
+        if p.is_file()
+    }
+    assert after_bytes == before_bytes
+
+    # Verify origin="inferred" is projected in graph_edges without touching doc.meta.json
+    db_path = ws / "kb" / "index" / "index.sqlite"
+    with sqlite3.connect(str(db_path)) as conn:
+        assert conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='doc_relations'").fetchone() is None
+        inferred = conn.execute(
+            "SELECT edge_id, origins_json FROM graph_edges WHERE origins_json LIKE '%\"inferred\"%'"
+        ).fetchall()
+        assert len(inferred) >= 1
+
+    # Test migrate-relations --drop-legacy-drafts --dry-run, apply, and idempotency
+    meta_files = sorted(docs_root.glob("*/*/*/doc.meta.json"))
+    spec_meta_path = next(p for p in meta_files if "order_spec" in p.read_text(encoding="utf-8"))
+    code_doc_id = next(
+        json.loads(p.read_text(encoding="utf-8"))["doc_id"]
+        for p in meta_files
+        if p != spec_meta_path
+    )
+    spec_meta = json.loads(spec_meta_path.read_text(encoding="utf-8"))
+    spec_meta["relations"] = [
+        {"type": "references", "target_doc_id": code_doc_id, "status": "draft", "note": "legacy auto"},
+        {"type": "implements", "target_doc_id": code_doc_id, "status": "confirmed", "note": "human"},
+    ]
+    spec_meta_path.write_text(json.dumps(spec_meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    dry = json.loads(
+        runner.invoke(app, ["--root", str(ws), "migrate-relations", "--drop-legacy-drafts", "--dry-run", "--json"]).output
+    )["data"]
+    assert dry["modified_docs"] == 1
+    assert dry["dropped_draft_count"] == 1
+    assert dry["stripped_status_count"] == 1
+    assert len(json.loads(spec_meta_path.read_text(encoding="utf-8"))["relations"]) == 2
+
+    applied = json.loads(
+        runner.invoke(app, ["--root", str(ws), "migrate-relations", "--drop-legacy-drafts", "--json"]).output
+    )["data"]
+    assert applied["modified_docs"] == 1
+    migrated_rels = json.loads(spec_meta_path.read_text(encoding="utf-8"))["relations"]
+    assert migrated_rels == [{"type": "implements", "target_doc_id": code_doc_id, "note": "human"}]
+
+    # Idempotent rerun
+    rerun = json.loads(
+        runner.invoke(app, ["--root", str(ws), "migrate-relations", "--drop-legacy-drafts", "--json"]).output
+    )["data"]
+    assert rerun["modified_docs"] == 0
+
+    # Rebuild and verify inferred edge remains in graph_edges
+    assert runner.invoke(app, ["--root", str(ws), "index", "--rebuild"]).exit_code == 0
+    with sqlite3.connect(str(db_path)) as conn:
+        inferred2 = conn.execute(
+            "SELECT edge_id FROM graph_edges WHERE origins_json LIKE '%\"inferred\"%'"
+        ).fetchall()
+        assert len(inferred2) >= 1
+
+    # Legacy doc_relations table triggers INDEX_REBUILD_REQUIRED
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute("CREATE TABLE doc_relations (source_doc_id TEXT, relation_type TEXT, target_doc_id TEXT)")
+        conn.commit()
+    browse_res = runner.invoke(app, ["--root", str(ws), "browse", "--json"])
+    assert browse_res.exit_code != 0
+    assert json.loads(browse_res.output)["errors"][0]["code"] == "INDEX_REBUILD_REQUIRED"
+    assert runner.invoke(app, ["--root", str(ws), "index", "--rebuild"]).exit_code == 0

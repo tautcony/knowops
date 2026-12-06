@@ -10,7 +10,6 @@ from typing import Any
 import yaml
 
 from kb_cli.core.doc_utils import sha256_text
-from kb_cli.core.redact import redact_text
 from kb_cli.parsers.base import BaseParser, clamp_summary
 from kb_cli.parsers.models import ParsedUnit, ParserContext
 
@@ -138,41 +137,39 @@ class DocApiParser(BaseParser):
 
         if spec is not None:
             title, summary, md, entities = _render_openapi_markdown(spec, rel_path)
-            redacted, redactions = redact_text(md)
             return [
                 ParsedUnit(
                     sub_key=None,
                     title=title[:180],
                     summary=summary,
-                    markdown_body=redacted,
+                    content=md,
                     content_hash=sha256_text(raw_text),
+                    content_kind="markdown",
                     tags=[context.category, context.scenario, "openapi"],
                     entities=entities,
-                    extra={"redacted_count": redactions},
                 )
             ]
 
         # Fallback: Markdown / text / CSV API doc
-        redacted, redactions = redact_text(raw_text)
         title = raw_path.stem.replace("_", " ").replace("-", " ").strip() or raw_path.name
-        for line in redacted.splitlines():
+        for line in raw_text.splitlines():
             m = re.match(r"^#\s+(.+)$", line.strip())
             if m:
                 title = m.group(1).strip()
                 break
         if ext != ".md":
-            body = f"## 1. 接口定义原文\n\n```{ext.lstrip('.') or 'text'}\n{redacted.rstrip()}\n```\n"
+            body = f"## 1. 接口定义原文\n\n```{ext.lstrip('.') or 'text'}\n{raw_text.rstrip()}\n```\n"
         else:
-            body = redacted
+            body = raw_text
         return [
             ParsedUnit(
                 sub_key=None,
                 title=title[:180],
-                summary=clamp_summary(redacted[:240], fallback=f"API document {rel_path}"),
-                markdown_body=body,
+                summary=clamp_summary(raw_text[:240], fallback=f"API document {rel_path}"),
+                content=body,
                 content_hash=sha256_text(raw_text),
+                content_kind="markdown",
                 tags=[context.category, context.scenario, "api"],
-                entities=list(dict.fromkeys(_ERROR_CODE_RE.findall(redacted)))[:30],
-                extra={"redacted_count": redactions},
+                entities=list(dict.fromkeys(_ERROR_CODE_RE.findall(raw_text)))[:30],
             )
         ]

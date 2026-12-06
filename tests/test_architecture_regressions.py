@@ -149,7 +149,10 @@ def test_rebuild_uses_registered_public_parser(workspace: Path, tmp_path: Path, 
     taxonomy_file = workspace / "rules/taxonomy.yaml"
     taxonomy = yaml.safe_load(taxonomy_file.read_text(encoding="utf-8"))
     code_types = taxonomy["categories"]["code"]["scenarios"]
-    scenario = next(key for key, cfg in code_types.items() if cfg.get("parser") == "code_python")
+    scenario = next(
+        key for key, cfg in code_types.items()
+        if any(p.get("parser") == "code_python" for p in (cfg.get("parsers") or []))
+    )
     code_types[scenario]["parsers"] = [{"parser": ExampleParser.name, "formats": [".py"]}]
     taxonomy_file.write_text(yaml.safe_dump(taxonomy), encoding="utf-8")
     source = tmp_path / "example.py"
@@ -297,6 +300,80 @@ def test_profile_switch_and_existing_explicit_reference(
     config["extraction"]["profiles"]["original"]["startup_prompt"] = "Extract changed rules."
     config_file.write_text(yaml.safe_dump(config), encoding="utf-8")
     assert submit_job(workspace, doc_id="doc-secondary", profile_id="original", skip_if_current=True)["accepted"]
+
+
+def test_custom_parser_routing_without_core_allowlist(workspace: Path) -> None:
+    from kb_cli.core.doc_utils import sha256_text
+    from kb_cli.core.pipeline.ingest import ingest_items
+    from kb_cli.core.pipeline.normalize import normalize_items
+    from kb_cli.core.pipeline.sync import sync_sources
+    from kb_cli.parsers.base import _PARSER_REGISTRY, TextBaseParser, register_parser
+    from kb_cli.parsers.models import ParsedUnit, ParserContext
+
+    class CustomProtoParser(TextBaseParser):
+        name = "custom_protox"
+        supported_extensions = (".protox",)
+        extension_languages = {".protox": "protobuf"}
+
+        def parse_text(self, raw_text: str, context: ParserContext) -> list[ParsedUnit]:
+            return [
+                ParsedUnit(
+                    sub_key=None,
+                    title="OrderProto",
+                    summary="Custom protox schema definition for order messages.",
+                    content=raw_text,
+                    content_hash=sha256_text(raw_text),
+                    content_kind="plain_text",
+                    tags=["protox"],
+                )
+            ]
+
+    register_parser(CustomProtoParser())
+    try:
+        ws = workspace
+        tax_path = ws / "rules" / "taxonomy.yaml"
+        tax = yaml.safe_load(tax_path.read_text(encoding="utf-8"))
+        tax["categories"]["other"]["scenarios"]["protox_schema"] = {
+            "label": "Custom Protox",
+            "parsers": [{"parser": "custom_protox"}],
+            "template": "templates/doc_config_release.md",
+            "default_tag_type": "config",
+            "default_tags": ["domain:config"],
+        }
+        tax_path.write_text(yaml.safe_dump(tax, allow_unicode=True), encoding="utf-8")
+
+        src_dir = ws / "kb" / "sources" / "files" / "proto"
+        src_dir.mkdir(parents=True)
+        (src_dir / "order.protox").write_text("syntax = \"proto3\";\nmessage Order { string id = 1; }\n", encoding="utf-8")
+
+        reg = {
+            "version": "1.1",
+            "sources": [
+                {
+                    "source_id": "proto-src",
+                    "source_type": "local_dir",
+                    "path": "kb/sources/files/proto",
+                    "path_mappings": [{"glob": "**/*", "doc_type": "other/protox_schema"}],
+                }
+            ],
+        }
+        (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
+
+        sync_rep = sync_sources(ws)
+        assert sync_rep["total_queued"] == 1
+        assert sync_rep["sources"][0]["unsupported"] == []
+
+        ing_rep = ingest_items(ws)
+        assert ing_rep["processed"] == 1
+        did = ing_rep["doc_ids"][0]
+        ing_payload = json.loads((ws / "kb" / "sources" / "staging" / did / "ingested.json").read_text(encoding="utf-8"))
+        assert ing_payload["parser_name"] == "custom_protox"
+
+        normalize_items(ws)
+        doc_md = (ws / "kb" / "sources" / "staging" / did / "normalized.md").read_text(encoding="utf-8")
+        assert "```protobuf\n" in doc_md
+    finally:
+        _PARSER_REGISTRY.pop("custom_protox", None)
 
 
 def test_candidate_version_and_types_are_checked() -> None:

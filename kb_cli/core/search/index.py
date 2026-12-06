@@ -29,7 +29,6 @@ from kb_cli.core.extraction.state import (
 from kb_cli.core.envelope import EXIT_ERROR, KBError
 from kb_cli.core.search.markdown_links import (
     markdown_link_targets,
-    refresh_markdown_relations_in_tx,
     source_file_path,
 )
 from kb_cli.core.search.knowledge_graph import migrate_legacy_edge_reviews, project_graph_in_tx
@@ -210,14 +209,6 @@ def _upsert_doc_in_tx(
             (did, ent, ent.lower(), _classify_entity_kind(ent)),
         )
 
-    conn.execute("DELETE FROM doc_relations WHERE source_doc_id = ?", (did,))
-    for rel in meta.get("relations") or []:
-        rel_status = str(rel.get("status") or "confirmed")
-        conn.execute(
-            "INSERT OR IGNORE INTO doc_relations (source_doc_id, relation_type, target_doc_id, note, status) VALUES (?, ?, ?, ?, ?)",
-            (did, rel["type"], rel["target_doc_id"], rel.get("note"), rel_status),
-        )
-
 
 def _extract_code_from_doc_or_staging(root: Path, ddir: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
     """Load CodeGraph symbols/edges from staging or by re-parsing raw source / doc.md."""
@@ -389,7 +380,6 @@ def _insert_edges_in_tx(
 
 
 def _delete_doc_from_meta_in_tx(conn: sqlite3.Connection, did: str) -> None:
-    conn.execute("DELETE FROM doc_relations WHERE source_doc_id = ?", (did,))
     conn.execute("DELETE FROM doc_entities WHERE doc_id = ?", (did,))
     conn.execute("DELETE FROM doc_tags WHERE doc_id = ?", (did,))
     conn.execute("DELETE FROM doc_reference_deps WHERE dependent_doc_id = ?", (did,))
@@ -533,17 +523,20 @@ def _refresh_reference_dependents(
         return 0
     placeholders = ",".join("?" for _ in changed_doc_ids)
     changed_list = sorted(changed_doc_ids)
+    node_ids = [f"doc:{did}" for did in changed_list]
     dependents = [
         str(row[0])
         for row in conn.execute(
             f"""
             SELECT dependent_doc_id FROM doc_reference_deps WHERE reference_doc_id IN ({placeholders})
             UNION
-            SELECT source_doc_id FROM doc_relations WHERE target_doc_id IN ({placeholders}) AND origin = 'metadata'
+            SELECT substr(source_node_id, 5) FROM graph_edges
+            WHERE target_node_id IN ({placeholders}) AND origins_json LIKE '%"metadata"%' AND source_node_id LIKE 'doc:%'
             UNION
-            SELECT target_doc_id FROM doc_relations WHERE source_doc_id IN ({placeholders}) AND origin = 'metadata'
+            SELECT substr(target_node_id, 5) FROM graph_edges
+            WHERE source_node_id IN ({placeholders}) AND origins_json LIKE '%"metadata"%' AND target_node_id LIKE 'doc:%'
             """,
-            changed_list * 3,
+            [*changed_list, *node_ids, *node_ids],
         ).fetchall()
     ]
     refreshed = 0
@@ -575,7 +568,6 @@ def run_index(
     *,
     doc_id: str | None = None,
     rebuild: bool = False,
-    materialize_drafts: bool = True,
 ) -> dict[str, Any]:
     """Refresh or rebuild kb/index/index.sqlite and export matching catalog.json."""
     db_path = index_db_path(root)
@@ -598,6 +590,17 @@ def run_index(
     conn.row_factory = sqlite3.Row
     review_warning: str | None = None
     try:
+        if rebuild:
+            conn.execute("DROP TABLE IF EXISTS doc_relations")
+        elif (
+            conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'doc_relations'").fetchone()
+            is not None
+        ):
+            raise KBError(
+                code="INDEX_REBUILD_REQUIRED",
+                message="Legacy index schema detected (contains deprecated 'doc_relations' table). Run 'kb-cli index --rebuild' to upgrade.",
+                exit_code=EXIT_ERROR,
+            )
         ensure_index_schema(conn, root)
         conn.execute("BEGIN IMMEDIATE")
         migrate_index_db_in_tx(conn, root)
@@ -616,7 +619,6 @@ def run_index(
                 "INSERT OR REPLACE INTO index_meta (key, value) VALUES ('rebuild_state', 'in_progress')"
             )
             conn.execute("DELETE FROM doc_reference_deps")
-            conn.execute("DELETE FROM doc_relations")
             conn.execute("DELETE FROM doc_entities")
             conn.execute("DELETE FROM doc_tags")
             conn.execute("DELETE FROM docs_meta")
@@ -770,7 +772,6 @@ def run_index(
                 changed_doc_ids.add(doc_id)
             _refresh_reference_dependents(conn, root, changed_doc_ids)
 
-        refresh_markdown_relations_in_tx(conn)
         review_warning = project_graph_in_tx(conn, root)
         now = utc_now_iso()
         conn.execute("INSERT OR REPLACE INTO index_meta (key, value) VALUES ('generation_id', ?)", (str(new_gen),))
@@ -788,14 +789,6 @@ def run_index(
         raise
     finally:
         conn.close()
-
-    if materialize_drafts:
-        from kb_cli.core.search.codegraph import materialize_draft_relations
-
-        if materialize_draft_relations(root, doc_id=doc_id):
-            latest_gen = get_generation_id(root)
-            if latest_gen is not None:
-                new_gen = latest_gen
 
     return {
         "generation_id": new_gen,

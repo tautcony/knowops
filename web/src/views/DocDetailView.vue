@@ -325,14 +325,22 @@
               </n-tab-pane>
 
               <n-tab-pane name="relations" :tab="`关联图谱 (${totalRelationsCount})`">
+                <n-alert
+                  v-if="doc.relations_status === 'projection_pending'"
+                  type="warning"
+                  :show-icon="true"
+                  style="margin-bottom: 10px"
+                >
+                  图谱投影尚未就绪（projection_pending），当前不展示关联。请运行 <code>kb-cli index</code> 完成投影刷新。
+                </n-alert>
                 <div class="side-section" style="border-top: 0; margin-top: 0; padding-top: 0">
                   <div class="side-section__head">
                     <span class="side-section__title">Outgoing 关联 ({{ outgoingRelations.length }})</span>
                     <n-space size="small" align="center">
-                      <span class="side-muted">显示已驳回</span>
+                      <span class="side-muted">显示已排除</span>
                       <n-switch :value="includeRejected" size="small" :loading="relationsLoading" @update:value="reloadRelationVisibility" />
                     </n-space>
-                    <n-button size="tiny" secondary type="primary" @click="openInGraph">在全局图谱中查看</n-button>
+                    <n-button size="tiny" secondary type="primary" @click="openInGraph()">在全局图谱中查看</n-button>
                   </div>
                   <div v-if="outgoingRelations.length === 0" class="side-empty">暂无文档级 Outgoing 关联</div>
                   <div v-for="r in visibleOutgoing" :key="`${r.target_doc_id}-${r.relation_type}`" class="rel-card">
@@ -344,21 +352,35 @@
                         </button>
                       </div>
                       <div class="rel-card__ops">
-                        <n-button v-if="r.status === 'draft' && r.effective_state !== 'rejected' && r.edge_id" size="tiny" type="primary" text :disabled="!doc.allow_draft_unlock" @click="confirmRelation(r)">审阅</n-button>
-                        <n-button v-if="!r.readonly" size="tiny" type="error" text @click="removeRelation(r.target_doc_id, r.relation_type)">删除</n-button>
+                        <n-button
+                          v-if="r.origin === 'codegraph' && (r.edge_ids?.length || 0) > 1"
+                          size="tiny"
+                          type="primary"
+                          text
+                          @click="openInGraph('code')"
+                        >
+                          在图谱中逐条管理 ({{ r.edge_ids.length }})
+                        </n-button>
+                        <n-button
+                          v-else-if="r.effective_state !== 'rejected' && r.edge_id"
+                          size="tiny"
+                          type="error"
+                          text
+                          @click="removeRelation(r, 'out')"
+                        >
+                          删除
+                        </n-button>
                       </div>
                     </div>
                     <div class="rel-card__badges">
                       <n-tag size="tiny" type="info">{{ r.relation_type }}</n-tag>
-                      <n-tag v-if="r.status === 'draft'" size="tiny" type="warning">draft</n-tag>
-                      <n-tag v-else-if="r.status === 'confirmed'" size="tiny" type="success">已审阅</n-tag>
-                      <n-tag v-if="r.effective_state === 'rejected'" size="tiny" type="error">已驳回</n-tag>
+                      <n-tag v-if="r.effective_state === 'rejected'" size="tiny" type="error">已排除</n-tag>
                       <n-tag v-if="r.origin === 'codegraph'" size="tiny" type="success">CodeGraph</n-tag>
                       <n-tag v-else-if="r.origin === 'markdown'" size="tiny">正文链接</n-tag>
                       <span class="rel-id">{{ r.target_doc_id }}</span>
                     </div>
                     <div v-if="r.note" class="rel-card__note">{{ r.note }}</div>
-                    <div v-if="r.effective_state === 'rejected' && r.reason" class="rel-card__note">驳回原因：{{ r.reason }}</div>
+                    <div v-if="r.effective_state === 'rejected' && r.reason" class="rel-card__note">排除原因：{{ r.reason }}</div>
                   </div>
                   <button
                     v-if="outgoingRelations.length > 6"
@@ -383,18 +405,36 @@
                           {{ docTitle(r.source_doc_id) }}
                         </button>
                       </div>
+                      <div class="rel-card__ops">
+                        <n-button
+                          v-if="r.origin === 'codegraph' && (r.edge_ids?.length || 0) > 1"
+                          size="tiny"
+                          type="primary"
+                          text
+                          @click="openInGraph('code')"
+                        >
+                          在图谱中逐条管理 ({{ r.edge_ids.length }})
+                        </n-button>
+                        <n-button
+                          v-else-if="r.effective_state !== 'rejected' && r.edge_id"
+                          size="tiny"
+                          type="error"
+                          text
+                          @click="removeRelation(r, 'in')"
+                        >
+                          删除
+                        </n-button>
+                      </div>
                     </div>
                     <div class="rel-card__badges">
                       <n-tag size="tiny" type="success">{{ r.relation_type }}</n-tag>
-                      <n-tag v-if="r.status === 'draft'" size="tiny" type="warning">draft</n-tag>
-                      <n-tag v-else-if="r.status === 'confirmed'" size="tiny" type="success">已审阅</n-tag>
-                      <n-tag v-if="r.effective_state === 'rejected'" size="tiny" type="error">已驳回</n-tag>
+                      <n-tag v-if="r.effective_state === 'rejected'" size="tiny" type="error">已排除</n-tag>
                       <n-tag v-if="r.origin === 'codegraph'" size="tiny" type="info">CodeGraph</n-tag>
                       <n-tag v-else-if="r.origin === 'markdown'" size="tiny">正文链接</n-tag>
                       <span class="rel-id">{{ r.source_doc_id }}</span>
                     </div>
                     <div v-if="r.note" class="rel-card__note">{{ r.note }}</div>
-                    <div v-if="r.effective_state === 'rejected' && r.reason" class="rel-card__note">驳回原因：{{ r.reason }}</div>
+                    <div v-if="r.effective_state === 'rejected' && r.reason" class="rel-card__note">排除原因：{{ r.reason }}</div>
                   </div>
                   <button
                     v-if="incomingRelations.length > 6"
@@ -690,8 +730,10 @@ const relationTypeOptions = [
   'supersedes',
 ].map((v) => ({ label: v, value: v }))
 
-function openInGraph(): void {
-  router.push({ name: 'graph', query: { focus: `doc:${docId.value}` } })
+function openInGraph(scope?: string): void {
+  const query: Record<string, string> = { focus: `doc:${docId.value}` }
+  if (scope) query.scope = scope
+  router.push({ name: 'graph', query })
 }
 
 function edgeStatusType(status: string): 'success' | 'info' | 'default' {  if (status === 'resolved') return 'success'
@@ -1221,7 +1263,7 @@ async function handleRelationConflict(e: any, action: string): Promise<boolean> 
   return true
 }
 
-async function addRelation(targetId?: string, relType?: string, note?: string, action: 'add' | 'edit' | 'confirm' = 'add') {
+async function addRelation(targetId?: string, relType?: string, note?: string, action: 'add' | 'edit' = 'add') {
   const tid = targetId || newRelTarget.value
   const rtype = relType || newRelType.value
   const rnote = note !== undefined ? note : newRelNote.value.trim()
@@ -1238,7 +1280,7 @@ async function addRelation(targetId?: string, relType?: string, note?: string, a
         action: existing ? (action === 'add' ? 'edit' : action) : 'add',
         expected_revision: doc.value.meta.governance.revision,
         note: rnote || null,
-        reason: action === 'confirm' ? 'Confirmed suggested relationship' : existing ? 'Updated editorial relationship' : 'Added editorial relationship',
+        reason: existing ? 'Updated editorial relationship' : 'Added editorial relationship',
       }),
     })
     if (typeof res.revision === 'number') doc.value.meta.governance.revision = res.revision
@@ -1260,25 +1302,28 @@ async function adoptSuggestion(s: any) {
   await addRelation(s.target_doc_id, s.suggested_type, s.reason)
 }
 
-async function confirmRelation(r: any) {
-  await addRelation(r.target_doc_id, r.relation_type, r.note || undefined, 'confirm')
-}
-
-async function removeRelation(targetDocId: string, relationType: string) {
+async function removeRelation(r: any, direction: 'out' | 'in' = 'out') {
   try {
+    const expectedRevision = direction === 'in'
+      ? r.source_revision
+      : doc.value.meta.governance.revision
+    const payload: Record<string, unknown> = {
+      edge_id: r.edge_id,
+      predicate: r.relation_type,
+      action: 'delete',
+      reason: 'Removed relationship',
+    }
+    if (typeof expectedRevision === 'number') {
+      payload.expected_revision = expectedRevision
+    }
     const res = await apiFetch<{ revision?: number | null }>('/api/knowledge/edges', {
       method: 'POST',
-      body: JSON.stringify({
-        source_doc_id: docId.value,
-        target_doc_id: targetDocId,
-        predicate: relationType,
-        action: 'withdraw',
-        expected_revision: doc.value.meta.governance.revision,
-        reason: 'Removed editorial relationship',
-      }),
+      body: JSON.stringify(payload),
     })
-    if (typeof res.revision === 'number') doc.value.meta.governance.revision = res.revision
-    message.success('已删除元数据关联')
+    if (direction === 'out' && typeof res.revision === 'number') {
+      doc.value.meta.governance.revision = res.revision
+    }
+    message.success('已删除关联')
     await refreshAfterRelationChange()
   } catch (e: any) {
     if (await handleRelationConflict(e, '删除关联')) return

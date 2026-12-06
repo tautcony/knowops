@@ -7,7 +7,6 @@ from collections import Counter
 from pathlib import Path
 
 from kb_cli.core.doc_utils import sha256_text
-from kb_cli.core.redact import redact_text
 from kb_cli.parsers.base import BaseParser, clamp_summary
 from kb_cli.parsers.models import ParsedUnit, ParserContext
 
@@ -21,12 +20,12 @@ class LogPatternParser(BaseParser):
 
     name = "log_pattern"
     supported_extensions = (".log", ".out", ".err", ".txt", ".md")
+    extension_languages = {".log": "text", ".out": "text", ".err": "text", ".txt": "text"}
 
     def parse(self, raw_path: Path, context: ParserContext) -> list[ParsedUnit]:
         raw_text = raw_path.read_text(encoding="utf-8", errors="replace")
-        redacted, redactions = redact_text(raw_text)
         title = raw_path.stem.replace("_", " ").replace("-", " ").strip() or raw_path.name
-        lines = redacted.splitlines()
+        lines = raw_text.splitlines()
 
         level_counts: Counter[str] = Counter()
         error_lines: list[str] = []
@@ -38,8 +37,8 @@ class LogPatternParser(BaseParser):
                 if lvl in ("FATAL", "ERROR", "WARN", "WARNING") and len(error_lines) < 30:
                     error_lines.append(ln)
 
-        error_codes = list(dict.fromkeys(_ERROR_CODE_RE.findall(redacted)))
-        exceptions = list(dict.fromkeys(_EXCEPTION_RE.findall(redacted)))
+        error_codes = list(dict.fromkeys(_ERROR_CODE_RE.findall(raw_text)))
+        exceptions = list(dict.fromkeys(_EXCEPTION_RE.findall(raw_text)))
         entities = list(dict.fromkeys(error_codes + exceptions))[:40]
 
         md_lines = [
@@ -66,10 +65,10 @@ class LogPatternParser(BaseParser):
                 sub_key=None,
                 title=title[:180],
                 summary=summary,
-                markdown_body="\n".join(md_lines),
+                content="\n".join(md_lines),
                 content_hash=sha256_text(raw_text),
+                content_kind="markdown",
                 tags=[context.category, context.scenario, "log"],
                 entities=entities,
-                extra={"redacted_count": redactions},
             )
         ]

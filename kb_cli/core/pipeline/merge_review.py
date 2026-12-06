@@ -10,14 +10,25 @@ from typing import Any
 
 from kb_cli.core.doc_utils import find_doc_dir, utc_now_iso
 from kb_cli.core.envelope import EXIT_ERROR, KBError
+from kb_cli.core.io_utils import atomic_write_json
 from kb_cli.core.search.index import run_index
 from kb_cli.core.pipeline.sources import load_sync_state, save_sync_state
 
 
-def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+def _mark_doc_done_in_source(src_state: dict[str, Any], doc_id: str) -> None:
+    now = utc_now_iso()
+    for frec in (src_state.get("files") or {}).values():
+        units = frec.get("units") or {}
+        for urec in units.values():
+            if urec.get("doc_id") == doc_id:
+                urec["status"] = "done"
+                urec["updated_at"] = now
+        if frec.get("doc_id") == doc_id or (
+            units and all(u.get("status") in ("done", "deleted") for u in units.values())
+        ):
+            if frec.get("status") == "pending_merge" or frec.get("doc_id") == doc_id:
+                frec["status"] = "done"
+                frec["updated_at"] = now
 
 
 def merge_doc(
@@ -77,6 +88,8 @@ def merge_doc(
     if accept_proposed:
         if "curated" in current_meta:
             proposed_meta["curated"] = current_meta["curated"]
+        if "relations" in current_meta:
+            proposed_meta["relations"] = current_meta["relations"]
         # LLM-derived tags are owned by the extraction pipeline; an upstream document
         # replacement (e.g. new commit) must not silently drop them.
         for key in ("llm_tags", "llm_tag_details"):
@@ -89,7 +102,7 @@ def merge_doc(
 
         md_tmp = ddir / "doc.md.tmp"
         md_tmp.write_text(proposed_md, encoding="utf-8")
-        _atomic_write_json(meta_path, proposed_meta)
+        atomic_write_json(meta_path, proposed_meta)
         os.replace(md_tmp, md_path)
 
         if prop_md_path.is_file():
@@ -99,10 +112,7 @@ def merge_doc(
 
         state = load_sync_state(root)
         for src_state in (state.get("sources") or {}).values():
-            for item in (src_state.get("items") or {}).values():
-                if item.get("doc_id") == doc_id:
-                    item["status"] = "done"
-                    item["updated_at"] = utc_now_iso()
+            _mark_doc_done_in_source(src_state, doc_id)
         save_sync_state(root, state)
         run_index(root, rebuild=False)
 
@@ -118,7 +128,7 @@ def merge_doc(
     sid = (current_meta.get("source") or {}).get("source_id")
 
     current_meta["governance"]["revision"] = new_rev
-    _atomic_write_json(meta_path, current_meta)
+    atomic_write_json(meta_path, current_meta)
 
     if prop_md_path.is_file():
         prop_md_path.unlink()
@@ -130,10 +140,7 @@ def merge_doc(
         src_state = state["sources"][sid]
         if skey and prop_hash:
             src_state.setdefault("ignored_hashes", {})[skey] = prop_hash
-        for item in (src_state.get("items") or {}).values():
-            if item.get("doc_id") == doc_id:
-                item["status"] = "done"
-                item["updated_at"] = utc_now_iso()
+        _mark_doc_done_in_source(src_state, doc_id)
     save_sync_state(root, state)
     run_index(root, rebuild=False)
 
@@ -193,7 +200,7 @@ def review_doc(
         curated["notes"] = note
 
     gov["revision"] = int(gov.get("revision", 1)) + 1
-    _atomic_write_json(meta_path, meta)
+    atomic_write_json(meta_path, meta)
     run_index(root, rebuild=False)
 
     return {

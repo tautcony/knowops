@@ -12,6 +12,7 @@ from typing import Any
 from kb_cli import __version__
 from kb_cli.core.config import load_taxonomy
 from kb_cli.core.doc_utils import doc_dir, find_doc_dir, sha256_text, staging_dir, utc_now_iso
+from kb_cli.core.io_utils import atomic_write_json, atomic_write_text
 from kb_cli.core.pipeline.sources import load_sync_state, save_sync_state
 from kb_cli.core.pipeline.validate import validate_docs
 from kb_cli.core.tags import (
@@ -87,13 +88,6 @@ def extract_sections(md_text: str) -> list[dict[str, Any]]:
     return sections
 
 
-def _atomic_write_text(target: Path, content: str) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(target.name + ".tmp")
-    tmp.write_text(content, encoding="utf-8")
-    os.replace(tmp, target)
-
-
 def _build_meta_dict(
     payload: dict[str, Any],
     md_text: str,
@@ -160,7 +154,7 @@ def _build_meta_dict(
 
     old_gov = (existing_meta or {}).get("governance") or {}
     old_status = old_gov.get("status", "draft")
-    if payload.get("reactivate") and old_status == "deprecated":
+    if old_status == "deprecated" and payload.get("reactivate"):
         old_status = "draft"
     old_rev = int(old_gov.get("revision", 0))
     old_lock = bool(old_gov.get("lock_human_edits", False))
@@ -225,12 +219,16 @@ def apply_meta_items(
     result: dict[str, Any] = {"updated": updated_docs, "proposed": proposed_docs}
 
     if doc_ids is None and staging_root == default_staging_root:
-        failed_ids = {
-            item.get("doc_id")
-            for src_state in state["sources"].values()
-            for item in (src_state.get("items") or {}).values()
-            if item.get("status") == "failed"
-        }
+        failed_ids: set[str] = set()
+        for src_state in state["sources"].values():
+            for frec in (src_state.get("files") or {}).values():
+                units = frec.get("units") or {}
+                if units:
+                    for urec in units.values():
+                        if urec.get("status") == "failed" and urec.get("doc_id"):
+                            failed_ids.add(urec["doc_id"])
+                elif frec.get("status") == "failed" and frec.get("doc_id"):
+                    failed_ids.add(frec["doc_id"])
     else:
         failed_ids = set()
 
@@ -242,7 +240,7 @@ def apply_meta_items(
             meta["sections"] = extract_sections(md_text)
             if validate:
                 result["validation"] = validate_docs(root, doc_id=doc_id, strict=True, candidates={doc_id: (meta, md_text)})
-            _atomic_write_text(ddir / "doc.meta.json", json.dumps(meta, ensure_ascii=False, indent=2))
+            atomic_write_text(ddir / "doc.meta.json", json.dumps(meta, ensure_ascii=False, indent=2))
             updated_docs.append(doc_id)
             return result
 
@@ -250,12 +248,16 @@ def apply_meta_items(
     if doc_id:
         target_ids = {doc_id}
     elif changed and doc_ids is None:
-        target_ids = {
-            item["doc_id"]
-            for src_state in state["sources"].values()
-            for item in (src_state.get("items") or {}).values()
-            if item.get("status") in ("pending", "committing")
-        }
+        target_ids = set()
+        for src_state in state["sources"].values():
+            for frec in (src_state.get("files") or {}).values():
+                units = frec.get("units") or {}
+                if units:
+                    for urec in units.values():
+                        if urec.get("status") in ("pending", "committing") and urec.get("doc_id"):
+                            target_ids.add(urec["doc_id"])
+                elif frec.get("status") in ("pending", "committing") and frec.get("doc_id"):
+                    target_ids.add(frec["doc_id"])
 
     prepared: list[tuple[Path, Path, dict[str, Any], str, dict[str, Any] | None]] = []
     staged_dirs = sorted(staging_root.iterdir()) if staging_root.is_dir() else []
@@ -308,10 +310,10 @@ def apply_meta_items(
         meta_path = ddir / "doc.meta.json"
         md_path = ddir / "doc.md"
         if locked_meta is not None:
-            _atomic_write_text(ddir / "doc.md.proposed", md_text)
-            _atomic_write_text(ddir / "doc.meta.proposed.json", json.dumps(new_meta, ensure_ascii=False, indent=2))
+            atomic_write_text(ddir / "doc.md.proposed", md_text)
+            atomic_write_text(ddir / "doc.meta.proposed.json", json.dumps(new_meta, ensure_ascii=False, indent=2))
             locked_meta["governance"]["revision"] = new_meta["governance"]["revision"]
-            _atomic_write_text(meta_path, json.dumps(locked_meta, ensure_ascii=False, indent=2))
+            atomic_write_text(meta_path, json.dumps(locked_meta, ensure_ascii=False, indent=2))
             proposed_docs.append(did)
             continue
 
@@ -321,11 +323,16 @@ def apply_meta_items(
         md_tmp.write_text(md_text, encoding="utf-8")
 
         if mark_committing:
+            now = utc_now_iso()
             for src_state in state["sources"].values():
-                for item in (src_state.get("items") or {}).values():
-                    if item.get("doc_id") == did:
-                        item["status"] = "committing"
-                        item["updated_at"] = utc_now_iso()
+                for frec in (src_state.get("files") or {}).values():
+                    for urec in (frec.get("units") or {}).values():
+                        if urec.get("doc_id") == did:
+                            urec["status"] = "committing"
+                            urec["updated_at"] = now
+                    if frec.get("doc_id") == did:
+                        frec["status"] = "committing"
+                        frec["updated_at"] = now
             save_sync_state(root, state)
 
         os.replace(meta_tmp, meta_path)
