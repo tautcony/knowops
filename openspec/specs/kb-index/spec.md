@@ -52,3 +52,90 @@ The index SHALL project cited reference dependencies and base fingerprints from 
 #### Scenario: A full rebuild encounters documents in a different order
 - **WHEN** the index is rebuilt with the dependent document processed before its cited reference
 - **THEN** the exported extraction state matches the result of incremental indexing over the same committed documents
+
+### Requirement: Relationship review decisions are shared knowledge-base data
+The system SHALL persist current edge review decisions at `kb/edge-reviews.json` and SHALL migrate a valid legacy `.kb-cli/edge-reviews.json` under the exclusive workspace lock when indexing or a review write first needs the shared store. The canonical file SHALL take precedence when both paths exist.
+
+#### Scenario: First index migrates a valid legacy file
+- **GIVEN** a valid legacy decision file exists and `kb/edge-reviews.json` does not
+- **WHEN** an index run starts under the exclusive workspace lock
+- **THEN** the canonical file is written atomically with the same decisions, and a later rebuild preserves them
+
+#### Scenario: First review write migrates a valid legacy file
+- **GIVEN** a valid legacy decision file exists and the canonical file does not
+- **WHEN** a review or rejection is written under the exclusive workspace lock
+- **THEN** the existing decisions are present in the canonical file before the new decision is applied
+
+#### Scenario: Canonical file wins when both paths exist
+- **GIVEN** both files exist with different valid decisions
+- **WHEN** the index or review API reads the decisions
+- **THEN** it uses the canonical decisions and leaves the legacy file unchanged
+
+#### Scenario: Corrupt legacy file is not migrated
+- **GIVEN** the canonical file is absent and the legacy file is corrupt
+- **WHEN** indexing reads review decisions or a review write is attempted
+- **THEN** the legacy bytes are preserved, no canonical decision file is written from them, and the existing corruption warning or write error is reported
+
+#### Scenario: Corrupt canonical file remains authoritative
+- **GIVEN** the canonical file exists but is corrupt, with or without a legacy file
+- **WHEN** a review write is attempted
+- **THEN** the write fails with `EDGE_REVIEWS_CORRUPT`, preserves the canonical bytes, and does not replace them with legacy decisions
+
+#### Scenario: Canonical review file is tracked by default
+- **WHEN** a newly initialized workspace checks `kb/edge-reviews.json` against the generated ignore rules
+- **THEN** the path is not ignored
+
+### Requirement: Index Links in Committed Markdown
+The index SHALL create a directed `references` relation when a Markdown inline or reference link in the committed base document uniquely identifies another active indexed document. It SHALL resolve relative and source-root paths within the same source and application paths of the form `/docs/<doc_id>` by document ID, ignoring query strings and fragments.
+
+#### Scenario: A document links to one target more than once
+- **GIVEN** document A contains inline and reference-style links to document B, including a link with a section fragment
+- **WHEN** the index refreshes
+- **THEN** one outgoing `references` edge from A to B appears in the document details, graph, and CLI expansion
+- **AND** the same edge appears as an incoming reference for B
+- **AND** the Web APIs identify the edge as originating from Markdown and expose it as read-only
+
+#### Scenario: Links without a unique document target
+- **WHEN** the Markdown contains external URLs, unresolved or ambiguous destinations, same-document links, images, or links inside code
+- **THEN** these constructs produce no edge
+
+#### Scenario: A target arrives or becomes unavailable
+- **GIVEN** document A links to a source file that is not indexed yet
+- **WHEN** only the target document is subsequently indexed
+- **THEN** A's link becomes an edge
+- **WHEN** the target document is removed or deprecated, or A removes the link
+- **THEN** the link-derived edge disappears
+- **AND** a full rebuild produces the same relationships for the resulting committed documents
+
+#### Scenario: A matching metadata relationship already exists
+- **GIVEN** document A has a metadata `references` relation to B and a matching body link
+- **WHEN** the index refreshes
+- **THEN** the metadata relation takes precedence and appears once
+- **AND** removing the metadata relation exposes the body-link edge if the link still exists
+
+### Requirement: A schema migration announces the pending graph projection
+
+Migration SHALL mark an unbuilt graph projection pending. Until indexing completes, graph queries SHALL return `GRAPH_PROJECTION_PENDING` with `kb-cli index` as the remedy. Document details SHALL use stored relationships and review decisions; relationship writes SHALL complete projection first.
+
+#### Scenario: An upgraded workspace is read before it is reindexed
+
+- **GIVEN** an index built by an earlier version that contains a confirmed relationship
+- **WHEN** `GET /api/docs/{doc_id}` is called before `kb-cli index`
+- **THEN** the relationship is reported as `confirmed`
+- **AND** `kb-cli graph doc:<doc_id>` fails with `GRAPH_PROJECTION_PENDING` and a message that names `kb-cli index`
+
+#### Scenario: A relationship is deleted before the workspace is reindexed
+
+- **WHEN** the confirmed relationship is withdrawn through `POST /api/knowledge/edges` before `kb-cli index`
+- **THEN** the request succeeds and document details no longer report the relationship
+
+#### Scenario: Reindexing clears the pending state
+
+- **WHEN** `kb-cli index` runs
+- **THEN** graph queries return the projected edges and no longer report `GRAPH_PROJECTION_PENDING`
+
+#### Scenario: An index that was migrated by an earlier build is recognised
+
+- **GIVEN** an index whose graph tables exist but are empty while stored relationships exist, and that carries no projection state
+- **WHEN** a graph query runs
+- **THEN** it reports `GRAPH_PROJECTION_PENDING` until the next index run
