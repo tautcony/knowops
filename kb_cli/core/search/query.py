@@ -828,18 +828,24 @@ def expand_doc(
 
         explicit: list[dict[str, Any]] = []
         visited = {doc_id}
+        seen_edges: set[str] = set()
         frontier = [doc_id]
 
-        def append_relation(row: Any, *, edge_direction: str, source_id: str, target_id: str) -> bool:
+        def append_relation(row: Any, *, edge_direction: str, source_id: str, target_id: str, hop_num: int, origin_doc_id: str) -> bool:
             edge_id = str(row["edge_id"])
+            if edge_id in seen_edges:
+                return False
             edge_meta = json.loads(row["edge_json"])
             review_state = str(row["graph_review_state"])
             effective_state = str(row["graph_effective_state"])
             if effective_state == "rejected" and not include_rejected:
                 return False
+            seen_edges.add(edge_id)
             origins = canonicalize_origins(edge_meta.get("origins") or [])
             peer_id = target_id if edge_direction == "out" else source_id
             item = {
+                "hop": hop_num,
+                "from_doc_id": origin_doc_id,
                 "direction": edge_direction,
                 "relation_type": row["relation_type"],
                 "relation_origin": origins[0] if origins else "metadata",
@@ -864,7 +870,7 @@ def expand_doc(
                 next_frontier.append(peer_id)
             return True
 
-        for _ in range(max(1, depth)):
+        for hop_idx in range(1, max(1, depth) + 1):
             next_frontier: list[str] = []
             for cur_id in frontier:
                 cur_node = f"doc:{cur_id}"
@@ -892,7 +898,7 @@ def expand_doc(
                     if not include_deprecated:
                         out_stmt = out_stmt.where(DocsMeta.status != "deprecated")
                     for r in session.execute(out_stmt).mappings().all():
-                        append_relation(r, edge_direction="out", source_id=cur_id, target_id=str(r["target_doc_id"]))
+                        append_relation(r, edge_direction="out", source_id=cur_id, target_id=str(r["target_doc_id"]), hop_num=hop_idx, origin_doc_id=cur_id)
 
                 if direction in ("both", "in"):
                     in_stmt = (
@@ -918,7 +924,7 @@ def expand_doc(
                     if not include_deprecated:
                         in_stmt = in_stmt.where(DocsMeta.status != "deprecated")
                     for r in session.execute(in_stmt).mappings().all():
-                        append_relation(r, edge_direction="in", source_id=str(r["target_doc_id"]), target_id=str(cur_id))
+                        append_relation(r, edge_direction="in", source_id=str(r["target_doc_id"]), target_id=str(cur_id), hop_num=hop_idx, origin_doc_id=cur_id)
             frontier = next_frontier
             if not frontier:
                 break

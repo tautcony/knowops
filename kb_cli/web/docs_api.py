@@ -47,6 +47,7 @@ from kb_cli.core.pipeline.meta import extract_sections
 from kb_cli.core.pipeline.runner import run_pipeline
 from kb_cli.core.search.query import (
     _matching_symbols,
+    expand_doc,
     fetch_doc,
     query_docs_meta,
     resolve_tag_params,
@@ -917,6 +918,52 @@ def api_get_doc_raw(request: Request, doc_id: str, lines: str | None = None) -> 
     with workspace_lock(root):
         data, gen_id = fetch_doc(root, doc_id=doc_id, file="raw", lines=lines)
     return {"ok": True, "generation_id": gen_id, **data}
+
+
+@router.get("/docs/{doc_id}/fetch")
+def api_fetch_doc(
+    request: Request,
+    doc_id: str,
+    file: str = "doc.md",
+    section: str | None = None,
+    lines: str | None = None,
+    with_meta: bool = False,
+) -> dict[str, Any]:
+    root = _root(request)
+    with workspace_lock(root):
+        data, gen_id = fetch_doc(
+            root,
+            doc_id=doc_id,
+            file=file,
+            section=section or None,
+            lines=lines or None,
+            with_meta=with_meta,
+        )
+    return {"ok": True, "generation_id": gen_id, "degraded_sources": compute_degraded_sources(root), **data}
+
+
+@router.get("/docs/{doc_id}/expand")
+def api_expand_doc(
+    request: Request,
+    doc_id: str,
+    depth: int = Query(1, ge=1, le=3),
+    direction: str = Query("both", pattern="^(both|out|in)$"),
+    include_entity_candidates: bool = False,
+    include_rejected: bool = False,
+    include_deprecated: bool = False,
+) -> dict[str, Any]:
+    root = _root(request)
+    with workspace_lock(root):
+        data, gen_id = expand_doc(
+            root,
+            doc_id=doc_id,
+            depth=depth,
+            direction=direction,
+            include_entity_candidates=include_entity_candidates,
+            include_rejected=include_rejected,
+            include_deprecated=include_deprecated,
+        )
+    return {"ok": True, "generation_id": gen_id, "degraded_sources": compute_degraded_sources(root), **data}
 
 
 @router.get("/docs/{doc_id}/assets/{asset_path:path}")

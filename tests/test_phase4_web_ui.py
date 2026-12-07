@@ -2028,3 +2028,28 @@ def test_web_builtin_worker_preserves_kb_error_on_sync_chunk_failure(
         assert detail["status"] == "failed"
         assert "Validation failed with 3 violation(s)." in (detail["error"] or "")
         assert (detail.get("result") or {}).get("error_code") == "VALIDATION_FAILED"
+
+
+def test_web_search_fetch_and_expand_chain_apis(tmp_path: Path) -> None:
+    ws, doc_id = _setup_workspace(tmp_path)
+    with TestClient(create_app(ws)) as client:
+        search_res = client.get("/api/search", params={"q": "Expense", "include_symbols": "true"})
+        assert search_res.status_code == 200
+        hits = search_res.json()["hits"]
+        assert any(h["doc_id"] == doc_id for h in hits)
+
+        fetch_res = client.get(f"/api/docs/{doc_id}/fetch", params={"file": "doc.md", "lines": "1-5"})
+        assert fetch_res.status_code == 200
+        fetch_payload = fetch_res.json()
+        assert fetch_payload["ok"] is True
+        assert fetch_payload["file"] == "doc.md"
+        assert fetch_payload["start_line"] == 1
+        assert fetch_payload["end_line"] >= 1
+        assert "Expense Spec" in fetch_payload["content"]
+
+        expand_res = client.get(f"/api/docs/{doc_id}/expand", params={"depth": 1, "direction": "both"})
+        assert expand_res.status_code == 200
+        expand_payload = expand_res.json()
+        assert expand_payload["doc_id"] == doc_id
+        assert isinstance(expand_payload["explicit_relations"], list)
+        assert isinstance(expand_payload["shared_entity_candidates"], list)
