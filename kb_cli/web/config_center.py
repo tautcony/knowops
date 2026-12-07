@@ -79,7 +79,13 @@ def _merge_commented_map(
     for k, v in patch.items():
         next_path = (*_path, str(k))
         if isinstance(v, dict) and isinstance(target.get(k), CommentedMap):
-            if next_path == ("extraction", "profiles"):
+            if next_path in (
+                ("extraction", "profiles"),
+                ("database",),
+                ("tag_taxonomy",),
+                ("tag_aliases",),
+                ("tag_presets",),
+            ):
                 _replace_commented_map(target[k], v)
             else:
                 _merge_commented_map(target[k], v, _path=next_path)
@@ -118,6 +124,27 @@ _VALUE_CODE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 _TAG_TIERS = ("controlled", "semi", "open")
 
 
+def _controlled_tag_error(tag: str, proposed_plain: dict[str, Any]) -> str | None:
+    """Return an error message if *tag* uses a controlled namespace with an undeclared value."""
+    tag_taxonomy = proposed_plain.get("tag_taxonomy")
+    if not isinstance(tag_taxonomy, dict) or ":" not in tag:
+        return None
+    ns, val = tag.strip().split(":", 1)
+    ns_cfg = tag_taxonomy.get(ns)
+    if not isinstance(ns_cfg, dict) or ns_cfg.get("tier") != "controlled":
+        return None
+    raw_values = ns_cfg.get("values")
+    if isinstance(raw_values, dict):
+        allowed = {str(k) for k in raw_values.keys()}
+    elif isinstance(raw_values, list):
+        allowed = {str(v) for v in raw_values}
+    else:
+        allowed = set()
+    if val not in allowed:
+        return f"Tag '{tag}' uses controlled namespace '{ns}', but '{val}' is not declared in tag_taxonomy.{ns}.values."
+    return None
+
+
 def _validate_tag_sections(
     proposed_plain: dict[str, Any],
 ) -> tuple[list[dict[str, str]], list[str]]:
@@ -154,25 +181,30 @@ def _validate_tag_sections(
                             }
                         )
 
+    known = {tag for _ns, tag, _label in iter_known_tags(proposed_plain)}
     aliases = proposed_plain.get("tag_aliases")
     if aliases is not None:
         if not isinstance(aliases, dict):
             errors.append({"field": "tag_aliases", "message": "tag_aliases must be a mapping of alias -> tag."})
         else:
-            known = {tag for _ns, tag, _label in iter_known_tags(proposed_plain)}
             for alias, target in aliases.items():
                 if not str(alias).strip():
                     errors.append({"field": "tag_aliases", "message": "Alias keys must be non-empty."})
                     continue
-                if not is_valid_tag(str(target).strip()):
+                target_str = str(target).strip()
+                if not is_valid_tag(target_str):
                     errors.append(
                         {
                             "field": f"tag_aliases.{alias}",
                             "message": f"Alias target '{target}' must match <namespace>:<value> in lowercase.",
                         }
                     )
-                elif known and str(target).strip() not in known:
-                    warnings.append(f"Alias '{alias}' points to undeclared tag '{target}'.")
+                else:
+                    ctrl_err = _controlled_tag_error(target_str, proposed_plain)
+                    if ctrl_err:
+                        errors.append({"field": f"tag_aliases.{alias}", "message": ctrl_err})
+                    elif known and target_str not in known:
+                        warnings.append(f"Alias '{alias}' points to undeclared tag '{target}'.")
 
     presets = proposed_plain.get("tag_presets")
     if presets is not None:
@@ -192,13 +224,20 @@ def _validate_tag_sections(
                         errors.append({"field": f"{field}.{key}", "message": f"'{key}' must be a list of tag strings."})
                         continue
                     for tag in vals:
-                        if not is_valid_tag(tag.strip()):
+                        tag_str = tag.strip()
+                        if not is_valid_tag(tag_str):
                             errors.append(
                                 {
                                     "field": f"{field}.{key}",
                                     "message": f"Invalid tag '{tag}'; expected <namespace>:<value> in lowercase.",
                                 }
                             )
+                        else:
+                            ctrl_err = _controlled_tag_error(tag_str, proposed_plain)
+                            if ctrl_err:
+                                errors.append({"field": f"{field}.{key}", "message": ctrl_err})
+                            elif known and tag_str not in known:
+                                warnings.append(f"Preset '{name}' references undeclared tag '{tag}'.")
 
     return errors, warnings
 
@@ -296,6 +335,10 @@ def validate_config_draft(
         if chunk_size is not None:
             if not isinstance(chunk_size, int) or isinstance(chunk_size, bool) or chunk_size < 1 or chunk_size > 5000:
                 errors.append({"field": "pipeline.chunk_size", "message": "pipeline.chunk_size must be an integer between 1 and 5000."})
+        chunk_timeout = ((proposed_plain.get("pipeline") or {}).get("chunk_timeout_sec"))
+        if chunk_timeout is not None:
+            if isinstance(chunk_timeout, bool) or not isinstance(chunk_timeout, (int, float)) or chunk_timeout < 1:
+                errors.append({"field": "pipeline.chunk_timeout_sec", "message": "pipeline.chunk_timeout_sec must be >= 1."})
         enh = proposed_plain.get("extraction") or {}
         mode = (proposed_plain.get("search") or {}).get("default_tag_mode")
         if mode is not None and str(mode).strip().lower() not in ("all", "any"):
@@ -524,13 +567,23 @@ def validate_config_draft(
                             )
                         else:
                             for tag in default_tags:
-                                if not is_valid_tag(tag.strip()):
+                                tag_str = tag.strip()
+                                if not is_valid_tag(tag_str):
                                     errors.append(
                                         {
                                             "field": f"categories.{ck}.scenarios.{sk}.default_tags",
                                             "message": f"Invalid tag '{tag}'; expected <namespace>:<value> in lowercase.",
                                         }
                                     )
+                                else:
+                                    ctrl_err = _controlled_tag_error(tag_str, proposed_plain)
+                                    if ctrl_err:
+                                        errors.append(
+                                            {
+                                                "field": f"categories.{ck}.scenarios.{sk}.default_tags",
+                                                "message": ctrl_err,
+                                            }
+                                        )
             tag_errors, tag_warnings = _validate_tag_sections(proposed_plain)
             errors.extend(tag_errors)
             warnings.extend(tag_warnings)

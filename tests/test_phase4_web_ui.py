@@ -449,6 +449,57 @@ def test_config_center_optimistic_lock_cross_validation_and_comment_preservation
     assert "7777" not in (ws / "kb-cli.yaml").read_text(encoding="utf-8")
 
 
+def test_config_center_tag_inventory_replace_and_controlled_validation(tmp_path: Path) -> None:
+    ws, _ = _setup_workspace(tmp_path)
+    client = TestClient(create_app(ws))
+
+    tax_get = client.get("/api/config/taxonomy").json()
+    rev = tax_get["config_revision"]
+    tag_tax = json.loads(json.dumps(tax_get["data"]["tag_taxonomy"]))
+    aliases = json.loads(json.dumps(tax_get["data"]["tag_aliases"]))
+    presets = json.loads(json.dumps(tax_get["data"]["tag_presets"]))
+
+    # 1. Controlled namespace validation rejects undeclared values in aliases, presets, and default_tags
+    bad_aliases = dict(aliases, **{"bad_role": "role:nonexistent"})
+    val_alias = client.post(
+        "/api/config/taxonomy/validate",
+        json={"expected_config_revision": rev, "patch": {"tag_aliases": bad_aliases}},
+    ).json()
+    assert val_alias["valid"] is False
+    assert any("role:nonexistent" in e["message"] for e in val_alias["errors"])
+
+    bad_presets = json.loads(json.dumps(presets))
+    bad_presets["req"]["tags"] = ["role:nonexistent"]
+    val_preset = client.post(
+        "/api/config/taxonomy/validate",
+        json={"expected_config_revision": rev, "patch": {"tag_presets": bad_presets}},
+    ).json()
+    assert val_preset["valid"] is False
+    assert any("role:nonexistent" in e["message"] for e in val_preset["errors"])
+
+    # 2. Deleting entries in tag_taxonomy / tag_aliases / tag_presets removes them from disk YAML
+    tag_tax["tech"]["values"].pop("mq", None)
+    aliases.pop("运维视角", None)
+    presets.pop("ops", None)
+    patch_res = client.patch(
+        "/api/config/taxonomy",
+        json={
+            "expected_config_revision": rev,
+            "patch": {
+                "tag_taxonomy": tag_tax,
+                "tag_aliases": aliases,
+                "tag_presets": presets,
+            },
+        },
+    )
+    assert patch_res.status_code == 200
+    reloaded = client.get("/api/config/taxonomy").json()["data"]
+    assert "mq" not in reloaded["tag_taxonomy"]["tech"]["values"]
+    assert "运维视角" not in reloaded["tag_aliases"]
+    assert "ops" not in reloaded["tag_presets"]
+
+
+
 def test_frontend_xss_sanitization_and_mermaid_strict_config() -> None:
     repo_root = Path(__file__).resolve().parent.parent
     md_util = (repo_root / "web" / "src" / "utils" / "markdown.ts").read_text(encoding="utf-8")

@@ -115,6 +115,18 @@
                     />
                   </n-form-item>
                   <n-form-item>
+                    <template #label><FieldLabel label="默认标签" yaml-key="default_tags" /></template>
+                    <n-select
+                      v-model:value="scnVal.default_tags"
+                      multiple
+                      filterable
+                      tag
+                      clearable
+                      placeholder="选择或输入默认标签，如 role:dev"
+                      :options="knownTagSelectOptions"
+                    />
+                  </n-form-item>
+                  <n-form-item>
                     <template #label><FieldLabel label="格式解析规则" yaml-key="parsers" /></template>
                     <div style="width: 100%">
                       <div
@@ -144,6 +156,375 @@
                 </n-form>
               </n-card>
             </n-card>
+          </n-tab-pane>
+        </n-tabs>
+      </n-tab-pane>
+
+      <n-tab-pane name="tags" tab="Tag 清单">
+        <n-space justify="space-between" align="center" style="margin-bottom: 10px">
+          <span style="display: inline-flex; align-items: center; gap: 6px">
+            <span>文件：<code>{{ states.taxonomy?.file_path }}</code></span>
+            <n-tooltip trigger="hover" placement="right">
+              <template #trigger>
+                <span style="display: inline-flex; align-items: center; color: #9ca3af; cursor: help" tabindex="0">
+                  <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true">
+                    <path d="M8 1.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13ZM0 8a8 8 0 1 1 16 0A8 8 0 0 1 0 8Zm8-2.25a.75.75 0 0 1 .75.75v4.5a.75.75 0 0 1-1.5 0V6.5A.75.75 0 0 1 8 5.75Zm0-2.5a.875.875 0 1 1 0 1.75.875.875 0 0 1 0-1.75Z" />
+                  </svg>
+                </span>
+              </template>
+              <div style="max-width: 340px">
+                修改保存后立即影响查询目录与后续新建的提炼任务；不会自动修改存量文档，如需回刷存量文档标签请执行
+                <code>kb-cli tags retag</code>。
+              </div>
+            </n-tooltip>
+          </span>
+          <n-button size="small" type="primary" @click="validateAndPreview('taxonomy', buildTagConfigPatch())">
+            校验并预览 YAML Diff
+          </n-button>
+        </n-space>
+
+        <n-tabs v-model:value="activeTagSubTab" type="card" animated>
+          <n-tab-pane name="namespaces" tab="命名空间与枚举">
+            <div style="display: grid; grid-template-columns: 280px minmax(0, 1fr); gap: 14px; align-items: start">
+              <n-card size="small">
+                <template #header>
+                  <span style="display: inline-flex; align-items: center; gap: 6px">
+                    <span>命名空间</span>
+                    <n-tooltip trigger="hover" placement="right">
+                      <template #trigger>
+                        <span style="display: inline-flex; align-items: center; color: #9ca3af; cursor: help" tabindex="0">
+                          <svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor" aria-hidden="true">
+                            <path d="M8 1.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13ZM0 8a8 8 0 1 1 16 0A8 8 0 0 1 0 8Zm8-2.25a.75.75 0 0 1 .75.75v4.5a.75.75 0 0 1-1.5 0V6.5A.75.75 0 0 1 8 5.75Zm0-2.5a.875.875 0 1 1 0 1.75.875.875 0 0 1 0-1.75Z" />
+                          </svg>
+                        </span>
+                      </template>
+                      <div style="max-width: 320px">
+                        定义标签词典与管控级别：受控仅允许使用下列枚举值；半受控内置常用值但允许扩展；开放无需预枚举（未命中别名的无前缀词会自动归入
+                        <code>topic:</code>）。
+                      </div>
+                    </n-tooltip>
+                  </span>
+                </template>
+                <n-space vertical size="small">
+                  <div style="display: flex; gap: 6px">
+                    <n-input
+                      v-model:value="newTagNamespaceKey"
+                      size="small"
+                      placeholder="新命名空间 (如 security)"
+                      @keyup.enter="addTagNamespace"
+                    />
+                    <n-button size="small" @click="addTagNamespace">新增</n-button>
+                  </div>
+                  <n-list bordered clickable size="small">
+                    <n-list-item
+                      v-for="(nsCfg, nsKey) in tagTaxonomyDraft"
+                      :key="nsKey"
+                      :style="{
+                        background: activeTagNamespace === String(nsKey) ? 'rgba(24, 160, 88, 0.12)' : 'transparent',
+                        cursor: 'pointer',
+                      }"
+                      @click="activeTagNamespace = String(nsKey)"
+                    >
+                      <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px">
+                        <div style="min-width: 0">
+                          <div style="font-weight: 600; font-size: 13px">
+                            {{ nsCfg.label || nsKey }}
+                            <code style="font-weight: 400">{{ nsKey }}</code>
+                          </div>
+                          <div style="font-size: 11px; color: #6b7280">
+                            {{ tierLabel(nsCfg.tier) }} · {{ nsCfg.values?.length || 0 }} 个枚举
+                          </div>
+                        </div>
+                        <n-button size="tiny" type="error" text @click.stop="deleteTagNamespace(String(nsKey))">
+                          删除
+                        </n-button>
+                      </div>
+                    </n-list-item>
+                  </n-list>
+                </n-space>
+              </n-card>
+
+              <n-card v-if="activeTagNamespace && tagTaxonomyDraft[activeTagNamespace]" size="small">
+                <template #header>
+                  <n-space justify="space-between" align="center">
+                    <span>
+                      命名空间：<code>{{ activeTagNamespace }}</code>
+                    </span>
+                    <n-tag size="small" :type="tierTagType(tagTaxonomyDraft[activeTagNamespace].tier)">
+                      {{ tierLabel(tagTaxonomyDraft[activeTagNamespace].tier) }}
+                    </n-tag>
+                  </n-space>
+                </template>
+
+                <n-form label-placement="left" label-width="110" size="small" style="margin-bottom: 12px">
+                  <n-form-item label="显示名称">
+                    <n-input v-model:value="tagTaxonomyDraft[activeTagNamespace].label" placeholder="如 技术栈" style="max-width: 320px" />
+                  </n-form-item>
+                  <n-form-item label="管控级别">
+                    <n-select
+                      v-model:value="tagTaxonomyDraft[activeTagNamespace].tier"
+                      :options="tierSelectOptions"
+                      style="max-width: 320px"
+                    />
+                  </n-form-item>
+                  <n-form-item label="说明">
+                    <n-input v-model:value="tagTaxonomyDraft[activeTagNamespace].description" placeholder="命名空间用途说明" />
+                  </n-form-item>
+                </n-form>
+
+                <n-alert v-if="tagTaxonomyDraft[activeTagNamespace].tier === 'open'" type="info" style="margin-bottom: 10px">
+                  开放命名空间允许自由产生 <code>{{ activeTagNamespace }}:&lt;value&gt;</code>，无需预枚举全部值。
+                </n-alert>
+
+                <div style="font-weight: 600; font-size: 13px; margin-bottom: 8px">枚举值列表</div>
+                <div style="display: flex; gap: 8px; margin-bottom: 10px">
+                  <n-input
+                    v-model:value="newTagValueCode"
+                    size="small"
+                    placeholder="值 Key (小写，如 golang)"
+                    style="width: 180px"
+                    @keyup.enter="addTagValue"
+                  />
+                  <n-input
+                    v-model:value="newTagValueLabel"
+                    size="small"
+                    placeholder="显示名称 (可选，如 Go)"
+                    style="width: 200px"
+                    @keyup.enter="addTagValue"
+                  />
+                  <n-button size="small" @click="addTagValue">+ 新增枚举值</n-button>
+                </div>
+
+                <n-alert
+                  v-if="tagTaxonomyDraft[activeTagNamespace].values.length === 0"
+                  type="info"
+                  style="margin-bottom: 10px"
+                >
+                  当前命名空间下暂无枚举值。
+                </n-alert>
+
+                <n-table v-else size="small" :single-line="false">
+                  <thead>
+                    <tr>
+                      <th style="width: 160px">值 Key</th>
+                      <th style="width: 160px">显示名称</th>
+                      <th>说明</th>
+                      <th style="width: 88px; text-align: center">命中</th>
+                      <th style="width: 68px; text-align: center">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="(item, idx) in tagTaxonomyDraft[activeTagNamespace].values" :key="`${activeTagNamespace}-${idx}`">
+                      <td><n-input v-model:value="item.value" size="small" placeholder="value" /></td>
+                      <td><n-input v-model:value="item.label" size="small" placeholder="label" /></td>
+                      <td><n-input v-model:value="item.description" size="small" placeholder="description（可选）" /></td>
+                      <td style="text-align: center">
+                        <n-tag size="small" :bordered="false">
+                          {{ tagUsageCount(`${activeTagNamespace}:${item.value}`) }} 文档
+                        </n-tag>
+                      </td>
+                      <td style="text-align: center">
+                        <n-button size="tiny" quaternary type="error" @click="tagTaxonomyDraft[activeTagNamespace].values.splice(idx, 1)">
+                          删除
+                        </n-button>
+                      </td>
+                    </tr>
+                  </tbody>
+                </n-table>
+
+                <div v-if="undeclaredFacetTagsForActiveNs.length > 0" style="margin-top: 14px">
+                  <div style="font-size: 12px; color: #6b7280; margin-bottom: 6px">
+                    索引中已出现但未收录到该命名空间的 Tag（点击即可收录）：
+                  </div>
+                  <n-space size="small">
+                    <n-tag
+                      v-for="ft in undeclaredFacetTagsForActiveNs"
+                      :key="ft.tag"
+                      size="small"
+                      type="warning"
+                      style="cursor: pointer"
+                      @click="adoptFacetTag(activeTagNamespace, ft)"
+                    >
+                      + {{ ft.value }} ({{ ft.documents }})
+                    </n-tag>
+                  </n-space>
+                </div>
+              </n-card>
+              <n-alert v-else type="info">请在左侧选择或新增一个命名空间。</n-alert>
+            </div>
+          </n-tab-pane>
+
+          <n-tab-pane name="aliases" tab="别名映射">
+            <n-card size="small">
+              <template #header>
+                <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap">
+                  <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+                    <n-input
+                      v-model:value="newAliasKey"
+                      size="small"
+                      placeholder="别名 (如 鉴权 / auth)"
+                      style="width: 200px"
+                      @keyup.enter="addTagAlias"
+                    />
+                    <span style="color: #9ca3af">→</span>
+                    <n-select
+                      v-model:value="newAliasTarget"
+                      size="small"
+                      filterable
+                      tag
+                      placeholder="目标 Tag (如 req:business_rule)"
+                      :options="knownTagSelectOptions"
+                      style="width: 260px"
+                    />
+                    <n-button size="small" type="primary" secondary @click="addTagAlias">+ 新增别名</n-button>
+                  </div>
+                  <div style="display: flex; align-items: center; gap: 10px">
+                    <span style="display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: #6b7280; font-weight: 400">
+                      <span>共 {{ tagAliasesDraft.length }} 条</span>
+                      <n-tooltip trigger="hover" placement="left">
+                        <template #trigger>
+                          <span style="display: inline-flex; align-items: center; color: #9ca3af; cursor: help" tabindex="0">
+                            <svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor" aria-hidden="true">
+                              <path d="M8 1.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13ZM0 8a8 8 0 1 1 16 0A8 8 0 0 1 0 8Zm8-2.25a.75.75 0 0 1 .75.75v4.5a.75.75 0 0 1-1.5 0V6.5A.75.75 0 0 1 8 5.75Zm0-2.5a.875.875 0 1 1 0 1.75.875.875 0 0 1 0-1.75Z" />
+                            </svg>
+                          </span>
+                        </template>
+                        <div style="max-width: 320px">
+                          将口语、中文或简写（如 <code>运维</code>、<code>ops</code>）在入库打标与检索过滤时自动统一改写为规范的
+                          <code>&lt;命名空间&gt;:&lt;值&gt;</code>（如 <code>role:ops</code>）。未命中别名的无前缀词会被归入
+                          <code>topic:</code>。
+                        </div>
+                      </n-tooltip>
+                    </span>
+                    <n-input
+                      v-model:value="aliasFilter"
+                      size="small"
+                      clearable
+                      placeholder="过滤别名或目标 Tag..."
+                      style="width: 220px"
+                    />
+                  </div>
+                </div>
+              </template>
+
+              <n-alert v-if="groupedTagAliases.length === 0" type="info">
+                {{ tagAliasesDraft.length === 0 ? '当前尚未配置 Tag 别名映射。' : '没有匹配的别名记录。' }}
+              </n-alert>
+
+              <n-table v-else size="small" :single-line="false">
+                <thead>
+                  <tr>
+                    <th>匹配这些别名时自动转换（多对一）</th>
+                    <th style="width: 260px">映射后的规范 Tag</th>
+                    <th style="width: 190px">快速追加别名</th>
+                    <th style="width: 72px; text-align: center">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="group in groupedTagAliases" :key="group.target">
+                    <td>
+                      <n-space size="small">
+                        <n-tag
+                          v-for="entry in group.items"
+                          :key="`${group.target}-${entry.index}`"
+                          size="small"
+                          closable
+                          @close="tagAliasesDraft.splice(entry.index, 1)"
+                        >
+                          {{ entry.alias }}
+                        </n-tag>
+                      </n-space>
+                    </td>
+                    <td>
+                      <span style="display: inline-flex; align-items: center; gap: 8px">
+                        <span style="color: #9ca3af">→</span>
+                        <n-tag size="small" type="info" :bordered="false">
+                          {{ knownTagLabelMap[group.target] || group.target }}
+                        </n-tag>
+                      </span>
+                    </td>
+                    <td>
+                      <n-input
+                        v-model:value="inlineAliasInputs[group.target]"
+                        size="tiny"
+                        placeholder="输入新别名回车添加"
+                        @keyup.enter="addAliasToTarget(group.target)"
+                      />
+                    </td>
+                    <td style="text-align: center">
+                      <n-button size="tiny" quaternary type="error" @click="removeAliasGroup(group.target)">
+                        清空
+                      </n-button>
+                    </td>
+                  </tr>
+                </tbody>
+              </n-table>
+            </n-card>
+          </n-tab-pane>
+
+          <n-tab-pane name="presets" tab="视角预设">
+            <n-space align="center" style="margin-bottom: 10px">
+              <n-input v-model:value="newPresetKey" size="small" placeholder="预设 Key (如 security_audit)" style="width: 220px" />
+              <n-button size="small" @click="addTagPreset">+ 新增预设</n-button>
+              <n-tooltip trigger="hover" placement="right">
+                <template #trigger>
+                  <span style="display: inline-flex; align-items: center; color: #9ca3af; cursor: help" tabindex="0">
+                    <svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor" aria-hidden="true">
+                      <path d="M8 1.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13ZM0 8a8 8 0 1 1 16 0A8 8 0 0 1 0 8Zm8-2.25a.75.75 0 0 1 .75.75v4.5a.75.75 0 0 1-1.5 0V6.5A.75.75 0 0 1 8 5.75Zm0-2.5a.875.875 0 1 1 0 1.75.875.875 0 0 1 0-1.75Z" />
+                    </svg>
+                  </span>
+                </template>
+                <div style="max-width: 300px">
+                  仅用于检索与浏览时的快捷筛选组合（自动展开为「包含标签」与「排除标签」），不会写入文档。
+                </div>
+              </n-tooltip>
+            </n-space>
+            <n-alert v-if="Object.keys(tagPresetsDraft).length === 0" type="info">当前尚未配置视角预设。</n-alert>
+            <div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(460px, 1fr)); gap: 12px">
+              <n-card
+                v-for="(preset, pKey) in tagPresetsDraft"
+                :key="pKey"
+                size="small"
+                embedded
+              >
+                <template #header>
+                  <n-space justify="space-between" align="center">
+                    <span><strong>{{ preset.label || pKey }}</strong> (<code>{{ pKey }}</code>)</span>
+                    <n-button size="tiny" quaternary type="error" @click="deleteTagPreset(String(pKey))">删除预设</n-button>
+                  </n-space>
+                </template>
+                <n-form label-placement="left" label-width="90" size="small">
+                  <n-form-item label="显示名称">
+                    <n-input v-model:value="preset.label" placeholder="如 安全审计视角" />
+                  </n-form-item>
+                  <n-form-item label="说明">
+                    <n-input v-model:value="preset.description" placeholder="适用场景说明" />
+                  </n-form-item>
+                  <n-form-item label="包含标签">
+                    <n-select
+                      v-model:value="preset.tags"
+                      multiple
+                      filterable
+                      tag
+                      clearable
+                      placeholder="选择或输入包含标签"
+                      :options="knownTagSelectOptions"
+                    />
+                  </n-form-item>
+                  <n-form-item label="排除标签">
+                    <n-select
+                      v-model:value="preset.exclude_tags"
+                      multiple
+                      filterable
+                      tag
+                      clearable
+                      placeholder="选择或输入排除标签，如 stage:deprecated"
+                      :options="knownTagSelectOptions"
+                    />
+                  </n-form-item>
+                </n-form>
+              </n-card>
+            </div>
           </n-tab-pane>
         </n-tabs>
       </n-tab-pane>
@@ -291,22 +672,61 @@
       </n-tab-pane>
 
       <n-tab-pane name="runtime" tab="检索与 Web">
-        <n-space justify="space-between" align="center" style="margin-bottom: 10px">
+        <n-space justify="space-between" align="center" style="margin-bottom: 12px">
           <span>文件：<code>{{ states.workspace?.file_path }}</code></span>
-          <n-button size="small" type="primary" @click="validateAndPreview('workspace', runtimeDraft)">校验并预览 YAML Diff</n-button>
+          <n-button size="small" type="primary" @click="validateAndPreview('workspace', buildRuntimePatch())">校验并预览 YAML Diff</n-button>
         </n-space>
-        <n-form label-placement="left" label-width="160" size="small" style="max-width: 640px">
-          <n-h4>Web 服务</n-h4>
-          <n-form-item>
-            <template #label><FieldLabel label="默认端口" yaml-key="web.port" /></template>
-            <n-input-number v-model:value="runtimeDraft.web.port" :min="1" :max="65535" />
-          </n-form-item>
-          <n-h4>同步与流水线</n-h4>
-          <n-form-item>
-            <template #label><FieldLabel label="同步分块大小" yaml-key="pipeline.chunk_size" /></template>
-            <n-input-number v-model:value="runtimeDraft.pipeline.chunk_size" :min="1" :max="5000" />
-          </n-form-item>
-        </n-form>
+        <div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(460px, 1fr)); gap: 12px">
+          <n-card size="small" title="检索配置">
+            <n-form label-placement="left" label-width="140" size="small">
+              <n-form-item>
+                <template #label><FieldLabel label="默认标签匹配" yaml-key="search.default_tag_mode" /></template>
+                <n-select
+                  v-model:value="runtimeDraft.search.default_tag_mode"
+                  :options="[
+                    { label: 'all（需命中全部标签）', value: 'all' },
+                    { label: 'any（命中任一标签即可）', value: 'any' },
+                  ]"
+                />
+              </n-form-item>
+            </n-form>
+          </n-card>
+
+          <n-card size="small" title="Web 服务">
+            <n-form label-placement="left" label-width="140" size="small">
+              <n-form-item>
+                <template #label><FieldLabel label="默认端口" yaml-key="web.port" /></template>
+                <n-input-number v-model:value="runtimeDraft.web.port" :min="1" :max="65535" style="width: 100%" />
+              </n-form-item>
+            </n-form>
+          </n-card>
+
+          <n-card size="small" title="同步与流水线">
+            <n-form label-placement="left" label-width="140" size="small">
+              <n-form-item>
+                <template #label><FieldLabel label="同步分块大小" yaml-key="pipeline.chunk_size" /></template>
+                <n-input-number v-model:value="runtimeDraft.pipeline.chunk_size" :min="1" :max="5000" style="width: 100%" />
+              </n-form-item>
+              <n-form-item>
+                <template #label><FieldLabel label="分块超时（秒）" yaml-key="pipeline.chunk_timeout_sec" /></template>
+                <n-input-number v-model:value="runtimeDraft.pipeline.chunk_timeout_sec" :min="1" style="width: 100%" />
+              </n-form-item>
+            </n-form>
+          </n-card>
+
+          <n-card size="small" title="数据库">
+            <n-form label-placement="left" label-width="140" size="small">
+              <n-form-item>
+                <template #label><FieldLabel label="索引库 URL" yaml-key="database.index_url" /></template>
+                <n-input v-model:value="runtimeDraft.database.index_url" clearable placeholder="留空使用默认 kb/index/index.sqlite" />
+              </n-form-item>
+              <n-form-item>
+                <template #label><FieldLabel label="任务库 URL" yaml-key="database.jobs_url" /></template>
+                <n-input v-model:value="runtimeDraft.database.jobs_url" clearable placeholder="留空使用默认 .kb-cli/jobs.sqlite" />
+              </n-form-item>
+            </n-form>
+          </n-card>
+        </div>
       </n-tab-pane>
 
       <n-tab-pane name="skills" tab="提炼 Skills">
@@ -485,8 +905,10 @@ import {
   NSpace,
   NSwitch,
   NTabPane,
+  NTable,
   NTabs,
   NTag,
+  NTooltip,
   useMessage,
 } from 'naive-ui'
 import { apiFetch } from '../api/client'
@@ -509,9 +931,26 @@ const extractionDraft = reactive<{ max_concurrent_jobs: number; profiles: Record
   profiles: {},
 })
 const runtimeDraft = reactive<any>({
+  search: { default_tag_mode: 'all' },
   web: { port: 8765 },
-  pipeline: { chunk_size: 50 },
+  pipeline: { chunk_size: 50, chunk_timeout_sec: 1800 },
+  database: { index_url: '', jobs_url: '' },
 })
+
+function buildRuntimePatch() {
+  const db: Record<string, string> = {}
+  if (runtimeDraft.database.index_url?.trim()) db.index_url = runtimeDraft.database.index_url.trim()
+  if (runtimeDraft.database.jobs_url?.trim()) db.jobs_url = runtimeDraft.database.jobs_url.trim()
+  return {
+    search: { default_tag_mode: runtimeDraft.search.default_tag_mode || 'all' },
+    web: { port: runtimeDraft.web.port || 8765 },
+    pipeline: {
+      chunk_size: runtimeDraft.pipeline.chunk_size || 50,
+      chunk_timeout_sec: runtimeDraft.pipeline.chunk_timeout_sec || 1800,
+    },
+    database: db,
+  }
+}
 
 const profileSelectOptions = computed(() =>
   Object.keys(extractionDraft.profiles || {}).map((p) => ({ label: p, value: p })),
@@ -634,15 +1073,321 @@ const activeCategoryTab = ref(route.query.category !== undefined ? String(route.
 const newCategoryKey = ref('')
 const newScenarioKey = ref('')
 
+// Tag inventory drafts (rules/taxonomy.yaml -> tag_taxonomy / tag_aliases / tag_presets)
+const activeTagSubTab = ref('namespaces')
+const activeTagNamespace = ref('')
+const newTagNamespaceKey = ref('')
+const newTagValueCode = ref('')
+const newTagValueLabel = ref('')
+const newAliasKey = ref('')
+const newAliasTarget = ref<string | null>(null)
+const aliasFilter = ref('')
+const newPresetKey = ref('')
+const tagTaxonomyDraft = ref<Record<string, { label: string; description: string; tier: string; values: Array<{ value: string; label: string; description: string }> }>>({})
+const tagAliasesDraft = ref<Array<{ alias: string; target: string }>>([])
+const tagPresetsDraft = ref<Record<string, { label: string; description: string; tags: string[]; exclude_tags: string[] }>>({})
+const tagFacetsByNs = ref<Record<string, Array<{ tag: string; label: string; documents: number; symbols: number }>>>({})
+const inlineAliasInputs = reactive<Record<string, string>>({})
+
+const knownTagLabelMap = computed(() => {
+  const map: Record<string, string> = {}
+  for (const opt of knownTagSelectOptions.value) {
+    map[opt.value] = opt.label
+  }
+  return map
+})
+
+const groupedTagAliases = computed(() => {
+  const q = aliasFilter.value.trim().toLowerCase()
+  const groups = new Map<string, Array<{ alias: string; index: number }>>()
+  tagAliasesDraft.value.forEach((item, index) => {
+    const target = String(item.target || '').trim()
+    const alias = String(item.alias || '').trim()
+    if (!target || !alias) return
+    if (q && !alias.toLowerCase().includes(q) && !target.toLowerCase().includes(q)) return
+    if (!groups.has(target)) groups.set(target, [])
+    groups.get(target)!.push({ alias, index })
+  })
+  return Array.from(groups.entries()).map(([target, items]) => ({ target, items }))
+})
+
+function addAliasToTarget(target: string) {
+  const alias = (inlineAliasInputs[target] || '').trim()
+  if (!alias) return
+  if (tagAliasesDraft.value.some((r) => r.alias === alias)) {
+    message.warning(`别名 "${alias}" 已存在`)
+    return
+  }
+  tagAliasesDraft.value.push({ alias, target })
+  inlineAliasInputs[target] = ''
+}
+
+function removeAliasGroup(target: string) {
+  tagAliasesDraft.value = tagAliasesDraft.value.filter((r) => r.target !== target)
+}
+
+const tierSelectOptions = [
+  { label: '受控 (controlled)', value: 'controlled' },
+  { label: '半受控 (semi)', value: 'semi' },
+  { label: '开放 (open)', value: 'open' },
+]
+
+function tierLabel(tier: string) {
+  if (tier === 'controlled') return '受控'
+  if (tier === 'semi') return '半受控'
+  if (tier === 'open') return '开放'
+  return tier || '未指定'
+}
+
+function tierTagType(tier: string): 'error' | 'warning' | 'info' | 'default' {
+  if (tier === 'controlled') return 'info'
+  if (tier === 'semi') return 'warning'
+  if (tier === 'open') return 'default'
+  return 'default'
+}
+
+const knownTagSelectOptions = computed(() => {
+  const opts: Array<{ label: string; value: string }> = []
+  for (const [ns, cfg] of Object.entries(tagTaxonomyDraft.value || {})) {
+    for (const item of cfg.values || []) {
+      const val = String(item.value || '').trim()
+      if (!val) continue
+      const full = `${ns}:${val}`
+      const desc = item.label ? `${full} (${item.label})` : full
+      opts.push({ label: desc, value: full })
+    }
+  }
+  return opts
+})
+
+const tagUsageMap = computed(() => {
+  const map: Record<string, { documents: number; symbols: number }> = {}
+  for (const rows of Object.values(tagFacetsByNs.value || {})) {
+    for (const r of rows || []) {
+      map[r.tag] = { documents: r.documents || 0, symbols: r.symbols || 0 }
+    }
+  }
+  return map
+})
+
+function tagUsageCount(tag: string) {
+  return tagUsageMap.value[tag]?.documents ?? 0
+}
+
+const undeclaredFacetTagsForActiveNs = computed(() => {
+  const ns = activeTagNamespace.value
+  if (!ns) return []
+  const declared = new Set((tagTaxonomyDraft.value[ns]?.values || []).map((v) => v.value))
+  const rows = tagFacetsByNs.value[ns] || []
+  return rows
+    .map((r) => ({ ...r, value: r.tag.includes(':') ? r.tag.split(':', 2)[1] : r.tag }))
+    .filter((r) => r.value && !declared.has(r.value))
+})
+
+function addTagNamespace() {
+  const key = newTagNamespaceKey.value.trim().toLowerCase()
+  if (!key) {
+    message.warning('请输入命名空间 Key')
+    return
+  }
+  if (tagTaxonomyDraft.value[key]) {
+    message.warning(`命名空间 "${key}" 已存在`)
+    return
+  }
+  tagTaxonomyDraft.value[key] = {
+    label: key,
+    description: '',
+    tier: 'semi',
+    values: [],
+  }
+  activeTagNamespace.value = key
+  newTagNamespaceKey.value = ''
+}
+
+function deleteTagNamespace(nsKey: string) {
+  delete tagTaxonomyDraft.value[nsKey]
+  if (activeTagNamespace.value === nsKey) {
+    activeTagNamespace.value = Object.keys(tagTaxonomyDraft.value)[0] || ''
+  }
+}
+
+function addTagValue() {
+  const ns = activeTagNamespace.value
+  const cfg = tagTaxonomyDraft.value[ns]
+  if (!cfg) return
+  const val = newTagValueCode.value.trim().toLowerCase()
+  if (!val) {
+    message.warning('请输入枚举值 Key')
+    return
+  }
+  if (cfg.values.some((v) => v.value === val)) {
+    message.warning(`枚举值 "${ns}:${val}" 已存在`)
+    return
+  }
+  cfg.values.push({
+    value: val,
+    label: newTagValueLabel.value.trim() || val,
+    description: '',
+  })
+  newTagValueCode.value = ''
+  newTagValueLabel.value = ''
+}
+
+function adoptFacetTag(ns: string, ft: { value: string; label: string }) {
+  const cfg = tagTaxonomyDraft.value[ns]
+  if (!cfg) return
+  if (cfg.values.some((v) => v.value === ft.value)) return
+  cfg.values.push({
+    value: ft.value,
+    label: ft.label || ft.value,
+    description: '',
+  })
+}
+
+function addTagAlias() {
+  const alias = newAliasKey.value.trim()
+  const target = (newAliasTarget.value || '').trim()
+  if (!alias || !target) {
+    message.warning('请同时填写别名与目标 Tag')
+    return
+  }
+  if (tagAliasesDraft.value.some((r) => r.alias === alias)) {
+    message.warning(`别名 "${alias}" 已存在`)
+    return
+  }
+  tagAliasesDraft.value.unshift({ alias, target })
+  newAliasKey.value = ''
+  newAliasTarget.value = null
+}
+
+function addTagPreset() {
+  const key = newPresetKey.value.trim()
+  if (!key) {
+    message.warning('请输入预设 Key')
+    return
+  }
+  if (tagPresetsDraft.value[key]) {
+    message.warning(`预设 "${key}" 已存在`)
+    return
+  }
+  tagPresetsDraft.value[key] = {
+    label: key,
+    description: '',
+    tags: [],
+    exclude_tags: [],
+  }
+  newPresetKey.value = ''
+}
+
+function deleteTagPreset(key: string) {
+  delete tagPresetsDraft.value[key]
+}
+
+function buildTagConfigPatch() {
+  const tag_taxonomy: Record<string, any> = {}
+  for (const [ns, cfg] of Object.entries(tagTaxonomyDraft.value || {})) {
+    const values: Record<string, any> = {}
+    for (const item of cfg.values || []) {
+      const code = String(item.value || '').trim()
+      if (!code) continue
+      const entry: Record<string, any> = { label: item.label || code }
+      if (item.description?.trim()) entry.description = item.description.trim()
+      values[code] = entry
+    }
+    const nsOut: Record<string, any> = {
+      label: cfg.label || ns,
+      tier: cfg.tier || 'semi',
+      values,
+    }
+    if (cfg.description?.trim()) nsOut.description = cfg.description.trim()
+    tag_taxonomy[ns] = nsOut
+  }
+
+  const tag_aliases: Record<string, string> = {}
+  for (const row of tagAliasesDraft.value || []) {
+    const alias = String(row.alias || '').trim()
+    const target = String(row.target || '').trim()
+    if (alias && target) {
+      tag_aliases[alias] = target
+    }
+  }
+
+  const tag_presets: Record<string, any> = {}
+  for (const [key, preset] of Object.entries(tagPresetsDraft.value || {})) {
+    const out: Record<string, any> = {
+      label: preset.label || key,
+      tags: Array.isArray(preset.tags) ? preset.tags.filter(Boolean) : [],
+      exclude_tags: Array.isArray(preset.exclude_tags) ? preset.exclude_tags.filter(Boolean) : [],
+    }
+    if (preset.description?.trim()) out.description = preset.description.trim()
+    tag_presets[key] = out
+  }
+
+  return { tag_taxonomy, tag_aliases, tag_presets }
+}
+
 async function loadAllConfigs() {
   loading.value = true
   try {
-    const [ws, tax] = await Promise.all([
+    const [ws, tax, facets] = await Promise.all([
       apiFetch('/api/config/workspace'),
       apiFetch('/api/config/taxonomy'),
+      apiFetch('/api/tags/facets').catch(() => null),
     ])
     states.workspace = ws
     states.taxonomy = tax
+    tagFacetsByNs.value = facets?.namespaces || {}
+
+    const rawTagTax = tax.data?.tag_taxonomy || {}
+    const nextTagTax: typeof tagTaxonomyDraft.value = {}
+    for (const [ns, cfg] of Object.entries(rawTagTax)) {
+      const c = (cfg || {}) as Record<string, any>
+      const values: Array<{ value: string; label: string; description: string }> = []
+      if (Array.isArray(c.values)) {
+        for (const v of c.values) {
+          values.push({ value: String(v), label: String(v), description: '' })
+        }
+      } else if (c.values && typeof c.values === 'object') {
+        for (const [vk, vv] of Object.entries(c.values)) {
+          const meta = (vv || {}) as Record<string, any>
+          values.push({
+            value: vk,
+            label: meta.label || vk,
+            description: meta.description || '',
+          })
+        }
+      }
+      nextTagTax[ns] = {
+        label: c.label || ns,
+        description: c.description || '',
+        tier: c.tier || 'semi',
+        values,
+      }
+    }
+    tagTaxonomyDraft.value = nextTagTax
+    const nsKeys = Object.keys(nextTagTax)
+    if (!activeTagNamespace.value || !nextTagTax[activeTagNamespace.value]) {
+      activeTagNamespace.value = nsKeys[0] || ''
+    }
+
+    const rawAliases = tax.data?.tag_aliases || {}
+    tagAliasesDraft.value = Object.entries(rawAliases).map(([alias, target]) => ({
+      alias,
+      target: String(target || ''),
+    }))
+
+    const rawPresets = tax.data?.tag_presets || {}
+    const nextPresets: typeof tagPresetsDraft.value = {}
+    for (const [pk, pv] of Object.entries(rawPresets)) {
+      const p = (pv || {}) as Record<string, any>
+      nextPresets[pk] = {
+        label: p.label || pk,
+        description: p.description || '',
+        tags: Array.isArray(p.tags) ? [...p.tags] : [],
+        exclude_tags: Array.isArray(p.exclude_tags) ? [...p.exclude_tags] : [],
+      }
+    }
+    tagPresetsDraft.value = nextPresets
 
     const rawTax = JSON.parse(JSON.stringify(tax.data?.categories || {}))
     for (const ck of Object.keys(rawTax)) {
@@ -658,6 +1403,9 @@ async function loadAllConfigs() {
         }
         if (!Array.isArray(sv.default_source_types)) {
           sv.default_source_types = []
+        }
+        if (!Array.isArray(sv.default_tags)) {
+          sv.default_tags = []
         }
         cv.scenarios[sk] = sv
       }
@@ -692,8 +1440,13 @@ async function loadAllConfigs() {
       activeProfileTab.value = profileIds[0] || ''
     }
 
+    Object.assign(runtimeDraft.search, { default_tag_mode: 'all', ...(ws.data?.search || {}) })
     Object.assign(runtimeDraft.web, { port: 8765, ...(ws.data?.web || {}) })
-    Object.assign(runtimeDraft.pipeline, { chunk_size: 50, ...(ws.data?.pipeline || {}) })
+    Object.assign(runtimeDraft.pipeline, { chunk_size: 50, chunk_timeout_sec: 1800, ...(ws.data?.pipeline || {}) })
+    Object.assign(runtimeDraft.database, {
+      index_url: ws.data?.database?.index_url || '',
+      jobs_url: ws.data?.database?.jobs_url || '',
+    })
     configReady.value = true
     syncRouteQuery()
   } catch (e: any) {
@@ -748,6 +1501,7 @@ function addScenario(catKey: string) {
     codegraph_enabled: false,
     template: '',
     default_source_types: [],
+    default_tags: [],
     extraction_profile: null,
   }
   newScenarioKey.value = ''
@@ -792,6 +1546,9 @@ function buildCleanTaxonomy() {
       }
       if (!Array.isArray(sv.default_source_types) || sv.default_source_types.length === 0) {
         delete sv.default_source_types
+      }
+      if (!Array.isArray(sv.default_tags) || sv.default_tags.length === 0) {
+        delete sv.default_tags
       }
       cleanScenarios[sk] = sv
     }

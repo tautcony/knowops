@@ -128,8 +128,10 @@
         content-style="flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 10px"
       >
         <template #header>
-          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
-            <span>{{ activeDocId ? `文档详情：${activeDocId}` : '内容与关联' }}</span>
+          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0">
+            <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%">
+              {{ activeDocId ? `文档详情：${activeDocId}` : '内容与关联' }}
+            </span>
             <n-button
               v-if="activeDocId"
               size="tiny"
@@ -346,9 +348,12 @@ const numberedLines = computed(() => {
 
 async function loadCategories() {
   try {
-    const res = await apiFetch('/api/config/taxonomy')
+    const res = await apiFetch('/api/catalog?page_size=1')
     const cats = res?.taxonomy?.categories || {}
-    categoryOptions.value = Object.keys(cats).map((k) => ({ label: k, value: k }))
+    categoryOptions.value = Object.entries(cats).map(([k, v]: [string, any]) => ({
+      label: v?.label ? `${v.label} (${k})` : k,
+      value: k,
+    }))
   } catch {
     categoryOptions.value = []
   }
