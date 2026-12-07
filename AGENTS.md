@@ -219,3 +219,27 @@ npm --prefix web run build                # 仅在改了 web/ 时
   否则会踩 `-wal`/`-shm` 冲突；统一走事务提交。
 - **`.rgignore`** 排除了 `kb_cli/web/static/` 与 `kb/`；如果你用 `rg` 做代码搜索，记得
   `rg -uu` 才能看到被忽略的构建产物。
+
+<!-- CODEGRAPH_START -->
+## CodeGraph
+
+In repositories indexed by CodeGraph (a `.codegraph/` directory exists at the repo root), reach for it BEFORE grep/find or reading files when you need to understand or locate code:
+
+- **MCP tool** (when available): `codegraph_explore` answers most code questions in one call — the relevant symbols' verbatim source plus the call paths between them, including dynamic-dispatch hops grep can't follow. Name a file or symbol in the query to read its current line-numbered source. If it's listed but deferred, load it by name via tool search.
+- **Shell** (always works): `codegraph explore "<symbol names or question>"` prints the same output.
+
+If there is no `.codegraph/` directory, skip CodeGraph entirely — indexing is the user's decision.
+<!-- CODEGRAPH_END -->
+
+<!-- KB-CLI:START -->
+## Knowledge Base Query Instructions (`kb-cli`)
+
+When answering questions about this project's architecture, codebase, specs, operations, or troubleshooting:
+
+- **Use read-only `kb-cli` Agent skills** installed under `.agents/skills/`:
+  - `kb-analyze` (orchestrated progressive retrieval & 4-part evidence-backed answers)
+  - `kb-browse`, `kb-search`, `kb-ast`, `kb-fetch`, `kb-expand`
+- **MCP**: When the `kb-cli` MCP server is connected to this workspace, its tools can run the same read-only queries using the advertised parameters.
+- **Read-only boundary**: Only invoke read-only `kb-cli` commands (`browse`, `search`, `graph`, `ast`, `fetch`, `expand`, `tags list`, `tags facets`, `source status`).
+- **Forbidden**: Never read `kb/sources/archive/` or invoke write/governance commands (`init`, `sync`, `ingest`, `normalize`, `meta`, `index`, `merge`, `review`, `update`, `tags retag`, `extract`, `pipeline run`).
+<!-- KB-CLI:END -->

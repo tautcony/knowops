@@ -29,6 +29,30 @@ def _paths(windows: bool) -> tuple[Path, Path]:
     return root, bin_dir / "kb-cli"
 
 
+def standalone_launcher() -> Path | None:
+    """Find the active launcher for the current standalone executable."""
+    if not getattr(sys, "frozen", False):
+        return None
+    _, launcher = _paths(sys.platform == "win32")
+    if launcher.is_file() and launcher.samefile(sys.executable):
+        return launcher
+    # Custom install destinations may no longer be set in the environment.
+    on_path = shutil.which("kb-cli")
+    if on_path and Path(on_path).samefile(sys.executable):
+        return Path(on_path).absolute()
+    invoked = Path(sys.argv[0]).absolute()
+    if invoked.is_symlink() and invoked.samefile(sys.executable):
+        return invoked
+    return None
+
+
+def standalone_command_path() -> Path | None:
+    """Return the offline install destination when running an extracted executable."""
+    if getattr(sys, "frozen", False) and standalone_launcher() is None:
+        return _paths(sys.platform == "win32")[1]
+    return None
+
+
 def _installed_path(launcher: Path, versions: Path, windows: bool) -> Path | None:
     if not launcher.exists() and not launcher.is_symlink():
         return None

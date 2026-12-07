@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 from pathlib import Path
 from typing import Any
@@ -98,12 +99,13 @@ def sync_agents_md(root: Path, *, skills_dir: str = DEFAULT_SKILLS_DIR) -> str:
         return "created"
 
     content = agents_path.read_text(encoding="utf-8")
-    start_idx = content.find(AGENTS_START)
-    end_idx = content.find(AGENTS_END)
-
-    if start_idx != -1 and end_idx != -1 and end_idx > start_idx:
-        end_pos = end_idx + len(AGENTS_END)
-        new_content = content[:start_idx] + block + content[end_pos:]
+    managed = re.search(
+        rf"^{re.escape(AGENTS_START)}$.*?^{re.escape(AGENTS_END)}$",
+        content,
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    if managed:
+        new_content = content[:managed.start()] + block + content[managed.end():]
         if new_content == content:
             return "unchanged"
         agents_path.write_text(new_content, encoding="utf-8")

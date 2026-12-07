@@ -10,6 +10,8 @@ from typing import Any, Callable
 import typer
 
 from kb_cli import __version__
+from kb_cli.core import agent_profiles
+from kb_cli.core.agent_install import InstallScope, install_project_agents
 from kb_cli.core.search.code_ast import query_ast
 from kb_cli.core.config import init_workspace, require_workspace
 from kb_cli.core.extraction.queue import (
@@ -164,14 +166,55 @@ def _run_command(
         )
 
 
-@app.command("install", epilog="Use KB_CLI_INSTALL_DIR to set the install directory and KB_CLI_BIN_DIR on macOS or Linux.")
+@app.command("install")
 def cmd_install(
+    ctx: typer.Context,
+    agents: list[str] | None = typer.Option(
+        None,
+        "--agent",
+        metavar="|".join(agent_profiles.AGENT_PROFILES),
+        help="Agent to configure. Repeat to select multiple.",
+    ),
+    scope: InstallScope | None = typer.Option(None, "--scope", help="Configure this project or all projects."),
+    install_cli: bool | None = typer.Option(
+        None, "--install-cli/--no-install-cli", help="Place the extracted executable in the command directory.",
+    ),
+    root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
+    json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
+) -> None:
+    """Set up read-only skills and MCP for Agents."""
+    root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
+
+    def _exec() -> tuple[dict[str, Any], str]:
+        interactive = not json_mode and sys.stdin.isatty() and sys.stdout.isatty()
+        if not interactive:
+            if not agents:
+                choices = ", ".join(agent_profiles.AGENT_PROFILES)
+                raise KBError("AGENT_SELECTION_REQUIRED", f"Select Agents with --agent: {choices}.")
+            return install_project_agents(root, agents, scope=scope or InstallScope.PROJECT, install_cli=bool(install_cli))
+
+        from kb_cli.core.agent_install_tui import run_install_wizard
+
+        result = run_install_wizard(root.resolve(), agents, scope, install_cli)
+        if result is None:
+            raise typer.Exit()
+        return result
+
+    _run_command(command_name="install", json_mode=json_mode, fn=_exec)
+
+
+@app.command(
+    "_install-binary",
+    hidden=True,
+    epilog="Use KB_CLI_INSTALL_DIR to set the install directory and KB_CLI_BIN_DIR on macOS or Linux.",
+)
+def cmd_install_binary(
     ctx: typer.Context,
     check: bool = typer.Option(False, "--check", help="Show the installed and bundled versions."),
     uninstall: bool = typer.Option(False, "--uninstall", help="Remove the active installation."),
 ) -> None:
     """Install the extracted standalone executable."""
-    _, json_mode = _resolve_ctx(ctx, None, None)
+    _, json_mode = _resolve_ctx(ctx, None, False)
     _run_command(command_name="install", json_mode=json_mode, fn=lambda: install_standalone(check=check, uninstall=uninstall))
 
 
@@ -1300,11 +1343,14 @@ def cmd_graph(
 
 
 @app.command("mcp")
-def cmd_mcp(ctx: typer.Context) -> None:
+def cmd_mcp(
+    ctx: typer.Context,
+    from_cwd: bool = typer.Option(False, "--from-cwd", help="Bind to the Agent's working directory at startup."),
+) -> None:
     """Serve read-only workspace queries over MCP stdio."""
     root, _ = _resolve_ctx(ctx, None, False)
     try:
-        ws = require_workspace(root)
+        ws = Path.cwd().resolve() if from_cwd else require_workspace(root)
         try:
             from kb_cli.mcp_server import serve_mcp
         except ModuleNotFoundError as exc:

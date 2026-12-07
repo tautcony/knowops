@@ -126,28 +126,15 @@ kb-cli extract worker --server SERVER_ADDRESS
 
 ## 8. Agent 集成
 
-### 只读查询技能
+运行 `kb-cli install`，用方向键和空格选择 Codex、Pi 或 iCode，再选仅当前工程或所有工程。直接从离线包运行时，向导也可放置独立可执行文件。
 
-`kb-cli init` 安装工作区查询技能，`kb-cli skills update` 更新技能。
-
-```text
-kb-analyze → kb-browse → kb-search / kb-ast → kb-fetch → kb-expand → 带引用的结论
+```bash
+kb-cli install --agent codex --agent pi --agent icode
 ```
 
-### 本地只读 MCP
+脚本可重复传入 `--agent`，用 `--scope global` 配置所有工程。Codex 和 Pi 的工程配置需信任工程后加载，iCode 按提示启用 Agent profile。
 
-离线包内置 MCP。使用 `mcpServers` 的宿主可按下列结构配置，将路径换成实际的 CLI 与工作区路径。
-
-```json
-{
-  "mcpServers": {
-    "kb-cli": {
-      "command": "/absolute/path/to/kb-cli",
-      "args": ["--root", "/absolute/path/to/workspace", "mcp"]
-    }
-  }
-}
-```
+用 `kb-cli skills update` 更新查询技能。离线包内置 MCP，Python 包可用 `pip install 'kb-cli[mcp]'` 安装。
 
 ### 文档知识提炼
 

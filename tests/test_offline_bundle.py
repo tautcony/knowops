@@ -12,6 +12,7 @@ from urllib.error import URLError
 from urllib.request import urlopen
 
 import pytest
+import tomlkit
 
 
 def test_single_executable_offline_bundle(tmp_path: Path) -> None:
@@ -45,7 +46,10 @@ def test_single_executable_offline_bundle(tmp_path: Path) -> None:
         assert result.returncode == 0, result.stdout + result.stderr
         return result.stdout
 
-    assert "File-First Knowledge Base CLI" in run("--help")
+    help_text = run("--help")
+    assert "File-First Knowledge Base CLI" in help_text
+    assert "_install-binary" not in help_text
+    assert "Install the extracted standalone executable" not in help_text
     version = Path(archive).name.removeprefix("kb-cli-").split("-", 1)[0]
     assert run("--version").strip() == version
 
@@ -80,7 +84,11 @@ def test_single_executable_offline_bundle(tmp_path: Path) -> None:
     assert active and Path(active).samefile(launcher)
     extracted = executable
     executable = launcher
-    run("init")
+    run("install", "--agent", "codex")
+    connection = tomlkit.parse((workspace / ".codex" / "config.toml").read_text(encoding="utf-8"))
+    connection = connection["mcp_servers"]["kb-cli"]
+    assert Path(connection["command"]) == launcher
+    assert (workspace / ".agents" / "skills" / "kb-search" / "SKILL.md").is_file()
     run("source", "add", "--id", "docs", "--type", "local_dir", "--path", source,
         "--category", "product_doc", "--scenario", "requirement_spec")
     run("pipeline", "run", "--source", "docs")
@@ -94,7 +102,7 @@ def test_single_executable_offline_bundle(tmp_path: Path) -> None:
 
     async def check_mcp() -> None:
         server = StdioServerParameters(
-            command=str(executable), args=["--root", str(workspace), "mcp"], cwd=workspace, env=env,
+            command=connection["command"], args=connection["args"], cwd=workspace, env=env,
         )
         with anyio.fail_after(60):
             async with stdio_client(server) as streams, ClientSession(*streams) as client:

@@ -58,7 +58,9 @@
 
 ### 2.3 只读 MCP 通道
 
-除 `SKILL.md` 外，同一组只读查询可通过 `kb-cli --root <workspace> mcp` 以 MCP 工具形式暴露给宿主（需要安装 `mcp` 可选依赖）。工具名为 `kb_` 加命令路径（`kb_browse`、`kb_search`、`kb_codegraph`、`kb_fetch`、`kb_expand`、`kb_tags_list`、`kb_tags_facets`、`kb_source_status`），参数从 CLI 声明生成，返回同一份 JSON 信封。MCP 通道与 Skill 共用相同的只读边界，不提供治理写入能力。
+工程维护者可用 `kb-cli install` 为 Codex、Pi 或 iCode 接入查询技能和本地 MCP。
+
+同一组只读查询由 `kb-cli --root <workspace> mcp` 提供。工具名为 `kb_` 加命令路径（如 `kb_browse`、`kb_search`、`kb_ast`），参数从 CLI 声明生成，返回同一份 JSON 信封。MCP 与 Skill 共用只读边界。
 
 ---
 

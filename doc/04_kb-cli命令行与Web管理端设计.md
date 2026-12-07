@@ -18,7 +18,7 @@
 
 ```text
 kb-cli [--root <workspace_path>] [--json] [--version]
-├── install [--check | --uninstall]                           # 安装或管理离线可执行文件
+├── install [--agent NAME] [--scope project|global] [--install-cli] [--root PATH] [--json]
 ├── init [--dir <path>] [--skills-dir <rel>] [--no-skills]     # 初始化目录骨架、.gitignore、kb-cli.yaml、Schema、模板与默认配置
 ├── skills update [--skills-dir <rel>]                        # 更新只读查询技能与 AGENTS.md 的 kb-cli 管理区块
 ├── source
@@ -393,7 +393,9 @@ npm --prefix web run dev -- --open
 
 ### 4.4 本地只读 MCP（`kb-cli mcp`）
 
-`kb-cli --root <workspace> mcp` 通过 stdio 启动 MCP 服务，把只读命令 `browse`、`search`、`graph`、`codegraph`、`fetch`、`expand`、`tags list`、`tags facets`、`source status` 暴露为 `kb_*` 工具。工具名由命令路径拼接（如 `tags facets` → `kb_tags_facets`），参数 schema 从 Typer 命令声明生成，调用时以 `--json` 执行同一 CLI 并返回完整 JSON 信封；工具均标记 `readOnlyHint`。该命令依赖可选依赖 `mcp`（`pip install 'kb-cli[mcp]'` 或 `uv sync --extra mcp`），未安装时返回 `MCP_NOT_INSTALLED`。
+`kb-cli install` 可选择工程或用户范围。工程范围释放查询技能到 `.agents/skills/`，将 MCP 绑定工程，并写入所选宿主的工程配置。选择 iCode 会生成可放到用户 profile 目录的配置。用户范围释放技能到 `~/.agents/skills/`，写入宿主的用户配置，MCP 随宿主启动目录选取工作区。非交互调用须显式传入 `--agent`，范围默认为工程。
+
+`kb-cli --root <workspace> mcp` 通过 stdio 启动 MCP 服务，把只读命令 `browse`、`search`、`graph`、`ast`、`fetch`、`expand`、`tags list`、`tags facets`、`source status` 暴露为 `kb_*` 工具。工具名由命令路径拼接（如 `tags facets` → `kb_tags_facets`），参数 schema 从 Typer 命令声明生成，调用时以 `--json` 执行同一 CLI 并返回完整 JSON 信封；工具均标记 `readOnlyHint`。该命令依赖可选依赖 `mcp`（`pip install 'kb-cli[mcp]'` 或 `uv sync --extra mcp`），未安装时返回 `MCP_NOT_INSTALLED`。
 
 ### 4.5 模型定价与任务成本用量
 
