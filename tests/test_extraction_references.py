@@ -8,12 +8,14 @@ import sqlite3
 import stat
 from pathlib import Path
 
+import pytest
 import yaml
 from typer.testing import CliRunner
 
 from kb_cli.cli import app
 from kb_cli.core.config import init_workspace
 from kb_cli.core.db import index_db_file
+from kb_cli.core.envelope import KBError
 from kb_cli.core.extraction.queue import (
     cancel_job,
     claim_next_job,
@@ -26,7 +28,7 @@ from kb_cli.core.extraction.references import (
     PENDING_REFERENCE_DIR,
     REFERENCE_MODE_AUTO,
     REFERENCE_MODE_EXPLICIT,
-    REFERENCE_MODE_LEGACY,
+    cited_references,
     load_manifest,
     prepare_job_references,
     select_reference_docs,
@@ -258,7 +260,7 @@ def test_snapshot_reference_modes_and_prepare_stage(tmp_path: Path) -> None:
     assert web_manifest["reference_mode"] == REFERENCE_MODE_AUTO
     assert web_manifest["references_prepared"] is False
 
-    # 6. Legacy snapshots keep their existing inputs untouched.
+    # 6. Snapshots missing reference_mode or base_fingerprint are rejected (no legacy fallback).
     legacy_dir = tmp_path / "legacy-snapshot"
     (legacy_dir / "inputs").mkdir(parents=True)
     (legacy_dir / "inputs" / "primary.md").write_text("# legacy\n", encoding="utf-8")
@@ -266,13 +268,36 @@ def test_snapshot_reference_modes_and_prepare_stage(tmp_path: Path) -> None:
         json.dumps({"doc_id": "doc-legacy", "inputs": [{"input_id": "primary", "file": "inputs/primary.md"}]}),
         encoding="utf-8",
     )
-    legacy = prepare_job_references(
-        ws,
-        job={"job_id": "doc-legacy", "doc_id": "doc-legacy", "snapshot_dir": str(legacy_dir)},
-        lease_check=lambda: True,
+    with pytest.raises(KBError) as exc_mode:
+        prepare_job_references(
+            ws,
+            job={"job_id": "doc-legacy", "doc_id": "doc-legacy", "snapshot_dir": str(legacy_dir)},
+            lease_check=lambda: True,
+        )
+    assert exc_mode.value.code == "INVALID_SNAPSHOT_MANIFEST"
+
+    bad_ref_dir = tmp_path / "bad-ref-snapshot"
+    (bad_ref_dir / "inputs").mkdir(parents=True)
+    (bad_ref_dir / "inputs" / "manifest.json").write_text(
+        json.dumps(
+            {
+                "doc_id": "doc-primary",
+                "reference_mode": REFERENCE_MODE_EXPLICIT,
+                "inputs": [
+                    {"input_id": "primary", "file": "inputs/primary.md"},
+                    {"input_id": "ref_doc-design", "doc_id": "doc-design", "role": "reference", "file": "inputs/ref_doc-design.md"},
+                ],
+            }
+        ),
+        encoding="utf-8",
     )
-    assert legacy["mode"] == REFERENCE_MODE_LEGACY
-    assert legacy["prepared"] is False
+    with pytest.raises(KBError) as exc_fp:
+        cited_references(
+            ws,
+            bad_ref_dir,
+            {"items": [{"evidences": [{"input_id": "ref_doc-design"}]}]},
+        )
+    assert exc_fp.value.code == "MISSING_REFERENCE_FINGERPRINT"
 
 
 def test_prepare_tolerates_missing_index(tmp_path: Path) -> None:
@@ -458,8 +483,10 @@ def test_merge_paths_share_reference_check(tmp_path: Path) -> None:
     _invoke_json(ws, ["index"])
     mock_pi = _write_mock_pi(tmp_path / "mock_pi.py")
 
-    # 1. Human lock: reference unchanged, so the pending candidate merges through the CLI path.
-    _invoke_json(ws, ["review", "doc-primary", "--lock"])
+    # 1. Human body divergence: reference unchanged, so the pending candidate merges through the CLI path.
+    primary_md = _doc_dir(ws, "doc-primary") / "doc.md"
+    orig_primary_md = primary_md.read_text(encoding="utf-8")
+    primary_md.write_text("# Primary\n\nHuman edited: 接口返回 PAY-4021 错误。\n", encoding="utf-8")
     job = submit_job(ws, doc_id="doc-primary")
     assert process_one_job(ws, worker_id="w-merge", lease_sec=60, pi_bin=str(mock_pi))["status"] == "pending_merge"
     revision = _doc_meta(ws, "doc-primary")["governance"]["revision"]
@@ -473,10 +500,10 @@ def test_merge_paths_share_reference_check(tmp_path: Path) -> None:
     ]
 
     # 2. Web merge rejects a candidate whose cited reference changed after it was validated.
-    _invoke_json(ws, ["review", "doc-primary", "--unlock"])
+    primary_md.write_text(orig_primary_md, encoding="utf-8")
     stale_job = submit_job(ws, doc_id="doc-primary", rerun=True)
     assert process_one_job(ws, worker_id="w-merge-2", lease_sec=60, pi_bin=str(mock_pi))["status"] == "succeeded"
-    _invoke_json(ws, ["review", "doc-primary", "--lock"])
+    primary_md.write_text("# Primary\n\nHuman edited again: 接口返回 PAY-4021 错误。\n", encoding="utf-8")
     pending = submit_job(ws, doc_id="doc-primary", rerun=True)
     assert process_one_job(ws, worker_id="w-merge-3", lease_sec=60, pi_bin=str(mock_pi))["status"] == "pending_merge"
 
@@ -589,7 +616,7 @@ def test_end_to_end_code_job_auto_reference_and_reference_staleness(tmp_path: Pa
     assert repeated.get("reason") == "already_current"
 
 
-def test_mutual_extraction_propagation_without_ping_pong(tmp_path: Path) -> None:
+def test_mutual_extraction_and_base_only_staleness(tmp_path: Path) -> None:
     ws = tmp_path / "ws-mutual"
     _setup_workspace(ws)
     base = tmp_path / "src"
@@ -601,58 +628,57 @@ def test_mutual_extraction_propagation_without_ping_pong(tmp_path: Path) -> None
     for src, dst in (("doc-alpha", "doc-beta"), ("doc-beta", "doc-alpha")):
         ddir = _doc_dir(ws, src)
         meta = json.loads((ddir / "doc.meta.json").read_text(encoding="utf-8"))
-        meta["relations"] = [{"type": "references", "target_doc_id": dst, "status": "confirmed"}]
+        meta["relations"] = [{"type": "references", "target_doc_id": dst}]
         (ddir / "doc.meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     _invoke_json(ws, ["index"])
 
     mock_pi = _write_mock_pi(tmp_path / "mock_pi_mutual.py")
 
-    # 1. Extract Alpha first (Beta is not_processed yet)
+    # 1. Extract Alpha first (Beta is not_processed yet) -> canonical 7-key last_applied
     submit_job(ws, doc_id="doc-alpha")
     res_a1 = process_one_job(ws, worker_id="w-m1", lease_sec=60, pi_bin=str(mock_pi))
     assert res_a1 is not None and res_a1["status"] == "succeeded"
-    assert _doc_meta(ws, "doc-alpha")["extraction"]["last_applied"]["cascade_depth"] == 0
+    alpha_last = _doc_meta(ws, "doc-alpha")["extraction"]["last_applied"]
+    assert set(alpha_last.keys()) == {
+        "job_id",
+        "profile_id",
+        "profile_version",
+        "base_fingerprint",
+        "output_hash",
+        "applied_at",
+        "references",
+    }
 
-    # 2. Extract Beta second -> Beta gets cascade_depth=0, which must mark Alpha stale!
+    # 2. Extract Beta second -> Alpha remains current (no neighbor extraction propagation)
     submit_job(ws, doc_id="doc-beta")
     res_b1 = process_one_job(ws, worker_id="w-m2", lease_sec=60, pi_bin=str(mock_pi))
     assert res_b1 is not None and res_b1["status"] == "succeeded"
-    assert _doc_meta(ws, "doc-beta")["extraction"]["last_applied"]["cascade_depth"] == 0
 
     alpha_dir = _doc_dir(ws, "doc-alpha")
     assert compute_llm_processing_state(
         _doc_meta(ws, "doc-alpha"),
         (alpha_dir / "doc.md").read_text(encoding="utf-8"),
         doc_dir=alpha_dir,
-    ) == "stale"
-    assert _index_rows(ws, "SELECT llm_processing_state FROM docs_meta WHERE doc_id = 'doc-alpha'") == [("stale",)]
+    ) == "current"
+    assert _index_rows(ws, "SELECT llm_processing_state FROM docs_meta WHERE doc_id = 'doc-alpha'") == [("current",)]
 
-    # 3. Re-extract Alpha -> Alpha's snapshot includes Beta's extraction.md, gets cascade_depth=1
+    # 3. Re-extract Alpha -> Alpha's snapshot freezes ONLY Beta's base doc.md (no extraction.md)
     job_a2 = submit_job(ws, doc_id="doc-alpha", rerun=True)
     res_a2 = process_one_job(ws, worker_id="w-m3", lease_sec=60, pi_bin=str(mock_pi))
     assert res_a2 is not None and res_a2["status"] == "succeeded"
     ref_beta_file = Path(job_a2["snapshot_dir"]) / PENDING_REFERENCE_DIR / "ref_doc-beta.md"
     assert ref_beta_file.is_file()
-    assert "Agent 知识提炼" in ref_beta_file.read_text(encoding="utf-8")
-    assert _doc_meta(ws, "doc-alpha")["extraction"]["last_applied"]["cascade_depth"] == 1
+    assert "Agent 知识提炼" not in ref_beta_file.read_text(encoding="utf-8")
+    assert "Beta handles PAY-4021." in ref_beta_file.read_text(encoding="utf-8")
 
-    # Alpha is now current, AND Beta must remain current (no ping-pong loop!)
-    assert compute_llm_processing_state(
-        _doc_meta(ws, "doc-alpha"),
-        (alpha_dir / "doc.md").read_text(encoding="utf-8"),
-        doc_dir=alpha_dir,
-    ) == "current"
-    beta_dir = _doc_dir(ws, "doc-beta")
-    assert compute_llm_processing_state(
-        _doc_meta(ws, "doc-beta"),
-        (beta_dir / "doc.md").read_text(encoding="utf-8"),
-        doc_dir=beta_dir,
-    ) == "current"
-    assert _index_rows(ws, "SELECT llm_processing_state FROM docs_meta WHERE doc_id = 'doc-beta'") == [("current",)]
+    # 4. Updating Beta's base doc.md marks Alpha stale
+    _add_doc(ws, base, "doc-beta", "# Beta\n\nBeta handles PAY-4021 v2.\n")
+    run_index(ws, doc_id="doc-beta")
+    assert _index_rows(ws, "SELECT llm_processing_state FROM docs_meta WHERE doc_id = 'doc-alpha'") == [("stale",)]
 
 
-def test_draft_relations_do_not_mark_documents_stale(tmp_path: Path) -> None:
-    """Auto-inferred draft relations must not create false staleness; only confirmed ones propagate."""
+def test_unreferenced_relations_and_missing_canonical_keys_staleness(tmp_path: Path) -> None:
+    """Unreferenced relations do not trigger staleness; missing canonical keys mark stale."""
     from kb_cli.core.extraction.state import applied_references_stale
 
     ws = tmp_path / "ws"
@@ -662,32 +688,69 @@ def test_draft_relations_do_not_mark_documents_stale(tmp_path: Path) -> None:
     a_dir.mkdir(parents=True)
     b_dir.mkdir(parents=True)
 
+    (b_dir / "doc.md").write_text("# B\n", encoding="utf-8")
     (b_dir / "doc.meta.json").write_text(
-        json.dumps(
-            {
-                "doc_id": "doc-b",
-                "extraction": {
-                    "last_applied": {"applied_at": "2026-02-01T00:00:00Z", "output_hash": "sha256:b", "cascade_depth": 0}
-                },
-            }
-        ),
+        json.dumps({"doc_id": "doc-b", "category": "product_doc", "scenario": "tech_design", "source": {"content_hash": "sha256:b"}}),
         encoding="utf-8",
     )
 
     meta = {
         "doc_id": "doc-a",
-        "relations": [{"type": "references", "target_doc_id": "doc-b", "status": "draft"}],
-        "extraction": {"last_applied": {"applied_at": "2026-01-01T00:00:00Z", "output_hash": "sha256:a"}},
+        "category": "product_doc",
+        "scenario": "tech_design",
+        "source": {"content_hash": "sha256:a"},
+        "governance": {"revision": 1},
+        "relations": [{"type": "references", "target_doc_id": "doc-b"}],
+        "extraction": {"last_applied": {"applied_at": "2026-01-01T00:00:00Z", "base_content_hash": "sha256:a", "base_revision": 1}},
     }
+    (a_dir / "doc.md").write_text("# A\n", encoding="utf-8")
     (a_dir / "doc.meta.json").write_text(json.dumps(meta), encoding="utf-8")
     assert applied_references_stale(meta, a_dir) is False
+    # Missing canonical base_fingerprint / output_hash -> stale (no legacy 3-tier fallback).
+    assert compute_llm_processing_state(meta, "# A\n", extraction_md="## Ext\n", doc_dir=a_dir) == "stale"
 
-    confirmed = {
-        **meta,
-        "relations": [{"type": "references", "target_doc_id": "doc-b", "status": "confirmed"}],
-    }
-    (a_dir / "doc.meta.json").write_text(json.dumps(confirmed), encoding="utf-8")
-    assert applied_references_stale(confirmed, a_dir) is True
+
+def test_post_commit_index_failure_recovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Index failure after commit recovers via last_applied.job_id without re-running Agent or bumping revision."""
+    from kb_cli.core.extraction import publication as pub_mod
+
+    ws = tmp_path / "ws-recover"
+    _setup_workspace(ws)
+    base = tmp_path / "src"
+    base.mkdir()
+    _add_doc(ws, base, "doc-rec", "# Rec\n\nPAY-4021 recovery test.\n")
+    _invoke_json(ws, ["index"])
+
+    mock_pi = _write_mock_pi(tmp_path / "mock_pi_rec.py")
+    job = submit_job(ws, doc_id="doc-rec")
+
+    real_run_index = pub_mod.run_index
+    calls = {"n": 0}
+
+    def _flaky_index(root: Path, *, doc_id: str | None = None, rebuild: bool = False):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("simulated index lock failure")
+        return real_run_index(root, doc_id=doc_id, rebuild=rebuild)
+
+    monkeypatch.setattr(pub_mod, "run_index", _flaky_index)
+    res1 = process_one_job(ws, worker_id="w-r1", lease_sec=60, pi_bin=str(mock_pi))
+    assert res1 is not None and res1["status"] == "queued" and res1["phase"] == "index"
+
+    rev_after_commit = _doc_meta(ws, "doc-rec")["governance"]["revision"]
+
+    # Remove mock_pi so any Agent invocation would fail, make job immediately available, and recover.
+    mock_pi.unlink()
+    conn = sqlite3.connect(str(jobs_db_path(ws)))
+    try:
+        conn.execute("UPDATE extraction_jobs SET available_at = '2000-01-01T00:00:00Z' WHERE job_id = ?", (job["job_id"],))
+        conn.commit()
+    finally:
+        conn.close()
+    res2 = process_one_job(ws, worker_id="w-r2", lease_sec=60, pi_bin=str(mock_pi))
+    assert res2 is not None and res2["status"] == "succeeded"
+    assert _doc_meta(ws, "doc-rec")["governance"]["revision"] == rev_after_commit
+    assert get_job_status(ws, job["job_id"])["status"] == "succeeded"
 
 
 def _index_rows(ws: Path, sql: str) -> list[tuple]:
@@ -696,3 +759,92 @@ def _index_rows(ws: Path, sql: str) -> list[tuple]:
         return [tuple(r) for r in conn.execute(sql).fetchall()]
     finally:
         conn.close()
+
+
+def test_four_tier_selection_mentions_exclusion_and_degradation(tmp_path: Path) -> None:
+    ws = tmp_path / "ws-tiers"
+    _setup_workspace(ws)
+    base = tmp_path / "src"
+    base.mkdir()
+
+    _add_doc(ws, base, "doc-primary", "# Primary\n\nPAY-1001 PAY-2002\n")
+    _add_doc(ws, base, "doc-tier1", "# Tier1\n\nMetadata linked doc.\n")
+    _add_doc(ws, base, "doc-tier3", "# Tier3\n\nExtraction linked doc.\n")
+    _add_doc(ws, base, "doc-tier4-two", "# Tier4 Two\n\nMentions PAY-1001 and PAY-2002.\n")
+    _add_doc(ws, base, "doc-tier4-one", "# Tier4 One\n\nMentions PAY-1001.\n")
+    _add_doc(ws, base, "doc-excluded-mention", "# Excluded Mention\n\nMentions PAY-1001.\n")
+    _add_doc(ws, base, "doc-lonely", "# Lonely\n\nNothing matches.\n")
+
+    # Add metadata relation to doc-tier1, entities to primary & tier4 docs
+    p_meta_path = _doc_dir(ws, "doc-primary") / "doc.meta.json"
+    p_meta = json.loads(p_meta_path.read_text(encoding="utf-8"))
+    p_meta["relations"] = [{"type": "references", "target_doc_id": "doc-tier1"}]
+    p_meta["entities"] = ["PAY-1001", "PAY-2002"]
+    p_meta_path.write_text(json.dumps(p_meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    for did, ents in (
+        ("doc-tier4-two", ["PAY-1001", "PAY-2002"]),
+        ("doc-tier4-one", ["PAY-1001"]),
+        ("doc-excluded-mention", ["PAY-1001"]),
+    ):
+        mpath = _doc_dir(ws, did) / "doc.meta.json"
+        m = json.loads(mpath.read_text(encoding="utf-8"))
+        m["entities"] = ents
+        mpath.write_text(json.dumps(m, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    _invoke_json(ws, ["index"])
+
+    # Inject a Tier 3 extraction edge to doc-tier3 and an excluded mentions edge for doc-excluded-mention
+    conn = sqlite3.connect(str(index_db_file(ws)))
+    try:
+        conn.execute(
+            """
+            INSERT INTO graph_edges(edge_id, source_node_id, predicate, target_node_id, resolution_state, review_state, effective_state, origins_json, edge_json)
+            VALUES ('e-ext-1', 'doc:doc-primary', 'references', 'doc:doc-tier3', 'resolved', 'draft', 'active', '["extraction"]', '{}')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO graph_edges(edge_id, source_node_id, predicate, target_node_id, resolution_state, review_state, effective_state, origins_json, edge_json)
+            VALUES ('e-ment-excl', 'doc:doc-excluded-mention', 'mentions', 'entity:error_code:s1:PAY-1001', 'resolved', 'rejected', 'excluded', '["metadata_entity"]', '{}')
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    outcome = select_reference_docs(ws, doc_id="doc-primary")
+    assert outcome.status == "selected"
+    assert [r.doc_id for r in outcome.references] == [
+        "doc-tier1",
+        "doc-tier3",
+        "doc-tier4-two",
+        "doc-tier4-one",
+    ]
+    assert [r.priority for r in outcome.references] == [1, 3, 4, 4]
+    assert outcome.references[2].anchors == ["PAY-1001", "PAY-2002"]
+
+    # Ready graph with zero matches -> no_match
+    lonely = select_reference_docs(ws, doc_id="doc-lonely")
+    assert lonely.status == "no_match"
+
+    # Pending graph projection -> index_unavailable
+    conn = sqlite3.connect(str(index_db_file(ws)))
+    try:
+        conn.execute("INSERT OR REPLACE INTO index_meta(key, value) VALUES('graph_projection_state', 'pending')")
+        conn.commit()
+    finally:
+        conn.close()
+    pending_out = select_reference_docs(ws, doc_id="doc-primary")
+    assert pending_out.status == "index_unavailable"
+
+    # Restore ready state, corrupt kb/edge-reviews.json -> index_unavailable
+    conn = sqlite3.connect(str(index_db_file(ws)))
+    try:
+        conn.execute("INSERT OR REPLACE INTO index_meta(key, value) VALUES('graph_projection_state', 'ready')")
+        conn.commit()
+    finally:
+        conn.close()
+    (ws / "kb" / "edge-reviews.json").write_text("{corrupt", encoding="utf-8")
+    corrupt_out = select_reference_docs(ws, doc_id="doc-primary")
+    assert corrupt_out.status == "index_unavailable"

@@ -228,24 +228,20 @@ def test_m0_end_to_end_vertical_slice(tmp_path: Path) -> None:
     assert f_bad.exit_code == 1
     assert json.loads(f_bad.output)["errors"][0]["code"] == "REVISION_MISMATCH"
 
-    # 5. Review, needs_review filtering, and human-lock exit code 3
+    # 5. Review and human body divergence exit code 3
     md_doc_id = [h["doc_id"] for h in s_zh_payload["data"]["hits"] if h["doc_id"] != java_doc_id][0]
     assert runner.invoke(app, ["--root", str(ws), "review", md_doc_id, "--status", "published"]).exit_code == 0
 
-    # Update local markdown -> unlocked published -> becomes needs_review
+    # Update local markdown -> unedited published -> becomes needs_review
     (local_docs / "auth_design.md").write_text(
         "# 统一鉴权技术方案\n\n## 1. 鉴权流程\n\n更新后的鉴权流程说明，异常返回 KP_AUTH_001。\n",
         encoding="utf-8",
     )
     assert runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all"]).exit_code == 0
 
-    b_excl = runner.invoke(app, ["--root", str(ws), "browse", "--exclude-needs-review", "--json"])
-    assert b_excl.exit_code == 0
-    excl_ids = {d["doc_id"] for d in json.loads(b_excl.output)["data"]["docs"]}
-    assert md_doc_id not in excl_ids
-
-    # Lock md_doc_id and update file again -> pipeline run exits with code 3
-    assert runner.invoke(app, ["--root", str(ws), "review", md_doc_id, "--status", "published", "--lock"]).exit_code == 0
+    # Edit kb/docs doc.md directly to create human body divergence, then update source -> exit code 3
+    md_doc_file = next((ws / "kb" / "docs").glob(f"*/*/{md_doc_id}/doc.md"))
+    md_doc_file.write_text(md_doc_file.read_text(encoding="utf-8") + "\n<!-- human edit -->\n", encoding="utf-8")
     (local_docs / "auth_design.md").write_text(
         "# 统一鉴权技术方案\n\n## 1. 鉴权流程\n\n再次更新，触发人工锁冲突，异常返回 KP_AUTH_001。\n",
         encoding="utf-8",

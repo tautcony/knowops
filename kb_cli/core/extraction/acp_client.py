@@ -19,6 +19,7 @@ from kb_cli.core.extraction.agent_adapter import (
     extract_json_from_text,
     load_candidate_from_snapshot,
     resolve_agent_command,
+    run_with_repair_loop,
 )
 
 
@@ -684,51 +685,38 @@ def run_acp_session(
                     msg_payload["model"] = model_val.strip()
             on_event(ev_payload)
 
-        prev_mtime = _snapshot_candidate_mtime(snapshot_dir)
-        prompt_res = transport.call(
-            "session/prompt",
-            {"sessionId": caps.session_id, "prompt": [{"type": "text", "text": full_prompt}]},
-            float(timeout_sec),
-        )
-        _emit_acp_message_end(prompt_res)
-
-        candidate = _extract_turn_candidate(prompt_res, prev_mtime)
-        repairs_left = max(0, int(max_repair_turns))
-        repair_attempt = 0
-        while repairs_left > 0:
-            if candidate is None:
-                err_msg = "Agent finished without producing valid candidate JSON with keys 'schema_version' and 'items'."
-            elif validate_fn is not None:
-                try:
-                    validate_fn(candidate)
-                    break
-                except Exception as exc:
-                    err_msg = str(getattr(exc, "message", None) or exc)
-            else:
-                break
-
-            repair_attempt += 1
-            repairs_left -= 1
-            if on_event is not None:
-                on_event({
-                    "type": "repair_requested",
-                    "attempt": repair_attempt,
-                    "max_attempts": repair_attempt + repairs_left,
-                    "message": f"Validation failed ({err_msg[:220]}); requesting in-session repair ({repair_attempt}/{repair_attempt + repairs_left}).",
-                })
+        def _run_turn(prompt_text: str) -> AgentRunResult:
             transport.chunks.clear()
             prev_mtime = _snapshot_candidate_mtime(snapshot_dir)
-            repair_prompt = _build_repair_prompt(err_msg, repair_attempt, repair_attempt + repairs_left)
-            repair_prompt = build_extraction_prompt(snapshot_dir, repair_prompt)
             prompt_res = transport.call(
                 "session/prompt",
-                {"sessionId": caps.session_id, "prompt": [{"type": "text", "text": repair_prompt}]},
+                {"sessionId": caps.session_id, "prompt": [{"type": "text", "text": prompt_text}]},
                 float(timeout_sec),
             )
             _emit_acp_message_end(prompt_res)
-            candidate = _extract_turn_candidate(prompt_res, prev_mtime)
+            cand = _extract_turn_candidate(prompt_res, prev_mtime)
+            if cand is None:
+                raise AgentExecutionError(
+                    "INVALID_AGENT_OUTPUT",
+                    "ACP agent finished without producing valid candidate JSON with keys 'schema_version' and 'items'.",
+                    transient=False,
+                )
+            return AgentRunResult(candidate=cand, events=transport.events, raw_stdout="".join(transport.stdout_lines))
 
+        def _repair_turn(_prev: AgentRunResult, err_msg: str, attempt: int, total: int) -> AgentRunResult:
+            repair_prompt = _build_repair_prompt(err_msg, attempt, total)
+            return _run_turn(build_extraction_prompt(snapshot_dir, repair_prompt))
+
+        result = run_with_repair_loop(
+            lambda: _run_turn(full_prompt),
+            validate_fn=validate_fn,
+            max_repair_turns=max_repair_turns,
+            repair_run=_repair_turn,
+            on_event=on_event,
+            repair_label="in-session repair",
+        )
         transport.close()
+        return result
     except subprocess.TimeoutExpired:
         transport.kill_tree()
         raise AgentExecutionError(
@@ -736,13 +724,3 @@ def run_acp_session(
             f"ACP agent timed out after {timeout_sec}s; process tree terminated.",
             transient=True,
         )
-
-    if candidate is None:
-        raise AgentExecutionError(
-            "INVALID_AGENT_OUTPUT",
-            "ACP agent finished without producing valid candidate JSON.",
-            transient=False,
-        )
-    if validate_fn is not None:
-        validate_fn(candidate)
-    return AgentRunResult(candidate=candidate, events=transport.events, raw_stdout="".join(transport.stdout_lines))

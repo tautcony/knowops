@@ -17,7 +17,7 @@ import yaml
 from typer.testing import CliRunner
 
 from kb_cli.cli import app
-from kb_cli.core.extraction.pi_adapter import PiExecutionError, run_pi_agent
+from kb_cli.core.extraction.agent_adapter import AgentExecutionError, run_pi_cli_agent
 from kb_cli.core.extraction.profiles import resolve_profile
 from kb_cli.core.extraction.queue import (
     claim_next_job,
@@ -27,8 +27,6 @@ from kb_cli.core.extraction.queue import (
     submit_job,
 )
 from kb_cli.core.extraction.state import (
-    ENH_END,
-    ENH_START,
     compute_llm_processing_state,
 )
 from kb_cli.core.extraction.validator import validate_candidate
@@ -430,16 +428,16 @@ def test_task_1_4_domain_parsers_and_normalize_reprocess(tmp_path: Path) -> None
     _invoke_json(ws, ["pipeline", "run", "--all"])
     doc_dir_p = next((ws / "kb" / "docs" / "product_doc" / "requirement_spec").iterdir())
     did = doc_dir_p.name
-    # Lock human edits and inject an extraction section + unnormalized heading
+    # Lock human edits and inject an unnormalized heading
     _invoke_json(ws, ["review", did, "--lock"])
     (doc_dir_p / "doc.md").write_text(
-        f"# Req\n\n#### Deep\n\n{ENH_START}\n## Agent 知识提炼\n{ENH_END}\n",
+        "# Req\n\n#### Deep\n",
         encoding="utf-8",
     )
     rep = _invoke_json(ws, ["normalize", "--reprocess", "--category", "product_doc"])
     assert did in rep["data"]["proposed"]
     assert (doc_dir_p / "doc.md.proposed").is_file()
-    assert ENH_START in (doc_dir_p / "doc.md.proposed").read_text(encoding="utf-8")
+    assert "## Skipped Heading" in (doc_dir_p / "doc.md.proposed").read_text(encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -565,26 +563,26 @@ def test_task_2_3_pi_adapter_mock_and_timeout_kill(tmp_path: Path) -> None:
     skill_md.write_text("# Skill\n", encoding="utf-8")
 
     mock_pi = _write_mock_pi_script(tmp_path / "mock_pi.py", mode="success")
-    res = run_pi_agent(
+    res = run_pi_cli_agent(
         snapshot_dir=snap,
         model="openai/gpt-4o-mini",
         prompt="Extract",
         skill_files=[skill_md],
         timeout_sec=10,
-        pi_bin=str(mock_pi),
+        agent_bin=str(mock_pi),
     )
     assert res.candidate["items"][0]["kind"] == "fact"
     assert any(ev.get("type") == "agent_start" for ev in res.events)
 
     sleep_pi = _write_mock_pi_script(tmp_path / "sleep_pi.py", mode="sleep")
-    with pytest.raises(PiExecutionError) as exc_info:
-        run_pi_agent(
+    with pytest.raises(AgentExecutionError) as exc_info:
+        run_pi_cli_agent(
             snapshot_dir=snap,
             model="openai/gpt-4o-mini",
             prompt="Extract",
             skill_files=[skill_md],
             timeout_sec=1,
-            pi_bin=str(sleep_pi),
+            agent_bin=str(sleep_pi),
         )
     assert exc_info.value.code == "AGENT_TIMEOUT"
     assert exc_info.value.transient is True
@@ -674,8 +672,8 @@ def test_task_3_2_pipeline_with_llm_merge_job_stale_and_superseded(tmp_path: Pat
     ext_md_after = (doc_dir / "extraction.md").read_text(encoding="utf-8")
     ext_json_after = json.loads((doc_dir / "extraction.json").read_text(encoding="utf-8"))
     meta_after = json.loads((doc_dir / "doc.meta.json").read_text(encoding="utf-8"))
-    assert ENH_START not in md_after
-    assert ENH_START in ext_md_after and ENH_END in ext_md_after
+    assert "<!-- kb-cli:extraction:start -->" not in md_after
+    assert "## Agent 知识提炼" in ext_md_after
     assert len(ext_json_after["items"]) >= 1
     assert compute_llm_processing_state(meta_after, md_after, doc_dir=doc_dir) == "current"
 
@@ -684,12 +682,12 @@ def test_task_3_2_pipeline_with_llm_merge_job_stale_and_superseded(tmp_path: Pat
     _invoke_json(ws, ["pipeline", "run", "--all"])
     md_updated = (doc_dir / "doc.md").read_text(encoding="utf-8")
     meta_updated = json.loads((doc_dir / "doc.meta.json").read_text(encoding="utf-8"))
-    assert ENH_START not in md_updated
+    assert "<!-- kb-cli:extraction:start -->" not in md_updated
     assert (meta_updated.get("extraction") or {}).get("last_applied") is not None
     assert compute_llm_processing_state(meta_updated, md_updated, doc_dir=doc_dir) == "stale"
 
-    # 4. Human-locked doc produces pending_merge -> merge --job applies it
-    _invoke_json(ws, ["review", did, "--lock"])
+    # 4. Human-diverged doc produces pending_merge -> merge --job applies it
+    (doc_dir / "doc.md").write_text(md_updated + "\n<!-- human edit -->\n", encoding="utf-8")
     sub_lock = _invoke_json(ws, ["extract", "submit", did])
     jid_lock = sub_lock["data"]["job_id"]
     mock_pi_ok = _write_mock_pi_script(tmp_path / "mock_pi_ok.py", mode="success")
@@ -699,11 +697,11 @@ def test_task_3_2_pipeline_with_llm_merge_job_stale_and_superseded(tmp_path: Pat
     cur_rev = json.loads((doc_dir / "doc.meta.json").read_text(encoding="utf-8"))["governance"]["revision"]
     merged = _invoke_json(ws, ["merge", did, "--job", jid_lock, "--expected-revision", str(cur_rev)])
     assert merged["data"]["status"] == "succeeded"
-    assert ENH_START not in (doc_dir / "doc.md").read_text(encoding="utf-8")
-    assert ENH_START in (doc_dir / "extraction.md").read_text(encoding="utf-8")
+    assert "<!-- kb-cli:extraction:start -->" not in (doc_dir / "doc.md").read_text(encoding="utf-8")
+    assert "## Agent 知识提炼" in (doc_dir / "extraction.md").read_text(encoding="utf-8")
 
     # 5. Superseded concurrency conflict: modify base doc while job is queued
-    _invoke_json(ws, ["review", did, "--unlock"])
+    (doc_dir / "doc.md").write_text(md_updated, encoding="utf-8")
     sub_sup = _invoke_json(ws, ["extract", "submit", did, "--rerun"])
     jid_sup = sub_sup["data"]["job_id"]
     req_file.write_text("# Reimbursement\n\nApproval threshold changed to 2000 RMB.\n", encoding="utf-8")
@@ -1096,3 +1094,32 @@ for raw in sys.stdin:
     assert res is not None and res["status"] == "succeeded", res
     for task in (job, rerun):
         assert (ws / ".kb-cli" / "extract" / task["job_id"] / "candidate.json").is_file()
+
+
+def test_migrate_inline_extractions_idempotent(tmp_path: Path) -> None:
+    ws = tmp_path / "ws_migrate_inline"
+    _invoke_json(ws, ["init"])
+    doc_dir = ws / "kb" / "docs" / "product_doc" / "requirement_spec" / "doc-legacy"
+    doc_dir.mkdir(parents=True)
+    legacy_md = (
+        "# Legacy Doc\n\nBody text.\n\n"
+        "<!-- kb-cli:extraction:start -->\n## Agent 知识提炼\n- Old\n<!-- kb-cli:extraction:end -->\n"
+    )
+    (doc_dir / "doc.md").write_text(legacy_md, encoding="utf-8")
+
+    dry = _invoke_json(ws, ["migrate-inline-extractions", "--dry-run"])
+    assert dry["data"]["dry_run"] is True
+    assert dry["data"]["modified_docs"] == 1
+    assert dry["data"]["doc_ids"] == ["doc-legacy"]
+    assert "<!-- kb-cli:extraction:start -->" in (doc_dir / "doc.md").read_text(encoding="utf-8")
+
+    applied = _invoke_json(ws, ["migrate-inline-extractions"])
+    assert applied["data"]["dry_run"] is False
+    assert applied["data"]["modified_docs"] == 1
+    cleaned = (doc_dir / "doc.md").read_text(encoding="utf-8")
+    assert "<!-- kb-cli:extraction:start -->" not in cleaned
+    assert "# Legacy Doc" in cleaned and "Body text." in cleaned
+
+    second = _invoke_json(ws, ["migrate-inline-extractions"])
+    assert second["data"]["modified_docs"] == 0
+    assert second["data"]["doc_ids"] == []

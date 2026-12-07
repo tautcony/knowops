@@ -8,10 +8,11 @@ from typing import Any
 
 import jsonschema
 
-from kb_cli.core.config import load_meta_schema, load_taxonomy
+from kb_cli.core.config import load_meta_schema, load_taxonomy, validate_workspace_config
 from kb_cli.core.doc_utils import find_doc_dir, utc_now_iso
 from kb_cli.core.envelope import EXIT_VALIDATION_FAILED, KBError
 from kb_cli.core.redact import detect_unredacted_secrets
+from kb_cli.core.tags import normalize_llm_tags
 
 
 def _collect_all_doc_dirs(root: Path, doc_id: str | None = None) -> list[Path]:
@@ -29,8 +30,7 @@ def _tag_arrays(meta: dict[str, Any]) -> dict[str, list[str]]:
     curated = meta.get("curated") or {}
     arrays = {
         "tags": list(meta.get("tags") or []),
-        "llm_tags": list(meta.get("llm_tags") or []),
-        "llm_tag_details": [str(d.get("tag")) for d in (meta.get("llm_tag_details") or []) if isinstance(d, dict)],
+        "llm_tags": [str(d.get("tag")) for d in normalize_llm_tags(meta) if d.get("tag")],
         "curated.extra_tags": list(curated.get("extra_tags") or []),
         "curated.excluded_tags": list(curated.get("excluded_tags") or []),
     }
@@ -172,6 +172,7 @@ def validate_docs(
         "passed": len(violations) == 0,
         "violation_count": len(violations),
         "violations": violations,
+        "config_diagnostics": validate_workspace_config(root),
     }
     report_path = root / "reports" / "validation-report.json"
     report_path.parent.mkdir(parents=True, exist_ok=True)
@@ -185,3 +186,115 @@ def validate_docs(
             details=report,
         )
     return report
+
+
+def get_validation_report(root: Path, *, refresh: bool = False) -> dict[str, Any]:
+    """Aggregate validation report, pending merges, needs_review, and deprecated docs."""
+    from kb_cli.core.db import index_db_file, open_index_db
+    from kb_cli.core.extraction.queue import open_jobs_db, row_to_job
+
+    rep_path = root / "reports" / "validation-report.json"
+    if refresh or not rep_path.is_file():
+        try:
+            validation = validate_docs(root, strict=False)
+        except KBError as exc:
+            if exc.code == "VALIDATION_FAILED":
+                validation = exc.details or {"passed": False, "violations": [], "violation_count": 0}
+            else:
+                raise
+    else:
+        validation = json.loads(rep_path.read_text(encoding="utf-8"))
+
+    pending_merge: list[dict[str, Any]] = []
+    needs_review: list[dict[str, Any]] = []
+    deprecated: list[dict[str, Any]] = []
+
+    if index_db_file(root).is_file():
+        try:
+            conn, _ = open_index_db(root, read_only=True)
+            try:
+                for row in conn.execute(
+                    """
+                    SELECT doc_id, title, category, scenario, revision, status, update_state, updated_at
+                    FROM docs_meta
+                    WHERE update_state = 'needs_review' OR status = 'deprecated'
+                    ORDER BY doc_id
+                    """
+                ).fetchall():
+                    entry = {
+                        "doc_id": row["doc_id"],
+                        "title": row["title"] or row["doc_id"],
+                        "category": row["category"],
+                        "scenario": row["scenario"],
+                        "revision": row["revision"] or 1,
+                        "status": row["status"],
+                        "update_state": row["update_state"],
+                        "updated_at": row["updated_at"],
+                    }
+                    if row["update_state"] == "needs_review":
+                        needs_review.append(entry)
+                    if row["status"] == "deprecated":
+                        deprecated.append(entry)
+            finally:
+                conn.close()
+        except KBError:
+            pass
+
+    docs_root = root / "kb" / "docs"
+    if docs_root.is_dir():
+        proposed_dirs = sorted(
+            {
+                p.parent
+                for pattern in ("*/*/*/doc.md.proposed", "*/*/*/doc.meta.proposed.json")
+                for p in docs_root.glob(pattern)
+            }
+        )
+        for ddir in proposed_dirs:
+            meta_file = ddir / "doc.meta.json"
+            try:
+                meta = json.loads(meta_file.read_text(encoding="utf-8")) if meta_file.is_file() else {}
+            except (ValueError, OSError):
+                meta = {}
+            did = meta.get("doc_id", ddir.name)
+            gov = meta.get("governance") or {}
+            pending_merge.append(
+                {
+                    "doc_id": did,
+                    "title": meta.get("title", did),
+                    "category": meta.get("category"),
+                    "scenario": meta.get("scenario"),
+                    "revision": gov.get("revision", 1),
+                    "status": gov.get("status"),
+                    "update_state": gov.get("update_state"),
+                    "updated_at": gov.get("updated_at"),
+                    "merge_kind": "upstream_proposed",
+                    "job_id": None,
+                }
+            )
+
+    jobs_conn = open_jobs_db(root)
+    try:
+        rows = jobs_conn.execute(
+            "SELECT * FROM extraction_jobs WHERE status = 'pending_merge' ORDER BY submitted_at DESC"
+        ).fetchall()
+        for r in rows:
+            pending_merge.append(
+                {
+                    "doc_id": r["doc_id"],
+                    "title": r["doc_id"],
+                    "revision": r["base_revision"],
+                    "merge_kind": "extraction_candidate",
+                    "job_id": r["job_id"],
+                    "profile_id": r["profile_id"],
+                    "updated_at": row_to_job(r)["created_at"],
+                }
+            )
+    finally:
+        jobs_conn.close()
+
+    return {
+        "validation": validation,
+        "pending_merge": pending_merge,
+        "needs_review": needs_review,
+        "deprecated": deprecated,
+    }

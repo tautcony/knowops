@@ -90,7 +90,7 @@ class TestExcelParser(BaseParser):
                     content=f"## 1. {sname} 测试点\n\n{md_tbl}\n",
                     content_hash=sha256_text(f"{sname}\n{canonical}"),
                     content_kind="markdown",
-                    tags=[context.category, context.scenario, "test", "excel"],
+                    tags=[],
                     entities=list(dict.fromkeys(_CASE_ID_RE.findall(md_tbl)))[:30],
                     source_section=sname,
                 )

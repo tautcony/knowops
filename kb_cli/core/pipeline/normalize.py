@@ -212,22 +212,6 @@ def normalize_doc_payload(payload: dict[str, Any]) -> str:
     return _render_structured_plain_doc(payload)
 
 
-_ENH_START = "<!-- kb-cli:extraction:start -->"
-_ENH_END = "<!-- kb-cli:extraction:end -->"
-
-
-def split_extraction_section(md_text: str) -> tuple[str, str | None]:
-    """Split a doc.md into (base_md, extraction_block_with_markers | None)."""
-    s_idx = md_text.find(_ENH_START)
-    e_idx = md_text.find(_ENH_END)
-    if s_idx != -1 and e_idx != -1 and e_idx > s_idx:
-        end_pos = e_idx + len(_ENH_END)
-        enh_block = md_text[s_idx:end_pos]
-        base = (md_text[:s_idx].rstrip() + "\n" + md_text[end_pos:].lstrip()).rstrip() + "\n"
-        return base, enh_block
-    return md_text, None
-
-
 def normalize_items(
     root: Path,
     *,
@@ -267,8 +251,7 @@ def normalize_items(
             if categories and meta.get("category") not in categories:
                 continue
 
-            existing_md = md_path.read_text(encoding="utf-8")
-            base_existing, enh_block = split_extraction_section(existing_md)
+            base_existing = md_path.read_text(encoding="utf-8")
             sdir = reprocess_root / did
             sdir.mkdir(parents=True, exist_ok=True)
             ingested_file = sdir / "ingested.json"
@@ -314,8 +297,7 @@ def normalize_items(
                 }
                 atomic_write_json(ingested_file, synth_payload)
 
-            norm_md = f"{norm_base.rstrip()}\n\n{enh_block}\n" if enh_block else norm_base
-            atomic_write_text(sdir / "normalized.md", norm_md)
+            atomic_write_text(sdir / "normalized.md", norm_base)
             reprocess_ids.append(did)
 
         if not reprocess_ids:

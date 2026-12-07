@@ -234,10 +234,6 @@ def test_troubleshooting_eval_suite(tmp_path: Path) -> None:
     assert fetched["data"]["update_state"] == "needs_review"
     assert "人工批注：生产核定 batch.settle.fetch_size=2000" in fetched["data"]["meta"]["curated"]["notes"]
 
-    # --exclude-needs-review hides the needs_review doc
-    nr_excluded = _invoke_json(ws, ["search", "ORA-01555", "--exclude-needs-review"])
-    assert all(h["doc_id"] != api_doc_id for h in nr_excluded["data"]["hits"])
-
     # Conflict juxtaposition: config_files (5000, with redacted password) vs defect_drill_prod_issues (1000)
     cfg_search = _invoke_json(ws, ["search", "batch.settle.fetch_size"])
     cfg_hits = {h["scenario"]: h for h in cfg_search["data"]["hits"]}

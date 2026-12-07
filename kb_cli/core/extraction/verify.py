@@ -92,7 +92,7 @@ def verify_extraction_profile(
     thinking = str(profile.get("thinking") or "").strip()
     tools = str(profile.get("tools") or "").strip()
     system_prompt = str(profile.get("system_prompt") or "").strip()
-    prompt = str(profile.get("prompt") or profile.get("startup_prompt") or "").strip()
+    prompt = str(profile.get("prompt") or "").strip()
     skill_ids = resolve_profile_skills(profile.get("skills"))
 
     # 1. Agent availability check

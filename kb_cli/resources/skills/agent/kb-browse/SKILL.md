@@ -39,7 +39,7 @@ kb-cli browse --owner team-settle --exclude-needs-review --json
 
 ## 输出要点与约束
 
-1. **返回字段**：`data.total`、`data.include_needs_review`、`data.tag_mode`、`data.applied_tags`、`data.excluded_tags`、`data.docs[]`（含 `doc_id`、`title`、`category`、`scenario`、`summary`、`tag_type`、`tags`、`status`、`update_state`、`revision`、`owner`、`updated_at`）；带 `--include-symbols` 时另有 `data.symbols[]`。
+1. **返回字段**：`data.total`、`data.tag_mode`、`data.applied_tags`、`data.excluded_tags`、`data.docs[]`（含 `doc_id`、`title`、`category`、`scenario`、`summary`、`tags`、`status`、`update_state`、`revision`、`owner`、`updated_at`）；带 `--include-symbols` 时另有 `data.symbols[]`。
 2. **标签语义**：`--tags` 默认按 `all`（同时满足）取交集，`--tag-mode any` 为并集；`--preset` 展开的标签始终与显式 `--tags` 取交集，`--exclude-tags` 优先级最高。
 3. **禁止凭摘要作答**：`browse` 返回的 `summary` 仅用于定位候选 `doc_id`，不可直接作为结论依据；必须后续使用 `kb-fetch --revision <N>` 读取正文验证。
 4. **`needs_review` 与 `degraded_sources`**：关注 `update_state == "needs_review"` 标记与响应顶层 `degraded_sources` 列表。

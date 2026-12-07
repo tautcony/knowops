@@ -22,7 +22,7 @@ from kb_cli.core.search.knowledge_graph import (
     query_edges,
     query_paths,
 )
-from kb_cli.core.search.query import _open_readonly_db, resolve_include_needs_review
+from kb_cli.core.search.query import _open_readonly_db
 
 router = APIRouter(prefix="/api", tags=["graph"])
 
@@ -179,7 +179,6 @@ def build_graph(
     symbol_kinds: list[str] | None = None,
     repo_id: str | None = None,
     lang: str | None = None,
-    include_needs_review: bool | None = None,
     limit: int = DEFAULT_LIMIT,
 ) -> dict[str, Any]:
     """Assemble the graph visualization payload via core ``build_graph_view``."""
@@ -215,7 +214,6 @@ def build_graph(
             "edges": [],
         }
 
-    include_nr = resolve_include_needs_review(root, include_needs_review)
     conn, generation_id = _open_readonly_db(root)
     try:
         payload = build_graph_view(
@@ -230,7 +228,6 @@ def build_graph(
             symbol_kinds=symbol_kinds,
             repo_id=repo_id,
             lang=lang,
-            include_needs_review=include_nr,
             limit=limit,
         )
         payload["generation_id"] = generation_id
@@ -252,7 +249,6 @@ def api_graph(
     symbol_kinds: str | None = None,
     repo_id: str | None = None,
     lang: str | None = None,
-    include_needs_review: bool | None = None,
     limit: int = Query(default=DEFAULT_LIMIT, ge=20, le=MAX_LIMIT),
 ) -> dict[str, Any]:
     root = _root(request)
@@ -268,6 +264,5 @@ def api_graph(
         symbol_kinds=_split_csv(symbol_kinds),
         repo_id=repo_id,
         lang=lang,
-        include_needs_review=include_needs_review,
         limit=limit,
     )

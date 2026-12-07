@@ -183,20 +183,19 @@ def test_meta_curated_preservation_human_lock_and_merge_keep_human(tmp_path: Pat
             "published",
             "--note",
             "人工核对通过",
-            "--lock",
             "--json",
         ],
     )
     assert rev_res.exit_code == 0, rev_res.output
     rev_data = json.loads(rev_res.output)["data"]
-    assert rev_data["lock_human_edits"] is True
     assert rev_data["revision"] == 2
 
-    # Add curated.extra_tags manually to verify meta preserves it
+    # Add curated.extra_tags and human body edit manually to verify meta preserves them and triggers .proposed
     doc_dir = ws / "kb" / "docs" / "other" / "config_files" / doc_id
     meta_json = json.loads((doc_dir / "doc.meta.json").read_text(encoding="utf-8"))
     meta_json["curated"]["extra_tags"] = ["critical-config"]
     (doc_dir / "doc.meta.json").write_text(json.dumps(meta_json, ensure_ascii=False, indent=2), encoding="utf-8")
+    (doc_dir / "doc.md").write_text((doc_dir / "doc.md").read_text(encoding="utf-8") + "\n# human note\n", encoding="utf-8")
 
     # Upstream file changes
     cfg_file.write_text("APP_PORT=9090\nDB_PASSWORD=newSecret\n", encoding="utf-8")

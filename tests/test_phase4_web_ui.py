@@ -16,7 +16,7 @@ from kb_cli.core.doc_utils import utc_now_iso
 from kb_cli.core.pipeline.runner import run_pipeline
 from kb_cli.core.pipeline.sources import add_source
 from kb_cli.web.app import create_app
-from kb_cli.web.extraction_store import append_job_event, extraction_job_dir, open_jobs_db
+from kb_cli.core.extraction.queue import append_job_event, extraction_job_dir, open_jobs_db
 
 
 def _setup_workspace(tmp_path: Path) -> tuple[Path, str]:
@@ -330,16 +330,28 @@ def test_extraction_queue_idempotency_events_and_job_scoped_merge(tmp_path: Path
 
     # Simulate worker producing a pending_merge candidate + second event
     jdir = extraction_job_dir(ws, job_id)
-    cand_path = jdir / "candidate.md"
-    cand_path.write_text(
-        doc["content"].rstrip() + "\n\n<!-- kb-cli:extraction:start -->\n## Agent 知识提炼\n- Rule 1\n<!-- kb-cli:extraction:end -->\n",
+    (jdir / "candidate.validated.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "items": [
+                    {
+                        "kind": "fact",
+                        "title": "Rule 1",
+                        "content": "Validated rule content.",
+                        "evidences": [{"input_id": "primary", "start_line": 1, "end_line": 1, "quote": doc["content"].splitlines()[0]}],
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
         encoding="utf-8",
     )
     conn = open_jobs_db(ws)
     try:
         conn.execute(
-            "UPDATE extraction_jobs SET status = 'pending_merge', phase = 'pending_merge', candidate_path = ?, heartbeat_at = ? WHERE job_id = ?",
-            (str(cand_path), utc_now_iso(), job_id),
+            "UPDATE extraction_jobs SET status = 'pending_merge', phase = 'pending_merge', heartbeat_at = ? WHERE job_id = ?",
+            (utc_now_iso(), job_id),
         )
         append_job_event(conn, job_id, phase="pending_merge", event_type="candidate_ready", message="Candidate ready for merge.")
         conn.commit()
@@ -358,13 +370,23 @@ def test_extraction_queue_idempotency_events_and_job_scoped_merge(tmp_path: Path
     assert merge_res.status_code == 200
     assert merge_res.json()["revision"] == rev + 1
 
-    # Verify job is succeeded and doc has extraction block
+    # Verify job is succeeded and doc has standalone extraction.md without inline markers
     after_job = client.get(f"/api/extraction/jobs/{job_id}").json()
     assert after_job["job"]["status"] == "succeeded"
     after_doc = client.get(f"/api/docs/{doc_id}").json()
     assert "<!-- kb-cli:extraction:start -->" not in after_doc["content"]
-    assert "<!-- kb-cli:extraction:start -->" in (after_doc["extraction_md"] or "")
+    assert "## Agent 知识提炼" in (after_doc["extraction_md"] or "")
     assert after_doc["llm_processing_state"] == "current"
+
+    # Verify Web save does not re-inject inline extraction markers
+    save_res = client.put(
+        f"/api/docs/{doc_id}",
+        json={"expected_revision": after_doc["meta"]["governance"]["revision"], "content": doc["content"] + "\nHuman note.\n"},
+    )
+    assert save_res.status_code == 200
+    saved_doc = client.get(f"/api/docs/{doc_id}").json()
+    assert "<!-- kb-cli:extraction:start -->" not in saved_doc["content"]
+    assert "## Agent 知识提炼" in (saved_doc["extraction_md"] or "")
 
 
 def test_config_center_optimistic_lock_cross_validation_and_comment_preservation(tmp_path: Path) -> None:
@@ -440,9 +462,9 @@ def test_sources_list_and_sync_endpoint(tmp_path: Path) -> None:
     body = res.json()
     assert len(body["sources"]) == 1
     src = body["sources"][0]
-    assert src["id"] == "local-prod"
+    assert "id" not in src
     assert src["source_id"] == "local-prod"
-    assert src["type"] == "local_dir"
+    assert "type" not in src
     assert src["source_type"] == "local_dir"
     assert src["done_count"] == 1
 
@@ -506,12 +528,12 @@ def test_web_enqueue_worker_mock_pi_validate_and_web_merge_e2e(tmp_path: Path) -
     ws, doc_id = _setup_workspace(tmp_path)
     client = TestClient(create_app(ws))
 
-    # Lock human edits so worker produces pending_merge with candidate.validated.json
+    # Human edit diverges from machine_body_hash so worker produces pending_merge with candidate.validated.json
     doc_before = client.get(f"/api/docs/{doc_id}").json()
     rev = doc_before["meta"]["governance"]["revision"]
     put_res = client.put(
         f"/api/docs/{doc_id}",
-        json={"expected_revision": rev, "content": doc_before["content"], "lock_human_edits": True},
+        json={"expected_revision": rev, "content": doc_before["content"] + "\nHuman note.\n"},
     )
     assert put_res.status_code == 200
     rev = put_res.json()["revision"]
@@ -592,7 +614,7 @@ print(json.dumps({"type": "result", "candidate": payload}), flush=True)
     doc_after = client.get(f"/api/docs/{doc_id}").json()
     assert doc_after["llm_processing_state"] == "current"
     assert "<!-- kb-cli:extraction:start -->" not in doc_after["content"]
-    assert "<!-- kb-cli:extraction:start -->" in (doc_after["extraction_md"] or "")
+    assert "## Agent 知识提炼" in (doc_after["extraction_md"] or "")
     assert len(doc_after["extraction"]["items"]) == 1
 
 
@@ -713,7 +735,7 @@ def test_web_merge_rejects_stale_base_fingerprint_and_marks_superseded(tmp_path:
     job_id = sub.json()["results"][0]["job_id"]
 
     # Simulate worker producing candidate.validated.json and moving job to pending_merge
-    from kb_cli.web.extraction_store import extraction_job_dir, open_jobs_db
+    from kb_cli.core.extraction.queue import extraction_job_dir, open_jobs_db
 
     sdir = extraction_job_dir(ws, job_id)
     sdir.mkdir(parents=True, exist_ok=True)
@@ -773,7 +795,7 @@ def test_custom_merge_syncs_extraction_json_and_search_fetch_coordinates_and_sta
     assert sub.status_code == 202
     job_id = sub.json()["results"][0]["job_id"]
 
-    from kb_cli.web.extraction_store import extraction_job_dir, open_jobs_db
+    from kb_cli.core.extraction.queue import extraction_job_dir, open_jobs_db
 
     sdir = extraction_job_dir(ws, job_id)
     sdir.mkdir(parents=True, exist_ok=True)
@@ -801,40 +823,31 @@ def test_custom_merge_syncs_extraction_json_and_search_fetch_coordinates_and_sta
         conn.close()
 
     cur_rev = client.get(f"/api/docs/{doc_id}").json()["meta"]["governance"]["revision"]
-    custom_md = (
-        "<!-- kb-cli:extraction:start -->\n"
-        "## Agent 知识提炼\n\n"
-        "### 业务规则与约束\n\n"
-        "- **Human Edited Title**：EditedRuleToken99 content.\n"
-        '  - 依据：`primary` L1-L2 — "Expense Spec"\n'
-        "<!-- kb-cli:extraction:end -->\n"
-    )
     invalid_merge = client.post(
         f"/api/docs/{doc_id}/merge",
-        json={"expected_revision": cur_rev, "action": "custom", "job_id": job_id,
-              "merged_content": custom_md.replace('"Expense Spec"', '"Some other document"')},
+        json={"expected_revision": cur_rev, "action": "custom", "job_id": job_id, "merged_content": "custom"},
     )
     assert invalid_merge.status_code == 400
     merge_res = client.post(
         f"/api/docs/{doc_id}/merge",
-        json={"expected_revision": cur_rev, "action": "custom", "job_id": job_id, "merged_content": custom_md},
+        json={"expected_revision": cur_rev, "action": "accept_candidate", "job_id": job_id},
     )
     assert merge_res.status_code == 200
 
     after_doc = client.get(f"/api/docs/{doc_id}").json()
     assert after_doc["llm_processing_state"] == "current"
-    assert after_doc["extraction"]["items"][0]["title"] == "Human Edited Title"
-    assert "EditedRuleToken99" in after_doc["extraction"]["items"][0]["content"]
+    assert after_doc["extraction"]["items"][0]["title"] == "Original Agent Title"
+    assert "Original agent content." in after_doc["extraction"]["items"][0]["content"]
 
     # Search hits extraction.md with extraction.md coordinates that fetch_doc can read
-    search_data, _ = search_docs(ws, query="EditedRuleToken99")
+    search_data, _ = search_docs(ws, query="Original agent content")
     assert len(search_data["hits"]) == 1
     hit = search_data["hits"][0]
     assert hit["file"] == "extraction.md"
     assert hit["heading"] == "业务规则与约束"
     line_no = hit["matched_lines"][0]
     fetched, _ = fetch_doc(ws, doc_id=doc_id, file=hit["file"], lines=f"{line_no}-{line_no}")
-    assert "EditedRuleToken99" in fetched["content"]
+    assert "Original agent content." in fetched["content"]
 
     # Updating doc.md makes extraction stale -> excluded from search, but still marked stale in detail
     cur_rev2 = after_doc["meta"]["governance"]["revision"]
@@ -845,7 +858,7 @@ def test_custom_merge_syncs_extraction_json_and_search_fetch_coordinates_and_sta
     assert upd_res.status_code == 200
     assert upd_res.json()["llm_processing_state"] == "stale"
 
-    stale_search, _ = search_docs(ws, query="EditedRuleToken99")
+    stale_search, _ = search_docs(ws, query="Original agent content")
     assert stale_search["hits"] == []
 
     # Stale doc must be accepted by mode="submit" (not skipped as already_current)
@@ -1394,11 +1407,13 @@ def test_sync_job_recovers_after_restart_and_counts_source_scoped_partial_result
     (raw / "broken.docx").write_bytes(b"invalid office package")
     (raw / "unsupported.bin").write_bytes(b"unsupported")
     job = create_sync_job(ws, source_id="local-prod")
-    # Represent the state left on disk by a process that stopped mid-run.
-    state_path = ws / "kb" / "sources" / "sync-jobs.json"
-    jobs = json.loads(state_path.read_text(encoding="utf-8"))
-    jobs[0]["status"] = "running"
-    state_path.write_text(json.dumps(jobs), encoding="utf-8")
+    # Represent the state left in SQLite by a process that stopped mid-run.
+    conn = open_jobs_db(ws)
+    try:
+        conn.execute("UPDATE sync_jobs SET status = 'running' WHERE job_id = ?", (job["job_id"],))
+        conn.commit()
+    finally:
+        conn.close()
 
     with TestClient(create_app(ws)) as client:
         deadline = monotonic() + 5
@@ -1610,7 +1625,8 @@ def test_knowledge_edges_add_edit_delete_and_error_contracts(
     rev_a = client.get(f"/api/docs/{doc_a}").json()["meta"]["governance"]["revision"]
 
     # 6. Post-staging relation edits survive merge --accept-proposed (Task 4.3)
-    assert runner.invoke(cli_app, ["--root", str(ws), "review", doc_a, "--lock"]).exit_code == 0
+    put_edit = client.put(f"/api/docs/{doc_a}", json={"expected_revision": rev_a, "content": "# Doc A\n\n## 1. Overview\n\nHuman edit before upstream v2.\n"})
+    assert put_edit.status_code == 200
     (docs_dir / "a.md").write_text("# Doc A\n\n## 1. Overview\n\nUpstream v2.\n", encoding="utf-8")
     runner.invoke(cli_app, ["--root", str(ws), "pipeline", "run", "--all"])
     rev_locked = client.get(f"/api/docs/{doc_a}").json()["meta"]["governance"]["revision"]
@@ -1632,3 +1648,269 @@ def test_knowledge_edges_add_edit_delete_and_error_contracts(
     })
     assert r_corrupt.status_code == 409
     assert r_corrupt.json()["detail"]["code"] == "EDGE_REVIEWS_CORRUPT"
+
+
+def test_cli_web_submit_retry_parity_and_superseded_guard(tmp_path: Path) -> None:
+    ws, doc_id = _setup_workspace(tmp_path)
+    client = TestClient(create_app(ws))
+
+    profs = client.get("/api/extraction/profiles").json()
+    assert "acp" in profs["available_agents"]
+
+    rev = client.get(f"/api/docs/{doc_id}").json()["meta"]["governance"]["revision"]
+    sub = client.post(
+        "/api/extraction/jobs",
+        json={"docs": [{"doc_id": doc_id, "expected_revision": rev}], "profile_id": "project-knowledge"},
+    )
+    assert sub.status_code == 202
+    job_id = sub.json()["results"][0]["job_id"]
+    assert job_id.startswith("enh-")
+
+    # Failed job retry copies snapshot directory instead of sharing snapshot_dir.
+    conn = open_jobs_db(ws)
+    try:
+        conn.execute("UPDATE extraction_jobs SET status = 'failed' WHERE job_id = ?", (job_id,))
+        conn.commit()
+    finally:
+        conn.close()
+
+    retried = client.post(f"/api/extraction/jobs/{job_id}/retry")
+    assert retried.status_code == 202
+    retry_id = retried.json()["job_id"]
+    assert retry_id.startswith("enh-") and retry_id != job_id
+    assert retried.json()["snapshot_dir"] != str(extraction_job_dir(ws, job_id))
+    assert (Path(retried.json()["snapshot_dir"]) / "inputs" / "manifest.json").is_file()
+
+    # Superseded job cannot be retried via Web or CLI.
+    conn = open_jobs_db(ws)
+    try:
+        conn.execute("UPDATE extraction_jobs SET status = 'superseded' WHERE job_id = ?", (retry_id,))
+        conn.commit()
+    finally:
+        conn.close()
+    sup_retry = client.post(f"/api/extraction/jobs/{retry_id}/retry")
+    assert sup_retry.status_code == 409
+    assert sup_retry.json()["detail"]["code"] == "INVALID_JOB_STATE"
+
+
+def test_legacy_sync_jobs_json_migration_to_sqlite(tmp_path: Path) -> None:
+    from kb_cli.core.pipeline.sync_queue import get_sync_job, import_legacy_sync_jobs, list_sync_jobs
+
+    ws, _ = _setup_workspace(tmp_path)
+    legacy_path = ws / "kb" / "sources" / "sync-jobs.json"
+    lock_dir = ws / ".kb-cli" / "sync-jobs"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    (lock_dir / "dummy.lock").write_text("x", encoding="utf-8")
+    legacy_path.write_text(
+        json.dumps(
+            [
+                {
+                    "job_id": "sync_done_1",
+                    "source_id": "s1",
+                    "full": False,
+                    "status": "succeeded",
+                    "progress": 100,
+                    "current_stage": "done",
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "events": [{"seq": 1, "stage": "done", "progress": 100, "message": "ok", "created_at": "2026-01-01T00:00:00Z"}],
+                    "result": {"ok": True},
+                },
+                {
+                    "job_id": "sync_stale_run",
+                    "source_id": "s1",
+                    "full": True,
+                    "status": "running",
+                    "progress": 40,
+                    "current_stage": "ingest",
+                    "created_at": "2026-01-02T00:00:00Z",
+                    "events": [{"seq": 1, "stage": "ingest", "progress": 40, "message": "ingesting", "created_at": "2026-01-02T00:00:00Z"}],
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    imported = import_legacy_sync_jobs(ws)
+    assert imported == 2
+    assert not legacy_path.exists()
+    assert not lock_dir.exists()
+
+    done_job = get_sync_job(ws, "sync_done_1")
+    assert done_job is not None and done_job["status"] == "succeeded"
+    assert len(done_job["events"]) == 1
+
+    failed_job = get_sync_job(ws, "sync_stale_run")
+    assert failed_job is not None and failed_job["status"] == "failed"
+    assert failed_job["error"]
+    assert len(failed_job["events"]) == 2
+
+    items, total = list_sync_jobs(ws)
+    assert total == 2
+    assert {i["job_id"] for i in items} == {"sync_done_1", "sync_stale_run"}
+
+
+def test_remote_worker_streams_turn_events_and_normalized_usage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+    from kb_cli.core.extraction.worker import run_remote_worker
+
+    ws, doc_id = _setup_workspace(tmp_path)
+    app = create_app(ws)
+    client = TestClient(app)
+    rev = client.get(f"/api/docs/{doc_id}").json()["meta"]["governance"]["revision"]
+
+    sub = client.post(
+        "/api/extraction/jobs",
+        json={"docs": [{"doc_id": doc_id, "expected_revision": rev}], "profile_id": "project-knowledge"},
+    )
+    assert sub.status_code == 202
+    job_id = sub.json()["results"][0]["job_id"]
+
+    mock_pi = tmp_path / "mock_remote_pi.py"
+    mock_pi.write_text(
+        """#!/usr/bin/env python3
+import json, os
+from pathlib import Path
+
+snap = Path(os.environ["KB_EXTRACT_SNAPSHOT_DIR"])
+primary_lines = (snap / "inputs" / "primary.md").read_text(encoding="utf-8").splitlines()
+snippet = next((ln for ln in primary_lines if ln.strip()), "Overview")
+line_no = next((i + 1 for i, ln in enumerate(primary_lines) if ln == snippet), 1)
+print(json.dumps({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "Analyzing document..."}}), flush=True)
+print(json.dumps({
+    "type": "message_end",
+    "message": {
+        "role": "assistant",
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "content": [{"type": "text", "text": "Analyzing document... done."}],
+        "usage": {"inputTokens": 200, "outputTokens": 50, "totalTokens": 250, "cost": 0.0025},
+    },
+}), flush=True)
+print(json.dumps({"type": "agent_end", "messages": [{"role": "assistant"}]}), flush=True)
+print(json.dumps({"type": "result", "candidate": {
+    "schema_version": "1.0",
+    "items": [{"kind": "fact", "title": "Remote Rule", "content": "Extracted remotely.", "evidences": [{"input_id": "primary", "start_line": line_no, "end_line": line_no, "quote": snippet}]}],
+}}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    mock_pi.chmod(0o755)
+
+    # Route httpx.Client used by run_remote_worker through FastAPI TestClient
+    monkeypatch.setattr(httpx, "Client", lambda *args, **kwargs: TestClient(app))
+    res = run_remote_worker("http://testserver:8765", worker_id="w-remote-test", once=True, pi_bin=str(mock_pi))
+    assert res["processed_count"] == 1
+    assert res["results"][0]["status"] == "succeeded"
+
+    detail = client.get(f"/api/extraction/jobs/{job_id}").json()
+    assert detail["job"]["model"] == "openai/gpt-4o-mini"
+    assert detail["job"]["usage"]["input_tokens"] == 200
+    assert detail["job"]["usage"]["output_tokens"] == 50
+    assert detail["job"]["usage"]["total_tokens"] == 250
+    event_types = [e["event_type"] for e in detail["events"]]
+    assert "message_update" in event_types
+    assert "agent_end" in event_types
+
+
+def test_machine_body_hash_all_seven_scenarios_and_relation_preservation(tmp_path: Path) -> None:
+    import pytest
+    from kb_cli.core.envelope import KBError
+    from kb_cli.core.pipeline.meta import compute_body_hash
+    from kb_cli.core.pipeline.runner import run_pipeline
+
+    ws, doc_id = _setup_workspace(tmp_path)
+    client = TestClient(create_app(ws))
+
+    # 1. Initial ingest sets machine_body_hash == sha256(doc.md)
+    doc0 = client.get(f"/api/docs/{doc_id}").json()
+    src_file = Path(doc0["meta"]["source"]["raw_path"])
+    orig_source_hash = doc0["meta"]["source"]["content_hash"]
+    orig_machine_hash = doc0["meta"]["governance"]["machine_body_hash"]
+    assert orig_machine_hash == compute_body_hash(doc0["content"])
+
+    # 2. Unedited overwrite: upstream change overwrites directly & updates both hashes
+    src_file.write_text("# Auth Spec\n\n## Overview\nUpstream v2.\n", encoding="utf-8")
+    run_pipeline(ws)
+    doc1 = client.get(f"/api/docs/{doc_id}").json()
+    assert "Upstream v2." in doc1["content"]
+    assert doc1["meta"]["source"]["content_hash"] != orig_source_hash
+    assert doc1["meta"]["governance"]["machine_body_hash"] == compute_body_hash(doc1["content"])
+    assert doc1["proposed_md"] is None
+
+    # 3. Human edit: preserves source.content_hash and machine_body_hash
+    rev1 = doc1["meta"]["governance"]["revision"]
+    src_hash_v2 = doc1["meta"]["source"]["content_hash"]
+    mach_hash_v2 = doc1["meta"]["governance"]["machine_body_hash"]
+    put_res = client.put(
+        f"/api/docs/{doc_id}",
+        json={"expected_revision": rev1, "content": "# Auth Spec\n\n## Overview\nHuman edited v2.\n"},
+    )
+    assert put_res.status_code == 200
+    doc2 = client.get(f"/api/docs/{doc_id}").json()
+    assert doc2["meta"]["source"]["content_hash"] == src_hash_v2
+    assert doc2["meta"]["governance"]["machine_body_hash"] == mach_hash_v2
+
+    # 4. Edited -> upstream change automatically generates .proposed
+    src_file.write_text("# Auth Spec\n\n## Overview\nUpstream v3.\n", encoding="utf-8")
+    with pytest.raises(KBError) as exc_lock:
+        run_pipeline(ws)
+    assert exc_lock.value.code == "HUMAN_LOCK_CONFLICT"
+    doc3 = client.get(f"/api/docs/{doc_id}").json()
+    assert "Human edited v2." in doc3["content"]
+    assert "Upstream v3." in (doc3["proposed_md"] or "")
+
+    # 5. Custom merge: saves custom body, updates source.content_hash, sets machine_body_hash = sha256(proposed_md)
+    # Also add a relation to a real doc before merge to verify post-staging relation preservation.
+    (src_file.parent / "other.md").write_text("# Other\n\n## Overview\nTarget doc.\n", encoding="utf-8")
+    run_pipeline(ws)
+    other_id = next(
+        d.name for d in (ws / "kb" / "docs" / "product_doc" / "requirement_spec").iterdir() if d.name != doc_id
+    )
+    ddir = next((ws / "kb" / "docs").glob(f"*/*/{doc_id}"))
+    m = json.loads((ddir / "doc.meta.json").read_text(encoding="utf-8"))
+    m["relations"] = [{"type": "references", "target_doc_id": other_id}]
+    (ddir / "doc.meta.json").write_text(json.dumps(m, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    rev3 = doc3["meta"]["governance"]["revision"]
+    proposed_hash_v3 = compute_body_hash(doc3["proposed_md"])
+    custom_res = client.post(
+        f"/api/docs/{doc_id}/merge",
+        json={"expected_revision": rev3, "action": "custom", "merged_content": "# Auth Spec\n\n## Overview\nCustom merged v3.\n"},
+    )
+    assert custom_res.status_code == 200
+    doc4 = client.get(f"/api/docs/{doc_id}").json()
+    assert "Custom merged v3." in doc4["content"]
+    assert doc4["meta"]["governance"]["machine_body_hash"] == proposed_hash_v3
+    assert any(r["target_doc_id"] == other_id for r in doc4["meta"]["relations"])
+
+    # Subsequent upstream update after custom merge MUST still trigger .proposed!
+    src_file.write_text("# Auth Spec\n\n## Overview\nUpstream v4.\n", encoding="utf-8")
+    with pytest.raises(KBError) as exc_v4:
+        run_pipeline(ws)
+    assert exc_v4.value.code == "HUMAN_LOCK_CONFLICT"
+    doc5 = client.get(f"/api/docs/{doc_id}").json()
+    assert "Upstream v4." in (doc5["proposed_md"] or "")
+
+    # 6. keep_human: preserves human body & machine_body_hash, ignores v4
+    rev5 = doc5["meta"]["governance"]["revision"]
+    keep_res = client.post(f"/api/docs/{doc_id}/merge", json={"expected_revision": rev5, "action": "keep_human"})
+    assert keep_res.status_code == 200
+    doc6 = client.get(f"/api/docs/{doc_id}").json()
+    assert "Custom merged v3." in doc6["content"]
+    assert doc6["meta"]["governance"]["machine_body_hash"] == proposed_hash_v3
+
+    # 7. accept_proposed: resets machine_body_hash to accepted baseline & preserves relations
+    src_file.write_text("# Auth Spec\n\n## Overview\nUpstream v5.\n", encoding="utf-8")
+    with pytest.raises(KBError) as exc_v5:
+        run_pipeline(ws)
+    assert exc_v5.value.code == "HUMAN_LOCK_CONFLICT"
+    doc7 = client.get(f"/api/docs/{doc_id}").json()
+    acc_res = client.post(
+        f"/api/docs/{doc_id}/merge",
+        json={"expected_revision": doc7["meta"]["governance"]["revision"], "action": "accept_proposed"},
+    )
+    assert acc_res.status_code == 200
+    doc8 = client.get(f"/api/docs/{doc_id}").json()
+    assert "Upstream v5." in doc8["content"]
+    assert doc8["meta"]["governance"]["machine_body_hash"] == compute_body_hash(doc8["content"])
+    assert any(r["target_doc_id"] == other_id for r in doc8["meta"]["relations"])

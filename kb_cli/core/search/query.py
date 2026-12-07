@@ -64,13 +64,6 @@ def resolve_tag_params(
     return {"tags": required, "exclude_tags": excluded, "tag_mode": mode}
 
 
-def resolve_include_needs_review(root: Path, flag: bool | None) -> bool:
-    if flag is not None:
-        return flag
-    cfg = load_config(root)
-    return bool((cfg.get("search") or {}).get("include_needs_review", True))
-
-
 def _open_readonly_db(root: Path) -> tuple[sqlite3.Connection, int | None]:
     return open_index_db(root, check_rebuild_state=True, read_only=True)
 
@@ -80,7 +73,6 @@ def query_docs_meta(
     *,
     categories: list[str] | None = None,
     scenarios: list[str] | None = None,
-    tag_type: str | None = None,
     tags: list[str] | None = None,
     tag_mode: str = "all",
     exclude_tags: list[str] | None = None,
@@ -94,7 +86,6 @@ def query_docs_meta(
     relation_types: list[str] | None = None,
     relation_origins: list[str] | None = None,
     relation_direction: str = "both",
-    include_needs_review: bool = True,
     include_deprecated: bool = False,
     query_text: str | None = None,
     limit: int | None = None,
@@ -213,10 +204,6 @@ def query_docs_meta(
         where.append(f"d.scenario IN ({placeholders})")
         params.extend(scenarios)
 
-    if tag_type:
-        where.append("d.tag_type = ?")
-        params.append(tag_type)
-
     if owner:
         where.append("d.owner = ?")
         params.append(owner)
@@ -240,9 +227,6 @@ def query_docs_meta(
         like = f"%{query_text.lower()}%"
         where.append("(LOWER(d.title) LIKE ? OR LOWER(d.doc_id) LIKE ? OR LOWER(d.summary) LIKE ?)")
         params.extend([like, like, like])
-
-    if not include_needs_review:
-        where.append("d.update_state != 'needs_review'")
 
     full_sql = "SELECT d.* FROM docs_meta d"
     if joins:
@@ -325,7 +309,6 @@ def browse_docs(
     *,
     categories: list[str] | None = None,
     scenarios: list[str] | None = None,
-    tag_type: str | None = None,
     tags: list[str] | None = None,
     tag_mode: str | None = None,
     exclude_tags: list[str] | None = None,
@@ -333,9 +316,7 @@ def browse_docs(
     include_symbols: bool = False,
     owner: str | None = None,
     status: str | None = None,
-    include_needs_review: bool | None = None,
 ) -> tuple[dict[str, Any], int | None]:
-    inc_nr = resolve_include_needs_review(root, include_needs_review)
     tag_params = resolve_tag_params(
         root, tags=tags, exclude_tags=exclude_tags, preset=preset, tag_mode=tag_mode
     )
@@ -345,13 +326,11 @@ def browse_docs(
             conn,
             categories=categories,
             scenarios=scenarios,
-            tag_type=tag_type,
             tags=tag_params["tags"],
             tag_mode=tag_params["tag_mode"],
             exclude_tags=tag_params["exclude_tags"],
             owner=owner,
             status=status,
-            include_needs_review=inc_nr,
         )
         docs = [
             {
@@ -361,7 +340,6 @@ def browse_docs(
                 "category": r["category"],
                 "scenario": r["scenario"],
                 "summary": r["summary"],
-                "tag_type": r["tag_type"],
                 "tags": json.loads(r["tags_json"] or "[]"),
                 "status": r["status"],
                 "update_state": r["update_state"],
@@ -373,7 +351,6 @@ def browse_docs(
         ]
         data: dict[str, Any] = {
             "total": len(docs),
-            "include_needs_review": inc_nr,
             "tag_mode": tag_params["tag_mode"],
             "applied_tags": tag_params["tags"],
             "excluded_tags": tag_params["exclude_tags"],
@@ -445,7 +422,6 @@ def search_docs(
     query: str,
     categories: list[str] | None = None,
     scenarios: list[str] | None = None,
-    tag_type: str | None = None,
     tags: list[str] | None = None,
     tag_mode: str | None = None,
     exclude_tags: list[str] | None = None,
@@ -459,7 +435,6 @@ def search_docs(
     owner: str | None = None,
     status: str | None = None,
     top_k: int = 10,
-    include_needs_review: bool | None = None,
     regex: bool = False,
 ) -> tuple[dict[str, Any], int | None]:
     if regex:
@@ -469,7 +444,6 @@ def search_docs(
             raise KBError(code="INVALID_REGEX", message=f"Invalid regex '{query}': {exc}", exit_code=EXIT_ERROR)
     relation_origins = canonicalize_origins(relation_origins) if relation_origins else None
 
-    inc_nr = resolve_include_needs_review(root, include_needs_review)
     tag_params = resolve_tag_params(
         root, tags=tags, exclude_tags=exclude_tags, preset=preset, tag_mode=tag_mode
     )
@@ -479,7 +453,6 @@ def search_docs(
             conn,
             categories=categories,
             scenarios=scenarios,
-            tag_type=tag_type,
             tags=tag_params["tags"],
             tag_mode=tag_params["tag_mode"],
             exclude_tags=tag_params["exclude_tags"],
@@ -490,7 +463,6 @@ def search_docs(
             relation_direction=relation_direction,
             owner=owner,
             status=status,
-            include_needs_review=inc_nr,
         )
         if related_to and not relation_types and not relation_origins:
             rel_node = f"doc:{related_to}"
@@ -681,7 +653,6 @@ def search_docs(
         "query": query,
         "mode": "regex" if regex else "scoped_rg",
         "candidate_docs": len(candidate_files),
-        "include_needs_review": inc_nr,
         "tag_mode": tag_params["tag_mode"],
         "applied_tags": tag_params["tags"],
         "excluded_tags": tag_params["exclude_tags"],
@@ -719,7 +690,6 @@ def fetch_doc(
     lines: str | None = None,
     revision: int | None = None,
     with_meta: bool = False,
-    include_needs_review: bool | None = None,
 ) -> tuple[dict[str, Any], int | None]:
     if file not in ("doc.md", "extraction.md", "raw"):
         raise KBError(
@@ -727,19 +697,12 @@ def fetch_doc(
             message=f"Unsupported file '{file}'. Expected 'doc.md', 'extraction.md', or 'raw'.",
             exit_code=EXIT_ERROR,
         )
-    inc_nr = resolve_include_needs_review(root, include_needs_review)
     ddir = find_doc_dir(root, doc_id)
     if not ddir:
         raise KBError(code="DOC_NOT_FOUND", message=f"Document '{doc_id}' not found.", exit_code=EXIT_ERROR)
 
     meta = json.loads((ddir / "doc.meta.json").read_text(encoding="utf-8"))
     gov = meta.get("governance") or {}
-    if not inc_nr and gov.get("update_state") == "needs_review":
-        raise KBError(
-            code="DOC_NOT_FOUND",
-            message=f"Document '{doc_id}' is excluded because update_state is needs_review.",
-            exit_code=EXIT_ERROR,
-        )
 
     current_rev = int(gov.get("revision", 1))
     if revision is not None and current_rev != revision:
@@ -831,20 +794,18 @@ def expand_doc(
     include_entity_candidates: bool = False,
     include_rejected: bool = False,
     include_deprecated: bool = False,
-    include_needs_review: bool | None = None,
 ) -> tuple[dict[str, Any], int | None]:
-    inc_nr = resolve_include_needs_review(root, include_needs_review)
     conn, gen_id = _open_readonly_db(root)
     try:
         require_graph_projection_ready(conn)
         root_row = conn.execute("SELECT * FROM docs_meta WHERE doc_id = ?", (doc_id,)).fetchone()
-        if not root_row or (not inc_nr and root_row["update_state"] == "needs_review"):
+        if not root_row:
             raise KBError(code="DOC_NOT_FOUND", message=f"Document '{doc_id}' not found in index.", exit_code=EXIT_ERROR)
 
         explicit: list[dict[str, Any]] = []
         visited = {doc_id}
         frontier = [doc_id]
-        nr_clause = "" if inc_nr else "AND d.update_state != 'needs_review'"
+        nr_clause = ""
         dep_clause = "" if include_deprecated else "AND d.status != 'deprecated'"
 
         def append_relation(row: sqlite3.Row, *, edge_direction: str, source_id: str, target_id: str) -> bool:
@@ -960,5 +921,94 @@ def expand_doc(
             "explicit_relations": explicit,
             "shared_entity_candidates": candidates,
         }, gen_id
+    finally:
+        conn.close()
+
+
+def tag_facets(
+    root: Path,
+    *,
+    categories: list[str] | None = None,
+    scenarios: list[str] | None = None,
+    status: str | None = None,
+    preset: str | None = None,
+    tags: list[str] | str | None = None,
+    tag_mode: str | None = None,
+) -> dict[str, Any]:
+    """Aggregate document and symbol tag counts grouped by namespace."""
+    from kb_cli.core.config import load_taxonomy
+    from kb_cli.core.db import index_db_file
+    from kb_cli.core.tags import _labels_by_tag, tag_value
+
+    if not index_db_file(root).is_file():
+        return {"index_ready": False, "namespaces": {}, "generation_id": None}
+
+    taxonomy = load_taxonomy(root)
+    tag_params = resolve_tag_params(root, tags=tags, preset=preset, tag_mode=tag_mode)
+    try:
+        conn, gen_id = _open_readonly_db(root)
+    except KBError:
+        return {"index_ready": False, "namespaces": {}, "generation_id": None}
+
+    try:
+        rows = _filter_candidates(
+            conn,
+            categories=categories,
+            scenarios=scenarios,
+            tags=tag_params["tags"],
+            tag_mode=tag_params["tag_mode"],
+            exclude_tags=tag_params["exclude_tags"],
+            status=status,
+        )
+        doc_ids = [r["doc_id"] for r in rows]
+
+        doc_counts: dict[tuple[str, str], int] = {}
+        if doc_ids:
+            placeholders = ",".join("?" for _ in doc_ids)
+            for namespace, tag, count in conn.execute(
+                f"""
+                SELECT namespace, tag, COUNT(*) FROM doc_tags
+                WHERE doc_id IN ({placeholders})
+                GROUP BY namespace, tag
+                """,
+                doc_ids,
+            ).fetchall():
+                doc_counts[(namespace, tag)] = int(count)
+
+        symbol_counts: dict[tuple[str, str], int] = {}
+        if doc_ids:
+            placeholders = ",".join("?" for _ in doc_ids)
+            for namespace, tag, count in conn.execute(
+                f"""
+                SELECT st.namespace, st.tag, COUNT(DISTINCT st.symbol_id)
+                FROM symbol_tags st
+                JOIN code_symbols s ON s.symbol_id = st.symbol_id
+                WHERE s.doc_id IN ({placeholders})
+                GROUP BY st.namespace, st.tag
+                """,
+                doc_ids,
+            ).fetchall():
+                symbol_counts[(namespace, tag)] = int(count)
+
+        labels = _labels_by_tag(taxonomy)
+        namespaces: dict[str, list[dict[str, Any]]] = {}
+        for (namespace, tag), count in sorted(doc_counts.items()):
+            namespaces.setdefault(namespace, []).append(
+                {
+                    "tag": tag,
+                    "label": (labels.get(tag) or {}).get("label") or tag_value(tag),
+                    "documents": count,
+                    "symbols": symbol_counts.get((namespace, tag), 0),
+                }
+            )
+
+        return {
+            "index_ready": True,
+            "generation_id": gen_id,
+            "filtered_documents": len(doc_ids),
+            "tag_mode": tag_params["tag_mode"],
+            "applied_tags": tag_params["tags"],
+            "namespaces": namespaces,
+        }
     finally:
         conn.close()

@@ -203,7 +203,13 @@ def test_cli_and_web_merge_publish_same_metadata(extraction_docs: Path, monkeypa
     results = []
     with TestClient(create_app(workspace)) as client:
         for via_web, doc_id in ((False, "doc-primary"), (True, "doc-secondary")):
-            invoke(workspace, "review", doc_id, "--lock")
+            # Introduce human body divergence so extraction transitions to pending_merge.
+            rev0 = read_meta(workspace, doc_id)["governance"]["revision"]
+            edit_resp = client.put(
+                f"/api/docs/{doc_id}",
+                json={"content": f"# {doc_id}\n\nHuman edited body.\n", "expected_revision": rev0},
+            )
+            assert edit_resp.status_code == 200, edit_resp.text
             job = submit_job(workspace, doc_id=doc_id, profile_id="original")
             assert worker.process_one_job(workspace, worker_id="worker-merge")["status"] == "pending_merge"
             rev = read_meta(workspace, doc_id)["governance"]["revision"]
@@ -216,8 +222,8 @@ def test_cli_and_web_merge_publish_same_metadata(extraction_docs: Path, monkeypa
                 invoke(workspace, "merge", doc_id, "--job", job["job_id"], "--expected-revision", str(rev))
             meta = read_meta(workspace, doc_id)
             provenance = meta["extraction"]["last_applied"]
-            assert provenance["agent"] == "pi"
-            assert provenance["cascade_depth"] == 0
+            assert provenance["profile_id"] == "original"
+            assert provenance["job_id"] == job["job_id"]
             assert meta["relations"] == [{"type": "references", "target_doc_id": "doc-reference", "status": "draft"}]
             results.append(set(provenance))
     assert results[0] == results[1]
@@ -297,7 +303,7 @@ def test_profile_switch_and_existing_explicit_reference(
     worker.process_one_job(workspace, worker_id="worker-reference")
     config_file = workspace / "kb-cli.yaml"
     config = yaml.safe_load(config_file.read_text(encoding="utf-8"))
-    config["extraction"]["profiles"]["original"]["startup_prompt"] = "Extract changed rules."
+    config["extraction"]["profiles"]["original"]["agent"] = "icode"
     config_file.write_text(yaml.safe_dump(config), encoding="utf-8")
     assert submit_job(workspace, doc_id="doc-secondary", profile_id="original", skip_if_current=True)["accepted"]
 
@@ -337,7 +343,6 @@ def test_custom_parser_routing_without_core_allowlist(workspace: Path) -> None:
             "label": "Custom Protox",
             "parsers": [{"parser": "custom_protox"}],
             "template": "templates/doc_config_release.md",
-            "default_tag_type": "config",
             "default_tags": ["domain:config"],
         }
         tax_path.write_text(yaml.safe_dump(tax, allow_unicode=True), encoding="utf-8")

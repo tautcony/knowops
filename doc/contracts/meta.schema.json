@@ -50,10 +50,6 @@
       "maxLength": 600,
       "description": "供 catalog.json 路由与快速预览的核心摘要"
     },
-    "tag_type": {
-      "type": ["string", "null"],
-      "description": "标签类型分组（对齐采集标签表，待定词表可在 taxonomy.yaml 扩展）"
-    },
     "tags": {
       "type": "array",
       "items": { "type": "string", "minLength": 1, "maxLength": 64 },
@@ -63,14 +59,7 @@
     "llm_tags": {
       "type": "array",
       "default": [],
-      "items": { "type": "string", "minLength": 1, "maxLength": 64 },
-      "uniqueItems": true,
-      "description": "LLM 提炼产出的标签（origin=llm），与 tags/curated.extra_tags 合并后生效"
-    },
-    "llm_tag_details": {
-      "type": "array",
-      "default": [],
-      "description": "LLM 标签置信度与理由（可选），供 index.sqlite 落库 confidence",
+      "description": "LLM 提炼产出的结构化标签（origin=llm），与 tags/curated.extra_tags 合并后生效",
       "items": {
         "type": "object",
         "required": ["tag"],
@@ -192,7 +181,7 @@
     },
     "governance": {
       "type": "object",
-      "required": ["status", "revision", "update_state", "lock_human_edits"],
+      "required": ["status", "revision", "update_state"],
       "additionalProperties": false,
       "properties": {
         "owner": { "type": ["string", "null"] },
@@ -213,6 +202,7 @@
           "items": { "type": "string" }
         },
         "lock_human_edits": { "type": "boolean" },
+        "machine_body_hash": { "type": ["string", "null"] },
         "updated_at": { "type": ["string", "null"], "format": "date-time" }
       }
     },

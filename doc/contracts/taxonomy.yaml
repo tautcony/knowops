@@ -11,7 +11,6 @@ categories:
           - .java
           parser: code_java
         template: templates/doc_code.md
-        default_tag_type: code
         default_tags:
         - role:dev
         - domain:code
@@ -30,7 +29,6 @@ categories:
           - .cjs
           parser: code_js_ts
         template: templates/doc_code.md
-        default_tag_type: code
         default_tags:
         - role:dev
         - domain:code
@@ -42,7 +40,6 @@ categories:
           - .vue
           parser: code_js_ts
         template: templates/doc_code.md
-        default_tag_type: code
         default_tags:
         - role:dev
         - domain:code
@@ -54,7 +51,6 @@ categories:
           - .py
           parser: code_python
         template: templates/doc_code.md
-        default_tag_type: code
         default_tags:
         - role:dev
         - domain:code
@@ -67,7 +63,6 @@ categories:
           - .bash
           parser: code_shell
         template: templates/doc_code.md
-        default_tag_type: code
         default_tags:
         - role:dev
         - ops:deploy
@@ -80,7 +75,6 @@ categories:
           - .sql
           parser: code_sql
         template: templates/doc_code.md
-        default_tag_type: code
         default_tags:
         - role:dev
         - req:data_model
@@ -95,7 +89,6 @@ categories:
           - .sql
           parser: code_pkg_prc
         template: templates/doc_code.md
-        default_tag_type: code
         default_tags:
         - role:dev
         - req:data_model
@@ -126,7 +119,6 @@ categories:
           - .groovy
           parser: code_generic
         template: templates/doc_code.md
-        default_tag_type: code
         default_tags:
         - role:dev
         - domain:code
@@ -152,7 +144,6 @@ categories:
           - .txt
           parser: text
         template: templates/doc_product.md
-        default_tag_type: product_doc
         default_tags:
         - role:dev
         - stage:design
@@ -175,7 +166,6 @@ categories:
           - .txt
           parser: text
         template: templates/doc_product.md
-        default_tag_type: product_doc
         default_tags:
         - role:ops
         - stage:design
@@ -194,7 +184,6 @@ categories:
           - .txt
           parser: text
         template: templates/doc_product.md
-        default_tag_type: product_doc
         default_tags:
         - role:req
         - req:data_model
@@ -217,7 +206,6 @@ categories:
           - .txt
           parser: text
         template: templates/doc_product.md
-        default_tag_type: product_doc
         default_tags:
         - role:req
         - req:data_model
@@ -234,7 +222,6 @@ categories:
           - .csv
           parser: doc_api
         template: templates/doc_product.md
-        default_tag_type: product_doc
         default_tags:
         - role:req
         - req:interface_contract
@@ -251,7 +238,6 @@ categories:
           - .csv
           parser: doc_api
         template: templates/doc_product.md
-        default_tag_type: product_doc
         default_tags:
         - role:req
         - req:interface_contract
@@ -268,7 +254,6 @@ categories:
           - .txt
           parser: text
         template: templates/doc_product.md
-        default_tag_type: product_doc
         default_tags:
         - role:req
         - stage:plan
@@ -285,7 +270,6 @@ categories:
           - .txt
           parser: text
         template: templates/doc_product.md
-        default_tag_type: product_doc
         default_tags:
         - role:dev
         - stage:design
@@ -303,7 +287,6 @@ categories:
           - .txt
           parser: text
         template: templates/doc_product.md
-        default_tag_type: product_doc
         default_tags:
         - role:pm
         - req:acceptance
@@ -314,7 +297,6 @@ categories:
       online_log:
         label: 联机日志
         template: templates/doc_issue_log.md
-        default_tag_type: log
         default_tags:
         - role:ops
         - ops:incident
@@ -324,7 +306,6 @@ categories:
       batch_log:
         label: 批量日志
         template: templates/doc_issue_log.md
-        default_tag_type: log
         default_tags:
         - role:ops
         - ops:incident
@@ -337,7 +318,6 @@ categories:
       standard_test_cases:
         label: 标准案例库测试点
         template: templates/doc_issue_log.md
-        default_tag_type: test
         default_tags:
         - role:test
         - domain:test
@@ -346,7 +326,6 @@ categories:
       defect_drill_prod_issues:
         label: 功能测试问题、演练问题、生产问题
         template: templates/doc_issue_log.md
-        default_tag_type: test
         default_tags:
         - role:test
         - ops:incident
@@ -356,7 +335,6 @@ categories:
       perf_test_points:
         label: 性能测试点
         template: templates/doc_issue_log.md
-        default_tag_type: test
         default_tags:
         - role:test
         - ops:capacity
@@ -366,7 +344,6 @@ categories:
       non_func_test_points:
         label: 非功能测试点
         template: templates/doc_issue_log.md
-        default_tag_type: test
         default_tags:
         - role:test
         - req:non_functional
@@ -379,7 +356,6 @@ categories:
       deploy_log:
         label: 版本部署日志
         template: templates/doc_config_release.md
-        default_tag_type: release
         default_tags:
         - role:ops
         - stage:release
@@ -390,7 +366,6 @@ categories:
       artifact_version:
         label: 制品库版本
         template: templates/doc_config_release.md
-        default_tag_type: release
         default_tags:
         - role:ops
         - stage:release
@@ -400,7 +375,6 @@ categories:
       pipeline_scan_issues:
         label: 版本流水线扫描问题
         template: templates/doc_config_release.md
-        default_tag_type: release
         default_tags:
         - role:ops
         - stage:release
@@ -414,7 +388,6 @@ categories:
       env_vars:
         label: 环境变量
         template: templates/doc_config_release.md
-        default_tag_type: config
         default_tags:
         - role:ops
         - ops:config
@@ -428,7 +401,6 @@ categories:
       config_files:
         label: 配置文件
         template: templates/doc_config_release.md
-        default_tag_type: config
         default_tags:
         - role:ops
         - ops:config
@@ -438,7 +410,6 @@ categories:
       product_health_profile:
         label: 产品健康档案
         template: templates/doc_config_release.md
-        default_tag_type: product_doc
         default_tags:
         - role:pm
         - domain:product

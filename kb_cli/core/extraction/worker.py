@@ -20,8 +20,6 @@ from kb_cli.core.extraction.queue import (
     allocate_stable_ids_local,
     allocate_stable_worker_id_from_workers,
     claim_next_job,
-    claim_next_sync_chunk,
-    finish_sync_chunk,
     local_host_slug,
     record_job_event,
     renew_lease,
@@ -31,12 +29,300 @@ from kb_cli.core.extraction.queue import (
     upsert_job_event,
     upsert_worker_heartbeat,
 )
+from kb_cli.core.pipeline.sync_queue import claim_next_sync_chunk, finish_sync_chunk
 from kb_cli.core.extraction.publication import apply_validated_candidate, recover_published_extraction
 from kb_cli.core.extraction.references import LeaseLostError, prepare_job_references
 from kb_cli.core.extraction.validator import assert_valid_candidate, load_snapshot_inputs
 from kb_cli.core.envelope import KBError
 from kb_cli.core.config import load_taxonomy
 from kb_cli.core.lock import workspace_lock
+
+
+def _normalize_usage(raw_u: Any) -> dict[str, Any] | None:
+    if not isinstance(raw_u, dict) or not raw_u:
+        return None
+    inp = int(raw_u.get("input") or raw_u.get("inputTokens") or raw_u.get("input_tokens") or raw_u.get("prompt_tokens") or 0)
+    out = int(raw_u.get("output") or raw_u.get("outputTokens") or raw_u.get("output_tokens") or raw_u.get("completion_tokens") or 0)
+    cr = int(raw_u.get("cacheRead") or raw_u.get("cachedReadTokens") or raw_u.get("cache_read_tokens") or 0)
+    cw = int(raw_u.get("cacheWrite") or raw_u.get("cachedWriteTokens") or raw_u.get("cache_write_tokens") or 0)
+    tot = int(raw_u.get("totalTokens") or raw_u.get("total_tokens") or (inp + out + cr + cw))
+    cost_val = raw_u.get("cost")
+    cost_num = 0.0
+    if isinstance(cost_val, dict):
+        cost_num = float(cost_val.get("total") or cost_val.get("amount") or 0.0)
+    elif isinstance(cost_val, (int, float)):
+        cost_num = float(cost_val)
+    if tot == 0 and inp == 0 and out == 0:
+        return None
+    return {
+        "input_tokens": inp,
+        "output_tokens": out,
+        "cache_read_tokens": cr,
+        "cache_write_tokens": cw,
+        "total_tokens": tot,
+        "cost": round(cost_num, 6) if cost_num else 0.0,
+    }
+
+
+def _extract_model_name(obj: Any) -> str | None:
+    if not isinstance(obj, dict):
+        return None
+    m = obj.get("model")
+    p = obj.get("provider")
+    if isinstance(m, str) and m.strip():
+        m_str = m.strip()
+        if isinstance(p, str) and p.strip() and "/" not in m_str:
+            return f"{p.strip()}/{m_str}"
+        return m_str
+    return None
+
+
+class AgentEventRecorder:
+    """Shared streaming turn/tool/usage event recorder for local and remote workers."""
+
+    def __init__(
+        self,
+        *,
+        on_heartbeat: Callable[[], None],
+        record_event: Callable[[str, str, str, dict[str, Any] | None], int | None],
+        upsert_event: Callable[[str, str, str, dict[str, Any] | None, int | None], int | None],
+    ) -> None:
+        self._on_heartbeat = on_heartbeat
+        self._record_event = record_event
+        self._upsert_event = upsert_event
+        self.usage_totals: dict[str, Any] = {
+            "model": None,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0,
+            "total_tokens": 0,
+            "cost": 0.0,
+            "has_usage": False,
+        }
+        self._turn_state: dict[str, Any] = {
+            "turn": 1,
+            "event_id": None,
+            "text_chunks": [],
+            "thinking_chars": 0,
+            "usage": None,
+            "usage_recorded": False,
+            "last_flush": 0.0,
+            "tool_calls": {},
+        }
+
+    def _record_usage(self, raw_u: Any, model_name: str | None = None) -> None:
+        if model_name:
+            self.usage_totals["model"] = model_name
+        norm = _normalize_usage(raw_u)
+        if not norm:
+            return
+        self.usage_totals["has_usage"] = True
+        if norm["input_tokens"] == 0 and norm["output_tokens"] == 0:
+            self.usage_totals["total_tokens"] = max(int(self.usage_totals["total_tokens"]), norm["total_tokens"])
+        else:
+            self.usage_totals["input_tokens"] += norm["input_tokens"]
+            self.usage_totals["output_tokens"] += norm["output_tokens"]
+            self.usage_totals["cache_read_tokens"] += norm["cache_read_tokens"]
+            self.usage_totals["cache_write_tokens"] += norm["cache_write_tokens"]
+            self.usage_totals["total_tokens"] += norm["total_tokens"]
+        self.usage_totals["cost"] = round(float(self.usage_totals["cost"]) + float(norm["cost"]), 6)
+
+    def _flush_turn(self, force: bool = False) -> None:
+        now_t = time.monotonic()
+        if not force and (now_t - float(self._turn_state["last_flush"])) < 0.25:
+            return
+        text_body = "".join(self._turn_state["text_chunks"]).strip()
+        thinking_chars = int(self._turn_state["thinking_chars"])
+        if not text_body and thinking_chars > 0:
+            msg = f"**[Turn {self._turn_state['turn']}]** _Thinking ({thinking_chars} chars)..._"
+        elif text_body:
+            msg = f"**[Turn {self._turn_state['turn']}]**\n\n{text_body[:2000]}"
+        else:
+            return
+        meta_payload: dict[str, Any] = {
+            "turn": self._turn_state["turn"],
+            "thinking_chars": thinking_chars,
+            "text_chars": len(text_body),
+        }
+        if self._turn_state.get("usage"):
+            meta_payload["usage"] = self._turn_state["usage"]
+        self._turn_state["event_id"] = self._upsert_event(
+            "agent_exec",
+            "message_update",
+            msg,
+            meta_payload,
+            self._turn_state["event_id"],
+        )
+        self._turn_state["last_flush"] = now_t
+
+    def on_event(self, ev: dict[str, Any]) -> None:
+        self._on_heartbeat()
+        ev_type = str(ev.get("type") or "event")
+
+        if ev_type == "turn_start":
+            self._flush_turn(force=True)
+            self._turn_state["turn"] = int(self._turn_state["turn"]) + 1
+            self._turn_state["event_id"] = None
+            self._turn_state["text_chunks"] = []
+            self._turn_state["thinking_chars"] = 0
+            return
+
+        if ev_type == "usage_update":
+            ev_model = _extract_model_name(ev)
+            if ev_model:
+                self.usage_totals["model"] = ev_model
+            if isinstance(ev.get("usage"), dict):
+                self._turn_state["usage"] = ev["usage"]
+            return
+
+        if ev_type == "message_update":
+            ev_model = _extract_model_name(ev) or _extract_model_name(ev.get("message"))
+            if ev_model:
+                self.usage_totals["model"] = ev_model
+            raw_u = ev.get("usage") or (ev.get("message") or {}).get("usage")
+            if isinstance(raw_u, dict):
+                self._turn_state["usage"] = raw_u
+            ame = ev.get("assistantMessageEvent") or {}
+            ame_type = str(ame.get("type") or "")
+            if ame_type == "text_delta":
+                delta = str(ame.get("delta") or "")
+                if delta:
+                    self._turn_state["text_chunks"].append(delta)
+                    self._flush_turn(force=False)
+            elif ame_type == "thinking_delta":
+                self._turn_state["thinking_chars"] = int(self._turn_state["thinking_chars"]) + len(str(ame.get("delta") or ""))
+                if self._turn_state["event_id"] is None:
+                    self._flush_turn(force=True)
+            elif ame_type in ("text_end", "thinking_end"):
+                self._flush_turn(force=True)
+            return
+
+        if ev_type == "message_end":
+            msg_obj = ev.get("message") or {}
+            ev_model = _extract_model_name(ev) or _extract_model_name(msg_obj)
+            if isinstance(msg_obj, dict):
+                final_txt = extract_text_from_content(msg_obj.get("content")).strip()
+                if final_txt:
+                    self._turn_state["text_chunks"] = [final_txt]
+                if isinstance(msg_obj.get("usage"), dict):
+                    self._turn_state["usage"] = msg_obj["usage"]
+            if isinstance(ev.get("usage"), dict) and not self._turn_state.get("usage"):
+                self._turn_state["usage"] = ev["usage"]
+            if not self._turn_state.get("usage_recorded") and (self._turn_state.get("usage") or ev_model):
+                self._record_usage(self._turn_state.get("usage"), ev_model)
+                if self._turn_state.get("usage"):
+                    self._turn_state["usage_recorded"] = True
+            self._flush_turn(force=True)
+            self._turn_state["event_id"] = None
+            self._turn_state["text_chunks"] = []
+            self._turn_state["thinking_chars"] = 0
+            self._turn_state["usage"] = None
+            self._turn_state["usage_recorded"] = False
+            return
+
+        if ev_type == "turn_end":
+            ev_model = _extract_model_name(ev) or _extract_model_name(ev.get("message"))
+            raw_u = ev.get("usage") or (ev.get("message") or {}).get("usage") or self._turn_state.get("usage")
+            if not self._turn_state.get("usage_recorded") and (raw_u or ev_model):
+                self._record_usage(raw_u, ev_model)
+            self._flush_turn(force=True)
+            self._turn_state["event_id"] = None
+            self._turn_state["text_chunks"] = []
+            self._turn_state["thinking_chars"] = 0
+            self._turn_state["usage"] = None
+            self._turn_state["usage_recorded"] = False
+            return
+
+        if ev_type == "agent_end":
+            self._flush_turn(force=True)
+            msgs = ev.get("messages") or []
+            if not self.usage_totals["has_usage"] and isinstance(msgs, list):
+                for m in msgs:
+                    if isinstance(m, dict) and m.get("role") == "assistant":
+                        self._record_usage(m.get("usage"), _extract_model_name(m))
+            n_msgs = len(msgs)
+            summary_parts = [f"{n_msgs} messages"]
+            if self.usage_totals["model"]:
+                summary_parts.append(f"model: {self.usage_totals['model']}")
+            if self.usage_totals["has_usage"]:
+                summary_parts.append(f"tokens: {self.usage_totals['total_tokens']}")
+            self._record_event(
+                "agent_exec",
+                "agent_end",
+                f"Agent finished ({', '.join(summary_parts)}).",
+                {
+                    "model": self.usage_totals["model"],
+                    "usage": self.normalized_usage(),
+                },
+            )
+            return
+
+        if ev_type in ("tool_execution_start", "tool_execution_update", "tool_execution_end", "tool_call", "tool_call_update"):
+            self._flush_turn(force=True)
+            tc_id = str(ev.get("toolCallId") or ev.get("tool_call_id") or "")
+            t_calls: dict[str, dict[str, Any]] = self._turn_state["tool_calls"]
+            entry = t_calls.setdefault(tc_id, {"event_id": None, "tool": "", "args": None, "status": "running", "result": ""})
+            if ev.get("toolName") or ev.get("title"):
+                entry["tool"] = str(ev.get("toolName") or ev.get("title"))
+            if ev.get("args") is not None:
+                entry["args"] = ev.get("args")
+            if ev_type == "tool_execution_end":
+                entry["status"] = "error" if ev.get("isError") else "done"
+                res_obj = ev.get("result")
+                if isinstance(res_obj, dict):
+                    entry["result"] = extract_text_from_content(res_obj.get("content")).strip()
+                elif isinstance(res_obj, str):
+                    entry["result"] = res_obj.strip()
+            elif ev_type == "tool_execution_update":
+                pres_obj = ev.get("partialResult")
+                if isinstance(pres_obj, dict):
+                    ptxt = extract_text_from_content(pres_obj.get("content")).strip()
+                    if ptxt:
+                        entry["result"] = ptxt
+                elif isinstance(pres_obj, str) and pres_obj.strip():
+                    entry["result"] = pres_obj.strip()
+            elif ev_type == "tool_call_update":
+                if ev.get("status"):
+                    entry["status"] = str(ev.get("status"))
+            args_str = json.dumps(entry["args"], ensure_ascii=False) if entry["args"] is not None else "{}"
+            lines_md = [f"**Tool `{entry['tool'] or 'unknown'}`** (`{entry['status']}`)", f"- Args: `{args_str[:300]}`"]
+            if entry["result"]:
+                preview = entry["result"][:500].replace("```", "'''")
+                lines_md.append(f"- Result:\n```text\n{preview}\n```")
+            entry["event_id"] = self._upsert_event(
+                "agent_exec",
+                "tool_call",
+                "\n".join(lines_md),
+                {
+                    "tool_call_id": tc_id,
+                    "tool_name": entry["tool"] or "unknown",
+                    "status": entry["status"],
+                    "args": entry["args"],
+                    "result_preview": entry["result"][:1000] if entry["result"] else "",
+                    "result_chars": len(entry["result"]),
+                },
+                entry["event_id"],
+            )
+            return
+
+        if ev_type in ("message_start", "agent_start", "agent_settled"):
+            return
+
+        summary = str(ev.get("title") or ev.get("message") or json.dumps(ev, ensure_ascii=False))
+        self._record_event("agent_exec", ev_type, summary[:300], None)
+
+    def final_model(self, configured_model: str, configured_provider: str = "") -> str:
+        return self.usage_totals["model"] or (
+            f"{configured_provider}/{configured_model}"
+            if configured_provider and "/" not in configured_model
+            else configured_model
+        )
+
+    def normalized_usage(self) -> dict[str, Any] | None:
+        if not self.usage_totals["has_usage"]:
+            return None
+        return {k: v for k, v in self.usage_totals.items() if k not in ("model", "has_usage")}
 
 
 def process_one_job(
@@ -108,281 +394,15 @@ def process_one_job(
         update_job_phase(root, job_id=job_id, lease_token=lease_token, phase="agent_exec")
         record_job_event(root, job_id, phase="agent_exec", event_type="started", message=f"Starting {agent_name} agent.")
 
-        def _normalize_usage(raw_u: Any) -> dict[str, Any] | None:
-            if not isinstance(raw_u, dict) or not raw_u:
-                return None
-            inp = int(raw_u.get("input") or raw_u.get("inputTokens") or raw_u.get("input_tokens") or raw_u.get("prompt_tokens") or 0)
-            out = int(raw_u.get("output") or raw_u.get("outputTokens") or raw_u.get("output_tokens") or raw_u.get("completion_tokens") or 0)
-            cr = int(raw_u.get("cacheRead") or raw_u.get("cachedReadTokens") or raw_u.get("cache_read_tokens") or 0)
-            cw = int(raw_u.get("cacheWrite") or raw_u.get("cachedWriteTokens") or raw_u.get("cache_write_tokens") or 0)
-            tot = int(raw_u.get("totalTokens") or raw_u.get("total_tokens") or (inp + out + cr + cw))
-            cost_val = raw_u.get("cost")
-            cost_num = 0.0
-            if isinstance(cost_val, dict):
-                cost_num = float(cost_val.get("total") or cost_val.get("amount") or 0.0)
-            elif isinstance(cost_val, (int, float)):
-                cost_num = float(cost_val)
-            if tot == 0 and inp == 0 and out == 0:
-                return None
-            return {
-                "input_tokens": inp,
-                "output_tokens": out,
-                "cache_read_tokens": cr,
-                "cache_write_tokens": cw,
-                "total_tokens": tot,
-                "cost": round(cost_num, 6) if cost_num else 0.0,
-            }
-
-        def _extract_model_name(obj: Any) -> str | None:
-            if not isinstance(obj, dict):
-                return None
-            m = obj.get("model")
-            p = obj.get("provider")
-            if isinstance(m, str) and m.strip():
-                m_str = m.strip()
-                if isinstance(p, str) and p.strip() and "/" not in m_str:
-                    return f"{p.strip()}/{m_str}"
-                return m_str
-            return None
-
-        usage_totals: dict[str, Any] = {
-            "model": None,
-            "input_tokens": 0,
-            "output_tokens": 0,
-            "cache_read_tokens": 0,
-            "cache_write_tokens": 0,
-            "total_tokens": 0,
-            "cost": 0.0,
-            "has_usage": False,
-        }
-
-        def _record_usage(raw_u: Any, model_name: str | None = None) -> None:
-            if model_name and not usage_totals["model"]:
-                usage_totals["model"] = model_name
-            elif model_name:
-                usage_totals["model"] = model_name
-            norm = _normalize_usage(raw_u)
-            if not norm:
-                return
-            usage_totals["has_usage"] = True
-            if norm["input_tokens"] == 0 and norm["output_tokens"] == 0:
-                # Context-occupancy-only usage_update (pi-acp / dsh-acp `used` tokens)
-                usage_totals["total_tokens"] = max(int(usage_totals["total_tokens"]), norm["total_tokens"])
-            else:
-                usage_totals["input_tokens"] += norm["input_tokens"]
-                usage_totals["output_tokens"] += norm["output_tokens"]
-                usage_totals["cache_read_tokens"] += norm["cache_read_tokens"]
-                usage_totals["cache_write_tokens"] += norm["cache_write_tokens"]
-                usage_totals["total_tokens"] += norm["total_tokens"]
-            usage_totals["cost"] = round(float(usage_totals["cost"]) + float(norm["cost"]), 6)
-
-        turn_state: dict[str, Any] = {
-            "turn": 1,
-            "event_id": None,
-            "text_chunks": [],
-            "thinking_chars": 0,
-            "usage": None,
-            "usage_recorded": False,
-            "last_flush": 0.0,
-            "tool_calls": {},
-        }
-
-        def _flush_turn(force: bool = False) -> None:
-            now_t = time.monotonic()
-            if not force and (now_t - float(turn_state["last_flush"])) < 0.25:
-                return
-            text_body = "".join(turn_state["text_chunks"]).strip()
-            thinking_chars = int(turn_state["thinking_chars"])
-            if not text_body and thinking_chars > 0:
-                msg = f"**[Turn {turn_state['turn']}]** _Thinking ({thinking_chars} chars)..._"
-            elif text_body:
-                msg = f"**[Turn {turn_state['turn']}]**\n\n{text_body[:2000]}"
-            else:
-                return
-            meta_payload: dict[str, Any] = {
-                "turn": turn_state["turn"],
-                "thinking_chars": thinking_chars,
-                "text_chars": len(text_body),
-            }
-            if turn_state.get("usage"):
-                meta_payload["usage"] = turn_state["usage"]
-            turn_state["event_id"] = upsert_job_event(
-                root,
-                job_id,
-                phase="agent_exec",
-                event_type="message_update",
-                message=msg,
-                payload=meta_payload,
-                event_id=turn_state["event_id"],
-            )
-            turn_state["last_flush"] = now_t
-
-        def _on_ev(ev: dict[str, Any]) -> None:
-            renew_lease(root, job_id=job_id, lease_token=lease_token, lease_sec=lease_sec)
-            upsert_worker_heartbeat(root, worker_id, status="active", active_job_id=job_id)
-            ev_type = str(ev.get("type") or "event")
-
-            if ev_type == "turn_start":
-                _flush_turn(force=True)
-                turn_state["turn"] = int(turn_state["turn"]) + 1
-                turn_state["event_id"] = None
-                turn_state["text_chunks"] = []
-                turn_state["thinking_chars"] = 0
-                return
-
-            if ev_type == "usage_update":
-                ev_model = _extract_model_name(ev)
-                if ev_model:
-                    usage_totals["model"] = ev_model
-                if isinstance(ev.get("usage"), dict):
-                    turn_state["usage"] = ev["usage"]
-                return
-
-            if ev_type == "message_update":
-                ev_model = _extract_model_name(ev) or _extract_model_name(ev.get("message"))
-                if ev_model:
-                    usage_totals["model"] = ev_model
-                raw_u = ev.get("usage") or (ev.get("message") or {}).get("usage")
-                if isinstance(raw_u, dict):
-                    turn_state["usage"] = raw_u
-                ame = ev.get("assistantMessageEvent") or {}
-                ame_type = str(ame.get("type") or "")
-                if ame_type == "text_delta":
-                    delta = str(ame.get("delta") or "")
-                    if delta:
-                        turn_state["text_chunks"].append(delta)
-                        _flush_turn(force=False)
-                elif ame_type == "thinking_delta":
-                    turn_state["thinking_chars"] = int(turn_state["thinking_chars"]) + len(str(ame.get("delta") or ""))
-                    if turn_state["event_id"] is None:
-                        _flush_turn(force=True)
-                elif ame_type in ("text_end", "thinking_end"):
-                    _flush_turn(force=True)
-                return
-
-            if ev_type == "message_end":
-                msg_obj = ev.get("message") or {}
-                ev_model = _extract_model_name(ev) or _extract_model_name(msg_obj)
-                if isinstance(msg_obj, dict):
-                    final_txt = extract_text_from_content(msg_obj.get("content")).strip()
-                    if final_txt:
-                        turn_state["text_chunks"] = [final_txt]
-                    if isinstance(msg_obj.get("usage"), dict):
-                        turn_state["usage"] = msg_obj["usage"]
-                if isinstance(ev.get("usage"), dict) and not turn_state.get("usage"):
-                    turn_state["usage"] = ev["usage"]
-                if not turn_state.get("usage_recorded") and (turn_state.get("usage") or ev_model):
-                    _record_usage(turn_state.get("usage"), ev_model)
-                    if turn_state.get("usage"):
-                        turn_state["usage_recorded"] = True
-                _flush_turn(force=True)
-                turn_state["event_id"] = None
-                turn_state["text_chunks"] = []
-                turn_state["thinking_chars"] = 0
-                turn_state["usage"] = None
-                turn_state["usage_recorded"] = False
-                return
-
-            if ev_type == "turn_end":
-                ev_model = _extract_model_name(ev) or _extract_model_name(ev.get("message"))
-                raw_u = ev.get("usage") or (ev.get("message") or {}).get("usage") or turn_state.get("usage")
-                if not turn_state.get("usage_recorded") and (raw_u or ev_model):
-                    _record_usage(raw_u, ev_model)
-                _flush_turn(force=True)
-                turn_state["event_id"] = None
-                turn_state["text_chunks"] = []
-                turn_state["thinking_chars"] = 0
-                turn_state["usage"] = None
-                turn_state["usage_recorded"] = False
-                return
-
-            if ev_type == "agent_end":
-                _flush_turn(force=True)
-                msgs = ev.get("messages") or []
-                if not usage_totals["has_usage"] and isinstance(msgs, list):
-                    for m in msgs:
-                        if isinstance(m, dict) and m.get("role") == "assistant":
-                            _record_usage(m.get("usage"), _extract_model_name(m))
-                n_msgs = len(msgs)
-                summary_parts = [f"{n_msgs} messages"]
-                if usage_totals["model"]:
-                    summary_parts.append(f"model: {usage_totals['model']}")
-                if usage_totals["has_usage"]:
-                    summary_parts.append(f"tokens: {usage_totals['total_tokens']}")
-                record_job_event(
-                    root,
-                    job_id,
-                    phase="agent_exec",
-                    event_type="agent_end",
-                    message=f"Agent finished ({', '.join(summary_parts)}).",
-                    payload={
-                        "model": usage_totals["model"],
-                        "usage": {k: v for k, v in usage_totals.items() if k not in ("model", "has_usage")}
-                        if usage_totals["has_usage"]
-                        else None,
-                    },
-                )
-                return
-
-            if ev_type in ("tool_execution_start", "tool_execution_update", "tool_execution_end", "tool_call", "tool_call_update"):
-                _flush_turn(force=True)
-                tc_id = str(ev.get("toolCallId") or ev.get("tool_call_id") or "")
-                t_calls: dict[str, dict[str, Any]] = turn_state["tool_calls"]
-                entry = t_calls.setdefault(tc_id, {"event_id": None, "tool": "", "args": None, "status": "running", "result": ""})
-                if ev.get("toolName") or ev.get("title"):
-                    entry["tool"] = str(ev.get("toolName") or ev.get("title"))
-                if ev.get("args") is not None:
-                    entry["args"] = ev.get("args")
-                if ev_type == "tool_execution_end":
-                    entry["status"] = "error" if ev.get("isError") else "done"
-                    res_obj = ev.get("result")
-                    if isinstance(res_obj, dict):
-                        entry["result"] = extract_text_from_content(res_obj.get("content")).strip()
-                    elif isinstance(res_obj, str):
-                        entry["result"] = res_obj.strip()
-                elif ev_type == "tool_execution_update":
-                    pres_obj = ev.get("partialResult")
-                    if isinstance(pres_obj, dict):
-                        ptxt = extract_text_from_content(pres_obj.get("content")).strip()
-                        if ptxt:
-                            entry["result"] = ptxt
-                    elif isinstance(pres_obj, str) and pres_obj.strip():
-                        entry["result"] = pres_obj.strip()
-                elif ev_type == "tool_call_update":
-                    if ev.get("status"):
-                        entry["status"] = str(ev.get("status"))
-                args_str = json.dumps(entry["args"], ensure_ascii=False) if entry["args"] is not None else "{}"
-                lines_md = [f"**Tool `{entry['tool'] or 'unknown'}`** (`{entry['status']}`)", f"- Args: `{args_str[:300]}`"]
-                if entry["result"]:
-                    preview = entry["result"][:500].replace("```", "'''")
-                    lines_md.append(f"- Result:\n```text\n{preview}\n```")
-                entry["event_id"] = upsert_job_event(
-                    root,
-                    job_id,
-                    phase="agent_exec",
-                    event_type="tool_call",
-                    message="\n".join(lines_md),
-                    payload={
-                        "tool_call_id": tc_id,
-                        "tool_name": entry["tool"] or "unknown",
-                        "status": entry["status"],
-                        "args": entry["args"],
-                        "result_preview": entry["result"][:1000] if entry["result"] else "",
-                        "result_chars": len(entry["result"]),
-                    },
-                    event_id=entry["event_id"],
-                )
-                return
-
-            if ev_type in ("message_start", "agent_start", "agent_settled"):
-                return
-
-            summary = str(ev.get("title") or ev.get("message") or json.dumps(ev, ensure_ascii=False))
-            record_job_event(root, job_id, phase="agent_exec", event_type=ev_type, message=summary[:300])
-
         def _on_hb() -> None:
             renew_lease(root, job_id=job_id, lease_token=lease_token, lease_sec=lease_sec)
             upsert_worker_heartbeat(root, worker_id, status="active", active_job_id=job_id)
+
+        recorder = AgentEventRecorder(
+            on_heartbeat=_on_hb,
+            record_event=lambda ph, et, msg, pl: record_job_event(root, job_id, phase=ph, event_type=et, message=msg, payload=pl),
+            upsert_event=lambda ph, et, msg, pl, eid: upsert_job_event(root, job_id, phase=ph, event_type=et, message=msg, payload=pl, event_id=eid),
+        )
 
         inputs_map = load_snapshot_inputs(sdir)
         taxonomy = load_taxonomy(root)
@@ -405,21 +425,13 @@ def process_one_job(
             tools=str(profile_meta.get("tools") or ""),
             validate_fn=lambda cand: assert_valid_candidate(cand, inputs_map, taxonomy),
             max_repair_turns=2,
-            on_event=_on_ev,
+            on_event=recorder.on_event,
             on_heartbeat=_on_hb,
             heartbeat_interval_sec=max(1.0, min(15.0, lease_sec / 3.0)),
         )
 
-        final_model = usage_totals["model"] or (
-            f"{configured_provider}/{configured_model}"
-            if configured_provider and "/" not in configured_model
-            else configured_model
-        )
-        final_usage = (
-            {k: v for k, v in usage_totals.items() if k not in ("model", "has_usage")}
-            if usage_totals["has_usage"]
-            else None
-        )
+        final_model = recorder.final_model(configured_model, configured_provider)
+        final_usage = recorder.normalized_usage()
         update_job_usage(root, job_id=job_id, model=final_model, usage=final_usage)
 
         update_job_phase(root, job_id=job_id, lease_token=lease_token, phase="validate")
@@ -809,7 +821,7 @@ def run_remote_worker(
                             skill_files = [
                                 snapshot_files[rel] for rel in (payload.get("skill_files") or []) if rel in snapshot_files
                             ]
-                        agent_name = str(payload.get("agent") or "pi")
+                        agent_name = str(payload.get("agent") or "acp")
                         resolved_bin_override = pi_bin or (str(profile_meta.get("agent_bin") or "").strip() or None)
                         configured_model = str(profile_meta.get("model") or "openai/gpt-4o-mini")
                         configured_provider = str(profile_meta.get("provider") or "")
@@ -827,6 +839,46 @@ def run_remote_worker(
                             except Exception:
                                 pass
 
+                        def _remote_event(
+                            phase: str,
+                            event_type: str,
+                            message: str,
+                            ev_payload: dict[str, Any] | None,
+                            event_id: int | None = None,
+                            *,
+                            upsert: bool = False,
+                        ) -> int | None:
+                            try:
+                                ev_body: dict[str, Any] = {
+                                    "phase": phase,
+                                    "event_type": event_type,
+                                    "message": message,
+                                    "payload": ev_payload or {},
+                                }
+                                if event_id is not None:
+                                    ev_body["event_id"] = event_id
+                                resp = client.post(
+                                    f"/api/extraction/jobs/{job_id}/lease",
+                                    json={
+                                        "worker_id": wid,
+                                        "lease_token": lease_token,
+                                        "lease_sec": lease_sec,
+                                        "event": ev_body,
+                                        "upsert_event": upsert,
+                                    },
+                                )
+                                if resp.status_code < 400:
+                                    return resp.json().get("event_id")
+                            except Exception:
+                                pass
+                            return event_id
+
+                        recorder = AgentEventRecorder(
+                            on_heartbeat=_on_hb,
+                            record_event=lambda ph, et, msg, pl: _remote_event(ph, et, msg, pl, upsert=False),
+                            upsert_event=lambda ph, et, msg, pl, eid: _remote_event(ph, et, msg, pl, eid, upsert=True),
+                        )
+
                         agent_res = run_agent(
                             snapshot_dir=sdir,
                             cwd=agent_cwd,
@@ -843,6 +895,7 @@ def run_remote_worker(
                             tools=str(profile_meta.get("tools") or ""),
                             validate_fn=lambda cand: assert_valid_candidate(cand, inputs_map, taxonomy),
                             max_repair_turns=2,
+                            on_event=recorder.on_event,
                             on_heartbeat=_on_hb,
                             heartbeat_interval_sec=max(1.0, min(15.0, lease_sec / 3.0)),
                         )
@@ -854,11 +907,8 @@ def run_remote_worker(
                                 "lease_token": lease_token,
                                 "ok": True,
                                 "candidate": agent_res.candidate,
-                                "model": (
-                                    f"{configured_provider}/{configured_model}"
-                                    if configured_provider and "/" not in configured_model
-                                    else configured_model
-                                ),
+                                "model": recorder.final_model(configured_model, configured_provider),
+                                "usage": recorder.normalized_usage(),
                             },
                         )
                         fin_resp.raise_for_status()

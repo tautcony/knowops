@@ -252,15 +252,16 @@ def test_task_1_4_update_archive_and_human_lock(tmp_path: Path) -> None:
     assert len(archived) == 1
     assert "版本二内容" in (meta_files[0].parent / "doc.md").read_text(encoding="utf-8")
 
-    # Lock human edits, then update without --force -> exit code 3 + .proposed
-    assert runner.invoke(app, ["--root", str(ws), "review", doc_id, "--status", "published", "--lock"]).exit_code == 0
+    # Human body edit diverges from machine_body_hash, then update without --force -> exit code 3 + .proposed
+    assert runner.invoke(app, ["--root", str(ws), "review", doc_id, "--status", "published"]).exit_code == 0
+    (meta_files[0].parent / "doc.md").write_text("# 支付接口\n\n## 1. 概述\n\n人工修订内容。\n", encoding="utf-8")
     v3 = tmp_path / "pay_v3.md"
     v3.write_text("# 支付接口\n\n## 1. 概述\n\n版本三内容。\n", encoding="utf-8")
     u2 = runner.invoke(app, ["--root", str(ws), "update", doc_id, "--file", str(v3), "--json"])
     assert u2.exit_code == 3, u2.output
     assert json.loads(u2.output)["errors"][0]["code"] == "HUMAN_LOCK_CONFLICT"
     assert (meta_files[0].parent / "doc.md.proposed").is_file()
-    assert "版本二内容" in (meta_files[0].parent / "doc.md").read_text(encoding="utf-8")
+    assert "人工修订内容" in (meta_files[0].parent / "doc.md").read_text(encoding="utf-8")
 
     # Update with --force -> overwrites doc.md while preserving curated
     u3 = runner.invoke(app, ["--root", str(ws), "update", doc_id, "--file", str(v3), "--force", "--json"])
@@ -324,7 +325,6 @@ def test_task_1_5_contracts_custom_taxonomy_ingest_type_pipeline_version_and_mig
             category TEXT NOT NULL,
             scenario TEXT NOT NULL,
             summary TEXT NOT NULL,
-            tag_type TEXT,
             tags_json TEXT NOT NULL DEFAULT '[]',
             entities_json TEXT NOT NULL DEFAULT '[]',
             owner TEXT,

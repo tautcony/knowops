@@ -47,7 +47,7 @@ class DocOfficeParser(BaseParser):
                 content=raw_text,
                 content_hash=sha256_text(raw_text),
                 content_kind="markdown",
-                tags=[context.category, context.scenario, "office"],
+                tags=[],
                 entities=_extract_entities(raw_text),
             )
         ]
@@ -120,7 +120,7 @@ class DocOfficeParser(BaseParser):
                         content=body,
                         content_hash=sha256_text(f"{sec_title}\n{raw_sec}"),
                         content_kind="markdown",
-                        tags=[context.category, context.scenario, "docx"],
+                        tags=[],
                         entities=_extract_entities(raw_sec),
                         source_section=sec_title,
                     )
@@ -143,7 +143,7 @@ class DocOfficeParser(BaseParser):
                 content=raw_merged,
                 content_hash=sha256_text(raw_merged),
                 content_kind="markdown",
-                tags=[context.category, context.scenario, "docx"],
+                tags=[],
                 entities=_extract_entities(raw_merged),
             )
         ]
@@ -171,7 +171,7 @@ class DocOfficeParser(BaseParser):
                 content=raw_merged,
                 content_hash=sha256_text(raw_merged),
                 content_kind="markdown",
-                tags=[context.category, context.scenario, "pdf"],
+                tags=[],
                 entities=_extract_entities(raw_merged),
                 extra={"page_count": len(reader.pages)},
             )

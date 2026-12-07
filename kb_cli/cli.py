@@ -47,7 +47,9 @@ from kb_cli.core.pipeline.sources import add_source, compute_degraded_sources, g
 from kb_cli.core.pipeline.sync import sync_sources
 from kb_cli.core.pipeline.update import update_document
 from kb_cli.core.pipeline.validate import validate_docs
-from kb_cli.core.tags import list_tag_catalog, retag_docs, tag_facets
+from kb_cli.core.pipeline.retag import retag_docs
+from kb_cli.core.search.query import tag_facets
+from kb_cli.core.tags import list_tag_catalog
 
 
 @dataclass
@@ -541,6 +543,35 @@ def cmd_migrate_relations(
     _run_command(command_name="migrate-relations", json_mode=json_mode, fn=_exec)
 
 
+@app.command("migrate-inline-extractions")
+def cmd_migrate_inline_extractions(
+    ctx: typer.Context,
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview inline extraction cleanup without modifying files."),
+    root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
+    json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
+) -> None:
+    """Strip legacy inline extraction marker blocks from pre-v1.1 doc.md files."""
+    root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
+
+    def _exec() -> tuple[dict[str, Any], str]:
+        from kb_cli.core.extraction.publication import migrate_inline_extractions
+
+        ws = require_workspace(root)
+        if dry_run:
+            with workspace_lock(ws, exclusive=False):
+                rep = migrate_inline_extractions(ws, dry_run=True)
+        else:
+            with workspace_lock(ws, exclusive=True):
+                rep = migrate_inline_extractions(ws, dry_run=False)
+        prefix = "[DRY-RUN] " if dry_run else ""
+        return (
+            rep,
+            f"{prefix}Migrated {rep['modified_docs']}/{rep['scanned_docs']} doc(s).",
+        )
+
+    _run_command(command_name="migrate-inline-extractions", json_mode=json_mode, fn=_exec)
+
+
 @pipeline_app.command("run")
 def cmd_pipeline_run(
     ctx: typer.Context,
@@ -826,8 +857,6 @@ def cmd_tags_facets(
     preset: str | None = typer.Option(None, "--preset", help="Perspective preset (req / dev / test / ops)."),
     tags: str | None = typer.Option(None, "--tags", help="Comma-separated tag filter."),
     tag_mode: str | None = typer.Option(None, "--tag-mode", help="all|any (default from kb-cli.yaml)."),
-    include_needs_review: bool = typer.Option(False, "--include-needs-review", help="Include needs_review docs."),
-    exclude_needs_review: bool = typer.Option(False, "--exclude-needs-review", help="Exclude needs_review docs."),
     root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
     json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
 ) -> None:
@@ -835,7 +864,6 @@ def cmd_tags_facets(
     root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
 
     def _exec(ws: Path) -> tuple[dict[str, Any], str]:
-        nr = _resolve_nr_flag(include_needs_review, exclude_needs_review)
         data = tag_facets(
             ws,
             categories=_split_csv(category),
@@ -844,7 +872,6 @@ def cmd_tags_facets(
             preset=preset,
             tags=_split_csv(tags),
             tag_mode=tag_mode,
-            include_needs_review=nr,
         )
         if not data.get("index_ready"):
             return data, "Index not ready. Run 'kb-cli index' first."
@@ -882,22 +909,11 @@ def cmd_tags_retag(
     _run_command(command_name="tags retag", json_mode=json_mode, fn=_exec)
 
 
-def _resolve_nr_flag(include_nr: bool, exclude_nr: bool) -> bool | None:
-    if include_nr and exclude_nr:
-        raise KBError(code="INVALID_ARGUMENTS", message="Cannot pass both --include-needs-review and --exclude-needs-review.")
-    if include_nr:
-        return True
-    if exclude_nr:
-        return False
-    return None
-
-
 @app.command("browse")
 def cmd_browse(
     ctx: typer.Context,
     category: str | None = typer.Option(None, "--category", help="Comma-separated category filter."),
     scenario: str | None = typer.Option(None, "--scenario", help="Comma-separated scenario filter."),
-    tag_type: str | None = typer.Option(None, "--tag-type", help="Tag type filter."),
     tags: str | None = typer.Option(None, "--tags", help="Comma-separated tags filter (alias-normalized)."),
     tag_mode: str | None = typer.Option(None, "--tag-mode", help="Tag combination mode: all|any (default from kb-cli.yaml)."),
     exclude_tags: str | None = typer.Option(None, "--exclude-tags", help="Comma-separated tags to exclude."),
@@ -905,8 +921,6 @@ def cmd_browse(
     include_symbols: bool = typer.Option(False, "--include-symbols", help="Include matching code symbols."),
     owner: str | None = typer.Option(None, "--owner", help="Owner filter."),
     status: str | None = typer.Option(None, "--status", help="Status filter."),
-    include_needs_review: bool = typer.Option(False, "--include-needs-review", help="Include needs_review docs."),
-    exclude_needs_review: bool = typer.Option(False, "--exclude-needs-review", help="Exclude needs_review docs."),
     root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
     json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
 ) -> None:
@@ -918,14 +932,12 @@ def cmd_browse(
     def _exec() -> tuple[dict[str, Any], str]:
         nonlocal gen_id, degraded
         ws = require_workspace(root)
-        nr = _resolve_nr_flag(include_needs_review, exclude_needs_review)
         with workspace_lock(ws, exclusive=False):
             degraded = compute_degraded_sources(ws)
             data, gen_id = browse_docs(
                 ws,
                 categories=_split_csv(category),
                 scenarios=_split_csv(scenario),
-                tag_type=tag_type,
                 tags=_split_csv(tags),
                 tag_mode=tag_mode,
                 exclude_tags=_split_csv(exclude_tags),
@@ -933,7 +945,6 @@ def cmd_browse(
                 include_symbols=include_symbols,
                 owner=owner,
                 status=status,
-                include_needs_review=nr,
             )
         lines = [f"- {d['doc_id']} [{d['category']}/{d['scenario']}] {d['title']}" for d in data["docs"]]
         return data, "\n".join(lines) if lines else "No matching documents."
@@ -968,7 +979,6 @@ def cmd_search(
     query: str = typer.Argument(..., help="Search query or regex."),
     category: str | None = typer.Option(None, "--category", help="Comma-separated category filter."),
     scenario: str | None = typer.Option(None, "--scenario", help="Comma-separated scenario filter."),
-    tag_type: str | None = typer.Option(None, "--tag-type", help="Tag type filter."),
     tags: str | None = typer.Option(None, "--tags", help="Comma-separated tags filter (alias-normalized)."),
     tag_mode: str | None = typer.Option(None, "--tag-mode", help="Tag combination mode: all|any (default from kb-cli.yaml)."),
     exclude_tags: str | None = typer.Option(None, "--exclude-tags", help="Comma-separated tags to exclude."),
@@ -982,8 +992,6 @@ def cmd_search(
     status: str | None = typer.Option(None, "--status", help="Status filter."),
     top_k: int = typer.Option(10, "--top-k", help="Max hits to return."),
     regex: bool = typer.Option(False, "--regex", help="Treat query as regular expression."),
-    include_needs_review: bool = typer.Option(False, "--include-needs-review", help="Include needs_review docs."),
-    exclude_needs_review: bool = typer.Option(False, "--exclude-needs-review", help="Exclude needs_review docs."),
     root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
     json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
 ) -> None:
@@ -994,7 +1002,6 @@ def cmd_search(
 
     try:
         ws = require_workspace(root)
-        nr = _resolve_nr_flag(include_needs_review, exclude_needs_review)
         with workspace_lock(ws, exclusive=False):
             degraded = compute_degraded_sources(ws)
             data, gen_id = search_docs(
@@ -1002,7 +1009,6 @@ def cmd_search(
                 query=query,
                 categories=_split_csv(category),
                 scenarios=_split_csv(scenario),
-                tag_type=tag_type,
                 tags=_split_csv(tags),
                 tag_mode=tag_mode,
                 exclude_tags=_split_csv(exclude_tags),
@@ -1015,7 +1021,6 @@ def cmd_search(
                 relation_direction=relation_direction,
                 status=status,
                 top_k=top_k,
-                include_needs_review=nr,
                 regex=regex,
             )
         lines = [f"- {h['doc_id']} [{h.get('file', 'doc.md')}] ({h['heading']} L{h['matched_lines']}): {h['title']}" for h in data["hits"]]
@@ -1050,8 +1055,6 @@ def cmd_fetch(
     lines: str | None = typer.Option(None, "--lines", help="Line range A-B."),
     revision: int | None = typer.Option(None, "--revision", help="Expected revision for optimistic check."),
     with_meta: bool = typer.Option(False, "--with-meta", help="Include full doc.meta.json."),
-    include_needs_review: bool = typer.Option(False, "--include-needs-review", help="Include needs_review docs."),
-    exclude_needs_review: bool = typer.Option(False, "--exclude-needs-review", help="Exclude needs_review docs."),
     root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
     json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
 ) -> None:
@@ -1062,7 +1065,6 @@ def cmd_fetch(
 
     try:
         ws = require_workspace(root)
-        nr = _resolve_nr_flag(include_needs_review, exclude_needs_review)
         with workspace_lock(ws, exclusive=False):
             degraded = compute_degraded_sources(ws)
             data, gen_id = fetch_doc(
@@ -1073,7 +1075,6 @@ def cmd_fetch(
                 lines=lines,
                 revision=revision,
                 with_meta=with_meta,
-                include_needs_review=nr,
             )
         emit_response(
             json_mode=json_mode,
@@ -1105,8 +1106,6 @@ def cmd_expand(
     direction: str = typer.Option("both", "--direction", help="both|out|in"),
     include_rejected: bool = typer.Option(False, "--include-rejected", help="Include relationships that were rejected."),
     include_entity_candidates: bool = typer.Option(False, "--include-entity-candidates", help="Include shared-entity candidates."),
-    include_needs_review: bool = typer.Option(False, "--include-needs-review", help="Include needs_review docs."),
-    exclude_needs_review: bool = typer.Option(False, "--exclude-needs-review", help="Exclude needs_review docs."),
     include_deprecated: bool = typer.Option(False, "--include-deprecated", help="Include deprecated documents (diagnostic override)."),
     root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
     json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
@@ -1118,7 +1117,6 @@ def cmd_expand(
 
     try:
         ws = require_workspace(root)
-        nr = _resolve_nr_flag(include_needs_review, exclude_needs_review)
         with workspace_lock(ws, exclusive=False):
             degraded = compute_degraded_sources(ws)
             data, gen_id = expand_doc(
@@ -1128,7 +1126,6 @@ def cmd_expand(
                 direction=direction,
                 include_rejected=include_rejected,
                 include_entity_candidates=include_entity_candidates,
-                include_needs_review=nr,
                 include_deprecated=include_deprecated,
             )
         text = f"Explicit relations: {len(data['explicit_relations'])}, Entity candidates: {len(data['shared_entity_candidates'])}"
@@ -1162,8 +1159,6 @@ def cmd_codegraph(
     repo: str | None = typer.Option(None, "--repo", help="Filter by repo_id."),
     lang: str | None = typer.Option(None, "--lang", help="Filter by language: java|sql|shell|plsql"),
     depth: int = typer.Option(2, "--depth", help="Traversal depth."),
-    include_needs_review: bool = typer.Option(False, "--include-needs-review", help="Include needs_review docs."),
-    exclude_needs_review: bool = typer.Option(False, "--exclude-needs-review", help="Exclude needs_review docs."),
     root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
     json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
 ) -> None:
@@ -1174,7 +1169,6 @@ def cmd_codegraph(
 
     try:
         ws = require_workspace(root)
-        nr = _resolve_nr_flag(include_needs_review, exclude_needs_review)
         with workspace_lock(ws, exclusive=False):
             degraded = compute_degraded_sources(ws)
             data, gen_id = query_codegraph(
@@ -1184,7 +1178,6 @@ def cmd_codegraph(
                 repo_id=repo,
                 lang=lang,
                 depth=depth,
-                include_needs_review=nr,
             )
         text = f"CodeGraph [{mode}]: {len(data['symbols'])} symbol(s), {len(data['edges'])} edge(s)"
         emit_response(

@@ -12,10 +12,10 @@ from typing import Any, Callable
 from kb_cli.core.config import load_config
 from kb_cli.core.doc_utils import utc_now_iso
 from kb_cli.core.envelope import EXIT_MERGE_CONFLICT, KBError
-from kb_cli.core.extraction.queue import (
+from kb_cli.core.extraction.queue import has_online_local_workers
+from kb_cli.core.pipeline.sync_queue import (
     enqueue_sync_chunks,
     get_sync_chunks_status,
-    has_online_local_workers,
 )
 from kb_cli.core.lock import workspace_lock
 from kb_cli.core.search.index import run_index

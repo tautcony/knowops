@@ -79,17 +79,10 @@ def api_validate_config(request: Request, config_id: str, body: ConfigValidateRe
 @router.patch("/{config_id}")
 def api_patch_config(request: Request, config_id: str, body: ConfigPatchRequest) -> dict[str, Any]:
     _check_config_id(config_id)
-    try:
-        return save_config_patch(
-            _root(request),
-            config_id,
-            expected_config_revision=body.expected_config_revision,
-            data=body.data,
-            patch=body.patch,
-        )
-    except KBError as exc:
-        if exc.code == "CONFIG_REVISION_CONFLICT":
-            raise HTTPException(status_code=409, detail={"code": exc.code, "message": exc.message, **(exc.details or {})})
-        if exc.code == "CONFIG_VALIDATION_FAILED":
-            raise HTTPException(status_code=400, detail={"code": exc.code, "message": exc.message, **(exc.details or {})})
-        raise
+    return save_config_patch(
+        _root(request),
+        config_id,
+        expected_config_revision=body.expected_config_revision,
+        data=body.data,
+        patch=body.patch,
+    )

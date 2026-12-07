@@ -85,10 +85,6 @@
                   <div class="side-section__head">
                     <span class="side-section__title">治理属性</span>
                     <div class="side-head-actions">
-                      <div class="side-lock-inline">
-                        <FieldLabel label="人工锁" yaml-key="governance.lock_human_edits" />
-                        <n-switch v-model:value="metaForm.lock_human_edits" size="small" />
-                      </div>
                       <n-upload :custom-request="handleUpload" :show-file-list="false" style="width: auto">
                         <n-button size="tiny" secondary>上传新版本</n-button>
                       </n-upload>
@@ -809,7 +805,6 @@ const metaForm = reactive({
   title: '',
   status: 'draft',
   owner: '',
-  lock_human_edits: false,
   curated_notes: '',
 })
 
@@ -833,6 +828,12 @@ function emptyTagDetails(): TagDetails {
     effective_tags: [],
     symbol_tags: [],
   }
+}
+
+function normalizeTagDetailsPayload(raw: any): TagDetails {
+  const merged = { ...emptyTagDetails(), ...(raw || {}) }
+  merged.llm_tags = (merged.llm_tags || []).map((t: any) => (typeof t === 'string' ? t : t?.tag || '')).filter(Boolean)
+  return merged
 }
 
 const tagDetails = ref<TagDetails>(emptyTagDetails())
@@ -997,9 +998,8 @@ async function loadDoc() {
     metaForm.title = res.meta?.title || ''
     metaForm.status = res.meta?.governance?.status || 'draft'
     metaForm.owner = res.meta?.governance?.owner || ''
-    metaForm.lock_human_edits = Boolean(res.meta?.governance?.lock_human_edits)
     metaForm.curated_notes = res.meta?.curated?.notes || ''
-    tagDetails.value = { ...emptyTagDetails(), ...(res.tag_details || {}) }
+    tagDetails.value = normalizeTagDetailsPayload(res.tag_details)
     resetTagEdit()
     loadRelationSuggestions()
     loadDocTargetOptions()
@@ -1109,7 +1109,6 @@ async function saveMeta(confirmReview = false) {
         title: metaForm.title,
         status: confirmReview || metaForm.status !== doc.value.meta.governance.status ? metaForm.status : undefined,
         owner: metaForm.owner,
-        lock_human_edits: metaForm.lock_human_edits,
         curated_notes: metaForm.curated_notes,
       }),
     })
@@ -1136,7 +1135,7 @@ async function saveTags() {
         llm_tags: tagEdit.llm_tags,
       }),
     })
-    tagDetails.value = { ...emptyTagDetails(), ...(res.tag_details || {}) }
+    tagDetails.value = normalizeTagDetailsPayload(res.tag_details)
     resetTagEdit()
     if (res.revision) doc.value.meta.governance.revision = res.revision
     message.success('标签已保存')

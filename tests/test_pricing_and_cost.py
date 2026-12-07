@@ -16,7 +16,7 @@ from kb_cli.core.pricing import (
     upsert_model_pricing,
 )
 from kb_cli.web.app import create_app
-from kb_cli.web.extraction_store import open_jobs_db
+from kb_cli.core.extraction.queue import open_jobs_db
 
 FAKE_MODELS_DEV_CATALOG = {
     "anthropic": {

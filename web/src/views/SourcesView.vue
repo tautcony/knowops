@@ -29,14 +29,14 @@
             <n-button size="small" @click="loadSources" :loading="loading">刷新</n-button>
           </div>
           <n-alert v-if="degradedSources.length > 0" type="warning" style="flex: 0 0 auto; margin-bottom: 10px">
-            存在降级数据源：{{ degradedSources.map((source) => source.source_id || source.id).join(', ') }}
+            存在降级数据源：{{ degradedSources.map((source) => source.source_id).join(', ') }}
           </n-alert>
           <div class="sources-table-wrap">
             <n-data-table
               :columns="columns"
               :data="pagedSources"
               :loading="loading"
-              :row-key="(row: any) => row.id"
+              :row-key="(row: any) => row.source_id"
               :scroll-x="960"
               size="small"
             />
@@ -129,9 +129,9 @@ const sourceTypeOptions = [
 const filteredSources = computed(() => {
   const q = filterQuery.value.trim().toLowerCase()
   return sources.value.filter((row) => {
-    if (filterType.value && row.type !== filterType.value) return false
+    if (filterType.value && row.source_type !== filterType.value) return false
     if (!q) return true
-    const text = `${row.id || ''} ${row.path || ''} ${row.url || ''}`.toLowerCase()
+    const text = `${row.source_id || ''} ${row.path || ''} ${row.url || ''}`.toLowerCase()
     return text.includes(q)
   })
 })
@@ -224,13 +224,13 @@ const columns = [
     key: 'id',
     width: 165,
     ellipsis: { tooltip: true },
-    render: (row: any) => h('span', { style: 'font-weight: 500; color: #1f2d26' }, row.id),
+    render: (row: any) => h('span', { style: 'font-weight: 500; color: #1f2d26' }, row.source_id),
   },
   {
     title: '类型',
     key: 'type',
     width: 88,
-    render: (row: any) => h(NTag, { size: 'small', type: 'info', bordered: false }, { default: () => row.type }),
+    render: (row: any) => h(NTag, { size: 'small', type: 'info', bordered: false }, { default: () => row.source_type }),
   },
   {
     title: '地址 / 路径',
@@ -275,28 +275,28 @@ const columns = [
     width: 168,
     render: (row: any) => {
       const extraOptions = [
-        { label: '全量重扫', key: 'full_sync', disabled: submitting.has(row.id) },
+        { label: '全量重扫', key: 'full_sync', disabled: submitting.has(row.source_id) },
         { label: '查看同步记录', key: 'history' },
         { label: '编辑来源', key: 'edit' },
       ]
       const handleExtra = (key: string) => {
-        if (key === 'full_sync') void triggerSync(row.id, true)
-        else if (key === 'history') void router.push({ name: 'jobs', query: { tab: 'sync', source_id: row.id } })
-        else if (key === 'edit') void router.push({ name: 'sources', query: { tab: 'registry', source_id: row.id } })
+        if (key === 'full_sync') void triggerSync(row.source_id, true)
+        else if (key === 'history') void router.push({ name: 'jobs', query: { tab: 'sync', source_id: row.source_id } })
+        else if (key === 'edit') void router.push({ name: 'sources', query: { tab: 'registry', source_id: row.source_id } })
       }
       return h('div', { style: 'display: flex; align-items: center; gap: 6px; flex-wrap: nowrap' }, [
-        ...(row.type === 'upload'
+        ...(row.source_type === 'upload'
           ? [
               h(
                 NButton,
-                { size: 'tiny', secondary: true, onClick: () => triggerUpload(row.id) },
+                { size: 'tiny', secondary: true, onClick: () => triggerUpload(row.source_id) },
                 { default: () => '上传' },
               ),
             ]
           : []),
         h(
           NButton,
-          { size: 'tiny', type: 'primary', disabled: submitting.has(row.id), onClick: () => triggerSync(row.id, false) },
+          { size: 'tiny', type: 'primary', disabled: submitting.has(row.source_id), onClick: () => triggerSync(row.source_id, false) },
           { default: () => '立即同步' },
         ),
         h(

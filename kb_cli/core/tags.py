@@ -253,6 +253,69 @@ def excluded_tag_set(meta: dict[str, Any] | None, taxonomy: dict[str, Any] | Non
     return {t.lower() for t in normalize_tags(raw, taxonomy)}
 
 
+def normalize_llm_tags(
+    meta: dict[str, Any] | None,
+    taxonomy: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Normalize ``llm_tags`` (and legacy ``llm_tag_details``) into ``[{tag, confidence?, reason?}]``."""
+    meta = meta or {}
+    legacy_details: dict[str, dict[str, Any]] = {}
+    for item in meta.get("llm_tag_details") or []:
+        if not isinstance(item, dict) or not item.get("tag"):
+            continue
+        for norm in normalize_tags([str(item["tag"])], taxonomy):
+            legacy_details[norm.lower()] = item
+
+    merged: dict[str, dict[str, Any]] = {}
+    for item in meta.get("llm_tags") or []:
+        if isinstance(item, dict):
+            raw_tag = str(item.get("tag") or "").strip()
+            conf = item.get("confidence")
+            reason = item.get("reason")
+        else:
+            raw_tag = str(item or "").strip()
+            conf = None
+            reason = None
+        if not raw_tag:
+            continue
+        for norm in normalize_tags([raw_tag], taxonomy):
+            key = norm.lower()
+            fallback = legacy_details.get(key) or {}
+            if conf is None:
+                conf = fallback.get("confidence")
+            if reason is None:
+                reason = fallback.get("reason")
+            entry: dict[str, Any] = {"tag": norm}
+            if isinstance(conf, (int, float)) and not isinstance(conf, bool):
+                entry["confidence"] = float(conf)
+            if isinstance(reason, str) and reason.strip():
+                entry["reason"] = reason.strip()
+            prev = merged.get(key)
+            if prev is None:
+                merged[key] = entry
+            else:
+                if "confidence" in entry and (
+                    "confidence" not in prev or entry["confidence"] > prev["confidence"]
+                ):
+                    prev["confidence"] = entry["confidence"]
+                if "reason" in entry and "reason" not in prev:
+                    prev["reason"] = entry["reason"]
+
+    for key, item in legacy_details.items():
+        if key in merged:
+            continue
+        for norm in normalize_tags([str(item["tag"])], taxonomy):
+            entry = {"tag": norm}
+            conf = item.get("confidence")
+            reason = item.get("reason")
+            if isinstance(conf, (int, float)) and not isinstance(conf, bool):
+                entry["confidence"] = float(conf)
+            if isinstance(reason, str) and reason.strip():
+                entry["reason"] = reason.strip()
+            merged[norm.lower()] = entry
+    return list(merged.values())
+
+
 def effective_tags(
     meta: dict[str, Any] | None,
     taxonomy: dict[str, Any] | None,
@@ -266,16 +329,13 @@ def effective_tags(
     """
     meta = meta or {}
     curated = meta.get("curated") or {}
-    details = {
-        str(d.get("tag", "")).lower(): d
-        for d in (meta.get("llm_tag_details") or [])
-        if isinstance(d, dict) and d.get("tag")
-    }
+    llm_entries = normalize_llm_tags(meta, taxonomy)
+    details = {entry["tag"].lower(): entry for entry in llm_entries}
 
     sources: list[tuple[str, Iterable[Any]]] = [
         ("rule", meta.get("tags") or []),
         ("ast", ast_tags or []),
-        ("llm", meta.get("llm_tags") or []),
+        ("llm", [entry["tag"] for entry in llm_entries]),
         ("curated", curated.get("extra_tags") or []),
     ]
     merged: dict[str, dict[str, Any]] = {}
@@ -336,13 +396,11 @@ def derive_rule_tags(
     return normalize_tags(hits, taxonomy)
 
 
-def scenario_defaults(taxonomy: dict[str, Any] | None, category: str, scenario: str) -> tuple[list[str], str | None]:
-    """Return ``(default_tags, default_tag_type)`` configured for a scenario."""
+def scenario_defaults(taxonomy: dict[str, Any] | None, category: str, scenario: str) -> list[str]:
+    """Return ``default_tags`` configured for a scenario."""
     cat = ((taxonomy or {}).get("categories") or {}).get(category) or {}
     scn = (cat.get("scenarios") or {}).get(scenario) or {}
-    tags = normalize_tags(scn.get("default_tags") or [], taxonomy)
-    tag_type = scn.get("default_tag_type")
-    return tags, (str(tag_type) if tag_type else None)
+    return normalize_tags(scn.get("default_tags") or [], taxonomy)
 
 
 def iter_known_tags(taxonomy: dict[str, Any] | None) -> Iterator[tuple[str, str, str]]:
@@ -427,180 +485,3 @@ def _labels_by_tag(taxonomy: dict[str, Any] | None) -> dict[str, dict[str, Any]]
         for ns, tag, label in iter_known_tags(taxonomy)
     }
 
-
-def tag_facets(
-    root: Path,
-    *,
-    categories: list[str] | None = None,
-    scenarios: list[str] | None = None,
-    status: str | None = None,
-    preset: str | None = None,
-    tags: list[str] | str | None = None,
-    tag_mode: str | None = None,
-    include_needs_review: bool | None = None,
-) -> dict[str, Any]:
-    """Aggregate document and symbol tag counts grouped by namespace."""
-    from kb_cli.core.config import load_taxonomy
-    from kb_cli.core.db import index_db_file
-    from kb_cli.core.envelope import KBError
-    from kb_cli.core.search.query import (
-        _filter_candidates,
-        _open_readonly_db,
-        resolve_include_needs_review,
-        resolve_tag_params,
-    )
-
-    if not index_db_file(root).is_file():
-        return {"index_ready": False, "namespaces": {}, "generation_id": None}
-
-    taxonomy = load_taxonomy(root)
-    tag_params = resolve_tag_params(root, tags=tags, preset=preset, tag_mode=tag_mode)
-    inc_nr = resolve_include_needs_review(root, include_needs_review)
-    try:
-        conn, gen_id = _open_readonly_db(root)
-    except KBError:
-        return {"index_ready": False, "namespaces": {}, "generation_id": None}
-
-    try:
-        rows = _filter_candidates(
-            conn,
-            categories=categories,
-            scenarios=scenarios,
-            tags=tag_params["tags"],
-            tag_mode=tag_params["tag_mode"],
-            exclude_tags=tag_params["exclude_tags"],
-            status=status,
-            include_needs_review=inc_nr,
-        )
-        doc_ids = [r["doc_id"] for r in rows]
-
-        doc_counts: dict[tuple[str, str], int] = {}
-        if doc_ids:
-            placeholders = ",".join("?" for _ in doc_ids)
-            for namespace, tag, count in conn.execute(
-                f"""
-                SELECT namespace, tag, COUNT(*) FROM doc_tags
-                WHERE doc_id IN ({placeholders})
-                GROUP BY namespace, tag
-                """,
-                doc_ids,
-            ).fetchall():
-                doc_counts[(namespace, tag)] = int(count)
-
-        symbol_counts: dict[tuple[str, str], int] = {}
-        if doc_ids:
-            placeholders = ",".join("?" for _ in doc_ids)
-            for namespace, tag, count in conn.execute(
-                f"""
-                SELECT st.namespace, st.tag, COUNT(DISTINCT st.symbol_id)
-                FROM symbol_tags st
-                JOIN code_symbols s ON s.symbol_id = st.symbol_id
-                WHERE s.doc_id IN ({placeholders})
-                GROUP BY st.namespace, st.tag
-                """,
-                doc_ids,
-            ).fetchall():
-                symbol_counts[(namespace, tag)] = int(count)
-
-        labels = _labels_by_tag(taxonomy)
-        namespaces: dict[str, list[dict[str, Any]]] = {}
-        for (namespace, tag), count in sorted(doc_counts.items()):
-            namespaces.setdefault(namespace, []).append(
-                {
-                    "tag": tag,
-                    "label": (labels.get(tag) or {}).get("label") or tag_value(tag),
-                    "documents": count,
-                    "symbols": symbol_counts.get((namespace, tag), 0),
-                }
-            )
-
-        return {
-            "index_ready": True,
-            "generation_id": gen_id,
-            "filtered_documents": len(doc_ids),
-            "tag_mode": tag_params["tag_mode"],
-            "applied_tags": tag_params["tags"],
-            "namespaces": namespaces,
-        }
-    finally:
-        conn.close()
-
-
-def retag_docs(root: Path, *, doc_id: str | None = None, force: bool = False) -> dict[str, Any]:
-    """Re-evaluate deterministic rule tags directly on kb/docs/ (no staging required)."""
-    import json
-
-    from kb_cli.core.config import load_taxonomy
-    from kb_cli.core.doc_utils import find_doc_dir, utc_now_iso
-    from kb_cli.core.envelope import EXIT_ERROR, KBError
-    from kb_cli.core.search.index import run_index
-
-    taxonomy = load_taxonomy(root)
-    docs_root = root / "kb" / "docs"
-    if doc_id:
-        ddir = find_doc_dir(root, doc_id)
-        if not ddir:
-            raise KBError(code="DOC_NOT_FOUND", message=f"Document '{doc_id}' not found.", exit_code=EXIT_ERROR)
-        meta_paths = [ddir / "doc.meta.json"]
-    else:
-        meta_paths = sorted(docs_root.glob("*/*/*/doc.meta.json")) if docs_root.is_dir() else []
-
-    retagged: list[str] = []
-    skipped_locked: list[str] = []
-    unchanged: list[str] = []
-
-    for meta_path in meta_paths:
-        if not meta_path.is_file():
-            continue
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        did = meta.get("doc_id") or meta_path.parent.name
-        gov = meta.get("governance") or {}
-        if gov.get("lock_human_edits") and not force:
-            skipped_locked.append(did)
-            continue
-
-        md_path = meta_path.parent / "doc.md"
-        md_text = md_path.read_text(encoding="utf-8") if md_path.is_file() else ""
-        default_tags, default_tag_type = scenario_defaults(
-            taxonomy, str(meta.get("category") or ""), str(meta.get("scenario") or "")
-        )
-        rule_tags = derive_rule_tags(
-            title=str(meta.get("title") or ""),
-            summary=str(meta.get("summary") or ""),
-            text=md_text,
-            entities=meta.get("entities") or [],
-            taxonomy=taxonomy,
-        )
-        excluded = excluded_tag_set(meta, taxonomy)
-        new_tags = [
-            t
-            for t in normalize_tags([*default_tags, *rule_tags], taxonomy)
-            if t.lower() not in excluded
-        ]
-        old_tags = list(meta.get("tags") or [])
-        new_tag_type = meta.get("tag_type") or default_tag_type
-        if old_tags == new_tags and meta.get("tag_type") == new_tag_type:
-            unchanged.append(did)
-            continue
-
-        meta["tags"] = new_tags
-        meta["tag_type"] = new_tag_type
-        gov["revision"] = int(gov.get("revision", 1)) + 1
-        gov["updated_at"] = utc_now_iso()
-        meta["governance"] = gov
-        tmp = meta_path.with_name(meta_path.name + ".tmp")
-        tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(meta_path)
-        retagged.append(did)
-
-    index_result: dict[str, Any] | None = None
-    if retagged:
-        index_result = run_index(root, rebuild=False)
-
-    return {
-        "retagged": retagged,
-        "skipped_locked": skipped_locked,
-        "unchanged": unchanged,
-        "forced": bool(force),
-        "index": index_result,
-    }

@@ -15,7 +15,6 @@ from typing import Any
 from kb_cli.core.db import chunked
 from kb_cli.core.doc_utils import find_doc_dir, utc_now_iso
 from kb_cli.core.envelope import EXIT_ERROR, KBError
-from kb_cli.core.extraction.state import strip_extraction_section
 from kb_cli.core.io_utils import atomic_write_json
 from kb_cli.core.lock import workspace_lock
 from kb_cli.core.search.markdown_links import markdown_link_locations, resolve_markdown_relations
@@ -602,7 +601,7 @@ def project_graph_in_tx(conn: sqlite3.Connection, root: Path) -> str | None:
         if row["status"] != "deprecated":
             body_path = root / str(row["path"]) / "doc.md"
             if body_path.is_file():
-                base_body, _ = strip_extraction_section(body_path.read_text(encoding="utf-8"))
+                base_body = body_path.read_text(encoding="utf-8")
                 doc_cache[doc_id] = (row["revision"], row["content_hash"], row["source_file_path"], row["updated_at"], base_body)
 
     def add_node(node_id: str, node_type: str, content_revision: str | None, content: dict[str, Any]) -> None:
@@ -1506,7 +1505,6 @@ def _loads_str_list(raw: Any) -> list[str]:
 def _select_graph_doc_nodes(
     conn: sqlite3.Connection,
     *,
-    include_needs_review: bool,
     category: str | None,
     scenario: str | None,
     tags: list[str],
@@ -1515,8 +1513,6 @@ def _select_graph_doc_nodes(
 ) -> tuple[list[dict[str, Any]], int]:
     where = ["d.status != 'deprecated'"]
     params: list[Any] = []
-    if not include_needs_review:
-        where.append("COALESCE(d.update_state, 'synced') != 'needs_review'")
     if category:
         where.append("d.category = ?")
         params.append(category)
@@ -1580,7 +1576,6 @@ def _select_graph_doc_nodes(
 def _select_graph_symbol_nodes(
     conn: sqlite3.Connection,
     *,
-    include_needs_review: bool,
     repo_id: str | None,
     lang: str | None,
     kinds: list[str],
@@ -1589,8 +1584,6 @@ def _select_graph_symbol_nodes(
 ) -> tuple[list[dict[str, Any]], int]:
     where = ["(s.doc_id IS NULL OR COALESCE(d.status, 'draft') != 'deprecated')"]
     params: list[Any] = []
-    if not include_needs_review:
-        where.append("(s.doc_id IS NULL OR COALESCE(d.update_state, 'synced') != 'needs_review')")
     if repo_id:
         where.append("s.repo_id = ?")
         params.append(repo_id)
@@ -1795,7 +1788,6 @@ def build_graph_view(
     symbol_kinds: list[str] | None = None,
     repo_id: str | None = None,
     lang: str | None = None,
-    include_needs_review: bool = True,
     limit: int = 240,
 ) -> dict[str, Any]:
     """Build filtered GraphView payload exclusively from SQLite graph_edges and docs_meta."""
@@ -1808,7 +1800,6 @@ def build_graph_view(
     if scope in ("all", "docs", "doc"):
         doc_nodes, doc_total = _select_graph_doc_nodes(
             conn,
-            include_needs_review=include_needs_review,
             category=category,
             scenario=scenario,
             tags=tags or [],
@@ -1818,7 +1809,6 @@ def build_graph_view(
     if scope in ("all", "code"):
         symbol_nodes, sym_total = _select_graph_symbol_nodes(
             conn,
-            include_needs_review=include_needs_review,
             repo_id=repo_id,
             lang=lang,
             kinds=symbol_kinds or [],

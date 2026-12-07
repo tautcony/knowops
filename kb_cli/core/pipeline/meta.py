@@ -18,9 +18,9 @@ from kb_cli.core.pipeline.validate import validate_docs
 from kb_cli.core.tags import (
     derive_rule_tags,
     excluded_tag_set,
+    normalize_llm_tags,
     normalize_tags,
     scenario_defaults,
-    tag_value,
 )
 
 
@@ -88,6 +88,22 @@ def extract_sections(md_text: str) -> list[dict[str, Any]]:
     return sections
 
 
+def compute_body_hash(md_text: str) -> str:
+    """Compute normalized LF SHA-256 hash of a Markdown body for conflict baseline tracking."""
+    return sha256_text(md_text.replace("\r\n", "\n").replace("\r", "\n"))
+
+
+def has_human_body_divergence(meta: dict[str, Any], md_text: str | None) -> bool:
+    """Return True if doc.md diverged from machine_body_hash (with one-time legacy lock_human_edits fallback)."""
+    gov = meta.get("governance") or {}
+    machine_hash = gov.get("machine_body_hash")
+    if machine_hash:
+        if md_text is None:
+            return False
+        return compute_body_hash(md_text) != str(machine_hash)
+    return bool(gov.get("lock_human_edits", False))
+
+
 def _build_meta_dict(
     payload: dict[str, Any],
     md_text: str,
@@ -98,7 +114,7 @@ def _build_meta_dict(
     sections = extract_sections(md_text)
     source_type = payload["source_type"]
     taxonomy = taxonomy or {}
-    default_tags, default_tag_type = scenario_defaults(
+    default_tags = scenario_defaults(
         taxonomy, payload.get("category", ""), payload.get("scenario", "")
     )
     rule_tags = derive_rule_tags(
@@ -109,19 +125,11 @@ def _build_meta_dict(
         taxonomy=taxonomy,
     )
     excluded = excluded_tag_set(existing_meta, taxonomy)
-    # Parser-emitted plain tags such as "code"/"python" duplicate the scenario defaults
-    # (domain:code / tech:python), so drop them instead of polluting topic:.
-    default_values = {tag_value(t) for t in default_tags}
-    parsed_tags = [
-        t for t in normalize_tags(pr.get("tags") or [], taxonomy) if tag_value(t) not in default_values
-    ]
     tags = [
         t
-        for t in normalize_tags([*default_tags, *parsed_tags, *rule_tags], taxonomy)
+        for t in normalize_tags([*default_tags, *(pr.get("tags") or []), *rule_tags], taxonomy)
         if t.lower() not in excluded
     ]
-    old_tag_type = (existing_meta or {}).get("tag_type")
-    tag_type = old_tag_type if old_tag_type else default_tag_type
 
     git_obj: dict[str, Any] | None = None
     if source_type == "git":
@@ -157,8 +165,8 @@ def _build_meta_dict(
     if old_status == "deprecated" and payload.get("reactivate"):
         old_status = "draft"
     old_rev = int(old_gov.get("revision", 0))
-    old_lock = bool(old_gov.get("lock_human_edits", False))
     old_owner = old_gov.get("owner") or payload.get("owner")
+    body_hash = compute_body_hash(md_text)
 
     meta: dict[str, Any] = {
         "schema_version": "1.1",
@@ -167,7 +175,6 @@ def _build_meta_dict(
         "category": payload["category"],
         "scenario": payload["scenario"],
         "summary": pr["summary"],
-        "tag_type": tag_type,
         "tags": tags,
         "entities": pr.get("entities") or [],
         "relations": (existing_meta or {}).get("relations") or [],
@@ -180,7 +187,7 @@ def _build_meta_dict(
             "update_state": old_gov.get("update_state", "synced"),
             "confidence": old_gov.get("confidence", 1.0),
             "issues": old_gov.get("issues", []),
-            "lock_human_edits": old_lock,
+            "machine_body_hash": body_hash,
         },
     }
 
@@ -190,10 +197,10 @@ def _build_meta_dict(
     if existing_meta and "extraction" in existing_meta:
         meta["extraction"] = existing_meta["extraction"]
     # LLM tags belong to the extraction pipeline; meta refreshes never drop them.
-    if existing_meta and existing_meta.get("llm_tags"):
-        meta["llm_tags"] = list(existing_meta["llm_tags"])
-    if existing_meta and existing_meta.get("llm_tag_details"):
-        meta["llm_tag_details"] = list(existing_meta["llm_tag_details"])
+    if existing_meta:
+        merged_llm = normalize_llm_tags(existing_meta, taxonomy)
+        if merged_llm:
+            meta["llm_tags"] = merged_llm
 
     return meta
 
@@ -291,7 +298,7 @@ def apply_meta_items(
                 new_meta["governance"]["revision"] = int(old_gov.get("revision", 1)) + 1
             if content_changed and old_gov.get("status") in ("reviewed", "published"):
                 new_meta["governance"]["update_state"] = "needs_review"
-            if old_gov.get("lock_human_edits") and not force and (content_changed or source_moved):
+            if has_human_body_divergence(existing_meta, existing_md) and not force and (content_changed or source_moved):
                 locked_meta = existing_meta
 
         prepared.append((sdir, ddir, new_meta, md_text, locked_meta))

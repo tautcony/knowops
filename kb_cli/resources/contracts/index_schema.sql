@@ -22,7 +22,6 @@ CREATE TABLE IF NOT EXISTS docs_meta (
     category        TEXT NOT NULL,
     scenario        TEXT NOT NULL,
     summary         TEXT NOT NULL,
-    tag_type        TEXT,
     tags_json       TEXT NOT NULL DEFAULT '[]',   -- 合并 tags + curated.extra_tags
     entities_json   TEXT NOT NULL DEFAULT '[]',
     owner           TEXT,
@@ -43,7 +42,6 @@ CREATE TABLE IF NOT EXISTS docs_meta (
 
 CREATE INDEX IF NOT EXISTS idx_docs_cat_scn ON docs_meta(category, scenario);
 CREATE INDEX IF NOT EXISTS idx_docs_status ON docs_meta(status, update_state);
-CREATE INDEX IF NOT EXISTS idx_docs_tag_type ON docs_meta(tag_type);
 CREATE INDEX IF NOT EXISTS idx_docs_owner ON docs_meta(owner);
 CREATE INDEX IF NOT EXISTS idx_docs_source ON docs_meta(source_id);
 
@@ -54,7 +52,6 @@ CREATE TABLE IF NOT EXISTS doc_tags (
     doc_id          TEXT NOT NULL,
     tag             TEXT NOT NULL,
     tag_lower       TEXT NOT NULL,
-    is_curated      INTEGER NOT NULL DEFAULT 0,   -- 0=机生标签, 1=curated.extra_tags
     namespace       TEXT NOT NULL DEFAULT 'topic', -- role | stage | ops | req | domain | tech | topic
     origin          TEXT NOT NULL DEFAULT 'rule',  -- rule | ast | llm | curated
     confidence      REAL,

@@ -78,7 +78,7 @@ class DocTableParser(BaseParser):
                     content=body,
                     content_hash=sha256_text(f"{sheet_name}\n{canonical}"),
                     content_kind="markdown",
-                    tags=[context.category, context.scenario, "excel"],
+                    tags=[],
                     entities=list(dict.fromkeys(_ENTITY_RE.findall(md_tbl)))[:30],
                     source_section=sheet_name,
                     extra={"sheet_name": sheet_name},

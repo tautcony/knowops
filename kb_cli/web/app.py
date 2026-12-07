@@ -16,7 +16,7 @@ from kb_cli.core.envelope import KBError
 from kb_cli.web.config_api import router as config_router
 from kb_cli.web.docs_api import router as docs_router
 from kb_cli.web.extraction_api import router as extraction_router
-from kb_cli.web.extraction_store import get_latest_worker_heartbeat, get_worker_summary, open_jobs_db
+from kb_cli.core.extraction.queue import get_latest_worker_heartbeat, get_worker_summary, open_jobs_db
 from kb_cli.web.graph_api import router as graph_router
 from kb_cli.web.pricing_api import router as pricing_router
 from kb_cli.web.sync_jobs import resume_sync_jobs
@@ -31,7 +31,14 @@ def _status_for_kb_error(exc: KBError) -> int:
     if "NOT_FOUND" in code:
         return 404
     # A damaged decision store conflicts with the write just like a stale revision.
-    if "CONFLICT" in code or code in ("EDGE_REVIEWS_CORRUPT", "REVISION_MISMATCH", "DOC_DEPRECATED"):
+    if "CONFLICT" in code or code in (
+        "EDGE_REVIEWS_CORRUPT",
+        "REVISION_MISMATCH",
+        "DOC_DEPRECATED",
+        "JOB_NOT_RETRYABLE",
+        "INVALID_JOB_STATE",
+        "JOB_ALREADY_ACTIVE",
+    ):
         return 409
     if code == "REVISION_REQUIRED":
         return 422

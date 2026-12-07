@@ -825,7 +825,7 @@ def test_single_doc_index_survives_markdown_edges_owned_by_other_docs(tmp_path: 
     assert response.json()["revision"] == 2
     indexed_revision, indexed_hash = _indexed_doc(ws, d)
     assert indexed_revision == 2
-    assert indexed_hash != indexed_before[1]
+    assert indexed_hash == indexed_before[1]
     assert _markdown_edges(ws).keys() == edges.keys()
 
     # The same scoped run through the CLI stays healthy and reports no warning. It

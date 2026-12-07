@@ -176,6 +176,139 @@ def resolve_agent_command(raw_cmd: str) -> tuple[list[str], str, dict[str, str]]
     return None
 
 
+@dataclass
+class SubprocessResult:
+    returncode: int
+    stdout: str
+    stderr: str
+
+
+def run_subprocess_with_heartbeat(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    timeout_sec: int = 1800,
+    on_stdout_line: Callable[[str], None] | None = None,
+    on_heartbeat: Callable[[], None] | None = None,
+    heartbeat_interval_sec: float = 15.0,
+    timeout_message: str = "Subprocess timed out; process tree terminated.",
+) -> SubprocessResult:
+    """Run a subprocess in a new session, streaming stdout/stderr and firing heartbeats."""
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    stdout_lines: list[str] = []
+    stderr_lines: list[str] = []
+
+    def _read_stdout() -> None:
+        if proc.stdout is None:
+            return
+        for line in proc.stdout:
+            stdout_lines.append(line)
+            if on_stdout_line is not None:
+                on_stdout_line(line)
+
+    def _read_stderr() -> None:
+        if proc.stderr is None:
+            return
+        for line in proc.stderr:
+            stderr_lines.append(line)
+
+    stop_hb = threading.Event()
+
+    def _heartbeat_loop() -> None:
+        interval = max(0.1, float(heartbeat_interval_sec))
+        while not stop_hb.wait(interval):
+            if on_heartbeat is not None:
+                try:
+                    on_heartbeat()
+                except Exception:
+                    pass
+
+    t_out = threading.Thread(target=_read_stdout, daemon=True)
+    t_err = threading.Thread(target=_read_stderr, daemon=True)
+    t_out.start()
+    t_err.start()
+    t_hb: threading.Thread | None = None
+    if on_heartbeat is not None:
+        t_hb = threading.Thread(target=_heartbeat_loop, daemon=True)
+        t_hb.start()
+
+    try:
+        proc.wait(timeout=timeout_sec)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+        stop_hb.set()
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+        if t_hb is not None:
+            t_hb.join(timeout=1.0)
+        raise AgentExecutionError("AGENT_TIMEOUT", timeout_message, transient=True)
+    finally:
+        stop_hb.set()
+
+    t_out.join(timeout=5.0)
+    t_err.join(timeout=5.0)
+    if t_hb is not None:
+        t_hb.join(timeout=1.0)
+
+    return SubprocessResult(
+        returncode=proc.returncode,
+        stdout="".join(stdout_lines),
+        stderr="".join(stderr_lines),
+    )
+
+
+def run_with_repair_loop(
+    initial_run: Callable[[], AgentRunResult],
+    *,
+    validate_fn: Callable[[dict[str, Any]], None] | None,
+    max_repair_turns: int,
+    repair_run: Callable[[AgentRunResult, str, int, int], AgentRunResult],
+    on_event: Callable[[dict[str, Any]], None] | None = None,
+    repair_label: str = "repair",
+) -> AgentRunResult:
+    """Run an agent once and retry with repair prompts while validation fails."""
+    res = initial_run()
+    if validate_fn is None:
+        return res
+
+    total_turns = max(0, int(max_repair_turns))
+    repairs_left = total_turns
+    repair_attempt = 0
+    while True:
+        try:
+            validate_fn(res.candidate)
+            return res
+        except Exception as exc:
+            if repairs_left <= 0:
+                raise
+            repair_attempt += 1
+            repairs_left -= 1
+            err_msg = str(getattr(exc, "message", None) or exc)
+            if on_event is not None:
+                on_event(
+                    {
+                        "type": "repair_requested",
+                        "attempt": repair_attempt,
+                        "max_attempts": total_turns,
+                        "message": f"Validation failed ({err_msg[:220]}); requesting {repair_label} ({repair_attempt}/{total_turns}).",
+                    }
+                )
+            res = repair_run(res, err_msg, repair_attempt, total_turns)
+
+
 def build_pi_cli_command(
     *,
     resolved_bin: str | list[str],
@@ -230,68 +363,43 @@ def run_pi_cli_agent(
     """Invoke Pi CLI with optional validation repair turns."""
     snapshot_dir = snapshot_dir.resolve()
     working_dir = cwd.resolve() if cwd is not None else snapshot_dir
-    res = _run_pi_cli_once(
-        snapshot_dir=snapshot_dir,
-        cwd=working_dir,
-        model=model,
-        full_prompt=build_extraction_prompt(snapshot_dir, prompt),
-        skill_files=skill_files,
-        timeout_sec=timeout_sec,
-        agent_bin=agent_bin,
-        provider=provider,
-        thinking=thinking,
-        system_prompt=system_prompt,
-        tools=tools,
-        on_event=on_event,
-        on_heartbeat=on_heartbeat,
-        heartbeat_interval_sec=heartbeat_interval_sec,
-    )
-    if validate_fn is None:
-        return res
 
-    repairs_left = max(0, int(max_repair_turns))
-    repair_attempt = 0
-    while True:
-        try:
-            validate_fn(res.candidate)
-            return res
-        except Exception as exc:
-            if repairs_left <= 0:
-                raise
-            repair_attempt += 1
-            repairs_left -= 1
-            err_msg = str(getattr(exc, "message", None) or exc)
-            if on_event is not None:
-                on_event({
-                    "type": "repair_requested",
-                    "attempt": repair_attempt,
-                    "max_attempts": repair_attempt + repairs_left,
-                    "message": f"Validation failed ({err_msg[:220]}); requesting repair ({repair_attempt}/{repair_attempt + repairs_left}).",
-                })
-            repair_prompt = (
-                f"Validation failed (repair attempt {repair_attempt}/{repair_attempt + repairs_left}):\n"
-                f"{err_msg}\n\n"
-                f"Previous candidate JSON:\n```json\n{json.dumps(res.candidate, ensure_ascii=False, indent=2)[:12000]}\n```\n\n"
-                "Please inspect the exact line numbers in the snapshot inputs, "
-                "fix the failing items/evidences so every `quote` matches `start_line..end_line` verbatim, "
-                "and output the complete corrected JSON."
-            )
-            res = _run_pi_cli_once(
-                snapshot_dir=snapshot_dir,
-                cwd=working_dir,
-                model=model,
-                full_prompt=build_extraction_prompt(snapshot_dir, repair_prompt),
-                skill_files=skill_files,
-                timeout_sec=timeout_sec,
-                agent_bin=agent_bin,
-                provider=provider,
-                thinking=thinking,
-                system_prompt=system_prompt,
-                tools=tools,
-                on_event=on_event,
-                on_heartbeat=on_heartbeat,
-                heartbeat_interval_sec=heartbeat_interval_sec,
-            )
+    def _run_once(full_prompt: str) -> AgentRunResult:
+        return _run_pi_cli_once(
+            snapshot_dir=snapshot_dir,
+            cwd=working_dir,
+            model=model,
+            full_prompt=full_prompt,
+            skill_files=skill_files,
+            timeout_sec=timeout_sec,
+            agent_bin=agent_bin,
+            provider=provider,
+            thinking=thinking,
+            system_prompt=system_prompt,
+            tools=tools,
+            on_event=on_event,
+            on_heartbeat=on_heartbeat,
+            heartbeat_interval_sec=heartbeat_interval_sec,
+        )
+
+    def _repair(prev_res: AgentRunResult, err_msg: str, attempt: int, total: int) -> AgentRunResult:
+        repair_prompt = (
+            f"Validation failed (repair attempt {attempt}/{total}):\n"
+            f"{err_msg}\n\n"
+            f"Previous candidate JSON:\n```json\n{json.dumps(prev_res.candidate, ensure_ascii=False, indent=2)[:12000]}\n```\n\n"
+            "Please inspect the exact line numbers in the snapshot inputs, "
+            "fix the failing items/evidences so every `quote` matches `start_line..end_line` verbatim, "
+            "and output the complete corrected JSON."
+        )
+        return _run_once(build_extraction_prompt(snapshot_dir, repair_prompt))
+
+    return run_with_repair_loop(
+        lambda: _run_once(build_extraction_prompt(snapshot_dir, prompt)),
+        validate_fn=validate_fn,
+        max_repair_turns=max_repair_turns,
+        repair_run=_repair,
+        on_event=on_event,
+    )
 
 
 def _run_pi_cli_once(
@@ -338,101 +446,43 @@ def _run_pi_cli_once(
     env["KB_EXTRACT_SNAPSHOT_DIR"] = str(snapshot_dir)
     env["PI_NO_PROJECT_CONFIG"] = "1"
 
-    proc = subprocess.Popen(
+    events: list[dict[str, Any]] = []
+    candidate: dict[str, Any] | None = None
+
+    def _on_stdout_line(line: str) -> None:
+        nonlocal candidate
+        s = line.strip()
+        if not s:
+            return
+        try:
+            ev = json.loads(s)
+        except Exception:
+            return
+        if isinstance(ev, dict):
+            events.append(ev)
+            if on_event is not None:
+                on_event(ev)
+            found = extract_candidate_from_event(ev)
+            if found is not None:
+                candidate = found
+
+    sub_res = run_subprocess_with_heartbeat(
         cmd,
         cwd=cwd,
         env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
+        timeout_sec=timeout_sec,
+        on_stdout_line=_on_stdout_line,
+        on_heartbeat=on_heartbeat,
+        heartbeat_interval_sec=heartbeat_interval_sec,
+        timeout_message=f"Pi CLI timed out after {timeout_sec}s; process tree terminated.",
     )
+    stdout_data = sub_res.stdout
+    stderr_data = sub_res.stderr
 
-    events: list[dict[str, Any]] = []
-    candidate: dict[str, Any] | None = None
-    stdout_lines: list[str] = []
-    stderr_lines: list[str] = []
-
-    def _read_stdout() -> None:
-        nonlocal candidate
-        if proc.stdout is None:
-            return
-        for line in proc.stdout:
-            stdout_lines.append(line)
-            s = line.strip()
-            if not s:
-                continue
-            try:
-                ev = json.loads(s)
-            except Exception:
-                continue
-            if isinstance(ev, dict):
-                events.append(ev)
-                if on_event is not None:
-                    on_event(ev)
-                found = extract_candidate_from_event(ev)
-                if found is not None:
-                    candidate = found
-
-    def _read_stderr() -> None:
-        if proc.stderr is None:
-            return
-        for line in proc.stderr:
-            stderr_lines.append(line)
-
-    stop_hb = threading.Event()
-
-    def _heartbeat_loop() -> None:
-        interval = max(0.1, float(heartbeat_interval_sec))
-        while not stop_hb.wait(interval):
-            if on_heartbeat is not None:
-                try:
-                    on_heartbeat()
-                except Exception:
-                    pass
-
-    t_out = threading.Thread(target=_read_stdout, daemon=True)
-    t_err = threading.Thread(target=_read_stderr, daemon=True)
-    t_out.start()
-    t_err.start()
-    t_hb: threading.Thread | None = None
-    if on_heartbeat is not None:
-        t_hb = threading.Thread(target=_heartbeat_loop, daemon=True)
-        t_hb.start()
-
-    try:
-        proc.wait(timeout=timeout_sec)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        proc.wait()
-        stop_hb.set()
-        t_out.join(timeout=2.0)
-        t_err.join(timeout=2.0)
-        if t_hb is not None:
-            t_hb.join(timeout=1.0)
-        raise AgentExecutionError(
-            "AGENT_TIMEOUT",
-            f"Pi CLI timed out after {timeout_sec}s; process tree terminated.",
-            transient=True,
-        )
-    finally:
-        stop_hb.set()
-
-    t_out.join(timeout=5.0)
-    t_err.join(timeout=5.0)
-    if t_hb is not None:
-        t_hb.join(timeout=1.0)
-
-    stdout_data = "".join(stdout_lines)
-    stderr_data = "".join(stderr_lines)
-
-    if proc.returncode != 0:
-        err_msg = (stderr_data or stdout_data or f"Pi exited with code {proc.returncode}").strip()
+    if sub_res.returncode != 0:
+        err_msg = (stderr_data or stdout_data or f"Pi exited with code {sub_res.returncode}").strip()
         transient = (
-            proc.returncode in (75, 111)
+            sub_res.returncode in (75, 111)
             or "rate limit" in err_msg.lower()
             or "timeout" in err_msg.lower()
             or "temporar" in err_msg.lower()
@@ -453,6 +503,9 @@ def _run_pi_cli_once(
         )
 
     return AgentRunResult(candidate=candidate, events=events, raw_stdout=stdout_data or "")
+
+
+SUPPORTED_AGENTS: tuple[str, ...] = ("acp", "pi", "icode")
 
 
 def run_agent(

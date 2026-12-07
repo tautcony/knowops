@@ -531,17 +531,6 @@ def validate_config_draft(
                                             "message": f"Invalid tag '{tag}'; expected <namespace>:<value> in lowercase.",
                                         }
                                     )
-                    default_tag_type = sv.get("default_tag_type")
-                    if default_tag_type is not None and (
-                        not isinstance(default_tag_type, str) or not default_tag_type.strip()
-                    ):
-                        errors.append(
-                            {
-                                "field": f"categories.{ck}.scenarios.{sk}.default_tag_type",
-                                "message": "default_tag_type must be a non-empty string.",
-                            }
-                        )
-
             tag_errors, tag_warnings = _validate_tag_sections(proposed_plain)
             errors.extend(tag_errors)
             warnings.extend(tag_warnings)

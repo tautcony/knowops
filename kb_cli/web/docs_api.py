@@ -19,9 +19,6 @@ from pydantic import BaseModel, Field
 from kb_cli.core.search.codegraph import get_doc_codegraph, query_codegraph, suggest_doc_relations
 from kb_cli.core.config import load_config, load_taxonomy
 from kb_cli.core.doc_utils import find_doc_dir, sha256_text, utc_now_iso
-from kb_cli.core.extraction.state import (
-    strip_extraction_section,
-)
 from kb_cli.core.extraction.publication import merge_extraction_job
 from kb_cli.core.extraction.validator import render_extraction_section
 from kb_cli.core.envelope import KBError
@@ -52,12 +49,12 @@ from kb_cli.core.search.query import (
     _matching_symbols,
     fetch_doc,
     query_docs_meta,
-    resolve_include_needs_review,
     resolve_tag_params,
     search_docs,
+    tag_facets,
 )
 from kb_cli.core.redact import detect_unredacted_secrets
-from kb_cli.core.tags import list_tag_catalog, tag_facets, validate_tag
+from kb_cli.core.tags import list_tag_catalog, normalize_llm_tags, validate_tag
 from kb_cli.core.pipeline.sources import compute_degraded_sources, get_source_status, list_sources, load_sync_state
 from kb_cli.core.pipeline.update import update_document
 from kb_cli.web.relations import relation_provenance
@@ -68,11 +65,9 @@ from kb_cli.web.sync_jobs import (
     run_sync_job_sync,
     start_sync_job_background,
 )
-from kb_cli.core.pipeline.validate import validate_docs
-from kb_cli.web.extraction_store import extraction_job_dir, open_jobs_db, row_to_job
+from kb_cli.core.pipeline.validate import get_validation_report, validate_docs
+from kb_cli.core.extraction.queue import extraction_job_dir, open_jobs_db, row_to_job
 
-EXTRACTMENT_START = "<!-- kb-cli:extraction:start -->"
-EXTRACTMENT_END = "<!-- kb-cli:extraction:end -->"
 DEFAULT_MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # 20 MB
 
 router = APIRouter(prefix="/api", tags=["docs"])
@@ -87,7 +82,6 @@ class DocUpdateRequest(BaseModel):
     tags: list[str] | None = None
     owner: str | None = None
     status: str | None = None
-    lock_human_edits: bool | None = None
     curated_notes: str | None = None
     extra_tags: list[str] | None = None
     excluded_tags: list[str] | None = None
@@ -139,23 +133,6 @@ def _sanitize_upload_filename(raw_name: str | None) -> str:
     return name
 
 
-def _extract_extraction_block(md_text: str) -> str | None:
-    pattern = re.compile(
-        rf"{re.escape(EXTRACTMENT_START)}[\s\S]*?{re.escape(EXTRACTMENT_END)}",
-        re.MULTILINE,
-    )
-    m = pattern.search(md_text)
-    return m.group(0) if m else None
-
-
-def _strip_extraction_block(md_text: str) -> str:
-    pattern = re.compile(
-        rf"\n*{re.escape(EXTRACTMENT_START)}[\s\S]*?{re.escape(EXTRACTMENT_END)}\n*",
-        re.MULTILINE,
-    )
-    return pattern.sub("", md_text).rstrip()
-
-
 def _assert_no_secrets(text: str) -> None:
     findings = detect_unredacted_secrets(text)
     if findings:
@@ -197,7 +174,7 @@ def _doc_tag_details(root: Path, doc_id: str, meta: dict[str, Any]) -> dict[str,
     details: dict[str, Any] = {
         "rule_tags": [],
         "ast_tags": [],
-        "llm_tags": list(meta.get("llm_tags") or []),
+        "llm_tags": [d["tag"] for d in normalize_llm_tags(meta) if d.get("tag")],
         "extra_tags": list(curated.get("extra_tags") or []),
         "excluded_tags": list(curated.get("excluded_tags") or []),
         "effective_tags": [],
@@ -249,12 +226,11 @@ def api_get_sources(request: Request) -> dict[str, Any]:
         stype = src.get("source_type") or src.get("type")
         st = status_by_id.get(sid, {})
         raw_st = state_sources.get(sid, {})
+        clean_src = {k: v for k, v in src.items() if k not in ("id", "type")}
         enriched.append(
             {
-                **src,
-                "id": sid,
+                **clean_src,
                 "source_id": sid,
-                "type": stype,
                 "source_type": stype,
                 "fetched_commit_sha": st.get("fetched_commit_sha"),
                 "processed_commit_sha": st.get("processed_commit_sha"),
@@ -392,7 +368,6 @@ def api_get_catalog(
     request: Request,
     category: str | None = None,
     scenario: str | None = None,
-    tag_type: str | None = None,
     tags: str | None = None,
     tag_mode: str | None = None,
     exclude_tags: str | None = None,
@@ -403,13 +378,11 @@ def api_get_catalog(
     update_state: str | None = None,
     llm_processing_state: str | None = None,
     source_id: str | None = None,
-    include_needs_review: bool | None = None,
     page: int | None = None,
     page_size: int | None = None,
 ) -> dict[str, Any]:
     root = _root(request)
     taxonomy = load_taxonomy(root)
-    inc_nr = resolve_include_needs_review(root, include_needs_review)
     db_path = index_db_file(root)
     if not db_path.is_file():
         return {
@@ -436,13 +409,11 @@ def api_get_catalog(
             tags=tag_params["tags"] or None,
             tag_mode=tag_params["tag_mode"],
             exclude_tags=tag_params["exclude_tags"] or None,
-            tag_type=tag_type,
             owner=owner,
             status=status,
             update_state=update_state,
             llm_processing_state=llm_processing_state,
             source_id=source_id,
-            include_needs_review=inc_nr or update_state == "needs_review",
             include_deprecated=bool(status == "deprecated"),
         )
 
@@ -457,7 +428,6 @@ def api_get_catalog(
                     "category": r["category"],
                     "scenario": r["scenario"],
                     "summary": r["summary"],
-                    "tag_type": r["tag_type"],
                     "tags": json.loads(r["tags_json"] or "[]"),
                     "entities": json.loads(r["entities_json"] or "[]"),
                     "owner": r["owner"],
@@ -507,7 +477,6 @@ def api_search(
     q: str = Query(..., min_length=1),
     category: str | None = None,
     scenario: str | None = None,
-    tag_type: str | None = None,
     tags: str | None = None,
     tag_mode: str | None = None,
     exclude_tags: str | None = None,
@@ -522,7 +491,6 @@ def api_search(
     relation_direction: str = "both",
     regex: bool = False,
     limit: int = 20,
-    include_needs_review: bool | None = None,
 ) -> dict[str, Any]:
     root = _root(request)
     cats = [c.strip() for c in category.split(",") if c.strip()] if category else None
@@ -534,7 +502,6 @@ def api_search(
             query=q,
             categories=cats,
             scenarios=scns,
-            tag_type=tag_type,
             tags=tag_list,
             tag_mode=tag_mode,
             exclude_tags=[t.strip() for t in exclude_tags.split(",") if t.strip()] if exclude_tags else None,
@@ -549,7 +516,6 @@ def api_search(
             relation_direction=relation_direction,
             regex=regex,
             top_k=limit,
-            include_needs_review=include_needs_review,
         )
     return {"generation_id": gen_id, "degraded_sources": compute_degraded_sources(root), **data}
 
@@ -563,7 +529,6 @@ def api_tag_facets(
     preset: str | None = None,
     tags: str | None = None,
     tag_mode: str | None = None,
-    include_needs_review: bool | None = None,
 ) -> dict[str, Any]:
     root = _root(request)
     return tag_facets(
@@ -574,7 +539,6 @@ def api_tag_facets(
         preset=preset,
         tags=[t.strip() for t in tags.split(",") if t.strip()] if tags else None,
         tag_mode=tag_mode,
-        include_needs_review=include_needs_review,
     )
 
 
@@ -585,15 +549,7 @@ def _resolve_job_candidate_markdown(
     job: dict[str, Any],
     base_md: str,
 ) -> str | None:
-    cpath_val = job.get("candidate_path")
-    if cpath_val:
-        cpath = Path(cpath_val)
-        if cpath.is_file():
-            return cpath.read_text(encoding="utf-8")
     sdir = Path(job["snapshot_dir"]) if job.get("snapshot_dir") else extraction_job_dir(root, job["job_id"])
-    md_cand = sdir / "candidate.md"
-    if md_cand.is_file():
-        return md_cand.read_text(encoding="utf-8")
     json_cand = sdir / "candidate.validated.json"
     if json_cand.is_file():
         candidate = json.loads(json_cand.read_text(encoding="utf-8"))
@@ -889,7 +845,7 @@ def api_get_doc_codegraph(request: Request, doc_id: str) -> dict[str, Any]:
 def api_get_doc_raw(request: Request, doc_id: str, lines: str | None = None) -> dict[str, Any]:
     root = _root(request)
     with workspace_lock(root):
-        data, gen_id = fetch_doc(root, doc_id=doc_id, file="raw", lines=lines, include_needs_review=True)
+        data, gen_id = fetch_doc(root, doc_id=doc_id, file="raw", lines=lines)
     return {"ok": True, "generation_id": gen_id, **data}
 
 
@@ -908,121 +864,28 @@ def api_get_doc_asset(request: Request, doc_id: str, asset_path: str) -> FileRes
 
 @router.put("/docs/{doc_id}")
 def api_update_doc(request: Request, doc_id: str, body: DocUpdateRequest) -> dict[str, Any]:
+    from kb_cli.core.pipeline.doc_edit import update_doc
+
     root = _root(request)
-    with workspace_lock(root, exclusive=True):
-        ddir = find_doc_dir(root, doc_id)
-        if not ddir or not (ddir / "doc.meta.json").is_file():
-            raise HTTPException(status_code=404, detail={"code": "DOC_NOT_FOUND", "message": f"Document '{doc_id}' not found."})
-
-        meta_path = ddir / "doc.meta.json"
-        md_path = ddir / "doc.md"
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        original_meta = json.loads(json.dumps(meta))
-        gov = meta.get("governance") or {}
-        current_rev = int(gov.get("revision", 1))
-        if body.expected_revision != current_rev:
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "code": "REVISION_CONFLICT",
-                    "message": f"Document revision mismatch: expected {body.expected_revision}, current is {current_rev}.",
-                    "current_revision": current_rev,
-                },
-            )
-
-        current_md = md_path.read_text(encoding="utf-8") if md_path.is_file() else ""
-        new_md = body.content if body.content is not None else current_md
-        if body.content is not None:
-            _assert_no_secrets(new_md)
-            existing_enh = _extract_extraction_block(current_md)
-            if existing_enh and EXTRACTMENT_START not in new_md:
-                new_md = new_md.rstrip() + "\n\n" + existing_enh + "\n"
-
-        if body.title is not None:
-            meta["title"] = body.title
-        if body.category is not None:
-            meta["category"] = body.category
-        if body.scenario is not None:
-            meta["scenario"] = body.scenario
-        taxonomy = load_taxonomy(root)
-        if body.tags is not None:
-            meta["tags"] = _normalize_api_tags(body.tags, taxonomy)
-        governance_updates: dict[str, Any] = {}
-        if body.owner is not None and gov.get("owner") != body.owner:
-            governance_updates["owner"] = body.owner
-        if body.lock_human_edits is not None and gov.get("lock_human_edits") != body.lock_human_edits:
-            governance_updates["lock_human_edits"] = body.lock_human_edits
-        if governance_updates:
-            gov = meta.setdefault("governance", {})
-            gov.update(governance_updates)
-
-        curated_updates: dict[str, Any] = {}
-        if body.curated_notes is not None:
-            _assert_no_secrets(body.curated_notes)
-            curated_updates["notes"] = body.curated_notes
-        if body.extra_tags is not None:
-            curated_updates["extra_tags"] = _normalize_api_tags(body.extra_tags, taxonomy)
-        if body.excluded_tags is not None:
-            curated_updates["excluded_tags"] = _normalize_api_tags(body.excluded_tags, taxonomy)
-        if curated_updates:
-            curated = meta.get("curated") or {}
-            changed_curated = {key: value for key, value in curated_updates.items() if curated.get(key) != value}
-            if changed_curated:
-                meta.setdefault("curated", {}).update(changed_curated)
-        if body.llm_tags is not None:
-            normalized_llm = _normalize_api_tags(body.llm_tags, taxonomy)
-            if normalized_llm:
-                meta["llm_tags"] = normalized_llm
-                kept = set(normalized_llm)
-                details = [d for d in (meta.get("llm_tag_details") or []) if d.get("tag") in kept]
-                if details:
-                    meta["llm_tag_details"] = details
-                else:
-                    meta.pop("llm_tag_details", None)
-            else:
-                meta.pop("llm_tags", None)
-                meta.pop("llm_tag_details", None)
-
-        if body.content is not None and _strip_extraction_block(new_md) != _strip_extraction_block(current_md):
-            base_hash = sha256_text(_strip_extraction_block(new_md))
-            meta.setdefault("source", {})["content_hash"] = base_hash
-            if (meta.get("governance") or gov).get("status") in ("reviewed", "published"):
-                meta.setdefault("governance", {}).update({"update_state": "needs_review"})
-
-        if body.status is not None:
-            set_review_status(meta, body.status)
-
-        content_changed = new_md != current_md
-        meta_changed = meta != original_meta
-        if not content_changed and not meta_changed:
-            return {
-                "ok": True,
-                "doc_id": doc_id,
-                "revision": current_rev,
-                "changed": False,
-                "tags": original_meta.get("tags") or [],
-                "tag_details": _doc_tag_details(root, doc_id, original_meta),
-                "llm_processing_state": _compute_llm_processing_state(original_meta, current_md, doc_dir=ddir),
-            }
-
-        new_rev = current_rev + 1
-        gov = meta.setdefault("governance", {})
-        gov["revision"] = new_rev
-        if content_changed:
-            meta["sections"] = extract_sections(new_md)
-            _atomic_write_text(md_path, new_md)
-        _atomic_write_json(meta_path, meta)
-        run_index(root, doc_id=doc_id, rebuild=False)
-
-        return {
-            "ok": True,
-            "doc_id": doc_id,
-            "revision": new_rev,
-            "changed": True,
-            "tags": meta.get("tags") or [],
-            "tag_details": _doc_tag_details(root, doc_id, meta),
-            "llm_processing_state": _compute_llm_processing_state(meta, new_md, doc_dir=ddir),
-        }
+    res = update_doc(
+        root,
+        doc_id=doc_id,
+        expected_revision=body.expected_revision,
+        content=body.content,
+        title=body.title,
+        category=body.category,
+        scenario=body.scenario,
+        tags=body.tags,
+        owner=body.owner,
+        status=body.status,
+        curated_notes=body.curated_notes,
+        extra_tags=body.extra_tags,
+        excluded_tags=body.excluded_tags,
+        llm_tags=body.llm_tags,
+    )
+    meta = res.pop("meta")
+    res["tag_details"] = _doc_tag_details(root, doc_id, meta)
+    return res
 
 
 @router.post("/docs/{doc_id}/upload")
@@ -1111,60 +974,26 @@ def api_merge_doc(request: Request, doc_id: str, body: DocMergeRequest) -> dict[
                 raise HTTPException(status_code=404, detail={"code": "JOB_NOT_FOUND", "message": f"Job '{body.job_id}' not found for '{doc_id}'."})
             if row["status"] != "pending_merge":
                 raise HTTPException(status_code=409, detail={"code": "JOB_NOT_PENDING_MERGE", "message": f"Job '{body.job_id}' is in status '{row['status']}'."})
-            rejected = body.action in ("keep_human", "reject_candidate")
-            edited_markdown = body.merged_content if body.action == "custom" else None
-            try:
-                result = merge_extraction_job(
-                    root, doc_id=doc_id, job_id=body.job_id, expected_revision=body.expected_revision,
-                    reject=rejected, edited_markdown=edited_markdown,
+            if body.action == "custom":
+                raise HTTPException(
+                    status_code=400,
+                    detail={"code": "UNSUPPORTED_MERGE_ACTION", "message": "Custom markdown merge is not supported for structured extraction jobs."},
                 )
-            except KBError as exc:
-                if exc.code == "CANDIDATE_NOT_FOUND":
-                    raise HTTPException(status_code=404, detail={"code": exc.code, "message": exc.message}) from exc
-                if exc.code != "VERSION_CONFLICT":
-                    raise
-                reason = exc.details.get("reason")
-                detail: dict[str, Any] = {"code": exc.code, "message": exc.message, "job_id": body.job_id}
-                if reason == "reference_version_mismatch":
-                    detail.update(code="REFERENCE_VERSION_CONFLICT", references=exc.details["reference_problems"])
-                else:
-                    detail["reason"] = reason
-                raise HTTPException(status_code=409, detail=detail) from exc
+            rejected = body.action in ("keep_human", "reject_candidate")
+            result = merge_extraction_job(
+                root, doc_id=doc_id, job_id=body.job_id, expected_revision=body.expected_revision,
+                reject=rejected,
+            )
             return {**result, "ok": True, "action": "reject_candidate" if rejected else body.action}
 
         # Upstream .proposed merge
-        if body.action == "custom" and body.merged_content is not None:
-            if not prop_md_path.is_file() and not prop_meta_path.is_file():
-                raise HTTPException(status_code=400, detail={"code": "NO_PROPOSED_CHANGES", "message": f"No pending .proposed files for '{doc_id}'."})
-            _assert_no_secrets(body.merged_content)
-            new_rev = current_rev + 1
-            proposed_meta = json.loads(prop_meta_path.read_text(encoding="utf-8")) if prop_meta_path.is_file() else dict(meta)
-            if "curated" in meta:
-                proposed_meta["curated"] = meta["curated"]
-            for llm_key in ("llm_tags", "llm_tag_details"):
-                if llm_key in meta:
-                    proposed_meta[llm_key] = meta[llm_key]
-            proposed_meta.setdefault("governance", {})["revision"] = new_rev
-            proposed_meta["governance"]["lock_human_edits"] = meta.get("governance", {}).get("lock_human_edits", True)
-            if meta.get("governance", {}).get("status") == "published":
-                proposed_meta["governance"]["update_state"] = "needs_review"
-            proposed_meta["sections"] = extract_sections(body.merged_content)
-            _atomic_write_text(md_path, body.merged_content)
-            _atomic_write_json(meta_path, proposed_meta)
-            if prop_md_path.is_file():
-                prop_md_path.unlink()
-            if prop_meta_path.is_file():
-                prop_meta_path.unlink()
-            run_index(root, rebuild=False)
-            return {"ok": True, "doc_id": doc_id, "action": "custom", "revision": new_rev}
-
         res = merge_doc(
             root,
             doc_id=doc_id,
             accept_proposed=(body.action == "accept_proposed"),
             keep_human=(body.action == "keep_human"),
+            custom_content=body.merged_content if body.action == "custom" else None,
         )
-        run_index(root, rebuild=False)
         return {"ok": True, **res}
 
 
@@ -1176,7 +1005,6 @@ def api_codegraph(
     repo_id: str | None = None,
     lang: str | None = None,
     depth: int = 2,
-    include_needs_review: bool | None = None,
 ) -> dict[str, Any]:
     root = _root(request)
     data, gen_id = query_codegraph(
@@ -1186,81 +1014,13 @@ def api_codegraph(
         repo_id=repo_id,
         lang=lang,
         depth=depth,
-        include_needs_review=include_needs_review,
     )
     return {"generation_id": gen_id, **data}
 
 
 @router.get("/reports/validation")
 def api_validation_report(request: Request, refresh: bool = False) -> dict[str, Any]:
-    root = _root(request)
-    rep_path = root / "reports" / "validation-report.json"
-    if refresh or not rep_path.is_file():
-        try:
-            validation = validate_docs(root, strict=False)
-        except KBError as exc:
-            if exc.code == "VALIDATION_FAILED":
-                validation = exc.details or {"passed": False, "violations": [], "violation_count": 0}
-            else:
-                raise
-    else:
-        validation = json.loads(rep_path.read_text(encoding="utf-8"))
-
-    pending_merge: list[dict[str, Any]] = []
-    needs_review: list[dict[str, Any]] = []
-    deprecated: list[dict[str, Any]] = []
-
-    docs_root = root / "kb" / "docs"
-    if docs_root.is_dir():
-        for meta_file in sorted(docs_root.glob("*/*/*/doc.meta.json")):
-            ddir = meta_file.parent
-            try:
-                meta = json.loads(meta_file.read_text(encoding="utf-8"))
-            except Exception:
-                continue
-            did = meta.get("doc_id", ddir.name)
-            gov = meta.get("governance") or {}
-            entry = {
-                "doc_id": did,
-                "title": meta.get("title", did),
-                "category": meta.get("category"),
-                "scenario": meta.get("scenario"),
-                "revision": gov.get("revision", 1),
-                "status": gov.get("status"),
-                "update_state": gov.get("update_state"),
-                "updated_at": gov.get("updated_at"),
-            }
-            if (ddir / "doc.md.proposed").is_file() or (ddir / "doc.meta.proposed.json").is_file():
-                pending_merge.append({**entry, "merge_kind": "upstream_proposed", "job_id": None})
-            if gov.get("update_state") == "needs_review":
-                needs_review.append(entry)
-            if gov.get("status") == "deprecated":
-                deprecated.append(entry)
-
-    jobs_conn = open_jobs_db(root)
-    try:
-        rows = jobs_conn.execute("SELECT * FROM extraction_jobs WHERE status = 'pending_merge' ORDER BY submitted_at DESC").fetchall()
-        for r in rows:
-            pending_merge.append(
-                {
-                    "doc_id": r["doc_id"],
-                    "title": r["doc_id"],
-                    "revision": r["base_revision"],
-                    "merge_kind": "extraction_candidate",
-                    "job_id": r["job_id"],
-                    "profile_id": r["profile_id"],
-                    "updated_at": row_to_job(r)["created_at"],
-                }
-            )
-    finally:
-        jobs_conn.close()
-
-    return {
-        "validation": validation,
-        "pending_merge": pending_merge,
-        "needs_review": needs_review,
-        "deprecated": deprecated,
-    }
+    return get_validation_report(_root(request), refresh=refresh)
 
 
 @router.post("/governance/run")

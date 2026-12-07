@@ -9,12 +9,17 @@ from pathlib import Path
 from typing import Any, Callable
 
 from kb_cli.core.doc_utils import find_doc_dir
-from kb_cli.core.extraction.state import compute_base_fingerprint, strip_extraction_section
+from kb_cli.core.envelope import EXIT_ERROR, KBError
+from kb_cli.core.extraction.state import compute_base_fingerprint
 from kb_cli.core.redact import redact_text
+from kb_cli.core.search.knowledge_graph import (
+    edge_reviews_warning,
+    graph_projection_is_pending,
+    read_edge_reviews,
+)
 
 REFERENCE_MODE_AUTO = "auto"
 REFERENCE_MODE_EXPLICIT = "explicit"
-REFERENCE_MODE_LEGACY = "legacy"
 
 AUTO_REFERENCE_LIMIT = 5
 AUTO_REFERENCE_BUDGET_BYTES = 256 * 1024
@@ -64,7 +69,6 @@ class SelectedReference:
     body_bytes: int
     redacted_body: str
     reason: str = ""
-    extraction_output_hash: str | None = None
 
     @property
     def input_id(self) -> str:
@@ -77,7 +81,6 @@ class SelectedReference:
             "role": "reference",
             "content_hash": self.content_hash,
             "revision": self.revision,
-            "extraction_output_hash": self.extraction_output_hash,
             "file": file_rel,
             "base_fingerprint": self.base_fingerprint,
             "selection": {"priority": self.priority, "anchors": self.anchors, "reason": self.reason},
@@ -95,7 +98,7 @@ def _open_index(root: Path) -> Any | None:
     if not index_db_file(root).is_file():
         return None
     try:
-        conn, _generation = open_index_db(root)
+        conn, _generation = open_index_db(root, read_only=True)
     except Exception:
         return None
     return conn
@@ -108,96 +111,119 @@ def _read_committed_body(ddir: Path) -> tuple[dict[str, Any], str, str] | None:
         return None
     try:
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        base_md, _inline = strip_extraction_section(md_path.read_text(encoding="utf-8"))
+        base_md = md_path.read_text(encoding="utf-8")
     except Exception:
         return None
     redacted, _count = redact_text(base_md)
     return meta, base_md, redacted
 
 
-def _candidate_anchors(conn: Any, doc_id: str) -> dict[str, dict[str, Any]]:
-    """Collect candidate doc_ids with the anchors that connect them to ``doc_id``."""
-    candidates: dict[str, dict[str, Any]] = {}
-
-    def _add(other_id: str, priority: int, anchor: str, reason: str) -> None:
-        if not other_id or other_id == doc_id:
-            return
-        entry = candidates.setdefault(other_id, {"priority": priority, "anchors": [], "reason": reason})
-        if priority < entry["priority"]:
-            entry["priority"] = priority
-            entry["reason"] = reason
-        if anchor and anchor not in entry["anchors"]:
-            entry["anchors"].append(anchor)
-
-    # Priority 1: one-hop active metadata/confirmed document relations (either direction).
+def _collect_raw_evidence(conn: Any, doc_id: str) -> list[tuple[str, int, str, str]]:
+    """Collect unverified candidate evidence tuples (other_doc_id, priority, anchor, reason)."""
+    evidence: list[tuple[str, int, str, str]] = []
     doc_node = f"doc:{doc_id}"
+
+    # Tiers 1, 3, and 4 from active doc-to-doc graph_edges.
     for row in conn.execute(
         """
-        SELECT CASE WHEN source_node_id = ? THEN substr(target_node_id, 5) ELSE substr(source_node_id, 5) END AS other_doc_id
+        SELECT
+            edge_id,
+            CASE WHEN source_node_id = ? THEN substr(target_node_id, 5) ELSE substr(source_node_id, 5) END AS other_doc_id,
+            origins_json
         FROM graph_edges
         WHERE effective_state = 'active'
-          AND origins_json LIKE '%"metadata"%'
           AND source_node_id LIKE 'doc:%'
           AND target_node_id LIKE 'doc:%'
           AND (source_node_id = ? OR target_node_id = ?)
         """,
         (doc_node, doc_node, doc_node),
     ).fetchall():
-        _add(str(row["other_doc_id"]), 1, "", "confirmed relation")
+        other_id = str(row["other_doc_id"] or "")
+        if not other_id or other_id == doc_id:
+            continue
+        try:
+            origins = set(json.loads(row["origins_json"] or "[]"))
+        except Exception:
+            origins = set()
+        if "metadata" in origins or "markdown" in origins:
+            evidence.append((other_id, 1, "", "metadata/markdown relation"))
+        if "extraction" in origins:
+            evidence.append((other_id, 3, "", "extraction relation"))
+        if "inferred" in origins:
+            # Shared-entity inferred edges are verified with anchors and mentions below.
+            ev_rows = conn.execute(
+                "SELECT json_extract(evidence_json, '$.note') AS note FROM graph_evidence WHERE edge_id = ? AND origin = 'inferred'",
+                (str(row["edge_id"]),),
+            ).fetchall()
+            non_shared = any(not str(ev["note"] or "").startswith("共享实体:") for ev in ev_rows)
+            if not ev_rows or non_shared:
+                evidence.append((other_id, 4, "", "inferred relation"))
 
-    # Priority 2: exact technical anchors through the entity inverted index.
+    # Tier 2: active resolved CodeGraph edges between declared symbols of doc_id and other_doc_id.
     for row in conn.execute(
         """
-        SELECT e2.doc_id AS other_doc_id, e1.entity AS anchor
+        SELECT DISTINCT
+            CASE WHEN d1.source_node_id = ? THEN substr(d2.source_node_id, 5) ELSE substr(d1.source_node_id, 5) END AS other_doc_id,
+            COALESCE(json_extract(ev.locator_json, '$.target_name'), s2.name, s1.name, '') AS anchor
+        FROM graph_edges ce
+        JOIN graph_edges d1 ON d1.target_node_id = ce.source_node_id
+            AND d1.predicate = 'declares' AND d1.effective_state = 'active' AND d1.source_node_id LIKE 'doc:%'
+        JOIN graph_edges d2 ON d2.target_node_id = ce.target_node_id
+            AND d2.predicate = 'declares' AND d2.effective_state = 'active' AND d2.source_node_id LIKE 'doc:%'
+        LEFT JOIN graph_evidence ev ON ev.edge_id = ce.edge_id AND ev.origin = 'codegraph'
+        LEFT JOIN code_symbols s1 ON ('sym:' || s1.symbol_id) = ce.source_node_id
+        LEFT JOIN code_symbols s2 ON ('sym:' || s2.symbol_id) = ce.target_node_id
+        WHERE ce.effective_state = 'active'
+          AND ce.resolution_state = 'resolved'
+          AND ce.source_node_id LIKE 'sym:%'
+          AND ce.target_node_id LIKE 'sym:%'
+          AND (d1.source_node_id = ? OR d2.source_node_id = ?)
+          AND d1.source_node_id != d2.source_node_id
+        """,
+        (doc_node, doc_node, doc_node),
+    ).fetchall():
+        other_id = str(row["other_doc_id"] or "")
+        if other_id and other_id != doc_id:
+            evidence.append((other_id, 2, str(row["anchor"] or ""), "codegraph edge"))
+
+    # Tier 4: shared exact entities (length >= MIN_ANCHOR_LEN) with valid mentions edges on both ends.
+    mentions_states: dict[tuple[str, str], str] = {}
+    for row in conn.execute(
+        """
+        SELECT source_node_id, target_node_id, effective_state
+        FROM graph_edges
+        WHERE predicate = 'mentions' AND source_node_id LIKE 'doc:%' AND target_node_id LIKE 'entity:%'
+        """
+    ).fetchall():
+        src_doc = str(row["source_node_id"])[4:]
+        # target_node_id format: entity:<kind>:<source_id>:<entity>
+        parts = str(row["target_node_id"]).split(":", 3)
+        if len(parts) == 4:
+            mentions_states[(src_doc, parts[3].lower())] = str(row["effective_state"])
+
+    for row in conn.execute(
+        """
+        SELECT e2.doc_id AS other_doc_id, e1.entity AS anchor, e1.entity_lower AS anchor_lower
         FROM doc_entities e1
         JOIN doc_entities e2 ON e1.entity_lower = e2.entity_lower AND e1.doc_id != e2.doc_id
         WHERE e1.doc_id = ? AND LENGTH(e1.entity) >= ?
         """,
         (doc_id, MIN_ANCHOR_LEN),
     ).fetchall():
-        _add(str(row["other_doc_id"]), 2, str(row["anchor"]), "exact anchor")
+        other_id = str(row["other_doc_id"] or "")
+        anchor = str(row["anchor"] or "")
+        anchor_lower = str(row["anchor_lower"] or "").lower()
+        if not other_id or other_id == doc_id:
+            continue
+        src_state = mentions_states.get((doc_id, anchor_lower))
+        dst_state = mentions_states.get((other_id, anchor_lower))
+        if src_state is not None and src_state != "active":
+            continue
+        if dst_state is not None and dst_state != "active":
+            continue
+        evidence.append((other_id, 4, anchor, "shared entity"))
 
-    # Priority 2: resolved CodeGraph edges between code documents.
-    for row in conn.execute(
-        """
-        SELECT DISTINCT s2.doc_id AS other_doc_id, e.target_name AS anchor
-        FROM code_edges e
-        JOIN code_symbols s1 ON s1.symbol_id = e.source_symbol_id
-        JOIN code_symbols s2 ON s2.symbol_id = e.target_symbol_id
-        WHERE e.resolution_status = 'resolved' AND s1.doc_id = ? AND s2.doc_id IS NOT NULL AND s2.doc_id != ?
-        """,
-        (doc_id, doc_id),
-    ).fetchall():
-        _add(str(row["other_doc_id"]), 2, str(row["anchor"] or ""), "codegraph edge")
-
-    for row in conn.execute(
-        """
-        SELECT DISTINCT s1.doc_id AS other_doc_id, e.target_name AS anchor
-        FROM code_edges e
-        JOIN code_symbols s1 ON s1.symbol_id = e.source_symbol_id
-        JOIN code_symbols s2 ON s2.symbol_id = e.target_symbol_id
-        WHERE e.resolution_status = 'resolved' AND s2.doc_id = ? AND s1.doc_id != ?
-        """,
-        (doc_id, doc_id),
-    ).fetchall():
-        _add(str(row["other_doc_id"]), 2, str(row["anchor"] or ""), "codegraph edge")
-
-    # Priority 3: existing active non-metadata (inferred/markdown/extraction) relations.
-    for row in conn.execute(
-        """
-        SELECT CASE WHEN source_node_id = ? THEN substr(target_node_id, 5) ELSE substr(source_node_id, 5) END AS other_doc_id
-        FROM graph_edges
-        WHERE effective_state = 'active'
-          AND origins_json NOT LIKE '%"metadata"%'
-          AND source_node_id LIKE 'doc:%'
-          AND target_node_id LIKE 'doc:%'
-          AND (source_node_id = ? OR target_node_id = ?)
-        """,
-        (doc_node, doc_node, doc_node),
-    ).fetchall():
-        _add(str(row["other_doc_id"]), 3, "", "draft relation")
-
-    return candidates
+    return evidence
 
 
 def select_reference_docs(
@@ -213,32 +239,33 @@ def select_reference_docs(
         return SelectionOutcome(status="index_unavailable", reason="index unavailable")
 
     try:
+        if graph_projection_is_pending(conn):
+            return SelectionOutcome(status="index_unavailable", reason="graph projection is pending")
+        _reviews, reviews_warn = read_edge_reviews(root)
+        if reviews_warn or edge_reviews_warning(conn):
+            return SelectionOutcome(status="index_unavailable", reason="edge reviews corrupt")
+
         doc_rows = {
             str(row["doc_id"]): dict(row)
             for row in conn.execute("SELECT doc_id, status FROM docs_meta").fetchall()
         }
         if doc_id not in doc_rows:
             return SelectionOutcome(status="no_match", reason="document is not indexed")
-        candidates = _candidate_anchors(conn, doc_id)
+        raw_evidence = _collect_raw_evidence(conn, doc_id)
     finally:
         try:
             conn.close()
         except Exception:
             pass
 
-    ordered = sorted(
-        candidates.items(),
-        key=lambda item: (item[1]["priority"], -len(item[1]["anchors"]), item[0]),
-    )
+    by_target: dict[str, list[tuple[int, str, str]]] = {}
+    for other_id, priority, anchor, reason in raw_evidence:
+        by_target.setdefault(other_id, []).append((priority, anchor, reason))
 
-    selected: list[SelectedReference] = []
     skipped: list[dict[str, Any]] = []
-    used_bytes = 0
+    verified_targets: list[dict[str, Any]] = []
 
-    for other_id, entry in ordered:
-        if len(selected) >= limit:
-            skipped.append({"doc_id": other_id, "reason": "limit"})
-            continue
+    for other_id in sorted(by_target):
         info = doc_rows.get(other_id)
         if info is None:
             skipped.append({"doc_id": other_id, "reason": "not_indexed"})
@@ -259,36 +286,63 @@ def select_reference_docs(
             skipped.append({"doc_id": other_id, "reason": "deprecated"})
             continue
 
-        anchors = list(entry["anchors"])
-        if anchors:
-            verified = [anchor for anchor in anchors if _anchor_in_text(anchor, base_md)]
-            if not verified:
-                skipped.append({"doc_id": other_id, "reason": "unverified_anchor"})
+        # Verify each evidence item before deduplicating by target.
+        verified_items: list[tuple[int, str, str]] = []
+        for priority, anchor, reason in by_target[other_id]:
+            if anchor and not _anchor_in_text(anchor, base_md):
                 continue
-            anchors = verified
+            verified_items.append((priority, anchor, reason))
 
-        ref_ext_hash = None
-        ext_path = ddir / "extraction.md"
-        if ext_path.is_file():
-            ext_raw = ext_path.read_text(encoding="utf-8", errors="replace").strip()
-            if ext_raw:
-                ext_redacted, _cnt = redact_text(ext_raw)
-                combined = f"{redacted.rstrip()}\n\n---\n\n{ext_redacted}\n"
-                if used_bytes + len(combined.encode("utf-8")) <= budget_bytes:
-                    redacted = combined
-                    ref_ext_hash = ((meta.get("extraction") or {}).get("last_applied") or {}).get("output_hash")
+        if not verified_items:
+            skipped.append({"doc_id": other_id, "reason": "unverified_anchor"})
+            continue
 
+        best_priority = min(item[0] for item in verified_items)
+        best_reason = next(item[2] for item in verified_items if item[0] == best_priority)
+        distinct_anchors_at_best = sorted({item[1] for item in verified_items if item[0] == best_priority and item[1]})
+        all_verified_anchors = sorted({item[1] for item in verified_items if item[1]})
+
+        verified_targets.append(
+            {
+                "doc_id": other_id,
+                "priority": best_priority,
+                "distinct_best_anchors": len(distinct_anchors_at_best),
+                "anchors": all_verified_anchors,
+                "reason": best_reason,
+                "meta": meta,
+                "base_md": base_md,
+                "redacted": redacted,
+            }
+        )
+
+    ordered = sorted(
+        verified_targets,
+        key=lambda item: (item["priority"], -item["distinct_best_anchors"], item["doc_id"]),
+    )
+
+    selected: list[SelectedReference] = []
+    used_bytes = 0
+
+    for item in ordered:
+        other_id = item["doc_id"]
+        if len(selected) >= limit:
+            skipped.append({"doc_id": other_id, "reason": "limit"})
+            continue
+
+        redacted = item["redacted"]
         body_bytes = len(redacted.encode("utf-8"))
         if not redacted.strip() or used_bytes + body_bytes > budget_bytes:
             skipped.append({"doc_id": other_id, "reason": "budget"})
             continue
 
+        meta = item["meta"]
+        base_md = item["base_md"]
         used_bytes += body_bytes
         selected.append(
             SelectedReference(
                 doc_id=other_id,
-                priority=int(entry["priority"]),
-                anchors=anchors,
+                priority=int(item["priority"]),
+                anchors=list(item["anchors"]),
                 base_fingerprint=compute_base_fingerprint(
                     category=str(meta.get("category") or ""),
                     scenario=str(meta.get("scenario") or ""),
@@ -299,19 +353,19 @@ def select_reference_docs(
                 revision=int((meta.get("governance") or {}).get("revision", 1) or 1),
                 body_bytes=body_bytes,
                 redacted_body=redacted,
-                reason=str(entry["reason"]),
-                extraction_output_hash=str(ref_ext_hash) if ref_ext_hash else None,
+                reason=str(item["reason"]),
             )
         )
 
+    considered = len(by_target)
     if not selected:
         return SelectionOutcome(
             status="no_match",
-            considered=len(ordered),
+            considered=considered,
             skipped=skipped,
             reason="no eligible reference",
         )
-    return SelectionOutcome(status="selected", references=selected, considered=len(ordered), skipped=skipped)
+    return SelectionOutcome(status="selected", references=selected, considered=considered, skipped=skipped)
 
 
 def manifest_path(snapshot_dir: Path) -> Path:
@@ -355,13 +409,21 @@ def prepare_job_references(
     sdir = Path(str(job["snapshot_dir"]))
     manifest = load_manifest(sdir)
     if not manifest:
-        return {"mode": REFERENCE_MODE_LEGACY, "prepared": False, "reference_doc_ids": [], "reused": False}
+        raise KBError(
+            code="INVALID_SNAPSHOT_MANIFEST",
+            message=f"Missing or unreadable manifest.json in snapshot '{sdir}'.",
+            exit_code=EXIT_ERROR,
+        )
 
-    mode = str(manifest.get("reference_mode") or REFERENCE_MODE_LEGACY)
+    mode = str(manifest.get("reference_mode") or "")
+    if mode not in (REFERENCE_MODE_AUTO, REFERENCE_MODE_EXPLICIT):
+        raise KBError(
+            code="INVALID_SNAPSHOT_MANIFEST",
+            message=f"Snapshot manifest '{sdir}' has invalid or missing reference_mode '{mode}'.",
+            exit_code=EXIT_ERROR,
+        )
+
     frozen_ids = [str(entry.get("doc_id") or "") for entry in reference_entries(manifest)]
-
-    if mode == REFERENCE_MODE_LEGACY:
-        return {"mode": mode, "prepared": False, "reference_doc_ids": frozen_ids, "reused": True}
 
     if manifest.get("references_prepared"):
         return {
@@ -446,13 +508,12 @@ def cited_references(
         seen.add(doc_id)
         fingerprint = str(entry.get("base_fingerprint") or "")
         if not fingerprint:
-            # Legacy snapshot: adopt the current committed fingerprint instead of failing.
-            _meta, current, _reason = _current_reference_fingerprint(root, doc_id)
-            fingerprint = current or ""
-        dependency = {"doc_id": doc_id, "base_fingerprint": fingerprint}
-        if "extraction_output_hash" in entry:
-            dependency["extraction_output_hash"] = entry["extraction_output_hash"]
-        cited.append(dependency)
+            raise KBError(
+                code="MISSING_REFERENCE_FINGERPRINT",
+                message=f"Snapshot reference entry for '{doc_id}' is missing base_fingerprint.",
+                exit_code=EXIT_ERROR,
+            )
+        cited.append({"doc_id": doc_id, "base_fingerprint": fingerprint})
     cited.sort(key=lambda item: item["doc_id"])
     return cited
 
@@ -491,11 +552,11 @@ def reference_dependency_problems(root: Path, references: list[dict[str, Any]]) 
             problems.append({"doc_id": doc_id, "reason": reason})
             continue
         expected = str(reference.get("base_fingerprint") or "")
-        if expected and current and expected != current:
+        if not expected or (current and expected != current):
             problems.append(
                 {
                     "doc_id": doc_id,
-                    "reason": "fingerprint_mismatch",
+                    "reason": "fingerprint_mismatch" if expected else "missing_fingerprint",
                     "expected": expected,
                     "current": current,
                 }

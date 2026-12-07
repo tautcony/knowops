@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 from pathlib import Path
 from typing import Any
 
@@ -14,22 +13,16 @@ from kb_cli.core.envelope import EXIT_ERROR, EXIT_MERGE_CONFLICT, KBError
 from kb_cli.core.extraction.queue import cancel_job, defer_job_index_refresh, finish_job_status, get_job_status, record_job_event
 from kb_cli.core.extraction.references import cited_references, reference_dependency_problems
 from kb_cli.core.extraction.state import (
-    ENH_END,
-    ENH_START,
     compute_base_fingerprint,
     compute_extraction_output_hash,
-    strip_extraction_section,
 )
 from kb_cli.core.extraction.tagging import apply_suggested_tags
 from kb_cli.core.extraction.validator import (
     VALID_RELATION_TYPES,
-    assert_valid_candidate,
-    load_snapshot_inputs,
     render_extraction_section,
 )
-from kb_cli.core.pipeline.meta import extract_sections
+from kb_cli.core.pipeline.meta import extract_sections, has_human_body_divergence
 from kb_cli.core.io_utils import atomic_write_text
-from kb_cli.core.redact import detect_unredacted_secrets
 from kb_cli.core.search.index import run_index
 
 
@@ -109,7 +102,8 @@ def recover_published_extraction(root: Path, job: dict[str, Any]) -> dict[str, A
             finish_job_status(root, job_id=job["job_id"], status="superseded", error_code="VERSION_CONFLICT")
             return {"job_id": job["job_id"], "doc_id": job["doc_id"], "status": "superseded"}
         return None
-    return _finish_publication(root, job["doc_id"], job["job_id"], int(last["base_revision"]))
+    cur_rev = int((meta.get("governance") or {}).get("revision", 1))
+    return _finish_publication(root, job["doc_id"], job["job_id"], cur_rev)
 
 
 def apply_validated_candidate(
@@ -137,8 +131,7 @@ def apply_validated_candidate(
     meta_path = ddir / "doc.meta.json"
     md_path = ddir / "doc.md"
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    cur_md = md_path.read_text(encoding="utf-8")
-    base_md, _ = strip_extraction_section(cur_md)
+    base_md = md_path.read_text(encoding="utf-8")
 
     cur_rev = int((meta.get("governance") or {}).get("revision", 1))
     if expected_revision is not None and cur_rev != expected_revision:
@@ -150,7 +143,7 @@ def apply_validated_candidate(
         )
     previous = (meta.get("extraction") or {}).get("last_applied") or {}
     if previous.get("job_id") == job["job_id"]:
-        return _finish_publication(root, doc_id, job["job_id"], int(previous["base_revision"]))
+        return _finish_publication(root, doc_id, job["job_id"], cur_rev)
 
     cur_fp = compute_base_fingerprint(
         category=str(meta.get("category") or ""),
@@ -176,7 +169,7 @@ def apply_validated_candidate(
         return {"status": "superseded", "reason": "base_fingerprint_mismatch"}
 
     has_upstream_proposed = (ddir / "doc.md.proposed").is_file() or (ddir / "doc.meta.proposed.json").is_file()
-    is_locked = bool((meta.get("governance") or {}).get("lock_human_edits"))
+    is_locked = has_human_body_divergence(meta, base_md)
 
     cited = cited_references(root, Path(str(job["snapshot_dir"])), candidate)
     reference_problems = reference_dependency_problems(root, cited)
@@ -263,110 +256,20 @@ def apply_validated_candidate(
     apply_suggested_tags(meta, candidate, load_taxonomy(root))
     _apply_suggested_relations(root, doc_id, meta, candidate)
 
-    prev_fp = previous.get("base_fingerprint")
-    cascade_depth = 1 if prev_fp and prev_fp == cur_fp else 0
-
     meta.setdefault("extraction", {})["last_applied"] = {
         "job_id": job["job_id"],
         "profile_id": job["profile_id"],
-        "profile": job["profile_id"],
         "profile_version": job["profile_version"],
-        "agent": agent_name,
         "base_fingerprint": cur_fp,
-        "base_content_hash": (meta.get("source") or {}).get("content_hash"),
-        "base_revision": cur_rev + 1,
         "output_hash": out_hash,
-        "cascade_depth": cascade_depth,
         "applied_at": applied_at,
+        "references": cited,
     }
-    meta["extraction"]["last_applied"]["references"] = cited
 
-    if base_md != cur_md:
-        atomic_write_text(md_path, base_md)
     atomic_write_text(ddir / "extraction.md", extraction_md)
     atomic_write_text(ddir / "extraction.json", json.dumps(extraction_json_payload, ensure_ascii=False, indent=2))
     atomic_write_text(meta_path, json.dumps(meta, ensure_ascii=False, indent=2))
     return _finish_publication(root, doc_id, job["job_id"], cur_rev + 1)
-
-
-def _parse_extraction_markdown_items(ext_md: str, *, strict_citations: bool = False) -> list[dict[str, Any]]:
-    """Parse edited extraction.md back into structured knowledge card items."""
-    kind_by_heading = {
-        "业务规则与约束": "fact",
-        "资料冲突": "conflict",
-        "待确认项": "open_question",
-    }
-    items: list[dict[str, Any]] = []
-    current_kind = "fact"
-    current_item: dict[str, Any] | None = None
-    fallback_lines: list[str] = []
-
-    for raw_line in ext_md.splitlines():
-        line = raw_line.rstrip()
-        stripped = line.strip()
-        if not stripped or stripped in (ENH_START, ENH_END):
-            continue
-        if stripped.startswith("## "):
-            continue
-        if stripped.startswith("> 任务 "):
-            continue
-        if stripped.startswith("### "):
-            heading = stripped[4:].strip()
-            current_kind = kind_by_heading.get(heading, current_kind)
-            current_item = None
-            continue
-
-        item_match = re.match(r"^-\s+\*\*(.+?)\*\*[：:]\s*(.*)$", stripped)
-        if item_match:
-            current_item = {
-                "kind": current_kind,
-                "title": item_match.group(1).strip(),
-                "content": item_match.group(2).strip(),
-                "evidences": [],
-            }
-            items.append(current_item)
-            continue
-
-        ev_match = re.match(
-            r'^\s+-\s*依据[：:]\s*`?([^`\s]+)`?\s+L(\d+)-L(\d+)\s*[—\-]+\s*"(.*)"\s*$',
-            line,
-        )
-        if ev_match and current_item is not None:
-            current_item["evidences"].append(
-                {
-                    "input_id": ev_match.group(1),
-                    "start_line": int(ev_match.group(2)),
-                    "end_line": int(ev_match.group(3)),
-                    "quote": ev_match.group(4),
-                }
-            )
-            continue
-        if strict_citations and re.match(r"^\s+-\s*依据[：:]", line):
-            raise KBError(
-                code="EXTRACTMENT_VALIDATION_FAILED",
-                message="Malformed extraction citation. Include an input ID, line range and quoted text below an item.",
-                exit_code=EXIT_ERROR,
-            )
-
-        if current_item is not None and not stripped.startswith("- "):
-            current_item["content"] = (
-                f"{current_item['content']}\n{stripped}".strip()
-                if current_item["content"]
-                else stripped
-            )
-        else:
-            fallback_lines.append(stripped)
-
-    if not items and fallback_lines:
-        items.append(
-            {
-                "kind": "fact",
-                "title": "人工合并结果",
-                "content": "\n".join(fallback_lines),
-                "evidences": [],
-            }
-        )
-    return items
 
 
 def merge_extraction_job(
@@ -376,7 +279,6 @@ def merge_extraction_job(
     job_id: str,
     expected_revision: int | None = None,
     reject: bool = False,
-    edited_markdown: str | None = None,
 ) -> dict[str, Any]:
     """Apply or reject a pending_merge extraction job via kb-cli merge <doc_id> --job <job_id>."""
     job = get_job_status(root, job_id)
@@ -399,31 +301,13 @@ def merge_extraction_job(
 
     snapshot = Path(job["snapshot_dir"])
     cand_path = snapshot / "candidate.validated.json"
-    markdown = edited_markdown
-    if markdown is None and not cand_path.is_file():
-        legacy_path = Path(job["candidate_path"]) if job.get("candidate_path") else snapshot / "candidate.md"
-        if not legacy_path.is_file():
-            raise KBError(
-                code="CANDIDATE_NOT_FOUND",
-                message=f"Validated candidate not found for job '{job_id}'.",
-                exit_code=EXIT_ERROR,
-            )
-        markdown = legacy_path.read_text(encoding="utf-8")
-    if markdown is None:
-        candidate = json.loads(cand_path.read_text(encoding="utf-8"))
-    else:
-        _, block = strip_extraction_section(markdown)
-        markdown = block or markdown
-        if detect_unredacted_secrets(markdown):
-            raise KBError(code="UNREDACTED_SECRET", message="Extraction contains an unredacted secret.", exit_code=EXIT_ERROR)
-        candidate = {
-            "schema_version": "1.0",
-            "items": _parse_extraction_markdown_items(markdown, strict_citations=edited_markdown is not None),
-        }
-        if edited_markdown is not None:
-            assert_valid_candidate(
-                candidate, load_snapshot_inputs(snapshot), load_taxonomy(root), require_evidence=False,
-            )
+    if not cand_path.is_file():
+        raise KBError(
+            code="CANDIDATE_NOT_FOUND",
+            message=f"Validated candidate not found for job '{job_id}'.",
+            exit_code=EXIT_ERROR,
+        )
+    candidate = json.loads(cand_path.read_text(encoding="utf-8"))
     res = apply_validated_candidate(
         root,
         doc_id=doc_id,
@@ -431,7 +315,6 @@ def merge_extraction_job(
         candidate=candidate,
         expected_revision=expected_revision,
         respect_lock=False,
-        markdown=markdown,
     )
     if res.get("status") == "superseded":
         if res.get("reason") == "reference_version_mismatch":
@@ -439,12 +322,54 @@ def merge_extraction_job(
                 f"Extraction job '{job_id}' is superseded because cited reference document(s) "
                 f"{', '.join(res.get('references') or [])} changed, were deprecated, or were deleted."
             )
-        else:
-            message = f"Extraction job '{job_id}' is superseded because base document '{doc_id}' changed."
+            raise KBError(
+                code="REFERENCE_VERSION_CONFLICT",
+                message=message,
+                exit_code=EXIT_MERGE_CONFLICT,
+                details={
+                    **res,
+                    "job_id": job_id,
+                    "references": res.get("reference_problems") or res.get("references") or [],
+                },
+            )
+        message = f"Extraction job '{job_id}' is superseded because base document '{doc_id}' changed."
         raise KBError(
             code="VERSION_CONFLICT",
             message=message,
             exit_code=EXIT_MERGE_CONFLICT,
-            details=res,
+            details={**res, "job_id": job_id},
         )
     return {"doc_id": doc_id, "job_id": job_id, "action": "merge_extraction", **res}
+
+
+def migrate_inline_extractions(root: Path, *, dry_run: bool = False) -> dict[str, Any]:
+    """Strip legacy <!-- kb-cli:extraction:start/end --> inline blocks from pre-v1.1 doc.md files."""
+    start_marker = "<!-- kb-cli:extraction:start -->"
+    end_marker = "<!-- kb-cli:extraction:end -->"
+    docs_root = root / "kb" / "docs"
+    if not docs_root.is_dir():
+        return {"dry_run": dry_run, "scanned_docs": 0, "modified_docs": 0, "doc_ids": []}
+
+    scanned = 0
+    modified_ids: list[str] = []
+    for md_path in sorted(docs_root.glob("*/*/*/doc.md")):
+        scanned += 1
+        md_text = md_path.read_text(encoding="utf-8")
+        s_idx = md_text.find(start_marker)
+        e_idx = md_text.find(end_marker)
+        if s_idx == -1 or e_idx == -1 or e_idx <= s_idx:
+            continue
+        end_pos = e_idx + len(end_marker)
+        before = md_text[:s_idx].rstrip()
+        after = md_text[end_pos:].lstrip()
+        base = f"{before}\n{after}".rstrip() + "\n" if after else (before + "\n" if before else "")
+        if not dry_run:
+            atomic_write_text(md_path, base)
+        modified_ids.append(md_path.parent.name)
+
+    return {
+        "dry_run": dry_run,
+        "scanned_docs": scanned,
+        "modified_docs": len(modified_ids),
+        "doc_ids": modified_ids,
+    }

@@ -8,11 +8,15 @@ import os
 from pathlib import Path
 from typing import Any
 
+from kb_cli.core.config import load_taxonomy
 from kb_cli.core.doc_utils import find_doc_dir, utc_now_iso
 from kb_cli.core.envelope import EXIT_ERROR, KBError
 from kb_cli.core.io_utils import atomic_write_json
 from kb_cli.core.search.index import run_index
+from kb_cli.core.pipeline.meta import compute_body_hash, extract_sections
 from kb_cli.core.pipeline.sources import load_sync_state, save_sync_state
+from kb_cli.core.redact import detect_unredacted_secrets
+from kb_cli.core.tags import normalize_llm_tags
 
 
 def _mark_doc_done_in_source(src_state: dict[str, Any], doc_id: str) -> None:
@@ -38,6 +42,7 @@ def merge_doc(
     diff: bool = False,
     accept_proposed: bool = False,
     keep_human: bool = False,
+    custom_content: str | None = None,
 ) -> dict[str, Any]:
     ddir = find_doc_dir(root, doc_id)
     if not ddir:
@@ -60,7 +65,7 @@ def merge_doc(
     current_meta = json.loads(meta_path.read_text(encoding="utf-8"))
     proposed_meta = json.loads(prop_meta_path.read_text(encoding="utf-8")) if prop_meta_path.is_file() else current_meta
 
-    if diff or (not accept_proposed and not keep_human):
+    if diff or (not accept_proposed and not keep_human and custom_content is None):
         udiff = "".join(
             difflib.unified_diff(
                 current_md.splitlines(keepends=True),
@@ -85,23 +90,36 @@ def merge_doc(
 
     new_rev = int((current_meta.get("governance") or {}).get("revision", 1)) + 1
 
-    if accept_proposed:
+    if accept_proposed or custom_content is not None:
+        final_md = custom_content if custom_content is not None else proposed_md
+        if custom_content is not None:
+            findings = detect_unredacted_secrets(final_md)
+            if findings:
+                raise KBError(
+                    code="REDACTION_LEAK",
+                    message="Unredacted secrets detected; persistence blocked.",
+                    exit_code=EXIT_ERROR,
+                )
         if "curated" in current_meta:
             proposed_meta["curated"] = current_meta["curated"]
         if "relations" in current_meta:
             proposed_meta["relations"] = current_meta["relations"]
         # LLM-derived tags are owned by the extraction pipeline; an upstream document
         # replacement (e.g. new commit) must not silently drop them.
-        for key in ("llm_tags", "llm_tag_details"):
-            if key in current_meta:
-                proposed_meta[key] = current_meta[key]
+        normalized_llm = normalize_llm_tags(current_meta, load_taxonomy(root))
+        if normalized_llm:
+            proposed_meta["llm_tags"] = normalized_llm
+        proposed_meta.pop("llm_tag_details", None)
         proposed_meta["governance"]["revision"] = new_rev
-        proposed_meta["governance"]["lock_human_edits"] = current_meta["governance"].get("lock_human_edits", True)
+        proposed_meta["governance"]["machine_body_hash"] = compute_body_hash(proposed_md)
+        proposed_meta["governance"].pop("lock_human_edits", None)
+        if custom_content is not None:
+            proposed_meta["sections"] = extract_sections(final_md)
         if current_meta["governance"].get("status") == "published":
             proposed_meta["governance"]["update_state"] = "needs_review"
 
         md_tmp = ddir / "doc.md.tmp"
-        md_tmp.write_text(proposed_md, encoding="utf-8")
+        md_tmp.write_text(final_md, encoding="utf-8")
         atomic_write_json(meta_path, proposed_meta)
         os.replace(md_tmp, md_path)
 
@@ -118,7 +136,7 @@ def merge_doc(
 
         return {
             "doc_id": doc_id,
-            "action": "accept_proposed",
+            "action": "custom" if custom_content is not None else "accept_proposed",
             "revision": new_rev,
         }
 
@@ -207,7 +225,7 @@ def review_doc(
         "doc_id": doc_id,
         "status": gov["status"],
         "update_state": gov["update_state"],
-        "lock_human_edits": gov["lock_human_edits"],
+        "lock_human_edits": bool(gov.get("lock_human_edits", False)),
         "owner": gov.get("owner"),
         "revision": gov["revision"],
     }

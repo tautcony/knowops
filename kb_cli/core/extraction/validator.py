@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 from typing import Any
 
-from kb_cli.core.extraction.state import ENH_END, ENH_START
 from kb_cli.core.envelope import EXIT_VALIDATION_FAILED, KBError
 from kb_cli.core.redact import detect_unredacted_secrets
 from kb_cli.core.search.knowledge_graph import VALID_RELATION_TYPES
@@ -262,9 +261,8 @@ def render_extraction_section(
     doc_id: str,
     base_fingerprint: str,
 ) -> str:
-    """Render deterministic <!-- kb-cli:extraction:start/end --> Markdown block."""
+    """Render deterministic standalone extraction.md Markdown content."""
     lines: list[str] = [
-        ENH_START,
         "## Agent 知识提炼",
         "",
         f"> 任务 `{job_id}` · 配置 `{profile_id}` (`{profile_version[:19]}`) · 文档 `{doc_id}` · 基线 `{base_fingerprint[:19]}`",
@@ -295,5 +293,4 @@ def render_extraction_section(
                 lines.append(f"  - 依据：`{iid}` L{sl}-L{el} — \"{quote}\"")
         lines.append("")
 
-    lines.append(ENH_END)
     return "\n".join(lines)

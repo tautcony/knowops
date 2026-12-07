@@ -13,7 +13,7 @@ from typing import Any
 from dataclasses import asdict
 
 from kb_cli.core.config import load_taxonomy
-from kb_cli.core.db import ensure_index_schema, index_db_file, migrate_index_db_in_tx
+from kb_cli.core.db import index_db_file, prepare_index_db
 from kb_cli.core.doc_utils import (
     find_doc_dir,
     read_source_code_for_meta,
@@ -24,7 +24,6 @@ from kb_cli.core.doc_utils import (
 from kb_cli.core.extraction.state import (
     compute_base_fingerprint,
     compute_llm_processing_state,
-    strip_extraction_section,
 )
 from kb_cli.core.envelope import EXIT_ERROR, KBError
 from kb_cli.core.search.markdown_links import (
@@ -70,8 +69,14 @@ def _classify_entity_kind(entity: str) -> str:
     return "other"
 
 
-def _compute_llm_processing_state(meta: dict[str, Any], md_text: str | None = None, doc_dir: Path | None = None) -> str:
-    return compute_llm_processing_state(meta, md_text, doc_dir=doc_dir)
+def _compute_llm_processing_state(
+    meta: dict[str, Any],
+    md_text: str | None = None,
+    doc_dir: Path | None = None,
+    *,
+    index_conn: Any = None,
+) -> str:
+    return compute_llm_processing_state(meta, md_text, doc_dir=doc_dir, index_conn=index_conn)
 
 
 def _upsert_doc_in_tx(
@@ -93,10 +98,8 @@ def _upsert_doc_in_tx(
     src = meta.get("source") or {}
     md_path = ddir / "doc.md"
     md_text = md_path.read_text(encoding="utf-8") if md_path.is_file() else None
-    llm_state = _compute_llm_processing_state(meta, md_text, doc_dir=ddir)
-    base_md = None
-    if md_text is not None:
-        base_md, _inline = strip_extraction_section(md_text)
+    llm_state = _compute_llm_processing_state(meta, md_text, doc_dir=ddir, index_conn=conn)
+    base_md = md_text
     base_fingerprint = (
         compute_base_fingerprint(
             category=str(meta.get("category") or ""),
@@ -113,18 +116,17 @@ def _upsert_doc_in_tx(
     conn.execute(
         """
         INSERT INTO docs_meta (
-            doc_id, path, title, category, scenario, summary, tag_type,
+            doc_id, path, title, category, scenario, summary,
             tags_json, entities_json, owner, status, revision, update_state,
             source_id, source_type, source_key, content_hash, curated_notes,
             llm_processing_state, base_fingerprint, source_file_path, markdown_links_json, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(doc_id) DO UPDATE SET
             path=excluded.path,
             title=excluded.title,
             category=excluded.category,
             scenario=excluded.scenario,
             summary=excluded.summary,
-            tag_type=excluded.tag_type,
             tags_json=excluded.tags_json,
             entities_json=excluded.entities_json,
             owner=excluded.owner,
@@ -149,7 +151,6 @@ def _upsert_doc_in_tx(
             meta["category"],
             meta["scenario"],
             meta["summary"],
-            meta.get("tag_type"),
             json.dumps(merged_tags, ensure_ascii=False),
             json.dumps(entities, ensure_ascii=False),
             gov.get("owner"),
@@ -188,14 +189,13 @@ def _upsert_doc_in_tx(
     for item in effective:
         conn.execute(
             """
-            INSERT INTO doc_tags (doc_id, tag, tag_lower, is_curated, namespace, origin, confidence)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO doc_tags (doc_id, tag, tag_lower, namespace, origin, confidence)
+            VALUES (?, ?, ?, ?, ?, ?)
             """,
             (
                 did,
                 item["tag"],
                 item["tag"].lower(),
-                1 if item["origin"] == "curated" else 0,
                 item["namespace"],
                 item["origin"],
                 item["confidence"],
@@ -470,7 +470,7 @@ def _symbol_tags_for_doc(conn: sqlite3.Connection, doc_id: str) -> list[str]:
 def _export_catalog(conn: sqlite3.Connection, root: Path, generation_id: int) -> None:
     cur = conn.execute(
         """
-        SELECT doc_id, path, title, category, scenario, summary, tag_type,
+        SELECT doc_id, path, title, category, scenario, summary,
                tags_json, entities_json, owner, status, revision, update_state,
                source_id, source_type, updated_at
         FROM docs_meta
@@ -487,16 +487,15 @@ def _export_catalog(conn: sqlite3.Connection, root: Path, generation_id: int) ->
                 "category": row[3],
                 "scenario": row[4],
                 "summary": row[5],
-                "tag_type": row[6],
-                "tags": json.loads(row[7]),
-                "entities": json.loads(row[8]),
-                "owner": row[9],
-                "status": row[10],
-                "revision": row[11],
-                "update_state": row[12],
-                "source_id": row[13],
-                "source_type": row[14],
-                "updated_at": row[15],
+                "tags": json.loads(row[6]),
+                "entities": json.loads(row[7]),
+                "owner": row[8],
+                "status": row[9],
+                "revision": row[10],
+                "update_state": row[11],
+                "source_id": row[12],
+                "source_type": row[13],
+                "updated_at": row[14],
             }
         )
     catalog = {
@@ -523,20 +522,11 @@ def _refresh_reference_dependents(
         return 0
     placeholders = ",".join("?" for _ in changed_doc_ids)
     changed_list = sorted(changed_doc_ids)
-    node_ids = [f"doc:{did}" for did in changed_list]
     dependents = [
         str(row[0])
         for row in conn.execute(
-            f"""
-            SELECT dependent_doc_id FROM doc_reference_deps WHERE reference_doc_id IN ({placeholders})
-            UNION
-            SELECT substr(source_node_id, 5) FROM graph_edges
-            WHERE target_node_id IN ({placeholders}) AND origins_json LIKE '%"metadata"%' AND source_node_id LIKE 'doc:%'
-            UNION
-            SELECT substr(target_node_id, 5) FROM graph_edges
-            WHERE source_node_id IN ({placeholders}) AND origins_json LIKE '%"metadata"%' AND target_node_id LIKE 'doc:%'
-            """,
-            [*changed_list, *node_ids, *node_ids],
+            f"SELECT dependent_doc_id FROM doc_reference_deps WHERE reference_doc_id IN ({placeholders})",
+            changed_list,
         ).fetchall()
     ]
     refreshed = 0
@@ -552,7 +542,7 @@ def _refresh_reference_dependents(
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
             md_path = ddir / "doc.md"
             md_text = md_path.read_text(encoding="utf-8") if md_path.is_file() else None
-            state = compute_llm_processing_state(meta, md_text, doc_dir=ddir)
+            state = compute_llm_processing_state(meta, md_text, doc_dir=ddir, index_conn=conn)
         except Exception:
             continue
         conn.execute(
@@ -586,24 +576,9 @@ def run_index(
     else:
         doc_dirs = sorted(p.parent for p in docs_root.glob("*/*/*/doc.meta.json")) if docs_root.is_dir() else []
 
-    conn = sqlite3.connect(str(db_path))
-    conn.row_factory = sqlite3.Row
+    conn = prepare_index_db(root, rebuild=rebuild)
     review_warning: str | None = None
     try:
-        if rebuild:
-            conn.execute("DROP TABLE IF EXISTS doc_relations")
-        elif (
-            conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'doc_relations'").fetchone()
-            is not None
-        ):
-            raise KBError(
-                code="INDEX_REBUILD_REQUIRED",
-                message="Legacy index schema detected (contains deprecated 'doc_relations' table). Run 'kb-cli index --rebuild' to upgrade.",
-                exit_code=EXIT_ERROR,
-            )
-        ensure_index_schema(conn, root)
-        conn.execute("BEGIN IMMEDIATE")
-        migrate_index_db_in_tx(conn, root)
 
         cur = conn.execute("SELECT value FROM index_meta WHERE key = 'generation_id'")
         row = cur.fetchone()

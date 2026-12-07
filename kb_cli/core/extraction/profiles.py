@@ -178,7 +178,7 @@ def resolve_profile(
     model = str(raw.get("model") or "openai/gpt-4o-mini").strip()
     thinking = str(raw.get("thinking") or "").strip()
     system_prompt = str(raw.get("system_prompt") or "").strip()
-    prompt = str(raw.get("prompt") or raw.get("startup_prompt") or "").strip()
+    prompt = str(raw.get("prompt") or "").strip()
     tools = str(raw.get("tools") or "").strip()
     skills = resolve_profile_skills(raw.get("skills"))
     timeout_sec = int(raw.get("timeout_sec") or 1800)

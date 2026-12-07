@@ -83,10 +83,10 @@ def test_alias_resolution_and_topic_coercion() -> None:
 
 def test_scenario_defaults_and_preset_expansion() -> None:
     taxonomy = load_taxonomy(Path("/nonexistent"))
-    tags, tag_type = scenario_defaults(taxonomy, "release", "deploy_log")
-    assert "role:ops" in tags and tag_type == "release"
-    tags, tag_type = scenario_defaults(taxonomy, "product_doc", "requirement_spec")
-    assert "role:req" in tags and tag_type == "product_doc"
+    tags = scenario_defaults(taxonomy, "release", "deploy_log")
+    assert "role:ops" in tags
+    tags = scenario_defaults(taxonomy, "product_doc", "requirement_spec")
+    assert "role:req" in tags
 
     ops = expand_preset("ops", taxonomy, {})
     assert ops["tags"] == ["role:ops"]
@@ -124,13 +124,13 @@ def test_perspective_presets_cover_role_chain_in_order(tmp_path: Path) -> None:
     assert "req, dev, test, ops" in str(exc_info.value)
 
 
-def test_preset_order_is_canonical_even_for_legacy_workspace(tmp_path: Path) -> None:
-    """Old workspaces only ship ops/req; backfilled dev/test must still land in canonical order."""
+def test_preset_order_follows_declared_and_canonical_order(tmp_path: Path) -> None:
+    """Explicit taxonomy presets are not silently backfilled; declared canonical presets keep canonical order."""
     ws = tmp_path / "ws"
     _init(ws)
     tax_path = ws / "rules" / "taxonomy.yaml"
     data = yaml.safe_load(tax_path.read_text(encoding="utf-8"))
-    # Simulate the pre-change contract: only ops/req, declared in the old (运维 first) order.
+    # Declare only ops/req in reversed order without silent backfill of dev/test.
     data["tag_presets"] = {
         "ops": data["tag_presets"]["ops"],
         "req": data["tag_presets"]["req"],
@@ -138,7 +138,7 @@ def test_preset_order_is_canonical_even_for_legacy_workspace(tmp_path: Path) -> 
     tax_path.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
 
     names = [p["name"] for p in list_tag_catalog(ws)["presets"]]
-    assert names == ["req", "dev", "test", "ops"]
+    assert names == ["req", "ops"]
 
 
 def test_effective_tags_origin_precedence_and_exclusion() -> None:
@@ -171,7 +171,9 @@ def test_rule_tags_are_deterministic() -> None:
     assert "ops:rollback" in tags
 
 
-def test_load_taxonomy_backfills_old_workspace(tmp_path: Path) -> None:
+def test_load_taxonomy_no_silent_backfill_and_reports_diagnostics(tmp_path: Path) -> None:
+    from kb_cli.core.config import validate_workspace_config
+
     ws = tmp_path / "ws"
     _init(ws)
     tax_path = ws / "rules" / "taxonomy.yaml"
@@ -181,14 +183,12 @@ def test_load_taxonomy_backfills_old_workspace(tmp_path: Path) -> None:
     for cat in data["categories"].values():
         for scn in cat["scenarios"].values():
             scn.pop("default_tags", None)
-            scn.pop("default_tag_type", None)
     tax_path.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
 
-    merged = load_taxonomy(ws)
-    assert "role" in merged["tag_taxonomy"]
-    assert merged["tag_aliases"]["运维"] == "role:ops"
-    assert "ops" in merged["tag_presets"]
-    assert "role:ops" in merged["categories"]["release"]["scenarios"]["deploy_log"]["default_tags"]
+    loaded = load_taxonomy(ws)
+    assert "tag_taxonomy" not in loaded
+    diagnostics = validate_workspace_config(ws)
+    assert any("tag_taxonomy" in msg for msg in diagnostics)
 
 
 def test_meta_applies_defaults_and_respects_exclusions(tmp_path: Path) -> None:
@@ -198,20 +198,69 @@ def test_meta_applies_defaults_and_respects_exclusions(tmp_path: Path) -> None:
         {"spec.md": ("# 需求说明\n\n## 1. 背景\n\n联机接口与验收标准说明。\n", "product_doc/requirement_spec")},
     )
     meta = _doc_meta(ws, doc_ids[0])
-    assert meta["tag_type"] == "product_doc"
+    assert "tag_type" not in meta
     assert "role:req" in meta["tags"]
     assert "req:acceptance" in meta["tags"]  # derived from "验收标准"
 
     meta["curated"] = {"extra_tags": ["运维"], "excluded_tags": ["req:acceptance"]}
     meta["llm_tags"] = ["req:data_model"]
+    meta["llm_tag_details"] = [{"tag": "req:data_model", "confidence": 0.77}]
     meta_path = next((ws / "kb" / "docs").glob(f"*/*/{doc_ids[0]}/doc.meta.json"))
     meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
 
     _run(ws, "meta", "--all")
     updated = _doc_meta(ws, doc_ids[0])
     assert "req:acceptance" not in updated["tags"]
-    assert updated["llm_tags"] == ["req:data_model"]
+    assert updated["llm_tags"] == [{"tag": "req:data_model", "confidence": 0.77}]
+    assert "llm_tag_details" not in updated
     assert updated["curated"]["extra_tags"] == ["运维"]
+
+    # Legacy llm_tags + llm_tag_details on disk must still rebuild cleanly into index.sqlite.
+    updated["llm_tags"] = ["req:data_model"]
+    updated["llm_tag_details"] = [{"tag": "req:data_model", "confidence": 0.65}]
+    meta_path.write_text(json.dumps(updated, ensure_ascii=False, indent=2), encoding="utf-8")
+    _run(ws, "index", "--rebuild")
+    from kb_cli.core.db import open_index_db
+
+    conn, _ = open_index_db(ws)
+    try:
+        row = conn.execute(
+            "SELECT origin, confidence FROM doc_tags WHERE doc_id = ? AND tag = ?",
+            (doc_ids[0], "req:data_model"),
+        ).fetchone()
+        assert row is not None
+        assert row["origin"] == "llm"
+        assert float(row["confidence"]) == 0.65
+    finally:
+        conn.close()
+
+    # Legacy index.sqlite containing deprecated tag_type / is_curated columns must fail
+    # with INDEX_REBUILD_REQUIRED on read/incremental index and upgrade cleanly via --rebuild.
+    import sqlite3
+    from kb_cli.core.db import index_db_file
+    from kb_cli.core.envelope import KBError
+
+    legacy_conn = sqlite3.connect(str(index_db_file(ws)))
+    try:
+        legacy_conn.execute("ALTER TABLE docs_meta ADD COLUMN tag_type TEXT")
+        legacy_conn.execute("ALTER TABLE doc_tags ADD COLUMN is_curated INTEGER NOT NULL DEFAULT 0")
+        legacy_conn.commit()
+    finally:
+        legacy_conn.close()
+
+    with pytest.raises(KBError) as exc_info:
+        open_index_db(ws)
+    assert exc_info.value.code == "INDEX_REBUILD_REQUIRED"
+
+    _run(ws, "index", "--rebuild")
+    rebuilt_conn, _ = open_index_db(ws)
+    try:
+        docs_cols = {r[1] for r in rebuilt_conn.execute("PRAGMA table_info(docs_meta)").fetchall()}
+        tag_cols = {r[1] for r in rebuilt_conn.execute("PRAGMA table_info(doc_tags)").fetchall()}
+        assert "tag_type" not in docs_cols
+        assert "is_curated" not in tag_cols
+    finally:
+        rebuilt_conn.close()
 
 
 def test_index_records_multi_origin_tags_and_symbol_tags(tmp_path: Path) -> None:
@@ -270,15 +319,18 @@ def test_index_migrates_v11_sqlite(tmp_path: Path) -> None:
     conn.commit()
     conn.close()
 
-    _run(ws, "index")
+    inc = runner.invoke(app, ["--root", str(ws), "index", "--json"])
+    assert inc.exit_code == 1
+    assert json.loads(inc.output)["errors"][0]["code"] == "INDEX_REBUILD_REQUIRED"
+
+    _run(ws, "index", "--rebuild")
 
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
     try:
         cols = {r[1] for r in conn.execute("PRAGMA table_info(doc_tags)").fetchall()}
         assert {"namespace", "origin", "confidence"} <= cols
-        legacy = conn.execute("SELECT namespace, origin FROM doc_tags WHERE doc_id = 'legacy'").fetchone()
-        assert legacy["namespace"] == "role"
+        assert "is_curated" not in cols
         assert conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'symbol_tags'").fetchone() is not None
         assert conn.execute("SELECT COUNT(*) FROM doc_tags WHERE doc_id = ?", (doc_ids[0],)).fetchone()[0] > 0
     finally:
@@ -340,7 +392,7 @@ def test_tags_cli_list_facets_and_retag(tmp_path: Path) -> None:
     assert "role:ops" in updated["tags"]
     assert updated["governance"]["revision"] == before_rev + 1
 
-    updated["governance"]["lock_human_edits"] = True
+    (meta_path.parent / "doc.md").write_text("# 版本部署日志\n\n## 1. 部署\n\n人工修改正文。\n", encoding="utf-8")
     updated["tags"] = []
     meta_path.write_text(json.dumps(updated, ensure_ascii=False, indent=2), encoding="utf-8")
     locked = _run(ws, "tags", "retag")
@@ -405,13 +457,13 @@ def test_apply_suggested_tags_respects_curated_exclusions() -> None:
         taxonomy,
     )
     assert tags == ["role:ops"]
-    assert meta["llm_tags"] == ["role:ops"]
-    assert [d["tag"] for d in meta.get("llm_tag_details", [])] == []
+    assert meta["llm_tags"] == [{"tag": "role:ops"}]
+    assert "llm_tag_details" not in meta
 
     # Candidates without tag suggestions leave previous LLM tags untouched.
     kept, _ = apply_suggested_tags(meta, {"items": [{"kind": "fact"}]}, taxonomy)
     assert kept == ["role:ops"]
-    assert meta["llm_tags"] == ["role:ops"]
+    assert meta["llm_tags"] == [{"tag": "role:ops"}]
 
 
 def test_extraction_snapshot_injects_tag_taxonomy(tmp_path: Path) -> None:

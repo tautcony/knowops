@@ -12,7 +12,7 @@ from kb_cli.core.doc_utils import find_doc_dir
 
 from kb_cli.core.envelope import EXIT_ERROR, KBError
 from kb_cli.core.search.knowledge_graph import require_graph_projection_ready
-from kb_cli.core.search.query import _open_readonly_db, resolve_include_needs_review
+from kb_cli.core.search.query import _open_readonly_db
 
 
 def query_codegraph(
@@ -23,7 +23,6 @@ def query_codegraph(
     repo_id: str | None = None,
     lang: str | None = None,
     depth: int = 2,
-    include_needs_review: bool | None = None,
     include_deprecated: bool = False,
     include_rejected: bool = False,
 ) -> tuple[dict[str, Any], int | None]:
@@ -31,7 +30,6 @@ def query_codegraph(
     if mode not in valid_modes:
         raise KBError(code="INVALID_MODE", message=f"Invalid mode '{mode}'. Must be one of {valid_modes}.")
 
-    inc_nr = resolve_include_needs_review(root, include_needs_review)
     conn, gen_id = _open_readonly_db(root)
     try:
         require_graph_projection_ready(conn)
@@ -43,7 +41,7 @@ def query_codegraph(
                 exit_code=EXIT_ERROR,
             )
 
-        nr_filter = "" if inc_nr else "AND (d.update_state IS NULL OR d.update_state != 'needs_review')"
+        nr_filter = ""
         dep_filter = "" if include_deprecated else "AND (d.status IS NULL OR d.status != 'deprecated')"
         target_dep_filter = "" if include_deprecated else "AND (td.status IS NULL OR td.status != 'deprecated')"
         rejected_filter = (

@@ -15,9 +15,6 @@ from __future__ import annotations
 
 import json
 import os
-import signal
-import subprocess
-import threading
 from pathlib import Path
 from typing import Any, Callable
 
@@ -28,6 +25,8 @@ from kb_cli.core.extraction.agent_adapter import (
     extract_json_from_text,
     load_candidate_from_snapshot,
     resolve_agent_command,
+    run_subprocess_with_heartbeat,
+    run_with_repair_loop,
 )
 
 DEFAULT_ICODE_BIN = "icode"
@@ -178,82 +177,20 @@ def _run_icode_once(
     env.update(env_overrides)
     env["KB_EXTRACT_SNAPSHOT_DIR"] = str(snapshot_dir)
 
-    proc = subprocess.Popen(
+    sub_res = run_subprocess_with_heartbeat(
         cmd,
-        cwd=str(workdir),
+        cwd=workdir,
         env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
+        timeout_sec=timeout_sec,
+        on_heartbeat=on_heartbeat,
+        heartbeat_interval_sec=heartbeat_interval_sec,
+        timeout_message=f"iCode CLI timed out after {timeout_sec}s; process tree terminated.",
     )
-
-    stdout_lines: list[str] = []
-    stderr_lines: list[str] = []
-
-    def _read_stdout() -> None:
-        if proc.stdout is None:
-            return
-        for line in proc.stdout:
-            stdout_lines.append(line)
-
-    def _read_stderr() -> None:
-        if proc.stderr is None:
-            return
-        for line in proc.stderr:
-            stderr_lines.append(line)
-
-    stop_hb = threading.Event()
-
-    def _heartbeat_loop() -> None:
-        interval = max(0.1, float(heartbeat_interval_sec))
-        while not stop_hb.wait(interval):
-            if on_heartbeat is not None:
-                try:
-                    on_heartbeat()
-                except Exception:
-                    pass
-
-    t_out = threading.Thread(target=_read_stdout, daemon=True)
-    t_err = threading.Thread(target=_read_stderr, daemon=True)
-    t_out.start()
-    t_err.start()
-    t_hb: threading.Thread | None = None
-    if on_heartbeat is not None:
-        t_hb = threading.Thread(target=_heartbeat_loop, daemon=True)
-        t_hb.start()
-
-    try:
-        proc.wait(timeout=timeout_sec)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        proc.wait()
-        stop_hb.set()
-        t_out.join(timeout=2.0)
-        t_err.join(timeout=2.0)
-        if t_hb is not None:
-            t_hb.join(timeout=1.0)
-        raise AgentExecutionError(
-            "AGENT_TIMEOUT",
-            f"iCode CLI timed out after {timeout_sec}s; process tree terminated.",
-            transient=True,
-        )
-    finally:
-        stop_hb.set()
-
-    t_out.join(timeout=5.0)
-    t_err.join(timeout=5.0)
-    if t_hb is not None:
-        t_hb.join(timeout=1.0)
-
-    stdout_data = "".join(stdout_lines)
-    stderr_data = "".join(stderr_lines)
+    stdout_data = sub_res.stdout
+    stderr_data = sub_res.stderr
     result_text, last_obj = _parse_stdout_result(stdout_data)
 
-    if proc.returncode != 0:
+    if sub_res.returncode != 0:
         parsed_err = _parse_icode_error(stderr_data) or _parse_icode_error(stdout_data)
         if parsed_err is not None:
             err_code, err_msg = parsed_err
@@ -263,8 +200,8 @@ def _run_icode_once(
                 raise AgentExecutionError(mapped[0], message, transient=mapped[1])
             transient = "rate limit" in err_msg.lower() or "timeout" in err_msg.lower()
             raise AgentExecutionError("AGENT_FAILED", message, transient=transient)
-        detail = (stderr_data or stdout_data or f"iCode exited with code {proc.returncode}").strip()
-        transient = proc.returncode in (75, 111) or "rate limit" in detail.lower() or "temporar" in detail.lower()
+        detail = (stderr_data or stdout_data or f"iCode exited with code {sub_res.returncode}").strip()
+        transient = sub_res.returncode in (75, 111) or "rate limit" in detail.lower() or "temporar" in detail.lower()
         raise AgentExecutionError("AGENT_FAILED", detail[:500], transient=transient)
 
     if result_text:
@@ -341,55 +278,39 @@ def run_icode_cli_agent(
             heartbeat_interval_sec=heartbeat_interval_sec,
         )
 
-    res = _run_once(
-        compose_icode_prompt(
-            snapshot_dir=snapshot_dir,
-            prompt=prompt,
-            workdir=workdir,
-            skill_files=skill_files,
-            system_prompt=system_prompt,
-        ),
-        PROMPT_FILE_NAME,
-    )
-    if validate_fn is None:
-        return res
+    def _repair(prev_res: AgentRunResult, err_msg: str, attempt: int, total: int) -> AgentRunResult:
+        repair_prompt = (
+            f"Validation failed (repair attempt {attempt}/{total}):\n"
+            f"{err_msg}\n\n"
+            f"Previous candidate JSON:\n```json\n{json.dumps(prev_res.candidate, ensure_ascii=False, indent=2)[:12000]}\n```\n\n"
+            "Please inspect the exact line numbers in the snapshot inputs, "
+            "fix the failing items/evidences so every `quote` matches `start_line..end_line` verbatim, "
+            "and output the complete corrected JSON."
+        )
+        return _run_once(
+            compose_icode_prompt(
+                snapshot_dir=snapshot_dir,
+                prompt=repair_prompt,
+                workdir=workdir,
+                skill_files=skill_files,
+                system_prompt=system_prompt,
+            ),
+            f"agent-prompt-repair-{attempt}.txt",
+        )
 
-    repairs_left = max(0, int(max_repair_turns))
-    repair_attempt = 0
-    while True:
-        try:
-            validate_fn(res.candidate)
-            return res
-        except Exception as exc:
-            if repairs_left <= 0:
-                raise
-            repair_attempt += 1
-            repairs_left -= 1
-            err_msg = str(getattr(exc, "message", None) or exc)
-            if on_event is not None:
-                on_event(
-                    {
-                        "type": "repair_requested",
-                        "attempt": repair_attempt,
-                        "max_attempts": repair_attempt + repairs_left,
-                        "message": f"Validation failed ({err_msg[:220]}); requesting repair ({repair_attempt}/{repair_attempt + repairs_left}).",
-                    }
-                )
-            repair_prompt = (
-                f"Validation failed (repair attempt {repair_attempt}/{repair_attempt + repairs_left}):\n"
-                f"{err_msg}\n\n"
-                f"Previous candidate JSON:\n```json\n{json.dumps(res.candidate, ensure_ascii=False, indent=2)[:12000]}\n```\n\n"
-                "Please inspect the exact line numbers in the snapshot inputs, "
-                "fix the failing items/evidences so every `quote` matches `start_line..end_line` verbatim, "
-                "and output the complete corrected JSON."
-            )
-            res = _run_once(
-                compose_icode_prompt(
-                    snapshot_dir=snapshot_dir,
-                    prompt=repair_prompt,
-                    workdir=workdir,
-                    skill_files=skill_files,
-                    system_prompt=system_prompt,
-                ),
-                f"agent-prompt-repair-{repair_attempt}.txt",
-            )
+    return run_with_repair_loop(
+        lambda: _run_once(
+            compose_icode_prompt(
+                snapshot_dir=snapshot_dir,
+                prompt=prompt,
+                workdir=workdir,
+                skill_files=skill_files,
+                system_prompt=system_prompt,
+            ),
+            PROMPT_FILE_NAME,
+        ),
+        validate_fn=validate_fn,
+        max_repair_turns=max_repair_turns,
+        repair_run=_repair,
+        on_event=on_event,
+    )

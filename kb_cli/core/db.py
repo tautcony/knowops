@@ -12,7 +12,6 @@ from kb_cli.core.envelope import EXIT_ERROR, KBError
 from kb_cli.core.extraction.state import (
     compute_base_fingerprint,
     compute_llm_processing_state,
-    strip_extraction_section,
 )
 
 
@@ -69,55 +68,74 @@ def _namespace_of(tag: str) -> str:
     return "topic"
 
 
-def migrate_index_db_in_tx(
-    conn: sqlite3.Connection,
-    root: Path,
-    *,
-    graph_projection_missing: bool = False,
-) -> None:
-    """Apply all index.db schema and column migrations inside an active transaction."""
-    if ensure_column(conn, "docs_meta", "llm_processing_state", "TEXT NOT NULL DEFAULT 'not_processed'"):
-        rows = conn.execute("SELECT doc_id, path FROM docs_meta").fetchall()
-        for did, rel_path in rows:
-            meta_path = root / rel_path / "doc.meta.json"
-            md_path = root / rel_path / "doc.md"
-            if meta_path.is_file():
-                try:
-                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                    md_text = md_path.read_text(encoding="utf-8") if md_path.is_file() else None
-                    state = compute_llm_processing_state(meta, md_text, doc_dir=root / rel_path)
-                except Exception:
-                    state = "not_processed"
-                conn.execute("UPDATE docs_meta SET llm_processing_state = ? WHERE doc_id = ?", (state, did))
+def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
+    return (
+        conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone()
+        is not None
+    )
 
+
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    if not _table_exists(conn, table):
+        return set()
+    return {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
+def _migrate_step_1_docs_metadata_columns(conn: sqlite3.Connection) -> None:
+    """Step 1: Add independent metadata columns to docs_meta (no dependencies)."""
+    if not _table_exists(conn, "docs_meta"):
+        return
     ensure_column(conn, "docs_meta", "source_file_path", "TEXT")
     ensure_column(conn, "docs_meta", "markdown_links_json", "TEXT NOT NULL DEFAULT '[]'")
 
-    # Reset old versioned graph tables if they use the superseded publication schema.
-    graph_edge_cols = {r[1] for r in conn.execute("PRAGMA table_info(graph_edges)").fetchall()}
-    graph_schema_reset = graph_projection_missing
+
+def _migrate_step_2_tag_tables(conn: sqlite3.Connection) -> None:
+    """Step 2: Upgrade doc_tags columns before creating tag indexes, and ensure symbol_tags."""
+    if _table_exists(conn, "doc_tags"):
+        added_namespace = ensure_column(conn, "doc_tags", "namespace", "TEXT NOT NULL DEFAULT 'topic'")
+        ensure_column(conn, "doc_tags", "origin", "TEXT NOT NULL DEFAULT 'rule'")
+        ensure_column(conn, "doc_tags", "confidence", "REAL")
+        if added_namespace:
+            for did, tag, tag_lower in conn.execute("SELECT doc_id, tag, tag_lower FROM doc_tags").fetchall():
+                conn.execute(
+                    "UPDATE doc_tags SET namespace = ? WHERE doc_id = ? AND tag_lower = ?",
+                    (_namespace_of(tag), did, tag_lower),
+                )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_doc_tags_namespace ON doc_tags(namespace)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_doc_tags_origin ON doc_tags(origin)")
+    conn.execute(_SYMBOL_TAGS_DDL)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_symbol_tags_lower ON symbol_tags(tag_lower)")
+
+
+def _migrate_step_3_graph_projection(conn: sqlite3.Connection) -> None:
+    """Step 3: Reset superseded graph projection tables and mark projection pending when needed."""
+    graph_edge_cols = _table_columns(conn, "graph_edges")
+    graph_tables_exist = all(_table_exists(conn, t) for t in ("graph_nodes", "graph_edges", "graph_evidence"))
+    graph_schema_reset = not graph_tables_exist
     if graph_edge_cols and not {"resolution_state", "review_state", "origins_json"} <= graph_edge_cols:
         conn.execute("DROP TABLE IF EXISTS graph_evidence")
         conn.execute("DROP TABLE IF EXISTS graph_edges")
         conn.execute("DROP TABLE IF EXISTS graph_nodes")
-        ensure_index_schema(conn, root)
         graph_schema_reset = True
 
+    if not _table_exists(conn, "index_meta"):
+        return
     projection_state = conn.execute(
         "SELECT value FROM index_meta WHERE key = 'graph_projection_state'"
     ).fetchone()
-    graph_tables_exist = all(
-        conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
-        is not None
-        for table in ("graph_nodes", "graph_edges", "graph_evidence")
-    )
-    if graph_schema_reset or (projection_state is None and graph_tables_exist and not conn.execute("SELECT 1 FROM graph_edges LIMIT 1").fetchone()):
+    if graph_schema_reset or (
+        projection_state is None
+        and graph_tables_exist
+        and not conn.execute("SELECT 1 FROM graph_edges LIMIT 1").fetchone()
+    ):
         conn.execute(
             "INSERT OR REPLACE INTO index_meta(key, value) VALUES('graph_projection_state', 'pending')"
         )
 
-    # Extraction reference projection: base fingerprints plus reverse dependency edges.
-    if ensure_column(conn, "docs_meta", "base_fingerprint", "TEXT"):
+
+def _migrate_step_4_reference_deps(conn: sqlite3.Connection, root: Path) -> None:
+    """Step 4: Backfill docs_meta.base_fingerprint and ensure doc_reference_deps (prerequisite for Step 5)."""
+    if _table_exists(conn, "docs_meta") and ensure_column(conn, "docs_meta", "base_fingerprint", "TEXT"):
         rows = conn.execute("SELECT doc_id, path FROM docs_meta").fetchall()
         for did, rel_path in rows:
             meta_path = root / rel_path / "doc.meta.json"
@@ -126,7 +144,7 @@ def migrate_index_db_in_tx(
                 continue
             try:
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                base_md, _inline = strip_extraction_section(md_path.read_text(encoding="utf-8"))
+                base_md = md_path.read_text(encoding="utf-8")
                 fingerprint = compute_base_fingerprint(
                     category=str(meta.get("category") or ""),
                     scenario=str(meta.get("scenario") or ""),
@@ -144,20 +162,33 @@ def migrate_index_db_in_tx(
         """
     )
 
-    # Tags: ALTER TABLE must run before any index on the new columns is created.
-    added_namespace = ensure_column(conn, "doc_tags", "namespace", "TEXT NOT NULL DEFAULT 'topic'")
-    ensure_column(conn, "doc_tags", "origin", "TEXT NOT NULL DEFAULT 'rule'")
-    ensure_column(conn, "doc_tags", "confidence", "REAL")
-    if added_namespace:
-        for did, tag, tag_lower in conn.execute("SELECT doc_id, tag, tag_lower FROM doc_tags").fetchall():
-            conn.execute(
-                "UPDATE doc_tags SET namespace = ? WHERE doc_id = ? AND tag_lower = ?",
-                (_namespace_of(tag), did, tag_lower),
-            )
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_doc_tags_namespace ON doc_tags(namespace)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_doc_tags_origin ON doc_tags(origin)")
-    conn.execute(_SYMBOL_TAGS_DDL)
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_symbol_tags_lower ON symbol_tags(tag_lower)")
+
+def _migrate_step_5_llm_processing_state(conn: sqlite3.Connection, root: Path) -> None:
+    """Step 5: Backfill docs_meta.llm_processing_state (depends on Step 4 base_fingerprint & doc_reference_deps)."""
+    if not _table_exists(conn, "docs_meta"):
+        return
+    if ensure_column(conn, "docs_meta", "llm_processing_state", "TEXT NOT NULL DEFAULT 'not_processed'"):
+        rows = conn.execute("SELECT doc_id, path FROM docs_meta").fetchall()
+        for did, rel_path in rows:
+            meta_path = root / rel_path / "doc.meta.json"
+            md_path = root / rel_path / "doc.md"
+            if meta_path.is_file():
+                try:
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    md_text = md_path.read_text(encoding="utf-8") if md_path.is_file() else None
+                    state = compute_llm_processing_state(meta, md_text, doc_dir=root / rel_path, index_conn=conn)
+                except Exception:
+                    state = "not_processed"
+                conn.execute("UPDATE docs_meta SET llm_processing_state = ? WHERE doc_id = ?", (state, did))
+
+
+def migrate_index_db_in_tx(conn: sqlite3.Connection, root: Path) -> None:
+    """Run all index schema/column migrations in explicit dependency order inside an active tx."""
+    _migrate_step_1_docs_metadata_columns(conn)
+    _migrate_step_2_tag_tables(conn)
+    _migrate_step_3_graph_projection(conn)
+    _migrate_step_4_reference_deps(conn, root)
+    _migrate_step_5_llm_processing_state(conn, root)
 
 
 def migrate_jobs_db(conn: sqlite3.Connection) -> None:
@@ -204,11 +235,114 @@ def migrate_jobs_db(conn: sqlite3.Connection) -> None:
         """
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_sync_chunk_status ON sync_chunk_jobs(status, created_at)")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS sync_jobs (
+            job_id        TEXT PRIMARY KEY,
+            source_id     TEXT NOT NULL,
+            full          INTEGER NOT NULL DEFAULT 0,
+            status        TEXT NOT NULL,
+            progress      INTEGER NOT NULL DEFAULT 0,
+            current_stage TEXT NOT NULL DEFAULT 'queued',
+            created_at    TEXT NOT NULL,
+            started_at    TEXT,
+            finished_at   TEXT,
+            error         TEXT,
+            warning       TEXT,
+            events_json   TEXT NOT NULL DEFAULT '[]',
+            result_json   TEXT
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_sync_jobs_source ON sync_jobs(source_id, created_at DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_sync_jobs_status ON sync_jobs(status, created_at DESC)")
+
+
+_INDEX_DATA_TABLES = (
+    "doc_relations",
+    "graph_evidence",
+    "graph_edges",
+    "graph_nodes",
+    "doc_reference_deps",
+    "doc_entities",
+    "doc_tags",
+    "symbol_tags",
+    "code_edges",
+    "code_symbols",
+    "docs_meta",
+)
 
 
 def ensure_index_schema(conn: sqlite3.Connection, root: Path) -> None:
     """Ensure base index DDL is applied."""
     conn.executescript(load_index_schema_sql(root))
+
+
+def _check_legacy_index_schema(conn: sqlite3.Connection) -> None:
+    """Reject legacy index schemas that require a full ``kb-cli index --rebuild``."""
+    if _table_exists(conn, "doc_relations"):
+        raise KBError(
+            code="INDEX_REBUILD_REQUIRED",
+            message="Legacy index schema detected (contains deprecated 'doc_relations' table). Run 'kb-cli index --rebuild' to upgrade.",
+            exit_code=EXIT_ERROR,
+        )
+    docs_cols = _table_columns(conn, "docs_meta")
+    tag_cols = _table_columns(conn, "doc_tags")
+    if "tag_type" in docs_cols or "is_curated" in tag_cols:
+        raise KBError(
+            code="INDEX_REBUILD_REQUIRED",
+            message="Legacy index schema detected (contains deprecated 'tag_type' or 'is_curated' column). Run 'kb-cli index --rebuild' to upgrade.",
+            exit_code=EXIT_ERROR,
+        )
+
+
+def _needs_index_migration(conn: sqlite3.Connection) -> bool:
+    """Fast-path check: return True when any expected table or column is missing."""
+    docs_cols = _table_columns(conn, "docs_meta")
+    tag_cols = _table_columns(conn, "doc_tags")
+    graph_edge_cols = _table_columns(conn, "graph_edges")
+    has_graph_projection = (
+        all(_table_exists(conn, table) for table in ("graph_nodes", "graph_edges", "graph_evidence"))
+        and {"resolution_state", "review_state", "origins_json"} <= graph_edge_cols
+    )
+    return (
+        not {"llm_processing_state", "base_fingerprint", "source_file_path", "markdown_links_json"} <= docs_cols
+        or not {"namespace", "origin", "confidence"} <= tag_cols
+        or not _table_exists(conn, "symbol_tags")
+        or not _table_exists(conn, "doc_reference_deps")
+        or not _table_exists(conn, "index_meta")
+        or not has_graph_projection
+    )
+
+
+def prepare_index_db(root: Path, *, rebuild: bool = False) -> sqlite3.Connection:
+    """Open index.sqlite for indexing, returning a connection with an active IMMEDIATE transaction."""
+    db_path = index_db_file(root)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    db_exists = db_path.is_file()
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    try:
+        if rebuild:
+            for table in _INDEX_DATA_TABLES:
+                conn.execute(f"DROP TABLE IF EXISTS {table}")
+            ensure_index_schema(conn, root)
+            conn.execute("BEGIN IMMEDIATE")
+        elif db_exists:
+            _check_legacy_index_schema(conn)
+            if _needs_index_migration(conn):
+                conn.execute("BEGIN IMMEDIATE")
+                migrate_index_db_in_tx(conn, root)
+                conn.commit()
+                ensure_index_schema(conn, root)
+            conn.execute("BEGIN IMMEDIATE")
+        else:
+            ensure_index_schema(conn, root)
+            conn.execute("BEGIN IMMEDIATE")
+        return conn
+    except Exception:
+        conn.close()
+        raise
 
 
 def open_index_db(
@@ -238,54 +372,16 @@ def open_index_db(
         if create:
             ensure_index_schema(conn, root)
         else:
-            has_legacy_doc_relations = (
-                conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'doc_relations'").fetchone()
-                is not None
-            )
-            if has_legacy_doc_relations:
-                raise KBError(
-                    code="INDEX_REBUILD_REQUIRED",
-                    message="Legacy index schema detected (contains deprecated 'doc_relations' table). Run 'kb-cli index --rebuild' to upgrade.",
-                    exit_code=EXIT_ERROR,
-                )
-            # Fast-path check: only run DDL/migrations if any expected column/table is missing
-            docs_cols = {r[1] for r in conn.execute("PRAGMA table_info(docs_meta)").fetchall()}
-            tag_cols = {r[1] for r in conn.execute("PRAGMA table_info(doc_tags)").fetchall()}
-            has_symbol_tags = (
-                conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'symbol_tags'").fetchone()
-                is not None
-            )
-            has_reference_deps = (
-                conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'doc_reference_deps'"
-                ).fetchone()
-                is not None
-            )
-            graph_edge_cols = {r[1] for r in conn.execute("PRAGMA table_info(graph_edges)").fetchall()}
-            has_graph_projection = (
-                all(
-                    conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
-                    is not None
-                    for table in ("graph_nodes", "graph_edges", "graph_evidence")
-                )
-                and {"resolution_state", "review_state", "origins_json"} <= graph_edge_cols
-            )
-            if (
-                "llm_processing_state" not in docs_cols
-                or "base_fingerprint" not in docs_cols
-                or not {"namespace", "origin", "confidence"} <= tag_cols
-                or not has_symbol_tags
-                or not has_reference_deps
-                or not has_graph_projection
-            ):
+            _check_legacy_index_schema(conn)
+            if _needs_index_migration(conn):
                 if read_only:
                     raise KBError(
                         code="INDEX_NOT_READY",
                         message="Index database needs a schema update. Run 'kb-cli index' first.",
                     )
-                ensure_index_schema(conn, root)
                 conn.execute("BEGIN IMMEDIATE")
-                migrate_index_db_in_tx(conn, root, graph_projection_missing=not has_graph_projection)
+                migrate_index_db_in_tx(conn, root)
+                ensure_index_schema(conn, root)
                 conn.commit()
 
         if check_rebuild_state:

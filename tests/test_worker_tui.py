@@ -18,7 +18,7 @@ from kb_cli.core.extraction.queue import local_host_slug
 from kb_cli.core.extraction.tui import WorkerPoolSupervisor
 from kb_cli.core.extraction.worker import normalize_server_url
 from kb_cli.web.app import create_app
-from kb_cli.web.extraction_store import open_jobs_db
+from kb_cli.core.extraction.queue import open_jobs_db
 
 runner = CliRunner()
 

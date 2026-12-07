@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
 import socket
 import sqlite3
 import threading
@@ -12,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from kb_cli.core.config import load_taxonomy
+from kb_cli.core.config import load_config, load_taxonomy
 from kb_cli.core.db import migrate_jobs_db
 from kb_cli.core.doc_utils import find_doc_dir, read_source_code_for_meta, sha256_text, utc_now_iso
 from kb_cli.core.extraction.profiles import resolve_profile, snapshot_profile_to_dir
@@ -20,10 +22,11 @@ from kb_cli.core.extraction.references import REFERENCE_MODE_AUTO, REFERENCE_MOD
 from kb_cli.core.extraction.state import (
     compute_base_fingerprint,
     is_extraction_current_for_profile,
-    strip_extraction_section,
 )
 from kb_cli.core.envelope import EXIT_ERROR, EXIT_MERGE_CONFLICT, KBError
 from kb_cli.core.redact import redact_text
+
+ACTIVE_JOB_STATUSES = ("queued", "running", "pending_merge")
 
 _JOBS_DDL = """
 PRAGMA journal_mode = WAL;
@@ -90,6 +93,14 @@ def jobs_db_path(root: Path) -> Path:
 
 def extraction_snapshots_root(root: Path) -> Path:
     return root / ".kb-cli" / "extract"
+
+
+def extraction_job_dir(root: Path, job_id: str) -> Path:
+    return extraction_snapshots_root(root) / job_id
+
+
+def new_job_id() -> str:
+    return f"enh-{uuid.uuid4().hex[:12]}"
 
 
 _INIT_LOCK = threading.Lock()
@@ -390,7 +401,7 @@ def _create_job_snapshot(
         if not r_dir or not (r_dir / "doc.md").is_file() or not (r_dir / "doc.meta.json").is_file():
             raise KBError(code="REF_DOC_NOT_FOUND", message=f"Reference doc '{r_did}' not found.", exit_code=EXIT_ERROR)
         r_meta = json.loads((r_dir / "doc.meta.json").read_text(encoding="utf-8"))
-        r_base, _ = strip_extraction_section((r_dir / "doc.md").read_text(encoding="utf-8"))
+        r_base = (r_dir / "doc.md").read_text(encoding="utf-8")
         r_redacted, _ = redact_text(r_base)
         input_id = f"ref_{r_did}"
         (inputs_dir / f"{input_id}.md").write_text(r_redacted, encoding="utf-8")
@@ -463,7 +474,7 @@ def submit_job(
 
     meta = json.loads((ddir / "doc.meta.json").read_text(encoding="utf-8"))
     md_text = (ddir / "doc.md").read_text(encoding="utf-8")
-    base_md, _ = strip_extraction_section(md_text)
+    base_md = md_text
 
     profile = resolve_profile(
         root,
@@ -901,14 +912,25 @@ def retry_job(root: Path, job_id: str) -> dict[str, Any]:
             raise KBError(
                 code="INVALID_JOB_STATE",
                 message=f"Job '{job_id}' has status '{old['status']}'; only failed or cancelled jobs can be retried.",
-                exit_code=EXIT_ERROR,
+                exit_code=EXIT_MERGE_CONFLICT,
             )
         doc_id = old["doc_id"]
+        ph = ",".join("?" for _ in ACTIVE_JOB_STATUSES)
+        active = conn.execute(
+            f"SELECT job_id FROM extraction_jobs WHERE doc_id = ? AND status IN ({ph}) LIMIT 1",
+            [doc_id, *ACTIVE_JOB_STATUSES],
+        ).fetchone()
+        if active:
+            raise KBError(
+                code="JOB_ALREADY_ACTIVE",
+                message=f"Document '{doc_id}' already has active job '{active['job_id']}'.",
+                exit_code=EXIT_MERGE_CONFLICT,
+            )
         ddir = find_doc_dir(root, doc_id)
         if not ddir or not (ddir / "doc.meta.json").is_file() or not (ddir / "doc.md").is_file():
             raise KBError(code="DOC_NOT_FOUND", message=f"Document '{doc_id}' not found.", exit_code=EXIT_ERROR)
         meta = json.loads((ddir / "doc.meta.json").read_text(encoding="utf-8"))
-        base_md, _ = strip_extraction_section((ddir / "doc.md").read_text(encoding="utf-8"))
+        base_md = (ddir / "doc.md").read_text(encoding="utf-8")
         cur_fp = compute_base_fingerprint(
             category=str(meta.get("category") or ""),
             scenario=str(meta.get("scenario") or ""),
@@ -919,37 +941,37 @@ def retry_job(root: Path, job_id: str) -> dict[str, Any]:
             raise KBError(
                 code="VERSION_CONFLICT",
                 message=f"Document '{doc_id}' has changed since job '{job_id}' was submitted; use 'extract submit' instead.",
-                exit_code=EXIT_ERROR,
+                exit_code=EXIT_MERGE_CONFLICT,
             )
 
-        new_job_id = f"enh-{uuid.uuid4().hex[:12]}"
-        new_sdir = extraction_snapshots_root(root) / new_job_id
+        new_id = new_job_id()
+        new_sdir = extraction_job_dir(root, new_id)
         old_sdir = Path(old["snapshot_dir"])
-        import shutil
-
         if old_sdir.is_dir():
             shutil.copytree(old_sdir, new_sdir)
         else:
             new_sdir.mkdir(parents=True, exist_ok=True)
 
+        old_mode = old["mode"] if "mode" in old.keys() else "submit"
         now = utc_now_iso()
         conn.execute("BEGIN IMMEDIATE")
         conn.execute(
             """
             INSERT INTO extraction_jobs (
                 job_id, doc_id, base_revision, base_fingerprint,
-                profile_id, profile_version, status, phase,
+                profile_id, profile_version, mode, status, phase,
                 attempt, max_attempts, available_at, submitted_at,
                 snapshot_dir, parent_job_id, ref_doc_ids_json
-            ) VALUES (?, ?, ?, ?, ?, ?, 'queued', 'queued', 0, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 'queued', 0, ?, ?, ?, ?, ?, ?)
             """,
             (
-                new_job_id,
+                new_id,
                 doc_id,
                 int((meta.get("governance") or {}).get("revision", 1)),
                 cur_fp,
                 old["profile_id"],
                 old["profile_version"],
+                old_mode,
                 old["max_attempts"],
                 now,
                 now,
@@ -960,11 +982,11 @@ def retry_job(root: Path, job_id: str) -> dict[str, Any]:
         )
         conn.execute(
             "INSERT INTO job_events (job_id, phase, event_type, message, created_at) VALUES (?, 'queued', 'retried', ?, ?)",
-            (new_job_id, f"Retried from {job_id}", now),
+            (new_id, f"Retried from {job_id}", now),
         )
         conn.execute("COMMIT")
-        row = conn.execute("SELECT * FROM extraction_jobs WHERE job_id = ?", (new_job_id,)).fetchone()
-        return _row_to_dict(row)
+        row = conn.execute("SELECT * FROM extraction_jobs WHERE job_id = ?", (new_id,)).fetchone()
+        return {"ok": True, **_row_to_dict(row)}
     finally:
         conn.close()
 
@@ -1046,157 +1068,495 @@ def has_online_local_workers(root: Path, *, stale_after_sec: int = 45) -> bool:
     return False
 
 
-def enqueue_sync_chunks(
+def row_to_job(row: sqlite3.Row) -> dict[str, Any]:
+    """Convert an extraction_jobs row into the public API dictionary."""
+    keys = set(row.keys())
+    raw_usage = row["usage_json"] if "usage_json" in keys else None
+    return {
+        "job_id": row["job_id"],
+        "doc_id": row["doc_id"],
+        "base_revision": row["base_revision"],
+        "base_fingerprint": row["base_fingerprint"],
+        "profile_id": row["profile_id"],
+        "profile_version": row["profile_version"],
+        "mode": row["mode"] if "mode" in keys else "submit",
+        "status": row["status"],
+        "phase": row["phase"],
+        "attempt": row["attempt"],
+        "max_attempts": row["max_attempts"],
+        "reference_doc_ids": json.loads((row["ref_doc_ids_json"] if "ref_doc_ids_json" in keys else "[]") or "[]"),
+        "snapshot_dir": row["snapshot_dir"],
+        "model": row["model"] if "model" in keys else None,
+        "usage": json.loads(raw_usage) if raw_usage else None,
+        "error_code": row["error_code"],
+        "error_message": row["error_message"],
+        "parent_job_id": row["parent_job_id"],
+        "created_at": row["submitted_at"],
+        "started_at": row["started_at"],
+        "finished_at": row["finished_at"],
+        "last_heartbeat_at": row["heartbeat_at"],
+    }
+
+
+def append_job_event(
+    conn: sqlite3.Connection,
+    job_id: str,
+    *,
+    phase: str,
+    event_type: str,
+    message: str,
+    payload: dict[str, Any] | None = None,
+) -> int:
+    """Insert a job_events row using an existing connection."""
+    cur = conn.execute(
+        """
+        INSERT INTO job_events (job_id, phase, event_type, message, payload_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (
+            job_id,
+            phase,
+            event_type,
+            message,
+            json.dumps(payload or {}, ensure_ascii=False),
+            utc_now_iso(),
+        ),
+    )
+    return int(cur.lastrowid)
+
+
+def get_latest_worker_heartbeat(conn: sqlite3.Connection) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT * FROM worker_heartbeats ORDER BY last_heartbeat DESC LIMIT 1"
+    ).fetchone()
+    if not row:
+        return None
+    keys = set(row.keys())
+    return {
+        "worker_id": row["worker_id"],
+        "status": row["status"],
+        "active_job_id": row["active_job_id"] if "active_job_id" in keys else None,
+        "last_heartbeat_at": row["last_heartbeat"],
+        "meta": json.loads((row["meta_json"] if "meta_json" in keys else None) or "{}"),
+    }
+
+
+def _parse_iso_utc(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _is_local_pid_alive(pid: Any) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+
+
+def get_worker_summary(conn: sqlite3.Connection, stale_after_sec: int = 45) -> dict[str, Any]:
+    """Return counts and details of online workers (active/idle) from worker_heartbeats."""
+    rows = conn.execute(
+        "SELECT worker_id, status, last_heartbeat, meta_json FROM worker_heartbeats ORDER BY last_heartbeat DESC"
+    ).fetchall()
+    now = datetime.now(timezone.utc)
+    online: list[dict[str, Any]] = []
+    for row in rows:
+        status = str(row["status"] or "")
+        if status == "stopped":
+            continue
+        hb_dt = _parse_iso_utc(row["last_heartbeat"])
+        if hb_dt is not None and (now - hb_dt).total_seconds() > stale_after_sec:
+            continue
+        meta: dict[str, Any] = {}
+        if row["meta_json"]:
+            try:
+                meta = json.loads(row["meta_json"]) or {}
+            except Exception:
+                meta = {}
+        if str(meta.get("ip") or "127.0.0.1") == "127.0.0.1" and meta.get("pid") and not _is_local_pid_alive(meta.get("pid")):
+            continue
+        online.append(
+            {
+                "worker_id": row["worker_id"],
+                "status": status,
+                "last_heartbeat_at": row["last_heartbeat"],
+            }
+        )
+    active = sum(1 for w in online if w["status"] == "active")
+    idle = sum(1 for w in online if w["status"] != "active")
+    return {
+        "total": len(online),
+        "active": active,
+        "idle": idle,
+        "workers": online,
+    }
+
+
+def get_worker_groups_snapshot(conn: sqlite3.Connection, stale_after_sec: int = 45) -> dict[str, Any]:
+    """Return grouped worker status, active jobs, processed counts, and queue summary."""
+    now = datetime.now(timezone.utc)
+
+    queue_counts = {"queued": 0, "running": 0, "pending_merge": 0, "succeeded": 0, "failed": 0}
+    for row in conn.execute("SELECT status, COUNT(*) AS cnt FROM extraction_jobs GROUP BY status").fetchall():
+        st = str(row["status"])
+        if st in queue_counts:
+            queue_counts[st] = int(row["cnt"])
+
+    running_by_job_id: dict[str, dict[str, Any]] = {}
+    for row in conn.execute(
+        """
+        SELECT job_id, doc_id, profile_id, status, phase, lease_token, started_at, heartbeat_at
+        FROM extraction_jobs
+        WHERE status = 'running'
+        """
+    ).fetchall():
+        item = dict(row)
+        running_by_job_id[str(item["job_id"])] = item
+
+    hb_rows = conn.execute(
+        "SELECT * FROM worker_heartbeats ORDER BY last_heartbeat DESC"
+    ).fetchall()
+
+    groups_map: dict[str, dict[str, Any]] = {}
+    online_workers_total = 0
+    active_workers_total = 0
+    idle_workers_total = 0
+    stopped_workers_total = 0
+    online_processed_total = 0
+
+    for row in hb_rows:
+        wid = str(row["worker_id"])
+        raw_status = str(row["status"] or "idle")
+        last_hb = str(row["last_heartbeat"] or "")
+        hb_dt = _parse_iso_utc(last_hb)
+        is_stale = hb_dt is not None and (now - hb_dt).total_seconds() > stale_after_sec
+        is_online = raw_status != "stopped" and not is_stale
+
+        keys = set(row.keys())
+        meta: dict[str, Any] = {}
+        if "meta_json" in keys and row["meta_json"]:
+            try:
+                meta = json.loads(row["meta_json"]) or {}
+            except Exception:
+                meta = {}
+
+        ip_addr = str(meta.get("ip") or "127.0.0.1")
+        local_pid_dead = False
+        if is_online and ip_addr == "127.0.0.1" and meta.get("pid") and not _is_local_pid_alive(meta.get("pid")):
+            is_online = False
+            local_pid_dead = True
+        host_name = str(meta.get("host") or "")
+        worker_mode = str(meta.get("group_type") or "standalone")
+        worker_group = str(meta.get("group_id") or "")
+        processed_cnt = int(meta.get("processed_count") or 0)
+        succeeded_cnt = int(meta.get("succeeded_count") or 0)
+        failed_cnt = int(meta.get("failed_count") or 0)
+
+        active_job_id = row["active_job_id"] if "active_job_id" in keys else None
+        running_job = running_by_job_id.get(str(active_job_id)) if active_job_id else None
+
+        effective_status = raw_status
+        if not is_online:
+            effective_status = "stopped" if (raw_status == "stopped" or local_pid_dead) else "stale"
+        elif running_job:
+            effective_status = "active"
+
+        if is_online:
+            online_workers_total += 1
+            online_processed_total += processed_cnt
+            if effective_status == "active":
+                active_workers_total += 1
+            else:
+                idle_workers_total += 1
+        else:
+            stopped_workers_total += 1
+
+        worker_entry = {
+            "worker_id": wid,
+            "pid": meta.get("pid"),
+            "host": host_name or None,
+            "ip": ip_addr,
+            "mode": worker_mode,
+            "group_id": worker_group or None,
+            "status": effective_status,
+            "online": is_online,
+            "active_job_id": (running_job or {}).get("job_id") or active_job_id,
+            "active_doc_id": (running_job or {}).get("doc_id"),
+            "active_profile_id": (running_job or {}).get("profile_id"),
+            "active_phase": (running_job or {}).get("phase"),
+            "processed_count": processed_cnt,
+            "succeeded_count": succeeded_cnt,
+            "failed_count": failed_cnt,
+            "started_at": meta.get("started_at"),
+            "last_heartbeat_at": last_hb,
+        }
+
+        group_key = worker_group or ip_addr
+        grp = groups_map.setdefault(
+            group_key,
+            {
+                "group_id": group_key,
+                "ip": ip_addr,
+                "hosts": [],
+                "group_type": worker_mode if worker_group else "ip",
+                "online": False,
+                "total": 0,
+                "online_count": 0,
+                "active": 0,
+                "idle": 0,
+                "stopped": 0,
+                "processed_count": 0,
+                "succeeded_count": 0,
+                "failed_count": 0,
+                "started_at": meta.get("started_at"),
+                "last_heartbeat_at": last_hb,
+                "workers": [],
+            },
+        )
+        if host_name and host_name not in grp["hosts"]:
+            grp["hosts"].append(host_name)
+        grp["total"] += 1
+        grp["processed_count"] += processed_cnt
+        grp["succeeded_count"] += succeeded_cnt
+        grp["failed_count"] += failed_cnt
+        if last_hb and (not grp["last_heartbeat_at"] or last_hb > grp["last_heartbeat_at"]):
+            grp["last_heartbeat_at"] = last_hb
+        if meta.get("started_at") and (not grp["started_at"] or str(meta["started_at"]) < str(grp["started_at"])):
+            grp["started_at"] = meta["started_at"]
+        if is_online:
+            grp["online"] = True
+            grp["online_count"] += 1
+            if effective_status == "active":
+                grp["active"] += 1
+            else:
+                grp["idle"] += 1
+        else:
+            grp["stopped"] += 1
+        grp["workers"].append(worker_entry)
+
+    for grp in groups_map.values():
+        grp["workers"].sort(key=lambda w: (0 if w["online"] else 1, w["worker_id"]))
+
+    groups = sorted(
+        groups_map.values(),
+        key=lambda g: (0 if g["online"] else 1, -(1 if g["last_heartbeat_at"] else 0), g["last_heartbeat_at"] or ""),
+    )
+
+    online_groups_count = sum(1 for g in groups if g["online"])
+    return {
+        "summary": {
+            "online_groups": online_groups_count,
+            "total_groups": len(groups),
+            "online_workers": online_workers_total,
+            "active_workers": active_workers_total,
+            "idle_workers": idle_workers_total,
+            "stopped_workers": stopped_workers_total,
+            "total_processed_by_online": online_processed_total,
+            "queue": queue_counts,
+        },
+        "groups": groups,
+    }
+
+
+def submit_extraction_batch(
     root: Path,
     *,
-    sync_job_id: str,
-    source_id: str | None,
-    chunks: list[list[str]],
-) -> list[str]:
-    """Insert chunked sync tasks into sync_chunk_jobs and return their chunk_ids.
+    docs: list[dict[str, Any]],
+    profile_id: str | None = None,
+    reference_doc_ids: list[str] | None = None,
+    mode: str = "submit",
+    idempotency_key: str | None = None,
+    request_hash: str | None = None,
+) -> dict[str, Any]:
+    """Batch-submit extraction jobs with expected_revision, idempotency, and active-job guards."""
+    if mode not in ("submit", "rerun"):
+        raise KBError(code="INVALID_MODE", message="mode must be 'submit' or 'rerun'.", exit_code=EXIT_ERROR)
 
-    Idempotent per `sync_job_id`: calling twice with the same id returns the rows already queued.
-    """
+    ref_ids = list(reference_doc_ids or [])
     conn = _connect(root)
-    now = utc_now_iso()
-    chunk_ids: list[str] = []
-    total = len(chunks)
     try:
-        conn.execute("BEGIN IMMEDIATE")
-        existing = conn.execute(
-            "SELECT chunk_id FROM sync_chunk_jobs WHERE sync_job_id = ? ORDER BY chunk_index ASC",
-            (sync_job_id,),
-        ).fetchall()
-        if existing:
-            conn.execute("COMMIT")
-            return [str(row[0]) for row in existing]
-        # Chunk rows are pure bookkeeping; prune finished ones so the table cannot grow forever.
-        cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        conn.execute(
-            "DELETE FROM sync_chunk_jobs WHERE status IN ('succeeded', 'failed') AND finished_at IS NOT NULL AND finished_at < ?",
-            (cutoff,),
-        )
-        for idx, keys in enumerate(chunks, start=1):
-            cid = f"syncchk_{uuid.uuid4().hex[:10]}"
-            chunk_ids.append(cid)
+        if idempotency_key:
+            idem_row = conn.execute(
+                "SELECT * FROM idempotency_keys WHERE idempotency_key = ?",
+                (idempotency_key,),
+            ).fetchone()
+            if idem_row:
+                if request_hash is not None and idem_row["request_hash"] != request_hash:
+                    raise KBError(
+                        code="IDEMPOTENCY_CONFLICT",
+                        message="Idempotency-Key reused with different payload.",
+                        exit_code=EXIT_MERGE_CONFLICT,
+                    )
+                return {
+                    "status_code": int(idem_row["status_code"]),
+                    "payload": json.loads(idem_row["response_json"]),
+                }
+
+        cfg = load_config(root)
+        taxonomy = load_taxonomy(root)
+        profiles = (cfg.get("extraction") or {}).get("profiles") or {}
+
+        results: list[dict[str, Any]] = []
+        single_doc_mode = len(docs) == 1
+        ph = ",".join("?" for _ in ACTIVE_JOB_STATUSES)
+
+        for ref in docs:
+            doc_id = str(ref.get("doc_id") or "")
+            expected_rev = int(ref["expected_revision"])
+            ddir = find_doc_dir(root, doc_id)
+            if not ddir or not (ddir / "doc.meta.json").is_file():
+                if single_doc_mode:
+                    raise KBError(code="DOC_NOT_FOUND", message=f"Document '{doc_id}' not found.", exit_code=EXIT_ERROR)
+                results.append({"doc_id": doc_id, "outcome": "not_found", "message": "Document not found."})
+                continue
+
+            meta = json.loads((ddir / "doc.meta.json").read_text(encoding="utf-8"))
+            current_rev = int((meta.get("governance") or {}).get("revision", 1))
+            if expected_rev != current_rev:
+                if single_doc_mode:
+                    raise KBError(
+                        code="REVISION_CONFLICT",
+                        message=f"Revision mismatch for '{doc_id}': expected {expected_rev}, current is {current_rev}.",
+                        exit_code=EXIT_MERGE_CONFLICT,
+                        details={"current_revision": current_rev},
+                    )
+                results.append(
+                    {
+                        "doc_id": doc_id,
+                        "outcome": "revision_conflict",
+                        "expected_revision": expected_rev,
+                        "current_revision": current_rev,
+                    }
+                )
+                continue
+
+            active_row = conn.execute(
+                f"SELECT * FROM extraction_jobs WHERE doc_id = ? AND status IN ({ph}) LIMIT 1",
+                [doc_id, *ACTIVE_JOB_STATUSES],
+            ).fetchone()
+            if active_row:
+                results.append(
+                    {
+                        "doc_id": doc_id,
+                        "outcome": "already_active",
+                        "job_id": active_row["job_id"],
+                        "status": active_row["status"],
+                        "profile_id": active_row["profile_id"],
+                    }
+                )
+                continue
+
+            raw_md = (ddir / "doc.md").read_text(encoding="utf-8") if (ddir / "doc.md").is_file() else ""
+            cat = str(meta.get("category") or "")
+            scn = str(meta.get("scenario") or "")
+            pid = profile_id or (((taxonomy.get("categories") or {}).get(cat) or {}).get("scenarios", {}).get(scn) or {}).get("extraction_profile")
+            if not pid:
+                results.append({"doc_id": doc_id, "outcome": "no_profile", "message": "No extraction profile configured for this document."})
+                continue
+            if pid not in profiles:
+                if single_doc_mode:
+                    raise KBError(code="PROFILE_NOT_FOUND", message=f"Extraction profile '{pid}' not found.", exit_code=EXIT_ERROR)
+                results.append({"doc_id": doc_id, "outcome": "profile_not_found", "profile_id": pid})
+                continue
+
+            profile = resolve_profile(root, category=cat, scenario=scn, explicit_profile=pid)
+            if profile is None:
+                results.append({"doc_id": doc_id, "outcome": "no_profile"})
+                continue
+            prof_ver = profile.profile_version
+            if mode == "submit" and is_extraction_current_for_profile(
+                meta, raw_md, doc_dir=ddir, profile_id=pid, profile_version=prof_ver,
+            ):
+                results.append({"doc_id": doc_id, "outcome": "already_current", "llm_processing_state": "current"})
+                continue
+
+            base_fp = compute_base_fingerprint(
+                category=cat,
+                scenario=scn,
+                source_content_hash=str((meta.get("source") or {}).get("content_hash") or ""),
+                base_md=raw_md,
+            )
+
+            job_id = new_job_id()
+            snap_dir = _create_job_snapshot(
+                root,
+                job_id=job_id,
+                doc_id=doc_id,
+                meta=meta,
+                base_md=raw_md,
+                ref_doc_ids=ref_ids,
+                profile=profile,
+            )
+            now = utc_now_iso()
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 """
-                INSERT INTO sync_chunk_jobs (
-                    chunk_id, sync_job_id, source_id, chunk_index, total_chunks,
-                    source_keys_json, status, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?)
+                INSERT INTO extraction_jobs (
+                    job_id, doc_id, base_revision, base_fingerprint, profile_id, profile_version,
+                    mode, status, phase, attempt, max_attempts, available_at, ref_doc_ids_json,
+                    snapshot_dir, submitted_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 'queued', 0, ?, ?, ?, ?, ?)
                 """,
-                (cid, sync_job_id, source_id, idx, total, json.dumps(keys, ensure_ascii=False), now),
+                (
+                    job_id,
+                    doc_id,
+                    current_rev,
+                    base_fp,
+                    pid,
+                    prof_ver,
+                    mode,
+                    profile.max_attempts,
+                    now,
+                    json.dumps(ref_ids, ensure_ascii=False),
+                    str(snap_dir),
+                    now,
+                ),
             )
-        conn.execute("COMMIT")
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
-    finally:
-        conn.close()
-    return chunk_ids
-
-
-def claim_next_sync_chunk(
-    root: Path,
-    *,
-    worker_id: str,
-    lease_sec: int = 300,
-) -> dict[str, Any] | None:
-    """Atomically claim the next queued or expired sync chunk job."""
-    conn = _connect(root)
-    now_dt = datetime.now(timezone.utc)
-    now = now_dt.isoformat().replace("+00:00", "Z")
-    lease_expires = (now_dt + timedelta(seconds=lease_sec)).isoformat().replace("+00:00", "Z")
-    lease_token = uuid.uuid4().hex
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute(
-            """
-            SELECT * FROM sync_chunk_jobs
-            WHERE status = 'queued'
-               OR (status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
-            ORDER BY created_at ASC, chunk_index ASC
-            LIMIT 1
-            """,
-            (now,),
-        ).fetchone()
-        if not row:
+            append_job_event(
+                conn,
+                job_id,
+                phase="queued",
+                event_type="submitted",
+                message=f"Queued extraction job ({pid}, mode={mode}).",
+                payload={"profile_id": pid, "profile_version": prof_ver, "base_revision": current_rev},
+            )
             conn.execute("COMMIT")
-            return None
-        conn.execute(
-            """
-            UPDATE sync_chunk_jobs
-            SET status = 'running', worker_id = ?, lease_token = ?, lease_expires_at = ?,
-                started_at = COALESCE(started_at, ?)
-            WHERE chunk_id = ?
-            """,
-            (worker_id, lease_token, lease_expires, now, row["chunk_id"]),
-        )
-        updated = conn.execute("SELECT * FROM sync_chunk_jobs WHERE chunk_id = ?", (row["chunk_id"],)).fetchone()
-        conn.execute("COMMIT")
-        out = dict(updated)
-        out["source_keys"] = json.loads(out["source_keys_json"])
-        return out
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
-    finally:
-        conn.close()
+            results.append(
+                {
+                    "doc_id": doc_id,
+                    "outcome": "queued",
+                    "job_id": job_id,
+                    "profile_id": pid,
+                    "profile_version": prof_ver,
+                }
+            )
 
-
-def finish_sync_chunk(
-    root: Path,
-    *,
-    chunk_id: str,
-    lease_token: str,
-    ok: bool,
-    processed_count: int = 0,
-    failed_count: int = 0,
-    result: dict[str, Any] | None = None,
-    error_message: str | None = None,
-) -> None:
-    """Mark a sync chunk job succeeded or failed."""
-    conn = _connect(root)
-    now = utc_now_iso()
-    try:
-        conn.execute(
-            """
-            UPDATE sync_chunk_jobs
-            SET status = ?, processed_count = ?, failed_count = ?,
-                result_json = ?, error_message = ?, finished_at = ?,
-                lease_token = NULL, lease_expires_at = NULL
-            WHERE chunk_id = ? AND lease_token = ?
-            """,
-            (
-                "succeeded" if ok else "failed",
-                processed_count,
-                failed_count,
-                json.dumps(result or {}, ensure_ascii=False),
-                error_message,
-                now,
-                chunk_id,
-                lease_token,
-            ),
-        )
-    finally:
-        conn.close()
-
-
-def get_sync_chunks_status(root: Path, sync_job_id: str) -> list[dict[str, Any]]:
-    """Return all sync_chunk_jobs belonging to `sync_job_id`."""
-    conn = _connect(root)
-    try:
-        rows = conn.execute(
-            "SELECT * FROM sync_chunk_jobs WHERE sync_job_id = ? ORDER BY chunk_index ASC",
-            (sync_job_id,),
-        ).fetchall()
-        out = []
-        for r in rows:
-            item = dict(r)
-            item["result"] = json.loads(item.get("result_json") or "{}")
-            out.append(item)
-        return out
+        payload = {"ok": True, "mode": mode, "results": results}
+        if idempotency_key:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """
+                INSERT INTO idempotency_keys (idempotency_key, request_hash, status_code, response_json, created_at)
+                VALUES (?, ?, 202, ?, ?)
+                """,
+                (idempotency_key, request_hash or "", json.dumps(payload, ensure_ascii=False), utc_now_iso()),
+            )
+            conn.execute("COMMIT")
+        return {"status_code": 202, "payload": payload}
     finally:
         conn.close()
 
