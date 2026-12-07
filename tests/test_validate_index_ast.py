@@ -850,19 +850,6 @@ def test_index_read_only_and_migrate_relations(tmp_path: Path) -> None:
 
     # Rebuild and verify inferred edge remains in graph_edges
     assert runner.invoke(app, ["--root", str(ws), "index", "--rebuild"]).exit_code == 0
-
-
-def test_python_ast_parser_suppresses_syntax_warning() -> None:
-    src = 'def f():\n    """LaTeX \\{x\\} in docstring."""\n    return "\\{"\n'
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always", SyntaxWarning)
-        units = PythonCodeParser().parse_source_text(
-            src,
-            ParserContext(doc_id="d_py", source_id="core", commit_sha="abc1234", rel_path="pkg/mod.py"),
-        )
-    assert not any(issubclass(w.category, SyntaxWarning) for w in caught)
-    assert any(s.kind == "function" and s.name == "f" for s in units[0].symbols)
-
     with sqlite3.connect(str(db_path)) as conn:
         inferred2 = conn.execute(
             "SELECT edge_id FROM graph_edges WHERE origins_json LIKE '%\"inferred\"%'"

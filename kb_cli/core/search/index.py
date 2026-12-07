@@ -48,6 +48,7 @@ from kb_cli.core.extraction.state import (
 from kb_cli.core.envelope import EXIT_ERROR, KBError
 from kb_cli.core.search.markdown_links import (
     markdown_link_locations,
+    markdown_link_targets,
     source_file_path,
 )
 from kb_cli.core.search.knowledge_graph import migrate_legacy_edge_reviews, project_graph_in_tx
