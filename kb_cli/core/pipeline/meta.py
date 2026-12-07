@@ -253,11 +253,13 @@ def apply_meta_items(
     doc_ids: set[str] | None = None,
     staging_root: Path | None = None,
     validate: bool = False,
+    state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Prepare document pairs and optionally validate them before writing to the knowledge base."""
     default_staging_root = staging_dir(root, "")
     staging_root = staging_root or default_staging_root
-    state = load_sync_state(root)
+    if state is None:
+        state = load_sync_state(root)
     taxonomy = load_taxonomy(root)
     updated_docs: list[str] = []
     proposed_docs: list[str] = []

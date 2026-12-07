@@ -131,6 +131,10 @@ def open_session(url: str, *, read_only: bool = False) -> Session:
     return factory()
 
 
+_UPSERT_STMT_LOCK = threading.Lock()
+_UPSERT_STMT_CACHE: dict[tuple[int, str, tuple[str, ...], tuple[str, ...], tuple[str, ...]], Any] = {}
+
+
 def _build_upsert_stmt(
     table: Any,
     dialect_name: str,
@@ -138,29 +142,43 @@ def _build_upsert_stmt(
     conflict_cols: Sequence[str],
     update_cols: Sequence[str],
 ) -> Any | None:
+    cache_key = (id(table), dialect_name, cols, tuple(conflict_cols), tuple(update_cols))
+    with _UPSERT_STMT_LOCK:
+        cached = _UPSERT_STMT_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
     values_map = {col: bindparam(col) for col in cols}
+    stmt: Any | None = None
     if dialect_name == "sqlite":
-        stmt = sqlite_insert(table).values(values_map)
+        s = sqlite_insert(table).values(values_map)
         if update_cols:
-            return stmt.on_conflict_do_update(
+            stmt = s.on_conflict_do_update(
                 index_elements=list(conflict_cols),
-                set_={col: stmt.excluded[col] for col in update_cols},
+                set_={col: s.excluded[col] for col in update_cols},
             )
-        return stmt.on_conflict_do_nothing(index_elements=list(conflict_cols))
-    if dialect_name == "mysql":
-        stmt = mysql_insert(table).values(values_map)
+        else:
+            stmt = s.on_conflict_do_nothing(index_elements=list(conflict_cols))
+    elif dialect_name == "mysql":
+        s = mysql_insert(table).values(values_map)
         if update_cols:
-            return stmt.on_duplicate_key_update(**{col: stmt.inserted[col] for col in update_cols})
-        return stmt.prefix_with("IGNORE")
-    if dialect_name == "postgresql":
-        stmt = pg_insert(table).values(values_map)
+            stmt = s.on_duplicate_key_update(**{col: s.inserted[col] for col in update_cols})
+        else:
+            stmt = s.prefix_with("IGNORE")
+    elif dialect_name == "postgresql":
+        s = pg_insert(table).values(values_map)
         if update_cols:
-            return stmt.on_conflict_do_update(
+            stmt = s.on_conflict_do_update(
                 index_elements=list(conflict_cols),
-                set_={col: stmt.excluded[col] for col in update_cols},
+                set_={col: s.excluded[col] for col in update_cols},
             )
-        return stmt.on_conflict_do_nothing(index_elements=list(conflict_cols))
-    return None
+        else:
+            stmt = s.on_conflict_do_nothing(index_elements=list(conflict_cols))
+
+    if stmt is not None:
+        with _UPSERT_STMT_LOCK:
+            _UPSERT_STMT_CACHE[cache_key] = stmt
+    return stmt
 
 
 def upsert_rows(

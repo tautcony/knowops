@@ -19,7 +19,9 @@ from kb_cli.core.extraction.process import terminate_process_tree
 from kb_cli.core.extraction.queue import (
     allocate_stable_group_id_from_groups,
     allocate_stable_worker_id_from_workers,
+    get_worker_groups_snapshot,
     local_host_slug,
+    open_jobs_db,
 )
 
 
@@ -70,33 +72,29 @@ class WorkerPoolSupervisor:
         self._workers: dict[str, ManagedWorker] = {}
         self._logs: deque[str] = deque(maxlen=log_maxlen)
         self._worker_logs: dict[str, deque[str]] = {}
-        self._local_app: Any = None
+        self._http_client: Any = None
         self.group_id = group_id or self._allocate_initial_group_id()
 
     def _fetch_workers_payload(self) -> dict[str, Any] | None:
         try:
-            import httpx
-
             if self.server_url:
-                with httpx.Client(
-                    base_url=self.server_url,
-                    timeout=5.0,
-                    headers={"X-KB-Token": self.auth_token} if self.auth_token else None,
-                ) as client:
-                    resp = client.get("/api/extraction/workers")
-                    resp.raise_for_status()
-                    return resp.json()
-            if self.root is not None:
-                if self._local_app is None:
-                    from kb_cli.web.app import create_app
+                if self._http_client is None:
+                    import httpx
 
-                    self._local_app = create_app(self.root)
-                from fastapi.testclient import TestClient
-
-                client = TestClient(self._local_app)
-                resp = client.get("/api/extraction/workers")
+                    self._http_client = httpx.Client(
+                        base_url=self.server_url,
+                        timeout=5.0,
+                        headers={"X-KB-Token": self.auth_token} if self.auth_token else None,
+                    )
+                resp = self._http_client.get("/api/extraction/workers")
                 resp.raise_for_status()
                 return resp.json()
+            if self.root is not None:
+                conn = open_jobs_db(self.root)
+                try:
+                    return get_worker_groups_snapshot(conn)
+                finally:
+                    conn.close()
         except Exception:
             return None
         return None
@@ -229,6 +227,12 @@ class WorkerPoolSupervisor:
         """Adjust running worker count to `target` (never kills active workers)."""
         clamped = max(0, min(self.max_workers, int(target)))
         self.reap_exited()
+        if self._http_client is not None:
+            try:
+                self._http_client.close()
+            except Exception:
+                pass
+            self._http_client = None
         with self._lock:
             active_list = [mw for mw in self._workers.values() if not mw.stopping]
             delta = clamped - len(active_list)
@@ -281,6 +285,12 @@ class WorkerPoolSupervisor:
     def drain_all(self) -> int:
         """Ask all supervised workers to finish current jobs without claiming new ones."""
         self.reap_exited()
+        if self._http_client is not None:
+            try:
+                self._http_client.close()
+            except Exception:
+                pass
+            self._http_client = None
         with self._lock:
             self.target_count = 0
             workers = list(self._workers.values())
@@ -321,10 +331,22 @@ class WorkerPoolSupervisor:
                         except Exception:
                             pass
         self.reap_exited()
+        if self._http_client is not None:
+            try:
+                self._http_client.close()
+            except Exception:
+                pass
+            self._http_client = None
 
     def snapshot(self) -> dict[str, Any]:
         """Collect current worker states, queue summary, active jobs, and recent logs."""
         self.reap_exited()
+        if self._http_client is not None:
+            try:
+                self._http_client.close()
+            except Exception:
+                pass
+            self._http_client = None
         now = time.monotonic()
         with self._lock:
             managed_objs = sorted(self._workers.values(), key=lambda w: w.started_at)

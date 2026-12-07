@@ -57,7 +57,8 @@ def process_batch(
             state = load_sync_state(root)
             for sid, files in source_file_updates.items():
                 state["sources"][sid].setdefault("files", {}).update(files)
-            save_sync_state(root, state)
+            if not norm_rep["doc_ids"]:
+                save_sync_state(root, state)
             try:
                 meta_rep = apply_meta_items(
                     root,
@@ -65,6 +66,7 @@ def process_batch(
                     staging_root=staging_root,
                     mark_committing=True,
                     validate=True,
+                    state=state,
                 )
             except KBError as exc:
                 if exc.code == "VALIDATION_FAILED":

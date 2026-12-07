@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from kb_cli.core.models.index import DocsMeta
 
 _DOC_ROUTE = re.compile(r"/docs/[a-z0-9][a-z0-9-]{2,96}")
+_MD_PARSER = MarkdownIt("commonmark")
 
 
 def source_file_path(source: dict[str, Any]) -> str:
@@ -56,11 +57,10 @@ def _link_destination(href: str, source_path: str) -> str | None:
 
 def markdown_link_targets(body: str, source_path: str) -> list[str]:
     """Return source-relative destinations and explicit /docs/<id> routes."""
-    if "[" not in body:
+    if "](" not in body and "]:" not in body:
         return []
-    parser = MarkdownIt("commonmark").enable("table")
     destinations: set[str] = set()
-    for block in parser.parse(body):
+    for block in _MD_PARSER.parse(body):
         for token in block.children or ():
             if token.type == "link_open":
                 target = _link_destination(token.attrGet("href") or "", source_path)
@@ -71,11 +71,10 @@ def markdown_link_targets(body: str, source_path: str) -> list[str]:
 
 def markdown_link_locations(body: str, source_path: str) -> list[dict[str, int | str]]:
     """Return every local Markdown link occurrence with a source line anchor."""
-    if "[" not in body:
+    if "](" not in body and "]:" not in body:
         return []
-    parser = MarkdownIt("commonmark").enable("table")
     locations: list[dict[str, int | str]] = []
-    for block in parser.parse(body):
+    for block in _MD_PARSER.parse(body):
         line = int((block.map or [0])[0]) + 1
         for token in block.children or ():
             if token.type != "link_open":

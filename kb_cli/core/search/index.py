@@ -47,7 +47,7 @@ from kb_cli.core.extraction.state import (
 )
 from kb_cli.core.envelope import EXIT_ERROR, KBError
 from kb_cli.core.search.markdown_links import (
-    markdown_link_targets,
+    markdown_link_locations,
     source_file_path,
 )
 from kb_cli.core.search.knowledge_graph import migrate_legacy_edge_reviews, project_graph_in_tx
@@ -102,6 +102,176 @@ def _compute_llm_processing_state(
     index_conn: Any = None,
 ) -> str:
     return compute_llm_processing_state(meta, md_text, doc_dir=doc_dir, index_conn=index_conn)
+
+
+def _prepare_doc_payload(
+    ddir: Path,
+    *,
+    meta: dict[str, Any] | None,
+    taxonomy: dict[str, Any] | None,
+    ast_tags: list[str] | None,
+) -> tuple[
+    Path,
+    dict[str, Any],
+    str | None,
+    dict[str, Any],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, int | str]],
+]:
+    if meta is None:
+        meta = json.loads((ddir / "doc.meta.json").read_text(encoding="utf-8"))
+    did = meta["doc_id"]
+    rel_doc_path = ddir.relative_to(ddir.parents[4]).as_posix()
+
+    effective = effective_tags(meta, taxonomy, ast_tags=ast_tags)
+    merged_tags = [item["tag"] for item in effective]
+    curated = meta.get("curated") or {}
+    entities = list(meta.get("entities") or [])
+    gov = meta.get("governance") or {}
+    src = meta.get("source") or {}
+    md_path = ddir / "doc.md"
+    md_text = md_path.read_text(encoding="utf-8") if md_path.is_file() else None
+    base_fingerprint = (
+        compute_base_fingerprint(
+            category=str(meta.get("category") or ""),
+            scenario=str(meta.get("scenario") or ""),
+            source_content_hash=str(src.get("content_hash") or ""),
+            base_md=md_text,
+        )
+        if md_text is not None
+        else None
+    )
+    file_path = source_file_path(src)
+    link_locs = markdown_link_locations(md_text or "", file_path)
+    link_targets = sorted({str(loc["target"]) for loc in link_locs})
+
+    meta_row = {
+        "doc_id": did,
+        "path": rel_doc_path,
+        "title": meta["title"],
+        "category": meta["category"],
+        "scenario": meta["scenario"],
+        "summary": meta["summary"],
+        "tags_json": json.dumps(merged_tags, ensure_ascii=False),
+        "entities_json": json.dumps(entities, ensure_ascii=False),
+        "owner": gov.get("owner"),
+        "status": gov.get("status", "draft"),
+        "revision": int(gov.get("revision", 1)),
+        "update_state": gov.get("update_state", "synced"),
+        "source_id": src["source_id"],
+        "source_type": src["source_type"],
+        "source_key": src["source_key"],
+        "content_hash": src["content_hash"],
+        "curated_notes": curated.get("notes"),
+        "llm_processing_state": "none",
+        "base_fingerprint": base_fingerprint,
+        "source_file_path": file_path,
+        "markdown_links_json": json.dumps(link_targets, ensure_ascii=False),
+        "updated_at": src.get("ingested_at") or utc_now_iso(),
+    }
+    ref_rows = []
+    for reference in ((meta.get("extraction") or {}).get("last_applied") or {}).get("references") or []:
+        if not isinstance(reference, dict):
+            continue
+        ref_doc_id = str(reference.get("doc_id") or "")
+        if not ref_doc_id:
+            continue
+        ref_rows.append(
+            {
+                "dependent_doc_id": did,
+                "reference_doc_id": ref_doc_id,
+                "base_fingerprint": str(reference.get("base_fingerprint") or ""),
+            }
+        )
+    tag_rows = [
+        {
+            "doc_id": did,
+            "tag": item["tag"],
+            "tag_lower": item["tag"].lower(),
+            "namespace": item["namespace"],
+            "origin": item["origin"],
+            "confidence": item["confidence"],
+        }
+        for item in effective
+    ]
+    entity_rows = [
+        {
+            "doc_id": did,
+            "entity": ent,
+            "entity_lower": ent.lower(),
+            "entity_kind": _classify_entity_kind(ent),
+        }
+        for ent in entities
+    ]
+    return ddir, meta, md_text, meta_row, ref_rows, tag_rows, entity_rows, link_locs
+
+
+def _upsert_docs_batch_in_tx(
+    session: Session,
+    doc_dirs: list[Path],
+    *,
+    taxonomy: dict[str, Any] | None,
+    ast_tags_by_doc: dict[str, list[str]],
+    doc_metas: dict[str, dict[str, Any]] | None = None,
+    max_workers: int = 1,
+    on_progress: Callable[[str], None] | None = None,
+) -> tuple[dict[str, list[dict[str, int | str]]], dict[str, str]]:
+    total = len(doc_dirs)
+    if total == 0:
+        return {}, {}
+
+    def _one(ddir: Path):
+        did = ddir.name
+        return _prepare_doc_payload(
+            ddir,
+            meta=(doc_metas.get(did) if doc_metas is not None else None),
+            taxonomy=taxonomy,
+            ast_tags=ast_tags_by_doc.get(did),
+        )
+
+    if max_workers > 1 and total > 1:
+        with ThreadPoolExecutor(max_workers=min(max_workers, total)) as pool:
+            prepared = list(pool.map(_one, doc_dirs))
+    else:
+        prepared = [_one(ddir) for ddir in doc_dirs]
+
+    all_doc_ids: list[str] = []
+    all_meta_rows: list[dict[str, Any]] = []
+    all_ref_rows: list[dict[str, Any]] = []
+    all_tag_rows: list[dict[str, Any]] = []
+    all_entity_rows: list[dict[str, Any]] = []
+    precomputed_md_links: dict[str, list[dict[str, int | str]]] = {}
+    precomputed_bodies: dict[str, str] = {}
+
+    for idx, (ddir, meta, md_text, meta_row, ref_rows, tag_rows, entity_rows, link_locs) in enumerate(prepared, start=1):
+        did = meta_row["doc_id"]
+        meta_row["llm_processing_state"] = _compute_llm_processing_state(
+            meta, md_text, doc_dir=ddir, index_conn=session
+        )
+        all_doc_ids.append(did)
+        all_meta_rows.append(meta_row)
+        all_ref_rows.extend(ref_rows)
+        all_tag_rows.extend(tag_rows)
+        all_entity_rows.extend(entity_rows)
+        if meta_row["status"] != "deprecated":
+            precomputed_md_links[did] = link_locs
+            if md_text is not None:
+                precomputed_bodies[did] = md_text
+        if on_progress is not None and (idx % 100 == 0 or idx == total):
+            on_progress(f"Indexing documents: {idx}/{total} doc(s)")
+
+    for batch in chunked(all_doc_ids):
+        session.execute(delete(DocReferenceDep).where(DocReferenceDep.dependent_doc_id.in_(batch)))
+        session.execute(delete(DocTag).where(DocTag.doc_id.in_(batch)))
+        session.execute(delete(DocEntity).where(DocEntity.doc_id.in_(batch)))
+
+    upsert_rows(session, DocsMeta, all_meta_rows, conflict_cols=["doc_id"])
+    upsert_rows(session, DocReferenceDep, all_ref_rows, conflict_cols=["dependent_doc_id", "reference_doc_id"])
+    upsert_rows(session, DocTag, all_tag_rows, conflict_cols=["doc_id", "tag_lower"])
+    insert_ignore_rows(session, DocEntity, all_entity_rows, conflict_cols=["doc_id", "entity"])
+    return precomputed_md_links, precomputed_bodies
 
 
 def _upsert_doc_in_tx(
@@ -744,16 +914,15 @@ def run_index(
             # Symbol tags must be written before doc tags so `origin='ast'` is accurate.
             ast_tags_by_doc = _replace_symbol_tags_in_tx(session, all_syms, all_edges, taxonomy)
 
-            for ddir in doc_dirs:
-                _upsert_doc_in_tx(
-                    session,
-                    ddir,
-                    taxonomy=taxonomy,
-                    ast_tags=ast_tags_by_doc.get(ddir.name),
-                )
-                indexed_docs_count += 1
-                if indexed_docs_count % 25 == 0 or indexed_docs_count == total_docs:
-                    _progress(f"Indexing documents: {indexed_docs_count}/{total_docs} doc(s)")
+            precomputed_md_links, precomputed_bodies = _upsert_docs_batch_in_tx(
+                session,
+                doc_dirs,
+                taxonomy=taxonomy,
+                ast_tags_by_doc=ast_tags_by_doc,
+                max_workers=index_workers,
+                on_progress=_progress,
+            )
+            indexed_docs_count = len(doc_dirs)
 
             # Second pass: reference freshness is judged only after every committed
             # fingerprint is known, so traversal order cannot change the exported state.
@@ -868,11 +1037,17 @@ def run_index(
             # Doc tags are finalized only after symbol_tags are settled for this run.
             for ddir in doc_dirs:
                 did = ddir.name
-                ast_tags = ast_tags_by_doc.get(did)
-                if ast_tags is None and (doc_metas.get(did) or {}).get("category") == "code":
-                    ast_tags = _symbol_tags_for_doc(session, did)
-                _upsert_doc_in_tx(session, ddir, taxonomy=taxonomy, ast_tags=ast_tags)
-                indexed_docs_count += 1
+                if did not in ast_tags_by_doc and (doc_metas.get(did) or {}).get("category") == "code":
+                    ast_tags_by_doc[did] = _symbol_tags_for_doc(session, did)
+            precomputed_md_links, precomputed_bodies = _upsert_docs_batch_in_tx(
+                session,
+                doc_dirs,
+                taxonomy=taxonomy,
+                ast_tags_by_doc=ast_tags_by_doc,
+                doc_metas=doc_metas,
+                max_workers=index_workers,
+            )
+            indexed_docs_count = len(doc_dirs)
 
             current_fingerprints = {
                 row[0]: (row[1], row[2])
@@ -890,7 +1065,12 @@ def run_index(
                 changed_doc_ids.add(doc_id)
             _refresh_reference_dependents(session, root, changed_doc_ids)
 
-        review_warning = project_graph_in_tx(session, root)
+        review_warning = project_graph_in_tx(
+            session,
+            root,
+            precomputed_md_links=precomputed_md_links,
+            precomputed_bodies=precomputed_bodies,
+        )
         now = utc_now_iso()
         upsert_rows(
             session,

@@ -64,7 +64,19 @@ def stable_node_edge_id(source_node_id: str, predicate: str, target_node_id: str
 
 
 def _json(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+_ORIGINS_JSON_CACHE: dict[tuple[str, ...], str] = {}
+
+
+def _origins_json(origins: list[str]) -> str:
+    key = tuple(origins)
+    cached = _ORIGINS_JSON_CACHE.get(key)
+    if cached is None:
+        cached = json.dumps(origins, ensure_ascii=False, separators=(",", ":"))
+        _ORIGINS_JSON_CACHE[key] = cached
+    return cached
 
 
 _REVIEWS_WARNING_KEY = "edge_reviews_warning"
@@ -292,12 +304,18 @@ def _extract_markdown_evidence(
     doc_cache: dict[str, tuple[Any, Any, Any, Any, str]],
     add_evidence: Any,
     unresolved: list[dict[str, Any]],
+    *,
+    precomputed_md_links: dict[str, list[dict[str, int | str]]] | None = None,
 ) -> None:
     """Extract resolved Markdown body link evidence."""
     target_lookup = resolve_markdown_relations(session)
     occurrence_counts: dict[tuple[str, str, int], int] = {}
     for source, (doc_rev, doc_hash, source_file, doc_updated, base_md) in doc_cache.items():
-        for item in markdown_link_locations(base_md, str(source_file or "")):
+        if precomputed_md_links is not None and source in precomputed_md_links:
+            locs = precomputed_md_links[source]
+        else:
+            locs = markdown_link_locations(base_md, str(source_file or ""))
+        for item in locs:
             key = (source, str(item["target"]), int(item["line"]))
             seen = occurrence_counts.get(key, 0)
             occurrence_counts[key] = seen + 1
@@ -510,6 +528,7 @@ def _extract_entity_evidence(
 
 
 _IDENT_TOKEN_RE = re.compile(r"[A-Za-z0-9_]{6,}")
+_FNAME_TOKEN_RE = re.compile(r"[a-z0-9_.-]+\.[a-z0-9_]{1,12}")
 
 
 def _extract_inferred_evidence(
@@ -613,10 +632,10 @@ def _extract_inferred_evidence(
             md_lower = md_text.lower() if ext_text else doc_text_lower
             doc_tokens = set(_IDENT_TOKEN_RE.findall(doc_text))
             md_tokens = set(_IDENT_TOKEN_RE.findall(md_text)) if ext_text else doc_tokens
+            doc_fnames = set(_FNAME_TOKEN_RE.findall(doc_text_lower))
 
-            for fname_l, entries in by_fname.items():
-                if fname_l not in doc_text_lower:
-                    continue
+            for fname_l in doc_fnames & by_fname.keys():
+                entries = by_fname[fname_l]
                 in_md = fname_l in md_lower
                 for code_did, fpath, fpath_l, fname in entries:
                     if len(fpath) >= 5 and fpath_l in doc_text_lower:
@@ -695,7 +714,13 @@ def _extract_inferred_evidence(
             )
 
 
-def project_graph_in_tx(session: Session, root: Path) -> str | None:
+def project_graph_in_tx(
+    session: Session,
+    root: Path,
+    *,
+    precomputed_md_links: dict[str, list[dict[str, int | str]]] | None = None,
+    precomputed_bodies: dict[str, str] | None = None,
+) -> str | None:
     """Rebuild the unified graph projection inside the active index transaction.
 
     Returns a warning when stored review decisions were unreadable and therefore
@@ -731,10 +756,25 @@ def project_graph_in_tx(session: Session, root: Path) -> str | None:
             },
         }
         if row["status"] != "deprecated":
-            body_path = root / str(row["path"]) / "doc.md"
-            if body_path.is_file():
-                base_body = body_path.read_text(encoding="utf-8")
-                doc_cache[doc_id] = (row["revision"], row["content_hash"], row["source_file_path"], row["updated_at"], base_body)
+            if precomputed_bodies is not None and doc_id in precomputed_bodies:
+                doc_cache[doc_id] = (
+                    row["revision"],
+                    row["content_hash"],
+                    row["source_file_path"],
+                    row["updated_at"],
+                    precomputed_bodies[doc_id],
+                )
+            else:
+                body_path = root / str(row["path"]) / "doc.md"
+                if body_path.is_file():
+                    base_body = body_path.read_text(encoding="utf-8")
+                    doc_cache[doc_id] = (
+                        row["revision"],
+                        row["content_hash"],
+                        row["source_file_path"],
+                        row["updated_at"],
+                        base_body,
+                    )
 
     def add_node(node_id: str, node_type: str, content_revision: str | None, content: dict[str, Any]) -> None:
         nodes[node_id] = {
@@ -763,7 +803,13 @@ def project_graph_in_tx(session: Session, root: Path) -> str | None:
         edge["evidence"][evidence_id] = detail
 
     _extract_metadata_evidence(session, root, nodes, doc_cache, add_evidence, unresolved)
-    _extract_markdown_evidence(session, doc_cache, add_evidence, unresolved)
+    _extract_markdown_evidence(
+        session,
+        doc_cache,
+        add_evidence,
+        unresolved,
+        precomputed_md_links=precomputed_md_links,
+    )
     _extract_ast_evidence(session, nodes, add_node, add_evidence, unresolved)
     _extract_extraction_evidence(session, root, nodes, add_evidence)
     _extract_entity_evidence(session, add_node, add_evidence)
@@ -847,7 +893,7 @@ def project_graph_in_tx(session: Session, root: Path) -> str | None:
                 "resolution_state": resolution_state,
                 "review_state": review_state,
                 "effective_state": effective_state,
-                "origins_json": _json(origins),
+                "origins_json": _origins_json(origins),
                 "updated_at": updated_at,
                 "edge_json": _json(edge_meta),
             }
