@@ -16,6 +16,7 @@ from kb_cli.core.pipeline.sync_queue import (
     import_legacy_sync_jobs,
     list_active_sync_jobs,
     list_sync_jobs,
+    supersede_stale_sync_chunks,
 )
 
 __all__ = [
@@ -104,5 +105,6 @@ def start_sync_job_background(root: Path, *, source_id: str, full: bool = False)
 
 def resume_sync_jobs(root: Path) -> None:
     import_legacy_sync_jobs(root)
+    supersede_stale_sync_chunks(root)
     for job in list_active_sync_jobs(root):
         _schedule_job(root, job)

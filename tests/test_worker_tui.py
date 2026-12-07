@@ -380,9 +380,11 @@ def test_chunked_parallel_sync_with_workers_and_config_chunk_size(tmp_path: Path
 
         conn = open_jobs_db(ws)
         try:
-            chunks = conn.execute(select(SyncChunkJob.status)).mappings().all()
-            assert len(chunks) == 3
+            chunks = conn.execute(select(SyncChunkJob.chunk_id, SyncChunkJob.status)).mappings().all()
+            assert len(chunks) == 4
             assert all(c["status"] == "succeeded" for c in chunks)
+            assert sum(1 for c in chunks if c["chunk_id"].startswith("syncchk_")) == 3
+            assert sum(1 for c in chunks if c["chunk_id"].startswith("syncidx_")) == 1
         finally:
             conn.close()
     finally:
@@ -483,9 +485,11 @@ def test_web_sync_job_dispatches_to_workers_without_lock_deadlock(tmp_path: Path
 
         conn = open_jobs_db(ws)
         try:
-            chunks = conn.execute(select(SyncChunkJob.status)).mappings().all()
-            assert len(chunks) == 1
-            assert chunks[0]["status"] == "succeeded"
+            chunks = conn.execute(select(SyncChunkJob.chunk_id, SyncChunkJob.status)).mappings().all()
+            assert len(chunks) == 2
+            assert all(c["status"] == "succeeded" for c in chunks)
+            assert any(c["chunk_id"].startswith("syncchk_") for c in chunks)
+            assert any(c["chunk_id"].startswith("syncidx_") for c in chunks)
         finally:
             conn.close()
     finally:
@@ -503,4 +507,183 @@ def test_extract_json_from_text_handles_prose_prefixed_raw_json() -> None:
     assert cand is not None
     assert cand["schema_version"] == "1.0"
     assert len(cand["items"]) == 1
+
+
+def test_worker_groups_snapshot_includes_sync_chunks(tmp_path: Path) -> None:
+    from kb_cli.core.doc_utils import utc_now_iso
+    from kb_cli.core.extraction.queue import get_worker_groups_snapshot, upsert_worker_heartbeat
+    from kb_cli.core.models.jobs import SyncChunkJob
+
+    ws = tmp_path / "ws"
+    init_workspace(ws)
+    now = utc_now_iso()
+    conn = open_jobs_db(ws)
+    try:
+        conn.add_all(
+            [
+                SyncChunkJob(
+                    chunk_id="syncchk_run1",
+                    sync_job_id="sync_1",
+                    source_id="src1",
+                    chunk_index=15,
+                    total_chunks=45,
+                    source_keys_json="[]",
+                    status="running",
+                    worker_id="w-1",
+                    created_at=now,
+                    started_at=now,
+                ),
+                SyncChunkJob(
+                    chunk_id="syncchk_q1",
+                    sync_job_id="sync_1",
+                    source_id="src1",
+                    chunk_index=16,
+                    total_chunks=45,
+                    source_keys_json="[]",
+                    status="queued",
+                    created_at=now,
+                ),
+                SyncChunkJob(
+                    chunk_id="syncchk_ok1",
+                    sync_job_id="sync_1",
+                    source_id="src1",
+                    chunk_index=1,
+                    total_chunks=45,
+                    source_keys_json="[]",
+                    status="succeeded",
+                    created_at=now,
+                    finished_at=now,
+                ),
+            ]
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    upsert_worker_heartbeat(ws, "w-1", status="active", active_job_id="syncchk_run1", meta={"pid": 12345, "ip": "10.0.0.2"})
+
+    conn = open_jobs_db(ws)
+    try:
+        snap = get_worker_groups_snapshot(conn)
+    finally:
+        conn.close()
+
+    assert snap["summary"]["queue"] == {
+        "queued": 1,
+        "running": 1,
+        "pending_merge": 0,
+        "succeeded": 1,
+        "failed": 0,
+    }
+    workers = [w for g in snap["groups"] for w in g["workers"]]
+    w1 = next(w for w in workers if w["worker_id"] == "w-1")
+    assert w1["active_job_id"] == "syncchk_run1"
+    assert w1["active_phase"] == "sync 15/45"
+    assert w1["active_doc_id"] is None
+
+
+def test_worker_graceful_drain_finishes_current_job_without_claiming_next(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    from kb_cli.core.extraction import worker as worker_mod
+
+    ws = tmp_path / "ws"
+    init_workspace(ws)
+    stop_ev = threading.Event()
+    claimed: list[int] = []
+    first_started = threading.Event()
+
+    def _fake_sync_chunk(root: Path, *, worker_id: str, lease_sec: int = 300, log_fn=None):
+        idx = len(claimed) + 1
+        claimed.append(idx)
+        if idx == 1:
+            first_started.set()
+            # Simulate drain arriving mid-task: worker must finish this task and not claim idx=2.
+            time.sleep(0.15)
+            return {"job_id": f"syncchk_{idx}", "status": "succeeded"}
+        return {"job_id": f"syncchk_{idx}", "status": "succeeded"}
+
+    monkeypatch.setattr(worker_mod, "process_one_sync_chunk", _fake_sync_chunk)
+    monkeypatch.setattr(worker_mod, "process_one_job", lambda *a, **kw: None)
+
+    result_box: dict[str, object] = {}
+
+    def _runner() -> None:
+        result_box["res"] = worker_mod.run_worker(
+            ws,
+            worker_id="w-drain",
+            poll_interval=0.05,
+            stop_event=stop_ev,
+        )
+
+    t = threading.Thread(target=_runner, daemon=True)
+    t.start()
+    assert first_started.wait(timeout=3.0)
+    stop_ev.set()
+    t.join(timeout=3.0)
+    assert not t.is_alive()
+    assert claimed == [1]
+    assert result_box["res"]["processed_count"] == 1
+
+
+def test_supervisor_drain_all_and_force_stop(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    init_workspace(ws)
+    sup = WorkerPoolSupervisor(ws, poll_interval=0.2, lease_sec=30)
+    try:
+        assert sup.scale_to(1) == 1
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            snap = sup.snapshot()
+            if snap["running"] == 1 and snap["workers"][0]["state"] in ("idle", "active"):
+                break
+            time.sleep(0.1)
+
+        alive = sup.drain_all()
+        assert alive == 1
+        assert sup.target_count == 0
+        # Wait for the idle worker to exit gracefully on SIGUSR1 / drain signal.
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            snap = sup.snapshot()
+            if snap["running"] == 0:
+                break
+            time.sleep(0.1)
+        assert sup.snapshot()["running"] == 0
+    finally:
+        sup.stop_all(timeout=2.0)
+
+
+def test_tui_selection_scroll_and_log_filtering() -> None:
+    from kb_cli.core.extraction.tui import (
+        _compute_list_window,
+        _move_worker_selection,
+        _select_logs_for_view,
+    )
+
+    workers = [{"worker_id": f"w-{i}"} for i in range(1, 21)]
+    assert _move_worker_selection(workers, None, 1) == "w-1"
+    assert _move_worker_selection(workers, None, -1) == "w-20"
+    assert _move_worker_selection(workers, "w-1", -1) == "w-1"
+    assert _move_worker_selection(workers, "w-1", 1) == "w-2"
+    assert _move_worker_selection(workers, "w-20", 1) == "w-20"
+
+    assert _compute_list_window(20, 0, 0, 10) == (0, 10)
+    assert _compute_list_window(20, 12, 0, 10) == (3, 13)
+    assert _compute_list_window(20, 2, 5, 10) == (2, 12)
+
+    snap = {
+        "logs": ["10:00:00 [w-1] a", "10:00:01 [w-2] b"],
+        "worker_logs": {
+            "w-1": ["10:00:00 [w-1] a"],
+            "w-2": ["10:00:01 [w-2] b"],
+        },
+    }
+    assert _select_logs_for_view(snap, None) == ["10:00:00 [w-1] a", "10:00:01 [w-2] b"]
+    assert _select_logs_for_view(snap, "w-2") == ["10:00:01 [w-2] b"]
+    assert _select_logs_for_view(snap, None) == ["10:00:00 [w-1] a", "10:00:01 [w-2] b"]
+
+
+
 

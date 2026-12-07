@@ -31,6 +31,7 @@ EFFECTIVE_SCOPES = {
         "extraction": "Applies to newly submitted extraction jobs; queued/running jobs keep their snapshot.",
         "web.port": "Applies on the next 'kb-cli web' startup.",
         "pipeline.chunk_size": "Applies to the next source sync / pipeline run.",
+        "pipeline.index_workers": "Applies to the next index / AST rebuild run.",
     },
     "sources": {
         "sources": "Applies on the next sync or pipeline run.",
@@ -335,6 +336,10 @@ def validate_config_draft(
         if chunk_size is not None:
             if not isinstance(chunk_size, int) or isinstance(chunk_size, bool) or chunk_size < 1 or chunk_size > 5000:
                 errors.append({"field": "pipeline.chunk_size", "message": "pipeline.chunk_size must be an integer between 1 and 5000."})
+        index_workers = ((proposed_plain.get("pipeline") or {}).get("index_workers"))
+        if index_workers is not None:
+            if not isinstance(index_workers, int) or isinstance(index_workers, bool) or index_workers < 1 or index_workers > 64:
+                errors.append({"field": "pipeline.index_workers", "message": "pipeline.index_workers must be an integer between 1 and 64."})
         chunk_timeout = ((proposed_plain.get("pipeline") or {}).get("chunk_timeout_sec"))
         if chunk_timeout is not None:
             if isinstance(chunk_timeout, bool) or not isinstance(chunk_timeout, (int, float)) or chunk_timeout < 1:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import threading
 from typing import Any
 
 import jsonschema
@@ -14,6 +15,22 @@ from kb_cli.core.doc_utils import find_doc_dir, utc_now_iso
 from kb_cli.core.envelope import EXIT_VALIDATION_FAILED, KBError
 from kb_cli.core.redact import detect_unredacted_secrets
 from kb_cli.core.tags import normalize_llm_tags
+
+
+_VALIDATOR_LOCK = threading.Lock()
+_VALIDATOR_CACHE: dict[str, Any] = {}
+
+
+def _get_meta_validator(schema: dict[str, Any]) -> Any:
+    key = json.dumps(schema, sort_keys=True, separators=(",", ":"))
+    with _VALIDATOR_LOCK:
+        validator = _VALIDATOR_CACHE.get(key)
+        if validator is None:
+            cls = jsonschema.validators.validator_for(schema)
+            cls.check_schema(schema)
+            validator = cls(schema)
+            _VALIDATOR_CACHE[key] = validator
+        return validator
 
 
 def _collect_all_doc_dirs(root: Path, doc_id: str | None = None) -> list[Path]:
@@ -47,15 +64,34 @@ def validate_docs(
 ) -> dict[str, Any]:
     """Validate documents in strict read-only mode and write reports/validation-report.json."""
     schema = load_meta_schema(root)
+    validator = _get_meta_validator(schema)
     taxonomy = load_taxonomy(root)
     categories_map = taxonomy.get("categories") or {}
 
     candidates = candidates or {}
-    directories = {d.name: d for d in _collect_all_doc_dirs(root)}
-    if doc_id and (directory := find_doc_dir(root, doc_id)):
-        directories[doc_id] = directory
-    existing_doc_ids = directories.keys() | candidates.keys()
-    target_ids = sorted(existing_doc_ids & {doc_id} if doc_id else existing_doc_ids)
+    directories: dict[str, Path] | None = None
+    existing_doc_ids_cache: set[str] | None = None
+
+    def _get_directories() -> dict[str, Path]:
+        nonlocal directories
+        if directories is None:
+            directories = {d.name: d for d in _collect_all_doc_dirs(root)}
+            if doc_id and (directory := find_doc_dir(root, doc_id)):
+                directories[doc_id] = directory
+        return directories
+
+    def _get_existing_doc_ids() -> set[str]:
+        nonlocal existing_doc_ids_cache
+        if existing_doc_ids_cache is None:
+            existing_doc_ids_cache = set(_get_directories().keys()) | set(candidates.keys())
+        return existing_doc_ids_cache
+
+    if doc_id:
+        target_ids = [doc_id] if (doc_id in candidates or doc_id in _get_existing_doc_ids()) else []
+    elif candidates:
+        target_ids = sorted(candidates.keys())
+    else:
+        target_ids = sorted(_get_existing_doc_ids())
 
     violations: list[dict[str, Any]] = []
     checked_count = 0
@@ -65,7 +101,7 @@ def validate_docs(
         if did in candidates:
             meta, md_text = candidates[did]
         else:
-            ddir = directories[did]
+            ddir = _get_directories()[did]
             meta_path = ddir / "doc.meta.json"
             md_path = ddir / "doc.md"
 
@@ -85,7 +121,7 @@ def validate_docs(
 
         # 1. JSON Schema validation
         try:
-            jsonschema.validate(instance=meta, schema=schema)
+            validator.validate(meta)
         except jsonschema.ValidationError as exc:
             violations.append(
                 {
@@ -134,16 +170,19 @@ def validate_docs(
                 )
 
         # 5. Broken relations check
-        for rel in meta.get("relations") or []:
-            target_id = rel.get("target_doc_id")
-            if target_id and target_id not in existing_doc_ids:
-                violations.append(
-                    {
-                        "doc_id": did,
-                        "rule": "broken_relation",
-                        "message": f"Relation target_doc_id '{target_id}' does not exist",
-                    }
-                )
+        relations = meta.get("relations") or []
+        if relations:
+            existing_doc_ids = _get_existing_doc_ids()
+            for rel in relations:
+                target_id = rel.get("target_doc_id")
+                if target_id and target_id not in existing_doc_ids:
+                    violations.append(
+                        {
+                            "doc_id": did,
+                            "rule": "broken_relation",
+                            "message": f"Relation target_doc_id '{target_id}' does not exist",
+                        }
+                    )
 
         # 6. Unredacted secret leak check (doc.md body and every tag/entity array)
         findings = detect_unredacted_secrets(md_text)

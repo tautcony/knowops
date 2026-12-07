@@ -52,7 +52,10 @@ kb-cli = "kb_cli.cli:app"
 include = ["kb_cli*"]
 
 [tool.setuptools.package-data]
-kb_cli = ["resources/contracts/*", "resources/templates/*", "resources/skills/**/*", "migrations/**/*"]
+kb_cli = ["resources/contracts/*", "resources/templates/*", "resources/skills/**/*", "migrations/**/*.py", "migrations/**/*.mako"]
+
+[tool.setuptools.exclude-package-data]
+"*" = ["**/__pycache__/*", "**/*.pyc", "**/*.pyo"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 from typing import Any
 
 from sqlalchemy import delete, exists, func, inspect, literal, or_, select
@@ -508,6 +509,9 @@ def _extract_entity_evidence(
         )
 
 
+_IDENT_TOKEN_RE = re.compile(r"[A-Za-z0-9_]{6,}")
+
+
 def _extract_inferred_evidence(
     session: Session,
     root: Path,
@@ -518,12 +522,6 @@ def _extract_inferred_evidence(
     limit_per_doc: int = 15,
 ) -> None:
     """Project derived doc <-> code symbol-mention and shared-entity edges as origin='inferred'."""
-    from kb_cli.core.search.code_ast import (
-        _collect_code_to_doc_matches,
-        _collect_doc_to_code_matches,
-        _collect_shared_entity_matches,
-    )
-
     doc_rows = {
         str(r["doc_id"]): dict(r)
         for r in session.execute(
@@ -539,66 +537,139 @@ def _extract_inferred_evidence(
     }
     if not doc_rows:
         return
+
+    # 1. Preload shared entities in a single query instead of N self-join queries.
+    entity_docs: dict[str, set[str]] = {}
+    doc_entities: dict[str, list[tuple[str, str]]] = {}
+    for ent_did, ent_val, ent_lower in session.execute(
+        select(DocEntity.doc_id, DocEntity.entity, DocEntity.entity_lower).where(func.length(DocEntity.entity) >= 4)
+    ).all():
+        if ent_did not in doc_rows or not ent_val:
+            continue
+        el = str(ent_lower or "")
+        ev = str(ent_val)
+        entity_docs.setdefault(el, set()).add(ent_did)
+        doc_entities.setdefault(ent_did, []).append((el, ev))
+
+    # 2. Pre-index code symbols & file paths once for O(1) inverted doc<->code matching.
     sym_rows = session.execute(
         select(
             CodeSymbol.doc_id,
             CodeSymbol.file_path,
             CodeSymbol.name,
-            CodeSymbol.qualified_name,
             CodeSymbol.kind,
         )
-    ).mappings().all()
-    doc_texts: dict[str, str] = {}
+    ).all()
 
+    by_fname: dict[str, list[tuple[str, str, str, str]]] = {}
+    ident_to_cids: dict[str, set[str]] = {}
+    non_ident_syms: list[tuple[str, str, re.Pattern[str]]] = []
+    seen_fpaths: set[tuple[str, str]] = set()
+    seen_non_ident: set[tuple[str, str]] = set()
+    for sym_did, fpath_raw, sname_raw, kind in sym_rows:
+        if sym_did not in doc_rows:
+            continue
+        if fpath_raw:
+            fpath = str(fpath_raw)
+            if (sym_did, fpath) not in seen_fpaths:
+                seen_fpaths.add((sym_did, fpath))
+                fname = Path(fpath).name
+                if fname:
+                    by_fname.setdefault(fname.lower(), []).append((sym_did, fpath, fpath.lower(), fname))
+        if kind in ("class", "interface", "function", "table") and sname_raw:
+            sname = str(sname_raw)
+            if len(sname) >= 6:
+                if _IDENT_TOKEN_RE.fullmatch(sname):
+                    ident_to_cids.setdefault(sname, set()).add(sym_did)
+                elif (sym_did, sname) not in seen_non_ident:
+                    seen_non_ident.add((sym_did, sname))
+                    non_ident_syms.append((sym_did, sname, re.compile(rf"\b{re.escape(sname)}\b")))
+
+    all_candidates: dict[str, dict[str, tuple[str, float, str]]] = {}
+
+    def _record_for(src_id: str, tgt_id: str, rel_type: str, score: float, reason: str) -> None:
+        if src_id == tgt_id:
+            return
+        cmap = all_candidates.setdefault(src_id, {})
+        cur = cmap.get(tgt_id)
+        if cur is None or score > cur[1]:
+            cmap[tgt_id] = (rel_type, score, reason)
+
+    # 3. Scan only non-code docs once to produce both doc->code ('references') and code->doc ('implements').
+    if sym_rows:
+        for md_did, info in doc_rows.items():
+            if info.get("category") == "code":
+                continue
+            ddir = root / str(info["path"])
+            md_fp = ddir / "doc.md"
+            ext_fp = ddir / "extraction.md"
+            md_text = md_fp.read_text(encoding="utf-8", errors="replace") if md_fp.is_file() else ""
+            ext_text = ext_fp.read_text(encoding="utf-8", errors="replace") if ext_fp.is_file() else ""
+            doc_text = f"{md_text}\n{ext_text}" if ext_text else md_text
+            if not doc_text.strip():
+                continue
+
+            doc_text_lower = doc_text.lower()
+            md_lower = md_text.lower() if ext_text else doc_text_lower
+            doc_tokens = set(_IDENT_TOKEN_RE.findall(doc_text))
+            md_tokens = set(_IDENT_TOKEN_RE.findall(md_text)) if ext_text else doc_tokens
+
+            for fname_l, entries in by_fname.items():
+                if fname_l not in doc_text_lower:
+                    continue
+                in_md = fname_l in md_lower
+                for code_did, fpath, fpath_l, fname in entries:
+                    if len(fpath) >= 5 and fpath_l in doc_text_lower:
+                        _record_for(md_did, code_did, "references", 10.0, f"文档提及代码路径 `{fpath}`")
+                        if in_md and fpath_l in md_lower:
+                            _record_for(code_did, md_did, "implements", 10.0, f"该文档提及本代码路径 `{fpath}`")
+                    elif len(fname) >= 6:
+                        _record_for(md_did, code_did, "references", 7.0, f"文档提及代码文件 `{fname}`")
+                        if in_md:
+                            _record_for(code_did, md_did, "implements", 7.0, f"该文档提及本代码文件 `{fname}`")
+
+            for sname in doc_tokens & ident_to_cids.keys():
+                in_md = sname in md_tokens
+                for code_did in ident_to_cids[sname]:
+                    _record_for(md_did, code_did, "references", 6.0, f"文档提及代码符号 `{sname}`")
+                    if in_md:
+                        _record_for(code_did, md_did, "implements", 6.0, f"该文档提及本代码符号 `{sname}`")
+
+            for code_did, sname, pat in non_ident_syms:
+                if pat.search(doc_text):
+                    _record_for(md_did, code_did, "references", 6.0, f"文档提及代码符号 `{sname}`")
+                    if md_text and pat.search(md_text):
+                        _record_for(code_did, md_did, "implements", 6.0, f"该文档提及本代码符号 `{sname}`")
+
+    # 4. Shared-entity edges using preloaded DocEntity maps.
     for did, info in doc_rows.items():
-        ddir = root / str(info["path"])
-        doc_text_parts: list[str] = []
-        for fname in ("doc.md", "extraction.md"):
-            fp = ddir / fname
-            if fp.is_file():
-                doc_text_parts.append(fp.read_text(encoding="utf-8", errors="replace"))
-        doc_text = "\n".join(doc_text_parts)
-        existing_targets = {did}
-        candidates: dict[str, tuple[str, float, str]] = {}
-
-        def _record(tid: str, rel_type: str, score: float, reason: str) -> None:
-            cur = candidates.get(tid)
-            if cur is None or score > cur[1]:
-                candidates[tid] = (rel_type, score, reason)
-
+        ents = doc_entities.get(did)
+        if not ents:
+            continue
         cur_cat = info.get("category")
-        if cur_cat != "code" and sym_rows and doc_text.strip():
-            for tid, (score, reason) in _collect_doc_to_code_matches(
-                session,
-                doc_text=doc_text,
-                doc_rows=doc_rows,
-                existing_targets=existing_targets,
-                sym_rows=sym_rows,
-            ).items():
-                _record(tid, "references", score, reason)
-        elif cur_cat == "code" and sym_rows:
-            for tid, (rel_type, score, reason) in _collect_code_to_doc_matches(
-                session,
-                root=root,
-                doc_id=did,
-                doc_rows=doc_rows,
-                existing_targets=existing_targets,
-                doc_texts=doc_texts,
-            ).items():
-                _record(tid, rel_type, score, reason)
+        grouped: dict[str, list[str]] = {}
+        for el, ev in ents:
+            for other_id in entity_docs.get(el, ()):
+                if other_id == did:
+                    continue
+                if cur_cat == "code" and doc_rows[other_id].get("category") == "code":
+                    continue
+                lst = grouped.setdefault(other_id, [])
+                if ev not in lst and len(lst) < 3:
+                    lst.append(ev)
+        for other_id, shared_list in grouped.items():
+            if shared_list:
+                _record_for(
+                    did,
+                    other_id,
+                    "references",
+                    4.0 + min(3.0, float(len(shared_list))),
+                    f"共享实体: {', '.join(shared_list)}",
+                )
 
-        for tid, (rel_type, score, reason) in _collect_shared_entity_matches(
-            session,
-            doc_id=did,
-            cur_cat=cur_cat,
-            doc_rows=doc_rows,
-            existing_targets=existing_targets,
-        ).items():
-            _record(tid, rel_type, score, reason)
-
+    for did, candidates in all_candidates.items():
         if not candidates:
             continue
-
         doc_updated = (doc_cache.get(did) or (None, None, None, None, ""))[3]
         ranked = sorted(candidates.items(), key=lambda item: (-item[1][1], item[0]))[:limit_per_doc]
         for tid, (rel_type, _score, reason) in ranked:

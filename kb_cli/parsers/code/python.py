@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+import threading
+import warnings
 
 from kb_cli.core.doc_utils import sha256_text
 from kb_cli.parsers.base import TextBaseParser, clamp_summary
 from kb_cli.parsers.code.hints import annotate_hints
 from kb_cli.parsers.models import CodeEdge, CodeSymbol, ParsedUnit, ParserContext
+
+_AST_PARSE_LOCK = threading.Lock()
 
 _IGNORED_CALLS = frozenset(
     {
@@ -124,7 +128,9 @@ def _parse_python_text(
     entities: list[str] = [mod_name]
 
     try:
-        tree = ast.parse(text)
+        with _AST_PARSE_LOCK, warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(text, filename=file_path)
     except SyntaxError:
         return ParsedUnit(
             sub_key=None,

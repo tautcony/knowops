@@ -9,11 +9,12 @@ import sys
 from pathlib import Path
 from typing import Any, Callable
 
-from dataclasses import asdict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field
 from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.orm import Session
 
-from kb_cli.core.config import load_taxonomy, resolve_index_db_url
+from kb_cli.core.config import load_config, load_taxonomy, resolve_index_db_url
 from kb_cli.core.pipeline.meta import strip_deprecated_meta_fields
 from kb_cli.core.db import (
     chunked,
@@ -271,49 +272,102 @@ def _extract_code_from_doc_or_staging(root: Path, ddir: Path) -> tuple[list[dict
 _RESOLVABLE_EDGE_TYPES = ("calls", "imports", "extends", "implements", "reads_table", "writes_table")
 
 
-def _build_symbol_lookup(session: Session) -> tuple[dict[str, str], dict[str, list[str]]]:
+@dataclass
+class SymbolLookup:
+    """Global cross-repo/cross-language symbol lookup tables with O(1) suffix indexes."""
+
+    by_qname: dict[str, str]
+    by_name: dict[str, list[str]]
+    by_dot_suffix: dict[str, str] = field(default_factory=dict)
+    by_slash_suffix: dict[str, str] = field(default_factory=dict)
+    memo: dict[tuple[str, str], tuple[str | None, str]] = field(default_factory=dict)
+
+
+def _index_suffixes(table: dict[str, str], upper_qname: str, sep: str, sym_id: str) -> None:
+    idx = upper_qname.find(sep)
+    while idx != -1:
+        suf = upper_qname[idx + 1 :]
+        if suf:
+            table.setdefault(suf, sym_id)
+        idx = upper_qname.find(sep, idx + 1)
+
+
+def _build_symbol_lookup(session: Session) -> SymbolLookup:
     """Build global cross-repo/cross-language symbol lookup tables from code_symbols."""
     by_qname: dict[str, str] = {}
     by_name: dict[str, list[str]] = {}
+    by_dot_suffix: dict[str, str] = {}
+    by_slash_suffix: dict[str, str] = {}
     rows = session.execute(select(CodeSymbol.symbol_id, CodeSymbol.name, CodeSymbol.qualified_name)).all()
     for sym_id, name, qname in rows:
+        uq = qname.upper()
         by_qname[qname] = sym_id
-        by_qname[qname.upper()] = sym_id
+        by_qname[uq] = sym_id
         by_name.setdefault(name, []).append(sym_id)
         by_name.setdefault(name.upper(), []).append(sym_id)
-    return by_qname, by_name
+        if "." in uq:
+            _index_suffixes(by_dot_suffix, uq, ".", sym_id)
+        if "/" in uq:
+            _index_suffixes(by_slash_suffix, uq, "/", sym_id)
+    return SymbolLookup(
+        by_qname=by_qname,
+        by_name=by_name,
+        by_dot_suffix=by_dot_suffix,
+        by_slash_suffix=by_slash_suffix,
+    )
 
 
 def _resolve_edge_target(
     tname: str,
     edge_type: str,
-    by_qname: dict[str, str],
-    by_name: dict[str, list[str]],
+    lookup: SymbolLookup,
 ) -> tuple[str | None, str]:
     """Resolve target_symbol_id and resolution_status across languages and repositories."""
     if edge_type not in _RESOLVABLE_EDGE_TYPES:
         return None, "unresolved"
 
+    cache_key = (tname, edge_type)
+    cached = lookup.memo.get(cache_key)
+    if cached is not None:
+        return cached
+
+    res = _resolve_edge_target_uncached(tname, edge_type, lookup)
+    lookup.memo[cache_key] = res
+    return res
+
+
+def _resolve_edge_target_uncached(
+    tname: str,
+    edge_type: str,
+    lookup: SymbolLookup,
+) -> tuple[str | None, str]:
     if edge_type == "imports":
         top_pkg = tname.split(".", 1)[0].strip()
         if top_pkg in sys.stdlib_module_names or tname.startswith("node:"):
             return None, "external"
 
+    by_qname = lookup.by_qname
+    by_name = lookup.by_name
     norm_path = tname.lstrip("./")
-    for cand in (tname, tname.upper(), norm_path, norm_path.upper()):
+    upper_tname = tname.upper()
+    upper_norm = norm_path.upper()
+    for cand in (tname, upper_tname, norm_path, upper_norm):
         if cand in by_qname:
             return by_qname[cand], "resolved"
 
     # Suffix match for qualified names (e.g. Target.ping -> p.Target.ping, kb_cli.core.config <-> core.config)
-    upper_tname = tname.upper()
-    upper_dot = "." + upper_tname
-    upper_slash = "/" + norm_path.upper()
-    for qk, sym_id in by_qname.items():
-        qu = qk.upper()
-        if qu.endswith(upper_dot) or qu.endswith(upper_slash):
-            return sym_id, "resolved"
-        if edge_type == "imports" and upper_tname.endswith("." + qu):
-            return sym_id, "resolved"
+    if upper_tname and upper_tname in lookup.by_dot_suffix:
+        return lookup.by_dot_suffix[upper_tname], "resolved"
+    if upper_norm and upper_norm in lookup.by_slash_suffix:
+        return lookup.by_slash_suffix[upper_norm], "resolved"
+
+    if edge_type == "imports" and "." in upper_tname:
+        idx = upper_tname.find(".")
+        while idx != -1:
+            sub = upper_tname[idx + 1 :]
+            if sub in by_qname:
+                return by_qname[sub], "resolved"
+            idx = upper_tname.find(".", idx + 1)
 
     short_name = norm_path.rsplit("/", 1)[-1] if "/" in norm_path else tname.split(".")[-1]
     candidates = by_name.get(short_name) or by_name.get(short_name.upper()) or []
@@ -347,8 +401,7 @@ def _insert_symbols_in_tx(session: Session, symbols: list[dict[str, Any]]) -> No
 def _insert_edges_in_tx(
     session: Session,
     edges: list[dict[str, Any]],
-    by_qname: dict[str, str],
-    by_name: dict[str, list[str]],
+    lookup: SymbolLookup,
 ) -> None:
     rows: list[dict[str, Any]] = []
     for edge in edges:
@@ -356,7 +409,7 @@ def _insert_edges_in_tx(
         res_status = edge.get("resolution_status", "unresolved")
         tname = edge["target_name"]
         if edge["edge_type"] in _RESOLVABLE_EDGE_TYPES and not target_sym_id:
-            target_sym_id, res_status = _resolve_edge_target(tname, edge["edge_type"], by_qname, by_name)
+            target_sym_id, res_status = _resolve_edge_target(tname, edge["edge_type"], lookup)
         rows.append(
             {
                 "source_symbol_id": edge["source_symbol_id"],
@@ -563,17 +616,69 @@ def _refresh_reference_dependents(
     return refreshed
 
 
+def _resolve_index_workers(root: Path, workers: int | None) -> int:
+    if workers is not None:
+        return max(1, int(workers))
+    try:
+        cfg = load_config(root)
+        return max(1, int((cfg.get("pipeline") or {}).get("index_workers") or 4))
+    except KBError:
+        return 4
+
+
+def _extract_code_for_dirs(
+    root: Path,
+    dirs: list[Path],
+    *,
+    max_workers: int,
+    check_meta: bool = False,
+    on_progress: Callable[[str], None] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    def _one(ddir: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        if check_meta:
+            meta = json.loads((ddir / "doc.meta.json").read_text(encoding="utf-8"))
+            if meta.get("category") != "code" or (meta.get("governance") or {}).get("status") == "deprecated":
+                return [], []
+        syms, edgs, _ = _extract_code_from_doc_or_staging(root, ddir)
+        return syms, edgs
+
+    all_syms: list[dict[str, Any]] = []
+    all_edges: list[dict[str, Any]] = []
+    total = len(dirs)
+    if total == 0:
+        return all_syms, all_edges
+
+    if max_workers > 1 and total > 1:
+        with ThreadPoolExecutor(max_workers=min(max_workers, total)) as pool:
+            for idx, (syms, edgs) in enumerate(pool.map(_one, dirs), start=1):
+                all_syms.extend(syms)
+                all_edges.extend(edgs)
+                if on_progress is not None and (idx % 25 == 0 or idx == total):
+                    on_progress(f"Extracting code symbols: {idx}/{total} doc(s)")
+    else:
+        for idx, ddir in enumerate(dirs, start=1):
+            syms, edgs = _one(ddir)
+            all_syms.extend(syms)
+            all_edges.extend(edgs)
+            if on_progress is not None and (idx % 25 == 0 or idx == total):
+                on_progress(f"Extracting code symbols: {idx}/{total} doc(s)")
+    return all_syms, all_edges
+
+
 def run_index(
     root: Path,
     *,
     doc_id: str | None = None,
     rebuild: bool = False,
+    workers: int | None = None,
     on_progress: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Refresh or rebuild kb/index/index.sqlite and export matching catalog.json."""
     def _progress(msg: str) -> None:
         if on_progress is not None:
             on_progress(msg)
+
+    index_workers = _resolve_index_workers(root, workers)
 
     db_path = index_db_path(root)
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -623,21 +728,18 @@ def run_index(
             session.execute(delete(CodeEdge))
             session.execute(delete(CodeSymbol))
 
-            all_syms: list[dict[str, Any]] = []
-            all_edges: list[dict[str, Any]] = []
-            for idx, ddir in enumerate(doc_dirs, start=1):
-                meta = json.loads((ddir / "doc.meta.json").read_text(encoding="utf-8"))
-                if meta.get("category") == "code" and (meta.get("governance") or {}).get("status") != "deprecated":
-                    syms, edgs, _ = _extract_code_from_doc_or_staging(root, ddir)
-                    all_syms.extend(syms)
-                    all_edges.extend(edgs)
-                if idx % 25 == 0 or idx == total_docs:
-                    _progress(f"Extracting code symbols: {idx}/{total_docs} doc(s)")
+            all_syms, all_edges = _extract_code_for_dirs(
+                root,
+                doc_dirs,
+                max_workers=index_workers,
+                check_meta=True,
+                on_progress=_progress,
+            )
 
             _progress(f"Building AST edges and symbol tags ({len(all_syms)} symbol(s), {len(all_edges)} edge(s))...")
             _insert_symbols_in_tx(session, all_syms)
-            by_qname, by_name = _build_symbol_lookup(session)
-            _insert_edges_in_tx(session, all_edges, by_qname, by_name)
+            lookup = _build_symbol_lookup(session)
+            _insert_edges_in_tx(session, all_edges, lookup)
             recomputed_edges = len(all_edges)
             # Symbol tags must be written before doc tags so `origin='ast'` is accurate.
             ast_tags_by_doc = _replace_symbol_tags_in_tx(session, all_syms, all_edges, taxonomy)
@@ -713,16 +815,16 @@ def run_index(
                 for batch in chunked(invalidated_list):
                     session.execute(delete(CodeSymbol).where(CodeSymbol.doc_id.in_(batch)))
 
-                new_syms: list[dict[str, Any]] = []
-                new_edges: list[dict[str, Any]] = []
-                for ddir in changed_code_dirs:
-                    syms, edgs, _ = _extract_code_from_doc_or_staging(root, ddir)
-                    new_syms.extend(syms)
-                    new_edges.extend(edgs)
+                new_syms, new_edges = _extract_code_for_dirs(
+                    root,
+                    changed_code_dirs,
+                    max_workers=index_workers,
+                    check_meta=False,
+                )
 
                 _insert_symbols_in_tx(session, new_syms)
-                by_qname, by_name = _build_symbol_lookup(session)
-                _insert_edges_in_tx(session, new_edges, by_qname, by_name)
+                lookup = _build_symbol_lookup(session)
+                _insert_edges_in_tx(session, new_edges, lookup)
                 recomputed_edges += len(new_edges)
                 ast_tags_by_doc.update(_replace_symbol_tags_in_tx(session, new_syms, new_edges, taxonomy))
 
@@ -748,7 +850,7 @@ def run_index(
                     )
                 ).all()
                 for src_id, etype, tname, lno, cno, cur_tid, cur_status in affected_rows:
-                    new_tid, new_status = _resolve_edge_target(tname, etype, by_qname, by_name)
+                    new_tid, new_status = _resolve_edge_target(tname, etype, lookup)
                     if new_tid != cur_tid or new_status != cur_status:
                         session.execute(
                             update(CodeEdge)

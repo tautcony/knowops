@@ -711,6 +711,10 @@
                 <template #label><FieldLabel label="分块超时（秒）" yaml-key="pipeline.chunk_timeout_sec" /></template>
                 <n-input-number v-model:value="runtimeDraft.pipeline.chunk_timeout_sec" :min="1" style="width: 100%" />
               </n-form-item>
+              <n-form-item>
+                <template #label><FieldLabel label="索引并发线程数" yaml-key="pipeline.index_workers" /></template>
+                <n-input-number v-model:value="runtimeDraft.pipeline.index_workers" :min="1" :max="64" style="width: 100%" />
+              </n-form-item>
             </n-form>
           </n-card>
 
@@ -933,7 +937,7 @@ const extractionDraft = reactive<{ max_concurrent_jobs: number; profiles: Record
 const runtimeDraft = reactive<any>({
   search: { default_tag_mode: 'all' },
   web: { port: 8765 },
-  pipeline: { chunk_size: 50, chunk_timeout_sec: 1800 },
+  pipeline: { chunk_size: 50, chunk_timeout_sec: 1800, index_workers: 4 },
   database: { index_url: '', jobs_url: '' },
 })
 
@@ -947,6 +951,7 @@ function buildRuntimePatch() {
     pipeline: {
       chunk_size: runtimeDraft.pipeline.chunk_size || 50,
       chunk_timeout_sec: runtimeDraft.pipeline.chunk_timeout_sec || 1800,
+      index_workers: runtimeDraft.pipeline.index_workers || 4,
     },
     database: db,
   }
@@ -1442,7 +1447,7 @@ async function loadAllConfigs() {
 
     Object.assign(runtimeDraft.search, { default_tag_mode: 'all', ...(ws.data?.search || {}) })
     Object.assign(runtimeDraft.web, { port: 8765, ...(ws.data?.web || {}) })
-    Object.assign(runtimeDraft.pipeline, { chunk_size: 50, chunk_timeout_sec: 1800, ...(ws.data?.pipeline || {}) })
+    Object.assign(runtimeDraft.pipeline, { chunk_size: 50, chunk_timeout_sec: 1800, index_workers: 4, ...(ws.data?.pipeline || {}) })
     Object.assign(runtimeDraft.database, {
       index_url: ws.data?.database?.index_url || '',
       jobs_url: ws.data?.database?.jobs_url || '',

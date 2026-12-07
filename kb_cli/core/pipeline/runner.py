@@ -15,7 +15,10 @@ from kb_cli.core.envelope import EXIT_MERGE_CONFLICT, KBError
 from kb_cli.core.extraction.queue import has_online_local_workers
 from kb_cli.core.pipeline.sync_queue import (
     enqueue_sync_chunks,
+    enqueue_sync_index_job,
+    get_sync_chunk_status,
     get_sync_chunks_status,
+    supersede_stale_sync_chunks,
 )
 from kb_cli.core.lock import workspace_lock
 from kb_cli.core.search.index import run_index
@@ -179,14 +182,16 @@ def run_pipeline(
     result: dict[str, Any] = {"sync": sync_rep}
     cfg = load_config(root)
     chunk_size = max(1, int((cfg.get("pipeline") or {}).get("chunk_size") or 50))
-    workers_online = bool(pending_keys) and use_workers and has_online_local_workers(root)
+    has_workers = use_workers and has_online_local_workers(root)
+    workers_online = bool(pending_keys) and has_workers
+    sjob_id = f"sync_{uuid.uuid4().hex[:10]}"
 
     if pending_keys and (workers_online or len(pending_keys) > chunk_size):
         chunks = [pending_keys[i : i + chunk_size] for i in range(0, len(pending_keys), chunk_size)]
         total_chunks = len(chunks)
         chunk_results: list[dict[str, Any]] = []
         if workers_online:
-            sjob_id = f"sync_{uuid.uuid4().hex[:10]}"
+            supersede_stale_sync_chunks(root, source_id=source_id, exclude_sync_job_id=sjob_id)
             enqueue_sync_chunks(root, sync_job_id=sjob_id, source_id=source_id, chunks=chunks)
             _emit("ingest", 25, f"已切分为 {total_chunks} 个分块（每块 {chunk_size} 条），派发至 Worker 并行处理...", {"chunks": total_chunks, "chunk_size": chunk_size})
             last_done = -1
@@ -297,9 +302,54 @@ def run_pipeline(
         if failed_count and not (meta_rep["updated"] or meta_rep["proposed"] or deprecated):
             raise KBError(code="INGEST_FAILED", message=f"{failed_count} input file(s) failed to parse.", details=result)
 
-        _emit("index", 92, "开始更新检索索引与 AST...", None)
-        result["index"] = run_index(root, rebuild=False)
-        _emit("index", 100, "索引与目录更新完成", result["index"])
+    _emit("index", 92, "开始更新检索索引与 AST...", None)
+    if has_workers:
+        supersede_stale_sync_chunks(root, source_id=source_id, exclude_sync_job_id=sjob_id)
+        idx_chunk_id = enqueue_sync_index_job(root, sync_job_id=sjob_id, source_id=source_id)
+        timeout_sec = float((cfg.get("pipeline") or {}).get("chunk_timeout_sec") or 1800)
+        deadline = time.monotonic() + timeout_sec
+        offline_since: float | None = None
+        next_liveness_check = 0.0
+        while True:
+            st_row = get_sync_chunk_status(root, idx_chunk_id)
+            if st_row and st_row["status"] == "succeeded":
+                result["index"] = st_row.get("result") or {}
+                break
+            if st_row and st_row["status"] == "failed":
+                err_res = st_row.get("result") or {}
+                raise KBError(
+                    code=str(err_res.get("error_code") or "INDEX_JOB_FAILED"),
+                    message=str(st_row.get("error_message") or err_res.get("error_message") or "Index job failed on worker."),
+                    details=result,
+                )
+            now_m = time.monotonic()
+            if now_m >= next_liveness_check:
+                next_liveness_check = now_m + 3.0
+                if has_online_local_workers(root):
+                    offline_since = None
+                else:
+                    if offline_since is None:
+                        offline_since = now_m
+                    elif now_m - offline_since >= 15.0:
+                        raise KBError(
+                            code="SYNC_WORKERS_OFFLINE",
+                            message="All local workers went offline while waiting for index job.",
+                            details=result,
+                        )
+            if now_m > deadline:
+                raise KBError(code="SYNC_INDEX_TIMEOUT", message="Timed out waiting for worker to finish index.", details=result)
+            time.sleep(0.5)
+    else:
+        with workspace_lock(root, exclusive=True):
+            result["index"] = run_index(root, rebuild=False)
+    _emit("index", 100, "索引与目录更新完成", result["index"])
+
+    with workspace_lock(root, exclusive=True):
+        state = load_sync_state(root)
+        sources = {
+            sid: src_state for sid, src_state in state["sources"].items()
+            if source_id is None or sid == source_id
+        }
 
         proposed_set = set(meta_rep["proposed"])
         updated_set = set(meta_rep["updated"])

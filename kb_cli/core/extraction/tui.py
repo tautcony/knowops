@@ -31,7 +31,14 @@ class ManagedWorker:
     proc: subprocess.Popen[str]
     started_at: float
     stopping: bool = False
+    active_seconds: float = 0.0
+    _last_state: str = "starting"
+    _last_state_at: float = field(default=0.0, repr=False)
     _reader: threading.Thread | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        if self._last_state_at <= 0.0:
+            self._last_state_at = self.started_at
 
 
 class WorkerPoolSupervisor:
@@ -62,6 +69,7 @@ class WorkerPoolSupervisor:
         self._lock = threading.Lock()
         self._workers: dict[str, ManagedWorker] = {}
         self._logs: deque[str] = deque(maxlen=log_maxlen)
+        self._worker_logs: dict[str, deque[str]] = {}
         self._local_app: Any = None
         self.group_id = group_id or self._allocate_initial_group_id()
 
@@ -107,13 +115,20 @@ class WorkerPoolSupervisor:
             existing_workers = [w for g in (payload.get("groups") or []) for w in (g.get("workers") or [])]
         return allocate_stable_worker_id_from_workers(existing_workers, host=self.host_slug, in_use=in_use)
 
-    def _append_log(self, line: str) -> None:
+    def _append_log(self, line: str, *, worker_id: str | None = None) -> None:
         text = line.rstrip("\r\n")
         if not text:
             return
         stamp = time.strftime("%H:%M:%S")
+        entry = f"{stamp} {text}"
         with self._lock:
-            self._logs.append(f"{stamp} {text}")
+            self._logs.append(entry)
+            if worker_id:
+                dq = self._worker_logs.get(worker_id)
+                if dq is None:
+                    dq = deque(maxlen=self._logs.maxlen or 200)
+                    self._worker_logs[worker_id] = dq
+                dq.append(entry)
 
     def _build_worker_cmd(self, worker_id: str) -> list[str]:
         cmd = cli_command()
@@ -161,7 +176,7 @@ class WorkerPoolSupervisor:
                 return
             try:
                 for raw in proc.stdout:
-                    self._append_log(raw)
+                    self._append_log(raw, worker_id=wid)
             except Exception:
                 pass
 
@@ -170,9 +185,26 @@ class WorkerPoolSupervisor:
         t.start()
         return mw
 
-    def _signal_stop(self, mw: ManagedWorker) -> None:
+    def _signal_drain(self, mw: ManagedWorker) -> None:
         if mw.stopping or mw.proc.poll() is not None:
             mw.stopping = True
+            return
+        mw.stopping = True
+        try:
+            if sys.platform == "win32":
+                mw.proc.send_signal(signal.CTRL_BREAK_EVENT)
+            elif hasattr(signal, "SIGUSR1"):
+                mw.proc.send_signal(signal.SIGUSR1)
+            else:
+                mw.proc.send_signal(signal.SIGINT)
+        except Exception:
+            pass
+
+    def _signal_stop(self, mw: ManagedWorker, *, force: bool = False) -> None:
+        if mw.proc.poll() is not None:
+            mw.stopping = True
+            return
+        if not force and mw.stopping:
             return
         mw.stopping = True
         try:
@@ -205,7 +237,9 @@ class WorkerPoolSupervisor:
                 for _ in range(delta):
                     mw = self._spawn_one()
                     self._workers[mw.worker_id] = mw
-                    self._logs.append(f"{time.strftime('%H:%M:%S')} [tui] Spawned {mw.worker_id} (pid={mw.proc.pid})")
+                    entry = f"{time.strftime('%H:%M:%S')} [tui] Spawned {mw.worker_id} (pid={mw.proc.pid})"
+                    self._logs.append(entry)
+                    self._worker_logs.setdefault(mw.worker_id, deque(maxlen=self._logs.maxlen or 200)).append(entry)
                 return clamped
             if delta < 0:
                 # Only stop idle workers (newest first); never kill active workers.
@@ -217,7 +251,9 @@ class WorkerPoolSupervisor:
                 to_stop = idle_candidates[: -delta]
                 for mw in to_stop:
                     self._signal_stop(mw)
-                    self._logs.append(f"{time.strftime('%H:%M:%S')} [tui] Stopping {mw.worker_id} (pid={mw.proc.pid})")
+                    entry = f"{time.strftime('%H:%M:%S')} [tui] Stopping {mw.worker_id} (pid={mw.proc.pid})"
+                    self._logs.append(entry)
+                    self._worker_logs.setdefault(mw.worker_id, deque(maxlen=self._logs.maxlen or 200)).append(entry)
                 actual_target = len(active_list) - len(to_stop)
                 self.target_count = actual_target
                 if len(to_stop) < -delta:
@@ -242,13 +278,29 @@ class WorkerPoolSupervisor:
             for w in (g.get("workers") or [])
         }
 
+    def drain_all(self) -> int:
+        """Ask all supervised workers to finish current jobs without claiming new ones."""
+        self.reap_exited()
+        with self._lock:
+            self.target_count = 0
+            workers = list(self._workers.values())
+        for mw in workers:
+            self._signal_drain(mw)
+        alive = sum(1 for mw in workers if mw.proc.poll() is None)
+        if alive > 0:
+            self._append_log(
+                f"[tui] Graceful quit requested: waiting for {alive} worker(s) to finish current job "
+                "(press 'q' again to force quit)"
+            )
+        return alive
+
     def stop_all(self, timeout: float = 5.0) -> None:
         """Gracefully stop all supervised workers, terminating any stragglers after timeout."""
         with self._lock:
             self.target_count = 0
             workers = list(self._workers.values())
         for mw in workers:
-            self._signal_stop(mw)
+            self._signal_stop(mw, force=True)
 
         deadline = time.monotonic() + max(0.2, timeout)
         for mw in workers:
@@ -275,16 +327,19 @@ class WorkerPoolSupervisor:
         self.reap_exited()
         now = time.monotonic()
         with self._lock:
+            managed_objs = sorted(self._workers.values(), key=lambda w: w.started_at)
             managed = [
                 {
                     "worker_id": mw.worker_id,
                     "pid": mw.proc.pid,
                     "stopping": mw.stopping,
                     "uptime_sec": int(max(0.0, now - mw.started_at)),
+                    "_mw": mw,
                 }
-                for mw in sorted(self._workers.values(), key=lambda w: w.started_at)
+                for mw in managed_objs
             ]
             logs = list(self._logs)
+            worker_logs = {wid: list(dq) for wid, dq in self._worker_logs.items()}
             target = self.target_count
 
         queue_counts = {"queued": 0, "running": 0, "pending_merge": 0, "succeeded": 0, "failed": 0}
@@ -315,31 +370,40 @@ class WorkerPoolSupervisor:
         workers_out: list[dict[str, Any]] = []
         active_cnt = 0
         idle_cnt = 0
-        for mw in managed:
-            wid = mw["worker_id"]
-            hb = hb_map.get(wid, {})
-            running_job = running_by_worker.get(wid)
-            if mw["stopping"]:
-                state = "stopping"
-            elif running_job or hb.get("status") == "active":
-                state = "active"
-                active_cnt += 1
-            elif hb.get("status") == "idle":
-                state = "idle"
-                idle_cnt += 1
-            else:
-                state = hb.get("status") or "starting"
-                idle_cnt += 1
-            workers_out.append(
-                {
-                    **mw,
-                    "state": state,
-                    "job_id": (running_job or {}).get("job_id") or "-",
-                    "doc_id": (running_job or {}).get("doc_id") or "-",
-                    "phase": (running_job or {}).get("phase") or "-",
-                    "last_heartbeat": (hb.get("last_heartbeat") or "-")[-9:].rstrip("Z") or "-",
-                }
-            )
+        with self._lock:
+            for item in managed:
+                wid = item["worker_id"]
+                mw_obj: ManagedWorker = item.pop("_mw")
+                hb = hb_map.get(wid, {})
+                running_job = running_by_worker.get(wid)
+                if item["stopping"]:
+                    state = "stopping"
+                elif running_job or hb.get("status") == "active":
+                    state = "active"
+                    active_cnt += 1
+                elif hb.get("status") == "idle":
+                    state = "idle"
+                    idle_cnt += 1
+                else:
+                    state = hb.get("status") or "starting"
+                    idle_cnt += 1
+
+                if mw_obj._last_state == "active":
+                    mw_obj.active_seconds += max(0.0, now - mw_obj._last_state_at)
+                mw_obj._last_state = state
+                mw_obj._last_state_at = now
+
+                workers_out.append(
+                    {
+                        **item,
+                        "state": state,
+                        "busy_sec": int(mw_obj.active_seconds),
+                        "job_id": (running_job or {}).get("job_id") or "-",
+                        "doc_id": (running_job or {}).get("doc_id") or "-",
+                        "phase": (running_job or {}).get("phase") or "-",
+                        "last_heartbeat": (hb.get("last_heartbeat") or "-")[-9:].rstrip("Z") or "-",
+                    }
+                )
 
         return {
             "target": target,
@@ -350,6 +414,7 @@ class WorkerPoolSupervisor:
             "workers": workers_out,
             "jobs": active_jobs,
             "logs": logs,
+            "worker_logs": worker_logs,
         }
 
 
@@ -359,11 +424,45 @@ def _fmt_uptime(sec: int) -> str:
     return f"{h:02d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
 
-def _safe_addstr(win: Any, y: int, x: int, text: str, attr: int = 0) -> None:
+def _move_worker_selection(workers: list[dict[str, Any]], selected_id: str | None, delta: int) -> str | None:
+    if not workers:
+        return None
+    ids = [str(w["worker_id"]) for w in workers]
+    if selected_id not in ids:
+        return ids[0] if delta >= 0 else ids[-1]
+    idx = ids.index(selected_id)
+    new_idx = max(0, min(len(ids) - 1, idx + delta))
+    return ids[new_idx]
+
+
+def _compute_list_window(total: int, selected_idx: int | None, scroll: int, height: int) -> tuple[int, int]:
+    if total <= 0 or height <= 0:
+        return (0, 0)
+    max_scroll = max(0, total - height)
+    new_scroll = max(0, min(scroll, max_scroll))
+    if selected_idx is not None:
+        if selected_idx < new_scroll:
+            new_scroll = selected_idx
+        elif selected_idx >= new_scroll + height:
+            new_scroll = selected_idx - height + 1
+    end_idx = min(total, new_scroll + height)
+    return (new_scroll, end_idx)
+
+
+def _select_logs_for_view(snap: dict[str, Any], selected_id: str | None) -> list[str]:
+    if not selected_id:
+        return list(snap.get("logs") or [])
+    wlogs = snap.get("worker_logs") or {}
+    return list(wlogs.get(selected_id) or [])
+
+
+def _safe_addstr(win: Any, y: int, x: int, text: str, attr: int = 0, *, max_width: int | None = None) -> None:
     max_y, max_x = win.getmaxyx()
-    if y < 0 or y >= max_y or x >= max_x:
+    if y < 0 or y >= max_y or x < 0 or x >= max_x:
         return
     avail = max_x - x - 1
+    if max_width is not None:
+        avail = min(avail, max_width)
     if avail <= 0:
         return
     try:
@@ -410,24 +509,90 @@ def run_worker_tui(
         c_yellow = curses.color_pair(3) if curses.has_colors() else 0
         c_red = curses.color_pair(4) if curses.has_colors() else 0
 
+        draining = False
+        focus_panel = "workers"  # "workers" | "logs"
+        selected_worker_id: str | None = None
+        worker_scroll = 0
+        log_scroll = 0
+        snap = sup.snapshot()
+
         while True:
             ch = stdscr.getch()
+            max_y, max_x = stdscr.getmaxyx()
+            body_top = 4
+            body_bottom = max_y - 1
+            list_rows = max(1, body_bottom - (body_top + 2))
+            log_rows = max(1, body_bottom - (body_top + 2))
+
             if ch in (ord("q"), ord("Q")):
-                break
-            if ch in (ord("+"), ord("=")):
-                sup.scale_to(sup.target_count + 1)
-            elif ch in (ord("-"), ord("_")):
-                sup.scale_to(sup.target_count - 1)
-            elif ord("0") <= ch <= ord("9"):
-                sup.scale_to(ch - ord("0"))
+                if draining:
+                    break
+                if sup.drain_all() == 0:
+                    break
+                draining = True
+            elif ch in (9, curses.KEY_BTAB):
+                focus_panel = "logs" if focus_panel == "workers" else "workers"
+            elif ch == 27:  # Esc -> return to viewing all logs
+                selected_worker_id = None
+                log_scroll = 0
+            elif ch in (curses.KEY_UP, ord("k")):
+                if focus_panel == "workers":
+                    new_sel = _move_worker_selection(snap["workers"], selected_worker_id, -1)
+                    if new_sel != selected_worker_id:
+                        selected_worker_id = new_sel
+                        log_scroll = 0
+                else:
+                    log_scroll += 1
+            elif ch in (curses.KEY_DOWN, ord("j")):
+                if focus_panel == "workers":
+                    new_sel = _move_worker_selection(snap["workers"], selected_worker_id, 1)
+                    if new_sel != selected_worker_id:
+                        selected_worker_id = new_sel
+                        log_scroll = 0
+                else:
+                    log_scroll = max(0, log_scroll - 1)
+            elif ch == curses.KEY_PPAGE:
+                if focus_panel == "workers":
+                    new_sel = _move_worker_selection(snap["workers"], selected_worker_id, -max(1, list_rows // 2))
+                    if new_sel != selected_worker_id:
+                        selected_worker_id = new_sel
+                        log_scroll = 0
+                else:
+                    log_scroll += max(1, log_rows // 2)
+            elif ch == curses.KEY_NPAGE:
+                if focus_panel == "workers":
+                    new_sel = _move_worker_selection(snap["workers"], selected_worker_id, max(1, list_rows // 2))
+                    if new_sel != selected_worker_id:
+                        selected_worker_id = new_sel
+                        log_scroll = 0
+                else:
+                    log_scroll = max(0, log_scroll - max(1, log_rows // 2))
+            elif ch in (curses.KEY_END, ord("G")):
+                log_scroll = 0
+            elif not draining:
+                if ch in (ord("+"), ord("=")):
+                    sup.scale_to(sup.target_count + 1)
+                elif ch in (ord("-"), ord("_")):
+                    sup.scale_to(sup.target_count - 1)
+                elif ord("0") <= ch <= ord("9"):
+                    sup.scale_to(ch - ord("0"))
 
             snap = sup.snapshot()
+            if draining and snap["running"] == 0:
+                break
+            workers = snap["workers"]
+            worker_ids = [str(w["worker_id"]) for w in workers]
+            if selected_worker_id and selected_worker_id not in worker_ids:
+                selected_worker_id = None
+                log_scroll = 0
+
             stdscr.erase()
             max_y, max_x = stdscr.getmaxyx()
 
+            drain_badge = " | DRAINING (press q again to force quit)" if draining else ""
             header = (
                 f" KnowOps Extraction Workers [{sup.group_id}] | Target: {snap['target']} | "
-                f"Running: {snap['running']} (Active: {snap['active']}, Idle: {snap['idle']}) "
+                f"Running: {snap['running']} (Active: {snap['active']}, Idle: {snap['idle']}){drain_badge} "
             )
             _safe_addstr(stdscr, 0, 0, header.ljust(max(1, max_x - 1)), curses.A_REVERSE | curses.A_BOLD)
             _safe_addstr(stdscr, 1, 1, f"Target: {sup.server_url or sup.root}")
@@ -438,40 +603,99 @@ def run_worker_tui(
             )
             _safe_addstr(stdscr, 2, 1, q_line, c_cyan)
 
-            row = 4
+            # Left / Right split layout
+            body_top = 4
+            body_bottom = max_y - 1
+            list_rows = max(1, body_bottom - (body_top + 2))
+            log_rows = max(1, body_bottom - (body_top + 2))
+
+            left_w = min(74, max(46, max_x * 54 // 100))
+            if max_x < 92:
+                left_w = max(36, max_x // 2)
+            div_x = left_w
+            right_x = div_x + 2
+            right_w = max(10, max_x - right_x - 1)
+
+            # Vertical divider
+            for ry in range(body_top, body_bottom):
+                _safe_addstr(stdscr, ry, div_x, "│", c_cyan if focus_panel == "logs" else 0, max_width=1)
+
+            # Left panel: Workers
+            sel_idx = worker_ids.index(selected_worker_id) if selected_worker_id in worker_ids else None
+            worker_scroll, end_idx = _compute_list_window(len(workers), sel_idx, worker_scroll, list_rows)
+            range_info = f" [{worker_scroll + 1}-{end_idx}/{len(workers)}]" if len(workers) > list_rows else ""
+            w_title = f" Workers ({len(workers)}){range_info} "
+            w_title_attr = (curses.A_REVERSE | curses.A_BOLD) if focus_panel == "workers" else curses.A_BOLD
+            _safe_addstr(stdscr, body_top, 1, w_title.ljust(max(1, left_w - 2)), w_title_attr, max_width=left_w - 2)
             _safe_addstr(
                 stdscr,
-                row,
+                body_top + 1,
                 1,
-                f"{'WORKER ID':<16} {'PID':<7} {'STATE':<9} {'JOB ID':<17} {'PHASE':<10} {'UPTIME':<8} {'DOC ID'}",
+                f" {'WORKER ID':<15} {'PID':<6} {'STATE':<8} {'JOB ID':<14} {'PHASE':<9} {'UPTIME':<6} {'BUSY':<6}",
                 curses.A_BOLD | curses.A_UNDERLINE,
+                max_width=left_w - 2,
             )
-            row += 1
-            worker_budget = max(2, min(len(snap["workers"]) + 1, max(3, (max_y - 10) // 2)))
-            for w in snap["workers"][:worker_budget]:
-                st = w["state"]
-                attr = c_green if st == "active" else c_yellow if st == "stopping" else c_cyan if st == "idle" else 0
-                line = (
-                    f"{w['worker_id']:<16} {str(w['pid']):<7} {st:<9} "
-                    f"{w['job_id'][:16]:<17} {w['phase'][:9]:<10} {_fmt_uptime(w['uptime_sec']):<8} {w['doc_id']}"
-                )
-                _safe_addstr(stdscr, row, 1, line, attr)
-                row += 1
-            if not snap["workers"]:
-                _safe_addstr(stdscr, row, 1, "(no active workers — press + or 1..9 to start)", c_yellow)
-                row += 1
 
-            row += 1
-            if row < max_y - 4:
-                _safe_addstr(stdscr, row, 1, "Recent Worker Logs:", curses.A_BOLD)
-                row += 1
-                log_rows = max(0, max_y - row - 2)
-                for log_line in snap["logs"][-log_rows:]:
-                    attr = c_red if "failed" in log_line or "ERROR" in log_line else 0
-                    _safe_addstr(stdscr, row, 1, log_line, attr)
+            row = body_top + 2
+            if not workers:
+                _safe_addstr(stdscr, row, 1, "(no active workers — press + or 1..9)", c_yellow, max_width=left_w - 2)
+            else:
+                for w in workers[worker_scroll:end_idx]:
+                    wid = str(w["worker_id"])
+                    st = w["state"]
+                    is_sel = wid == selected_worker_id
+                    prefix = ">" if is_sel else " "
+                    base_attr = c_green if st == "active" else c_yellow if st == "stopping" else c_cyan if st == "idle" else 0
+                    attr = (base_attr | curses.A_REVERSE) if is_sel else base_attr
+                    line = (
+                        f"{prefix}{wid:<15} {str(w['pid']):<6} {st:<8} "
+                        f"{w['job_id'][:14]:<14} {w['phase'][:9]:<9} "
+                        f"{_fmt_uptime(w['uptime_sec']):<6} {_fmt_uptime(w['busy_sec']):<6}"
+                    )
+                    _safe_addstr(stdscr, row, 1, line, attr, max_width=left_w - 2)
                     row += 1
 
-            footer = " [+/=] +1 Worker   [-/_] -1 Worker   [0-9] Set Count   [r] Refresh   [q] Stop All & Quit "
+            # Right panel: Logs (selected worker or all)
+            logs_view = _select_logs_for_view(snap, selected_worker_id)
+            max_log_scroll = max(0, len(logs_view) - log_rows)
+            log_scroll = max(0, min(log_scroll, max_log_scroll))
+            scroll_tag = f" [↑{log_scroll}]" if log_scroll > 0 else ""
+            if selected_worker_id:
+                l_title = f" Logs: {selected_worker_id} (Esc=All){scroll_tag} "
+                sel_w = next((w for w in workers if w["worker_id"] == selected_worker_id), None)
+                sub_info = (
+                    f"job={sel_w['job_id']}  phase={sel_w['phase']}  doc={sel_w['doc_id']}"
+                    if sel_w
+                    else "(worker exited)"
+                )
+            else:
+                l_title = f" Logs: All Workers{scroll_tag} "
+                sub_info = "(Use ↑/↓ on Workers panel to filter by worker, Esc for all)"
+
+            l_title_attr = (curses.A_REVERSE | curses.A_BOLD) if focus_panel == "logs" else curses.A_BOLD
+            _safe_addstr(stdscr, body_top, right_x, l_title.ljust(right_w), l_title_attr, max_width=right_w)
+            _safe_addstr(stdscr, body_top + 1, right_x, sub_info, c_cyan, max_width=right_w)
+
+            end_log = len(logs_view) - log_scroll
+            start_log = max(0, end_log - log_rows)
+            l_row = body_top + 2
+            if not logs_view:
+                _safe_addstr(stdscr, l_row, right_x, "(no logs yet)", c_yellow, max_width=right_w)
+            else:
+                for log_line in logs_view[start_log:end_log]:
+                    attr = c_red if "failed" in log_line or "ERROR" in log_line else 0
+                    _safe_addstr(stdscr, l_row, right_x, log_line, attr, max_width=right_w)
+                    l_row += 1
+
+            if draining:
+                footer = (
+                    f" Draining {snap['running']} worker(s) — waiting for current job(s) to finish   "
+                    "[q] Force Quit Now "
+                )
+            else:
+                footer = (
+                    " [Tab] Panel  [↑/↓] Select/Scroll  [Esc] All Logs  [+/-] Scale  [0-9] Count  [q] Quit (2x Force) "
+                )
             _safe_addstr(stdscr, max_y - 1, 0, footer.ljust(max(1, max_x - 1)), curses.A_REVERSE)
             stdscr.refresh()
 

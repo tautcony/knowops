@@ -7,7 +7,7 @@ import threading
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
-from sqlalchemy import Engine, create_engine, event, inspect, select, text
+from sqlalchemy import Engine, bindparam, create_engine, event, inspect, select, text
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -131,6 +131,38 @@ def open_session(url: str, *, read_only: bool = False) -> Session:
     return factory()
 
 
+def _build_upsert_stmt(
+    table: Any,
+    dialect_name: str,
+    cols: tuple[str, ...],
+    conflict_cols: Sequence[str],
+    update_cols: Sequence[str],
+) -> Any | None:
+    values_map = {col: bindparam(col) for col in cols}
+    if dialect_name == "sqlite":
+        stmt = sqlite_insert(table).values(values_map)
+        if update_cols:
+            return stmt.on_conflict_do_update(
+                index_elements=list(conflict_cols),
+                set_={col: stmt.excluded[col] for col in update_cols},
+            )
+        return stmt.on_conflict_do_nothing(index_elements=list(conflict_cols))
+    if dialect_name == "mysql":
+        stmt = mysql_insert(table).values(values_map)
+        if update_cols:
+            return stmt.on_duplicate_key_update(**{col: stmt.inserted[col] for col in update_cols})
+        return stmt.prefix_with("IGNORE")
+    if dialect_name == "postgresql":
+        stmt = pg_insert(table).values(values_map)
+        if update_cols:
+            return stmt.on_conflict_do_update(
+                index_elements=list(conflict_cols),
+                set_={col: stmt.excluded[col] for col in update_cols},
+            )
+        return stmt.on_conflict_do_nothing(index_elements=list(conflict_cols))
+    return None
+
+
 def upsert_rows(
     session: Session,
     model: type[Any],
@@ -141,13 +173,21 @@ def upsert_rows(
     """Dialect-agnostic bulk upsert for SQLite, MySQL, PostgreSQL, and fallback."""
     if not rows:
         return
+    rows_list = list(rows)
     table = model.__table__
     dialect_name = session.bind.dialect.name if session.bind is not None else "sqlite"
     if update_cols is None:
         conflict_set = set(conflict_cols)
         update_cols = [col.name for col in table.columns if col.name not in conflict_set]
 
-    for batch in chunked(list(rows), SQL_BATCH_SIZE):
+    first_keys = tuple(rows_list[0].keys())
+    if dialect_name in ("sqlite", "mysql", "postgresql") and all(tuple(r.keys()) == first_keys for r in rows_list):
+        stmt = _build_upsert_stmt(table, dialect_name, first_keys, conflict_cols, update_cols)
+        if stmt is not None:
+            session.execute(stmt, rows_list)
+            return
+
+    for batch in chunked(rows_list, SQL_BATCH_SIZE):
         if dialect_name == "sqlite":
             stmt = sqlite_insert(table).values(batch)
             if update_cols:
@@ -189,10 +229,18 @@ def insert_ignore_rows(
     """Dialect-agnostic bulk INSERT IGNORE / ON CONFLICT DO NOTHING."""
     if not rows:
         return
+    rows_list = list(rows)
     table = model.__table__
     dialect_name = session.bind.dialect.name if session.bind is not None else "sqlite"
 
-    for batch in chunked(list(rows), SQL_BATCH_SIZE):
+    first_keys = tuple(rows_list[0].keys())
+    if dialect_name in ("sqlite", "mysql", "postgresql") and all(tuple(r.keys()) == first_keys for r in rows_list):
+        stmt = _build_upsert_stmt(table, dialect_name, first_keys, conflict_cols, ())
+        if stmt is not None:
+            session.execute(stmt, rows_list)
+            return
+
+    for batch in chunked(rows_list, SQL_BATCH_SIZE):
         if dialect_name == "sqlite":
             stmt = sqlite_insert(table).values(batch).on_conflict_do_nothing(index_elements=list(conflict_cols))
             session.execute(stmt)

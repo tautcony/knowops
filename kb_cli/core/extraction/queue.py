@@ -27,7 +27,7 @@ from kb_cli.core.extraction.state import (
     is_extraction_current_for_profile,
 )
 from kb_cli.core.envelope import EXIT_ERROR, EXIT_MERGE_CONFLICT, KBError
-from kb_cli.core.models.jobs import ExtractionJob, IdempotencyKey, JobEvent, WorkerHeartbeat
+from kb_cli.core.models.jobs import ExtractionJob, IdempotencyKey, JobEvent, SyncChunkJob, WorkerHeartbeat
 from kb_cli.core.redact import redact_text
 
 ACTIVE_JOB_STATUSES = ("queued", "running", "pending_merge")
@@ -1240,6 +1240,12 @@ def get_worker_groups_snapshot(session: Session, stale_after_sec: int = 45) -> d
         st_s = str(st)
         if st_s in queue_counts:
             queue_counts[st_s] = int(cnt)
+    for st, cnt in session.execute(
+        select(SyncChunkJob.status, func.count()).group_by(SyncChunkJob.status)
+    ).all():
+        st_s = str(st)
+        if st_s in queue_counts:
+            queue_counts[st_s] += int(cnt)
 
     running_by_job_id: dict[str, dict[str, Any]] = {}
     for row in session.execute(
@@ -1256,6 +1262,20 @@ def get_worker_groups_snapshot(session: Session, stale_after_sec: int = 45) -> d
     ).mappings().all():
         item = dict(row)
         running_by_job_id[str(item["job_id"])] = item
+    for row in session.execute(
+        select(
+            SyncChunkJob.chunk_id,
+            SyncChunkJob.chunk_index,
+            SyncChunkJob.total_chunks,
+        ).where(SyncChunkJob.status == "running")
+    ).mappings().all():
+        cid = str(row["chunk_id"])
+        running_by_job_id[cid] = {
+            "job_id": cid,
+            "doc_id": None,
+            "profile_id": None,
+            "phase": "index" if cid.startswith("syncidx_") else f"sync {int(row['chunk_index'])}/{int(row['total_chunks'])}",
+        }
 
     hb_rows = session.execute(
         select(
@@ -1310,6 +1330,8 @@ def get_worker_groups_snapshot(session: Session, stale_after_sec: int = 45) -> d
             effective_status = "stopped" if (raw_status == "stopped" or local_pid_dead) else "stale"
         elif running_job:
             effective_status = "active"
+        elif raw_status == "active" and not active_job_id:
+            effective_status = "idle"
 
         if is_online:
             online_workers_total += 1

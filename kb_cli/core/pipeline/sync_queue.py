@@ -319,6 +319,37 @@ def append_sync_event(
         session.close()
 
 
+def supersede_stale_sync_chunks(
+    root: Path,
+    *,
+    source_id: str | None = None,
+    exclude_sync_job_id: str | None = None,
+) -> int:
+    """Mark leftover queued/running sync chunks from previous interrupted runs as superseded."""
+    session = open_jobs_db(root)
+    now = utc_now_iso()
+    try:
+        with session.begin():
+            conds = [SyncChunkJob.status.in_(["queued", "running"])]
+            if source_id is not None:
+                conds.append(SyncChunkJob.source_id == source_id)
+            if exclude_sync_job_id is not None:
+                conds.append(SyncChunkJob.sync_job_id != exclude_sync_job_id)
+            res = session.execute(
+                update(SyncChunkJob)
+                .where(*conds)
+                .values(
+                    status="superseded",
+                    finished_at=now,
+                    lease_token=None,
+                    lease_expires_at=None,
+                )
+            )
+            return int(res.rowcount or 0)
+    finally:
+        session.close()
+
+
 def enqueue_sync_chunks(
     root: Path,
     *,
@@ -373,6 +404,60 @@ def enqueue_sync_chunks(
     finally:
         session.close()
     return chunk_ids
+
+
+def enqueue_sync_index_job(
+    root: Path,
+    *,
+    sync_job_id: str,
+    source_id: str | None = None,
+) -> str:
+    """Enqueue a single index/AST job into sync_chunk_jobs so a worker executes run_index."""
+    session = open_jobs_db(root)
+    now = utc_now_iso()
+    cid = f"syncidx_{uuid.uuid4().hex[:10]}"
+    try:
+        with session.begin():
+            existing = session.execute(
+                select(SyncChunkJob.chunk_id).where(
+                    SyncChunkJob.sync_job_id == sync_job_id,
+                    SyncChunkJob.chunk_id.like("syncidx_%"),
+                )
+            ).scalar_one_or_none()
+            if existing:
+                return str(existing)
+            session.add(
+                SyncChunkJob(
+                    chunk_id=cid,
+                    sync_job_id=sync_job_id,
+                    source_id=source_id,
+                    chunk_index=0,
+                    total_chunks=1,
+                    source_keys_json='["__index__"]',
+                    status="queued",
+                    created_at=now,
+                )
+            )
+    finally:
+        session.close()
+    return cid
+
+
+def get_sync_chunk_status(root: Path, chunk_id: str) -> dict[str, Any] | None:
+    """Return status and parsed result for a single sync chunk/index job."""
+    session = open_jobs_db(root)
+    try:
+        r = session.execute(select(SyncChunkJob).where(SyncChunkJob.chunk_id == chunk_id)).scalar_one_or_none()
+        if r is None:
+            return None
+        return {
+            "chunk_id": r.chunk_id,
+            "status": r.status,
+            "error_message": r.error_message,
+            "result": json.loads(r.result_json or "{}"),
+        }
+    finally:
+        session.close()
 
 
 def claim_next_sync_chunk(
@@ -434,6 +519,33 @@ def claim_next_sync_chunk(
                 "source_keys": json.loads(row.source_keys_json),
             }
             return out
+    finally:
+        session.close()
+
+
+def renew_sync_chunk_lease(
+    root: Path,
+    *,
+    chunk_id: str,
+    lease_token: str,
+    lease_sec: int = 300,
+) -> None:
+    """Extend lease_expires_at for an actively executing sync chunk."""
+    session = open_jobs_db(root)
+    lease_expires = (
+        datetime.now(timezone.utc) + timedelta(seconds=max(60, lease_sec))
+    ).isoformat().replace("+00:00", "Z")
+    try:
+        with session.begin():
+            session.execute(
+                update(SyncChunkJob)
+                .where(
+                    SyncChunkJob.chunk_id == chunk_id,
+                    SyncChunkJob.lease_token == lease_token,
+                    SyncChunkJob.status == "running",
+                )
+                .values(lease_expires_at=lease_expires)
+            )
     finally:
         session.close()
 

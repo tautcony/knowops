@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -76,6 +77,7 @@ def load_config(root: Path) -> dict[str, Any]:
     web_cfg.setdefault("port", 8765)
     pipeline_cfg = data.setdefault("pipeline", {})
     pipeline_cfg.setdefault("chunk_size", 50)
+    pipeline_cfg.setdefault("index_workers", 4)
     db_cfg = data.setdefault("database", {})
     if isinstance(db_cfg, dict):
         db_cfg.setdefault("index_url", None)
@@ -120,6 +122,23 @@ def resolve_jobs_db_url(root: Path) -> str:
 
 
 _REQUIRED_TAG_SECTIONS = ("tag_taxonomy", "tag_aliases", "tag_presets")
+_YAML_CACHE_LOCK = threading.Lock()
+_YAML_CACHE: dict[Path, tuple[int, int, str]] = {}
+
+
+def _load_yaml_dict_cached(path: Path) -> dict[str, Any]:
+    st = path.stat()
+    key = (st.st_mtime_ns, st.st_size)
+    with _YAML_CACHE_LOCK:
+        cached = _YAML_CACHE.get(path)
+        if cached is not None and cached[0] == key[0] and cached[1] == key[1]:
+            return json.loads(cached[2])
+    parsed = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    data = parsed if isinstance(parsed, dict) else {}
+    encoded = json.dumps(data, ensure_ascii=False)
+    with _YAML_CACHE_LOCK:
+        _YAML_CACHE[path] = (key[0], key[1], encoded)
+    return json.loads(encoded)
 
 
 def load_taxonomy(root: Path) -> dict[str, Any]:
@@ -127,9 +146,8 @@ def load_taxonomy(root: Path) -> dict[str, Any]:
     bundled_path = _resources_dir() / "contracts" / "taxonomy.yaml"
     rule_path = root / "rules" / "taxonomy.yaml"
     if not rule_path.is_file():
-        return yaml.safe_load(bundled_path.read_text(encoding="utf-8")) or {}
-    workspace = yaml.safe_load(rule_path.read_text(encoding="utf-8")) or {}
-    return workspace if isinstance(workspace, dict) else {}
+        return _load_yaml_dict_cached(bundled_path)
+    return _load_yaml_dict_cached(rule_path)
 
 
 def validate_workspace_config(root: Path) -> list[str]:

@@ -342,7 +342,8 @@ def apply_meta_items(
         prepared.append((sdir, ddir, new_meta, md_text, locked_meta))
 
     if validate:
-        strip_deprecated_meta_fields(root)
+        if doc_ids is None and doc_id is None:
+            strip_deprecated_meta_fields(root)
         result["validation"] = validate_docs(
             root,
             doc_id=doc_id,
@@ -350,6 +351,8 @@ def apply_meta_items(
             candidates={ddir.name: (meta, md) for _, ddir, meta, md, _ in prepared},
         )
 
+    pending_replace: list[tuple[Path, Path, Path, Path, Path, Path]] = []
+    committed_ids: set[str] = set()
     for sdir, ddir, new_meta, md_text, locked_meta in prepared:
         did = ddir.name
         ddir.mkdir(parents=True, exist_ok=True)
@@ -368,20 +371,24 @@ def apply_meta_items(
         md_tmp = ddir / "doc.md.tmp"
         meta_tmp.write_text(json.dumps(new_meta, ensure_ascii=False, indent=2), encoding="utf-8")
         md_tmp.write_text(md_text, encoding="utf-8")
+        pending_replace.append((sdir, ddir, meta_tmp, meta_path, md_tmp, md_path))
+        committed_ids.add(did)
 
-        if mark_committing:
-            now = utc_now_iso()
-            for src_state in state["sources"].values():
-                for frec in (src_state.get("files") or {}).values():
-                    for urec in (frec.get("units") or {}).values():
-                        if urec.get("doc_id") == did:
-                            urec["status"] = "committing"
-                            urec["updated_at"] = now
-                    if frec.get("doc_id") == did:
-                        frec["status"] = "committing"
-                        frec["updated_at"] = now
-            save_sync_state(root, state)
+    if mark_committing and committed_ids:
+        now = utc_now_iso()
+        for src_state in state["sources"].values():
+            for frec in (src_state.get("files") or {}).values():
+                for urec in (frec.get("units") or {}).values():
+                    if urec.get("doc_id") in committed_ids:
+                        urec["status"] = "committing"
+                        urec["updated_at"] = now
+                if frec.get("doc_id") in committed_ids:
+                    frec["status"] = "committing"
+                    frec["updated_at"] = now
+        save_sync_state(root, state)
 
+    for sdir, ddir, meta_tmp, meta_path, md_tmp, md_path in pending_replace:
+        did = ddir.name
         os.replace(meta_tmp, meta_path)
         os.replace(md_tmp, md_path)
 

@@ -29,7 +29,7 @@ from kb_cli.core.extraction.queue import (
     upsert_job_event,
     upsert_worker_heartbeat,
 )
-from kb_cli.core.pipeline.sync_queue import claim_next_sync_chunk, finish_sync_chunk
+from kb_cli.core.pipeline.sync_queue import claim_next_sync_chunk, finish_sync_chunk, renew_sync_chunk_lease
 from kb_cli.core.extraction.publication import apply_validated_candidate, recover_published_extraction
 from kb_cli.core.extraction.references import LeaseLostError, prepare_job_references
 from kb_cli.core.extraction.validator import assert_valid_candidate, load_snapshot_inputs
@@ -519,17 +519,44 @@ def process_one_sync_chunk(
         while not stop_beat.wait(10.0):
             try:
                 upsert_worker_heartbeat(root, worker_id, status="active", active_job_id=chunk_id)
+                renew_sync_chunk_lease(
+                    root,
+                    chunk_id=chunk_id,
+                    lease_token=lease_token,
+                    lease_sec=max(60, lease_sec),
+                )
             except Exception:
                 return
 
     beat_thread = threading.Thread(target=_beat, name=f"kb-hb-{chunk_id}", daemon=True)
     beat_thread.start()
+    is_index_job = chunk_id.startswith("syncidx_") or chunk["source_keys"] == ["__index__"]
     if log_fn is not None:
-        log_fn(
-            f"[{worker_id}] Claimed sync chunk {chunk_id} "
-            f"({chunk['chunk_index']}/{chunk['total_chunks']}, {len(chunk['source_keys'])} file(s))"
-        )
+        if is_index_job:
+            log_fn(f"[{worker_id}] Claimed index job {chunk_id}")
+        else:
+            log_fn(
+                f"[{worker_id}] Claimed sync chunk {chunk_id} "
+                f"({chunk['chunk_index']}/{chunk['total_chunks']}, {len(chunk['source_keys'])} file(s))"
+            )
     try:
+        if is_index_job:
+            from kb_cli.core.lock import workspace_lock
+            from kb_cli.core.search.index import run_index
+
+            with workspace_lock(root, exclusive=True):
+                idx_rep = run_index(root, rebuild=False)
+            p_cnt = int(idx_rep.get("indexed_docs") or 0)
+            finish_sync_chunk(
+                root,
+                chunk_id=chunk_id,
+                lease_token=lease_token,
+                ok=True,
+                processed_count=p_cnt,
+                failed_count=0,
+                result=idx_rep,
+            )
+            return {"job_id": chunk_id, "status": "succeeded", "processed_count": p_cnt, "failed_count": 0}
         res = process_sync_chunk(
             root,
             source_id=chunk.get("source_id"),
@@ -575,6 +602,7 @@ def process_one_sync_chunk(
         return {"job_id": chunk_id, "status": "failed", "error_code": "SYNC_CHUNK_ERROR", "error": err_msg}
     finally:
         stop_beat.set()
+        beat_thread.join(timeout=1.0)
 
 
 def run_worker(
@@ -635,37 +663,32 @@ def run_worker(
         if time.monotonic() - last_heartbeat_at >= heartbeat_interval:
             _heartbeat("idle")
 
+    drain_event = stop_event if stop_event is not None else threading.Event()
+
     def _idle_wait(seconds: float) -> None:
         deadline = time.monotonic() + max(0.0, seconds)
         while True:
-            if stop_event is not None and stop_event.is_set():
+            if drain_event.is_set():
                 return
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return
-            wait_sec = min(remaining, heartbeat_interval)
             if stop_event is not None:
-                if stop_event.wait(wait_sec):
+                wait_sec = min(remaining, heartbeat_interval)
+                if drain_event.wait(wait_sec):
                     return
             else:
+                wait_sec = min(remaining, heartbeat_interval, 0.25)
                 time.sleep(wait_sec)
             _heartbeat_if_due()
 
     if log_fn is not None:
         log_fn(f"[{wid}] Started (workspace={root}, poll_interval={poll_interval}s, lease_sec={lease_sec}s)")
 
-    previous_handlers = {}
-    if threading.current_thread() is threading.main_thread():
-        def _on_sigterm(_signum: int, _frame: Any) -> None:
-            raise KeyboardInterrupt
-        stop_signals = [signal.SIGTERM]
-        if os.name == "nt":
-            stop_signals.append(signal.SIGBREAK)
-        for stop_signal in stop_signals:
-            previous_handlers[stop_signal] = signal.signal(stop_signal, _on_sigterm)
+    previous_handlers = _install_worker_signal_handlers(drain_event, wid, log_fn)
 
     try:
-        while stop_event is None or not stop_event.is_set():
+        while not drain_event.is_set():
             sync_res = process_one_sync_chunk(root, worker_id=wid, lease_sec=lease_sec, log_fn=log_fn)
             if sync_res is not None:
                 processed.append(sync_res)
@@ -682,7 +705,7 @@ def run_worker(
                     break
                 continue
 
-            if stop_event is not None and stop_event.is_set():
+            if drain_event.is_set():
                 break
 
             res = process_one_job(root, worker_id=wid, lease_sec=lease_sec, pi_bin=pi_bin, log_fn=log_fn)
@@ -710,13 +733,47 @@ def run_worker(
         if log_fn is not None:
             log_fn(f"[{wid}] Interrupted, shutting down...")
     finally:
-        for stop_signal, handler in previous_handlers.items():
-            signal.signal(stop_signal, handler)
+        _restore_signal_handlers(previous_handlers)
         upsert_worker_heartbeat(root, wid, status="stopped", meta=_meta())
         if log_fn is not None:
             log_fn(f"[{wid}] Stopped (processed {len(processed)} job(s))")
 
     return {"worker_id": wid, "processed_count": len(processed), "results": processed}
+
+
+def _install_worker_signal_handlers(
+    drain_event: threading.Event,
+    wid: str,
+    log_fn: Callable[[str], None] | None,
+) -> dict[int, Any]:
+    """Install SIGTERM (immediate) and SIGUSR1/SIGBREAK (graceful drain) handlers."""
+    previous_handlers: dict[int, Any] = {}
+    if threading.current_thread() is not threading.main_thread():
+        return previous_handlers
+
+    def _on_sigterm(_signum: int, _frame: Any) -> None:
+        raise KeyboardInterrupt
+
+    def _on_drain(_signum: int, _frame: Any) -> None:
+        if not drain_event.is_set():
+            drain_event.set()
+            if log_fn is not None:
+                log_fn(f"[{wid}] Graceful shutdown requested, finishing current job...")
+            return
+        if os.name == "nt":
+            raise KeyboardInterrupt
+
+    previous_handlers[signal.SIGTERM] = signal.signal(signal.SIGTERM, _on_sigterm)
+    if os.name == "nt" and hasattr(signal, "SIGBREAK"):
+        previous_handlers[signal.SIGBREAK] = signal.signal(signal.SIGBREAK, _on_drain)
+    if hasattr(signal, "SIGUSR1"):
+        previous_handlers[signal.SIGUSR1] = signal.signal(signal.SIGUSR1, _on_drain)
+    return previous_handlers
+
+
+def _restore_signal_handlers(previous_handlers: dict[int, Any]) -> None:
+    for stop_signal, handler in previous_handlers.items():
+        signal.signal(stop_signal, handler)
 
 
 def normalize_server_url(raw: str) -> str:
@@ -814,8 +871,11 @@ def run_remote_worker(
         if log_fn is not None:
             log_fn(f"[{wid}] Started remote worker (server={base_url}, poll_interval={poll_interval}s)")
 
+        drain_event = threading.Event()
+        previous_handlers = _install_worker_signal_handlers(drain_event, wid, log_fn)
+
         try:
-            while True:
+            while not drain_event.is_set():
                 claim_resp = client.post(
                     "/api/extraction/workers/claim",
                     json={"worker_id": wid, "lease_sec": lease_sec},
@@ -827,7 +887,7 @@ def run_remote_worker(
                     _post_hb("idle")
                     if once:
                         break
-                    time.sleep(poll_interval)
+                    drain_event.wait(poll_interval)
                     continue
 
                 job_id = str(job["job_id"])
@@ -990,6 +1050,7 @@ def run_remote_worker(
             if log_fn is not None:
                 log_fn(f"[{wid}] Interrupted, shutting down...")
         finally:
+            _restore_signal_handlers(previous_handlers)
             _post_hb("stopped")
             if log_fn is not None:
                 log_fn(f"[{wid}] Stopped (processed {len(processed)} job(s))")
