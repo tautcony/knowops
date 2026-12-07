@@ -130,7 +130,7 @@ def test_mcp_tools_match_cli_over_stdio(workspace: Path) -> None:
         ("kb_expand", {"doc_id": doc_id, "direction": "in"}, ["expand", doc_id, "--direction", "in"], 0),
         ("kb_expand", {"doc_id": doc_id, "direction": "out"}, ["expand", doc_id, "--direction", "out"], 0),
         ("kb_expand", {"doc_id": doc_id, "direction": "out", "include_rejected": True}, ["expand", doc_id, "--direction", "out", "--include-rejected"], 0),
-        ("kb_codegraph", {"query": "probe", "lang": "python"}, ["codegraph", "probe", "--lang", "python"], 0),
+        ("kb_ast", {"query": "probe", "lang": "python"}, ["ast", "probe", "--lang", "python"], 0),
         ("kb_tags_list", {}, ["tags", "list"], 0),
         ("kb_tags_facets", {}, ["tags", "facets"], 0),
         ("kb_source_status", {"source_id": "fixtures"}, ["source", "status", "--source", "fixtures"], 0),

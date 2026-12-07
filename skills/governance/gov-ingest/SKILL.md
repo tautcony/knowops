@@ -1,10 +1,10 @@
 ---
 name: gov-ingest
-description: Parse whitelisted plain-text files with pre-persistence redaction and CodeGraph symbol/edge extraction using kb-cli ingest.
+description: Parse whitelisted plain-text files with pre-persistence redaction and AST symbol/edge extraction using kb-cli ingest.
 allowed-tools: Bash(kb-cli:*)
 ---
 
-# gov-ingest: 分类路由解析、入库前脱敏与 CodeGraph 提取
+# gov-ingest: 分类路由解析、入库前脱敏与 AST 提取
 
 将 `kb/sources/sync-state.json` 中的待处理文件（或指定文档/路径）按知识分类路由解析、执行入库前敏感信息脱敏，并写入 `kb/sources/staging/<doc_id>/ingested.json`。
 
@@ -22,10 +22,10 @@ kb-cli ingest --doc <doc_id> --json
 kb-cli ingest --path <file_path> --json
 ```
 
-## 格式路由与 CodeGraph 分发规则
+## 格式路由与 AST 分发规则
 
 1. **M0 纯文本白名单**：仅支持 `.md`、`.txt`、`.java`、`.sql`、`.sh`、`.yaml`、`.yml`、`.json`、`.properties`、`.xml`、`.csv`、`.log`；其余扩展名标记为 `UNSUPPORTED_FORMAT` / `unsupported`。
-2. **CodeGraph 自动分发**（`category == "code"` 且 `rules/taxonomy.yaml` 中 `codegraph_enabled: true`）：
+2. **AST 自动分发**（`category == "code"` 且 `rules/taxonomy.yaml` 中 `ast_enabled: true`）：
    - `scenario == "java"` -> `code_java`（Tree-sitter Java AST）
    - `scenario == "sql"` -> `code_sql`（sqlglot SQL 解析）
    - `scenario == "shell"` -> `code_shell`（Shell 脚本与配置/调用提取）

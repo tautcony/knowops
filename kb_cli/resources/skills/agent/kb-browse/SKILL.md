@@ -10,7 +10,7 @@ allowed-tools: Bash(kb-cli:*)
 
 ## 只读权限边界
 
-- **仅允许只读命令**：`browse`、`search`、`graph`、`codegraph`、`fetch`、`expand`、`tags list`、`tags facets`、`source status`。
+- **仅允许只读命令**：`browse`、`search`、`graph`、`ast`、`fetch`、`expand`、`tags list`、`tags facets`、`source status`。
 - **严禁**：读取 `kb/sources/archive/`，或调用任何写入命令（`sync`、`ingest`、`normalize`、`meta`、`index`、`merge`、`review`、`update`、`init`、`source add`、`tags retag`、`pipeline run`）。
 
 ## 命令示例

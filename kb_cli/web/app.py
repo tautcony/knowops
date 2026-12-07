@@ -49,7 +49,7 @@ def _status_for_kb_error(exc: KBError) -> int:
         return 409
     if code == "REVISION_REQUIRED":
         return 422
-    if code in ("INDEX_NOT_READY", "CODEGRAPH_NOT_READY", "NO_PROPOSED_CHANGES", "INVALID_ARGUMENTS", "INVALID_STATUS", "INVALID_MODE", "PLAINTEXT_SECRET_FORBIDDEN"):
+    if code in ("INDEX_NOT_READY", "AST_NOT_READY", "NO_PROPOSED_CHANGES", "INVALID_ARGUMENTS", "INVALID_STATUS", "INVALID_MODE", "PLAINTEXT_SECRET_FORBIDDEN"):
         return 400
     return 400
 

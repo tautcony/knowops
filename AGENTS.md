@@ -24,7 +24,7 @@
 uv sync --extra dev
 uv run pytest -q
 uv run pytest tests/test_web_*.py -q             # 只跑 Web 相关
-uv run pytest -q -k "codegraph"                  # 按名称过滤
+uv run pytest -q -k "ast"                  # 按名称过滤
 
 # CLI
 uv run kb-cli --help
@@ -57,7 +57,7 @@ uv build
 | `kb_cli/core/tags.py` | 命名空间标签校验/归一化、视角预设、分面统计、`retag_docs` | 标签修改需同步 `taxonomy.yaml` 契约 |
 | `kb_cli/core/redact.py` | 确定性脱敏 | 脱敏必须在落盘/送模型之前 |
 | `kb_cli/core/pipeline/` | 治理各阶段：`sync` `ingest` `normalize` `meta` `validate` `update` `merge_review` `sources` | `runner.py` 是唯一编排入口 |
-| `kb_cli/core/search/` | `index.py`（建索引）、`query.py`（browse/search/fetch/expand）、`codegraph.py` | 索引不存正文，检索落盘读原文 |
+| `kb_cli/core/search/` | `index.py`（建索引）、`query.py`（browse/search/fetch/expand）、`ast.py` | 索引不存正文，检索落盘读原文 |
 | `kb_cli/core/extraction/` | 任务队列、worker、ACP/Pi 适配器、结果校验、状态计算 | 队列语义改动要同步 `doc/06` |
 | `kb_cli/parsers/` | `BaseParser` + 注册表 + 各语言/文档解析器 | 注册集中在 `parsers/__init__.py` |
 | `kb_cli/web/app.py` | FastAPI 工厂、`KBError → HTTP` 映射、SPA fallback | 新 router 在这里挂载 |
@@ -80,7 +80,7 @@ uv build
 2. **索引是派生数据**：`kb/index/` 随时可由 `kb/docs/` 重建（`index --rebuild`）。
    不要把它当状态真源，也不要手写 SQL 修补；改结构走迁移或 `--rebuild`。
 3. **四份持久状态别混**：
-   - `kb/index/index.sqlite`：派生查询索引，可由 `kb/docs/`、CodeGraph 数据与 `kb/edge-reviews.json` 重建；含 `generation_id` + `rebuild_state`，不可当作关系历史真源。
+   - `kb/index/index.sqlite`：派生查询索引，可由 `kb/docs/`、AST 数据与 `kb/edge-reviews.json` 重建；含 `generation_id` + `rebuild_state`，不可当作关系历史真源。
    - `.kb-cli/jobs.sqlite`：提炼任务，**不可丢**；快照与候选在 `.kb-cli/extract/<job_id>/`。
    - `kb/sources/sync-state.json`：同步水位与待处理/失败项。
    - `kb/edge-reviews.json`：关系的人工审阅/驳回决定，**入 Git、不可丢、不可由 `kb/docs` 重建**。旧版 `.kb-cli/edge-reviews.json` 在首次索引或写入时迁移；canonical 文件损坏时写入口拒绝写入，备份在 `.kb-cli/edge-reviews.corrupt.json`。
@@ -89,7 +89,7 @@ uv build
 4. **机器不改人工**：`curated` 区与 `lock_human_edits` 是硬约束；人工锁开启时机器只写
    `doc.md.proposed` / `doc.meta.proposed.json`，绝不直接覆盖正文。
 5. **错误必须是 `KBError(code=..., exit_code=...)`**：`code` 供 Agent 分支判断（如
-   `INDEX_NOT_READY`、`REVISION_MISMATCH`、`CODEGRAPH_NOT_READY`），不要用裸 `Exception`
+   `INDEX_NOT_READY`、`REVISION_MISMATCH`、`AST_NOT_READY`），不要用裸 `Exception`
    或随意字符串。CLI 层负责把它转成信封与退出码。
 6. **只读查询必须带 `degraded_sources`**：让调用方能区分「没有匹配」和「数据源坏了」。
 7. **写接口必须校验 `expected_revision`**：CLI 的 `fetch --revision`、Web 的
@@ -115,7 +115,7 @@ uv build
 2. 在 `kb_cli/parsers/__init__.py:ensure_builtin_parsers_registered()` 注册，名字要与
    `taxonomy.yaml` 的 `parser:` 字段一致。
 3. 在 `taxonomy.yaml` 的 `scenarios.<scenario>.parsers[].formats` 增加扩展名路由。
-4. 若要抽 CodeGraph，填充 `ParsedUnit.symbols` / `edges`，并确保 `codegraph_enabled: true`。
+4. 若要抽 AST，填充 `ParsedUnit.symbols` / `edges`，并确保 `ast_enabled: true`。
 5. 解析器内部**不要自己脱敏**（适配器/入库层已做），但也不要把未脱敏内容写进 `extra`。
 
 ### 5.3 改 `meta.schema.json` / 索引结构
@@ -164,7 +164,7 @@ uv build
 ## 7. 测试策略
 
 - 全部测试在 `tests/`，覆盖：端到端主链路（`test_e2e_pipeline.py`）、初始化与数据源、
-  同步与治理、校验/索引/CodeGraph、富文档解析、Web UI 与提炼队列、技能结构校验、排障评测。
+  同步与治理、校验/索引/AST、富文档解析、Web UI 与提炼队列、技能结构校验、排障评测。
 - 大多数用例是**端到端**的：用 `tmp_path` 建临时工作区、造本地 git 仓库、跑真实 SQLite 与文件系统。
   新增测试请沿用这个模式，**不要把仓库根目录的 `kb/` 当测试夹具**。
 - 需要 git 的用例会 `git init` 临时仓库；若在无 git 的环境跑，相关用例会失败，这是预期。
@@ -201,7 +201,7 @@ npm --prefix web run build                # 仅在改了 web/ 时
 - Web 默认只绑 `127.0.0.1`（回环模式不校验令牌）；绑定非 loopback 时必须提供 `--token` /
   `KB_CLI_WEB_TOKEN`，除 `/api/health` 外的 `/api` 请求校验 `X-KB-Token` 或 Bearer。
   不要放宽为无令牌监听、CORS 通配或多用户权限，除非先改安全设计。
-- 只读技能只允许 `browse` / `search` / `codegraph` / `fetch` / `expand` / `tags list` / `tags facets` / `source status`。
+- 只读技能只允许 `browse` / `search` / `ast` / `fetch` / `expand` / `tags list` / `tags facets` / `source status`。
   不要在技能里教 Agent 调写命令（如 `tags retag`）或读归档目录。
 
 ---

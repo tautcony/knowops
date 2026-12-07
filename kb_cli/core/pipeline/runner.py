@@ -297,7 +297,7 @@ def run_pipeline(
         if failed_count and not (meta_rep["updated"] or meta_rep["proposed"] or deprecated):
             raise KBError(code="INGEST_FAILED", message=f"{failed_count} input file(s) failed to parse.", details=result)
 
-        _emit("index", 92, "开始更新检索索引与 CodeGraph...", None)
+        _emit("index", 92, "开始更新检索索引与 AST...", None)
         result["index"] = run_index(root, rebuild=False)
         _emit("index", 100, "索引与目录更新完成", result["index"])
 

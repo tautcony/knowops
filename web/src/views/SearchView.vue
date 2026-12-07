@@ -183,7 +183,7 @@
             </div>
           </n-tab-pane>
 
-          <n-tab-pane name="expand" tab="关联与 CodeGraph" style="flex: 1; min-height: 0; overflow-y: auto">
+          <n-tab-pane name="expand" tab="关联与 AST" style="flex: 1; min-height: 0; overflow-y: auto">
             <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px">
               <span style="font-size: 12px; color: #555">扩散深度：</span>
               <n-radio-group v-model:value="expandDepth" size="small" @update:value="loadExpand">
@@ -257,13 +257,13 @@
               </div>
             </div>
 
-            <div v-if="codegraphData && ((codegraphData.symbols || []).length || (codegraphData.edges || []).length)">
+            <div v-if="astData && ((astData.symbols || []).length || (astData.edges || []).length)">
               <div style="font-weight: 600; font-size: 13px; margin-bottom: 6px">
-                CodeGraph 符号（{{ (codegraphData.symbols || []).length }}）与调用边（{{ (codegraphData.edges || []).length }}）
+                AST 符号（{{ (astData.symbols || []).length }}）与调用边（{{ (astData.edges || []).length }}）
               </div>
               <div style="display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px">
                 <n-tag
-                  v-for="sym in (codegraphData.symbols || []).slice(0, 30)"
+                  v-for="sym in (astData.symbols || []).slice(0, 30)"
                   :key="sym.symbol_id"
                   size="small"
                   :bordered="false"
@@ -337,7 +337,7 @@ const expandDepth = ref<1 | 2>(1)
 const expandDirection = ref<'both' | 'out' | 'in'>('both')
 const expandData = ref<any>(null)
 const expandError = ref('')
-const codegraphData = ref<any>(null)
+const astData = ref<any>(null)
 
 const numberedLines = computed(() => {
   const content = String(fetchData.value?.content ?? '')
@@ -382,7 +382,7 @@ async function runSearch() {
       activeHitKey.value = ''
       fetchData.value = null
       expandData.value = null
-      codegraphData.value = null
+      astData.value = null
       trail.value = []
     }
   } finally {
@@ -400,7 +400,7 @@ async function selectHit(hit: any) {
   fetchFile.value = 'doc.md'
   fetchLines.value = lineRange
   trail.value = [{ docId, label: hit.title || docId, lines: lineRange }]
-  await Promise.all([loadFetch(), loadExpand(), loadCodegraph()])
+  await Promise.all([loadFetch(), loadExpand(), loadAst()])
 }
 
 async function loadFetch() {
@@ -440,12 +440,12 @@ async function loadExpand() {
   }
 }
 
-async function loadCodegraph() {
+async function loadAst() {
   if (!activeDocId.value) return
   try {
-    codegraphData.value = await apiFetch(`/api/docs/${encodeURIComponent(activeDocId.value)}/codegraph`)
+    astData.value = await apiFetch(`/api/docs/${encodeURIComponent(activeDocId.value)}/ast`)
   } catch {
-    codegraphData.value = null
+    astData.value = null
   }
 }
 
@@ -456,7 +456,7 @@ async function followRelation(rel: any) {
   fetchLines.value = ''
   detailTab.value = 'fetch'
   trail.value = [...trail.value, { docId, label: rel.title || docId, lines: '' }]
-  await Promise.all([loadFetch(), loadExpand(), loadCodegraph()])
+  await Promise.all([loadFetch(), loadExpand(), loadAst()])
 }
 
 async function jumpTrail(idx: number) {
@@ -466,7 +466,7 @@ async function jumpTrail(idx: number) {
   activeDocId.value = hop.docId
   fetchFile.value = 'doc.md'
   fetchLines.value = hop.lines
-  await Promise.all([loadFetch(), loadExpand(), loadCodegraph()])
+  await Promise.all([loadFetch(), loadExpand(), loadAst()])
 }
 
 async function jumpToRawLines(start: number, end: number) {

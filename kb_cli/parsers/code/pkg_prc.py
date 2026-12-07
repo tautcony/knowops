@@ -1,4 +1,4 @@
-"""PL/SQL Package/Procedure/Function parser (Oracle PKG/PRC) for CodeGraph."""
+"""PL/SQL Package/Procedure/Function parser (Oracle PKG/PRC) for AST."""
 
 from __future__ import annotations
 

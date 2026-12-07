@@ -1,4 +1,4 @@
-"""Structured CodeGraph query engine (symbol, callers, callees, refs, tables, config)."""
+"""Structured AST query engine (symbol, callers, callees, refs, tables, config)."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from kb_cli.core.search.knowledge_graph import require_graph_projection_ready
 from kb_cli.core.search.query import _open_readonly_db
 
 
-def query_codegraph(
+def query_ast(
     root: Path,
     *,
     query: str,
@@ -39,8 +39,8 @@ def query_codegraph(
         sym_total = int(session.execute(select(func.count()).select_from(CodeSymbol)).scalar_one())
         if sym_total == 0:
             raise KBError(
-                code="CODEGRAPH_NOT_READY",
-                message="CodeGraph has no indexed symbols yet. Sync and index a code repository first.",
+                code="AST_NOT_READY",
+                message="AST has no indexed symbols yet. Sync and index a code repository first.",
                 exit_code=EXIT_ERROR,
             )
 
@@ -270,8 +270,8 @@ def query_codegraph(
         session.close()
 
 
-def get_doc_codegraph(root: Path, doc_id: str) -> tuple[dict[str, Any], int | None]:
-    """Return all CodeGraph symbols, outgoing edges, and incoming caller/ref edges for a doc_id."""
+def get_doc_ast(root: Path, doc_id: str) -> tuple[dict[str, Any], int | None]:
+    """Return all AST symbols, outgoing edges, and incoming caller/ref edges for a doc_id."""
     session, gen_id = _open_readonly_db(root)
     try:
         require_graph_projection_ready(session)

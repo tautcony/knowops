@@ -1,4 +1,4 @@
-"""JavaScript / TypeScript / Vue script parser for CodeGraph symbols, inheritance, calls, and config."""
+"""JavaScript / TypeScript / Vue script parser for AST symbols, inheritance, calls, and config."""
 
 from __future__ import annotations
 

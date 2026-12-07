@@ -1,4 +1,4 @@
-"""Generic fallback code parser for CodeGraph symbol, import, call, and config extraction."""
+"""Generic fallback code parser for AST symbol, import, call, and config extraction."""
 
 from __future__ import annotations
 

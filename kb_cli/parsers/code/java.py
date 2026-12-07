@@ -1,4 +1,4 @@
-"""Java AST parser using tree-sitter-java for CodeGraph extraction."""
+"""Java AST parser using tree-sitter-java for AST extraction."""
 
 from __future__ import annotations
 

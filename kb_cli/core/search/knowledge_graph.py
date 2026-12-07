@@ -323,14 +323,14 @@ def _extract_markdown_evidence(
             )
 
 
-def _extract_codegraph_evidence(
+def _extract_ast_evidence(
     session: Session,
     nodes: dict[str, dict[str, Any]],
     add_node: Any,
     add_evidence: Any,
     unresolved: list[dict[str, Any]],
 ) -> None:
-    """Extract CodeGraph symbol declarations, call edges, and table read/write edges."""
+    """Extract AST symbol declarations, call edges, and table read/write edges."""
     for row in session.execute(
         select(
             CodeSymbol.symbol_id,
@@ -373,7 +373,7 @@ def _extract_codegraph_evidence(
                 sid,
                 evidence_id=_stable_id("ev", "declares", str(row["symbol_id"]), str(row["commit_sha"])),
                 detail={
-                    "origin": "codegraph",
+                    "origin": "ast",
                     "producer": "symbol-parser",
                     "source_revision": str(row["commit_sha"]),
                     "locator": {"file_path": row["file_path"], "start_line": row["start_line"], "end_line": row["end_line"]},
@@ -418,7 +418,7 @@ def _extract_codegraph_evidence(
             target_node,
             evidence_id=_stable_id(
                 "ev",
-                "codegraph",
+                "ast",
                 str(row["source_symbol_id"]),
                 str(row["edge_type"]),
                 str(row["target_name"]),
@@ -428,7 +428,7 @@ def _extract_codegraph_evidence(
                 str(row["col_no"]),
             ),
             detail={
-                "origin": "codegraph",
+                "origin": "ast",
                 "producer": "symbol-edge-parser",
                 "source_revision": str(row["commit_sha"]),
                 "locator": {
@@ -518,7 +518,7 @@ def _extract_inferred_evidence(
     limit_per_doc: int = 15,
 ) -> None:
     """Project derived doc <-> code symbol-mention and shared-entity edges as origin='inferred'."""
-    from kb_cli.core.search.codegraph import (
+    from kb_cli.core.search.code_ast import (
         _collect_code_to_doc_matches,
         _collect_doc_to_code_matches,
         _collect_shared_entity_matches,
@@ -693,7 +693,7 @@ def project_graph_in_tx(session: Session, root: Path) -> str | None:
 
     _extract_metadata_evidence(session, root, nodes, doc_cache, add_evidence, unresolved)
     _extract_markdown_evidence(session, doc_cache, add_evidence, unresolved)
-    _extract_codegraph_evidence(session, nodes, add_node, add_evidence, unresolved)
+    _extract_ast_evidence(session, nodes, add_node, add_evidence, unresolved)
     _extract_extraction_evidence(session, root, nodes, add_evidence)
     _extract_entity_evidence(session, add_node, add_evidence)
     _extract_inferred_evidence(session, root, nodes, doc_cache, add_evidence)
@@ -825,7 +825,7 @@ def get_unresolved_references(session: Session) -> list[dict[str, Any]]:
 GRAPH_DIRECTIONS = ("out", "in", "both")
 EFFECTIVE_STATES = ("active", "rejected", "needs_review", "any")
 REVIEW_STATES = ("draft", "confirmed", "rejected")
-EVIDENCE_ORIGINS = ("metadata", "markdown", "codegraph", "extraction", "inferred", "metadata_entity")
+EVIDENCE_ORIGINS = ("metadata", "markdown", "ast", "extraction", "inferred", "metadata_entity")
 # Query aliases for stored origins. `editorial` was the name the graph query used
 # for relationships stored in document metadata before the vocabulary was unified.
 ORIGIN_ALIASES = {"editorial": "metadata"}
@@ -1841,7 +1841,7 @@ def _query_graph_view_edges(
         primary_origin = (
             "metadata"
             if "metadata" in origins
-            else (origins[0] if origins else ("codegraph" if edge_scope == "code" else "metadata"))
+            else (origins[0] if origins else ("ast" if edge_scope == "code" else "metadata"))
         )
         edges.append(
             {
@@ -1983,10 +1983,10 @@ def build_graph_view(
         node["degree"] = degrees.get(node["id"], 0)
 
     warning = edge_reviews_warning(session)
-    codegraph_ready = bool(session.execute(select(CodeSymbol.symbol_id).limit(1)).first())
+    ast_ready = bool(session.execute(select(CodeSymbol.symbol_id).limit(1)).first())
     return {
         "index_ready": True,
-        "codegraph_ready": codegraph_ready,
+        "ast_ready": ast_ready,
         "scope": scope,
         "limit": limit,
         "truncated": truncated,

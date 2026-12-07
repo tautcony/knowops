@@ -1,6 +1,6 @@
 ---
 name: gov-index
-description: Refresh transactional SQLite metadata and CodeGraph index, export catalog.json, or run the full governance pipeline via kb-cli index and pipeline run.
+description: Refresh transactional SQLite metadata and AST index, export catalog.json, or run the full governance pipeline via kb-cli index and pipeline run.
 allowed-tools: Bash(kb-cli:*)
 ---
 
@@ -11,7 +11,7 @@ allowed-tools: Bash(kb-cli:*)
 ## 允许的命令
 
 ```bash
-# 增量更新索引与 CodeGraph
+# 增量更新索引与 AST
 kb-cli index --json
 kb-cli index --doc <doc_id> --json
 
@@ -26,7 +26,7 @@ kb-cli pipeline run --all [--full] --json
 ## 关键规则
 
 1. **原子提交顺序**：写入 `.tmp` -> 标记 `committing` -> `os.replace` 更新 `doc.meta.json` 与 `doc.md` -> SQLite 事务提交 -> 导出 `catalog.json` -> 标记 `done`。
-2. **CodeGraph 仓库级事务重建**：按 `repo_id` 清理并重建 `code_symbols` 与 `code_edges`，确保已删除或修改的调用目标不会残留陈旧的 `resolved` 边。
+2. **AST 仓库级事务重建**：按 `repo_id` 清理并重建 `code_symbols` 与 `code_edges`，确保已删除或修改的调用目标不会残留陈旧的 `resolved` 边。
 3. **只读索引重建**：`kb-cli index --rebuild --json` 在 `rebuild_state` 置为 `in_progress` 期间，只读查询将返回 `INDEX_REBUILDING`；完成后恢复 `ready`。
 
 ## 退出码与修复指引

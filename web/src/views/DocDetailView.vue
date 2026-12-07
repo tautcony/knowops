@@ -349,7 +349,7 @@
                       </div>
                       <div class="rel-card__ops">
                         <n-button
-                          v-if="r.origin === 'codegraph' && (r.edge_ids?.length || 0) > 1"
+                          v-if="r.origin === 'ast' && (r.edge_ids?.length || 0) > 1"
                           size="tiny"
                           type="primary"
                           text
@@ -371,7 +371,7 @@
                     <div class="rel-card__badges">
                       <n-tag size="tiny" type="info">{{ r.relation_type }}</n-tag>
                       <n-tag v-if="r.effective_state === 'rejected'" size="tiny" type="error">已排除</n-tag>
-                      <n-tag v-if="r.origin === 'codegraph'" size="tiny" type="success">CodeGraph</n-tag>
+                      <n-tag v-if="r.origin === 'ast'" size="tiny" type="success">AST</n-tag>
                       <n-tag v-else-if="r.origin === 'markdown'" size="tiny">正文链接</n-tag>
                       <span class="rel-id">{{ r.target_doc_id }}</span>
                     </div>
@@ -403,7 +403,7 @@
                       </div>
                       <div class="rel-card__ops">
                         <n-button
-                          v-if="r.origin === 'codegraph' && (r.edge_ids?.length || 0) > 1"
+                          v-if="r.origin === 'ast' && (r.edge_ids?.length || 0) > 1"
                           size="tiny"
                           type="primary"
                           text
@@ -425,7 +425,7 @@
                     <div class="rel-card__badges">
                       <n-tag size="tiny" type="success">{{ r.relation_type }}</n-tag>
                       <n-tag v-if="r.effective_state === 'rejected'" size="tiny" type="error">已排除</n-tag>
-                      <n-tag v-if="r.origin === 'codegraph'" size="tiny" type="info">CodeGraph</n-tag>
+                      <n-tag v-if="r.origin === 'ast'" size="tiny" type="info">AST</n-tag>
                       <n-tag v-else-if="r.origin === 'markdown'" size="tiny">正文链接</n-tag>
                       <span class="rel-id">{{ r.source_doc_id }}</span>
                     </div>
@@ -483,21 +483,21 @@
                   </div>
                 </div>
 
-                <div v-if="doc.meta?.category === 'code' && docCodeGraph" class="side-section">
+                <div v-if="doc.meta?.category === 'code' && docAst" class="side-section">
                   <div class="side-section__head">
-                    <span class="side-section__title">本文件 CodeGraph 关系</span>
+                    <span class="side-section__title">本文件 AST 关系</span>
                   </div>
                   <n-collapse
-                    :key="`cg-${docId}-${docCodeGraph.symbols?.length || 0}-${docCodeGraph.outgoing_edges?.length || 0}-${docCodeGraph.incoming_edges?.length || 0}`"
+                    :key="`cg-${docId}-${docAst.symbols?.length || 0}-${docAst.outgoing_edges?.length || 0}-${docAst.incoming_edges?.length || 0}`"
                     :default-expanded-names="cgExpandedNames"
                   >
                     <n-collapse-item
-                      v-if="(docCodeGraph.symbols || []).length > 0"
-                      :title="`本文件符号 (${docCodeGraph.symbols.length})`"
+                      v-if="(docAst.symbols || []).length > 0"
+                      :title="`本文件符号 (${docAst.symbols.length})`"
                       name="symbols"
                     >
                       <div style="max-height: 240px; overflow-y: auto">
-                        <div v-for="s in docCodeGraph.symbols" :key="s.symbol_id" class="rel-card">
+                        <div v-for="s in docAst.symbols" :key="s.symbol_id" class="rel-card">
                           <div class="rel-card__head">
                             <div class="rel-card__target">
                               <n-tag size="tiny" type="info">{{ s.kind }}</n-tag>
@@ -513,12 +513,12 @@
                       </div>
                     </n-collapse-item>
                     <n-collapse-item
-                      v-if="(docCodeGraph.outgoing_edges || []).length > 0"
-                      :title="`对外依赖 (${docCodeGraph.outgoing_edges.length})`"
+                      v-if="(docAst.outgoing_edges || []).length > 0"
+                      :title="`对外依赖 (${docAst.outgoing_edges.length})`"
                       name="outgoing"
                     >
                       <div style="max-height: 240px; overflow-y: auto">
-                        <div v-for="(e, idx) in docCodeGraph.outgoing_edges" :key="idx" class="rel-card">
+                        <div v-for="(e, idx) in docAst.outgoing_edges" :key="idx" class="rel-card">
                           <div class="rel-card__head">
                             <div class="rel-card__target">
                               <n-tag size="tiny" :type="edgeStatusType(e.resolution_status)">{{ e.edge_type }}</n-tag>
@@ -538,12 +538,12 @@
                       </div>
                     </n-collapse-item>
                     <n-collapse-item
-                      v-if="(docCodeGraph.incoming_edges || []).length > 0"
-                      :title="`被外部调用/引用 (${docCodeGraph.incoming_edges.length})`"
+                      v-if="(docAst.incoming_edges || []).length > 0"
+                      :title="`被外部调用/引用 (${docAst.incoming_edges.length})`"
                       name="incoming"
                     >
                       <div style="max-height: 240px; overflow-y: auto">
-                        <div v-for="(e, idx) in docCodeGraph.incoming_edges" :key="idx" class="rel-card">
+                        <div v-for="(e, idx) in docAst.incoming_edges" :key="idx" class="rel-card">
                           <div class="rel-card__head">
                             <div class="rel-card__target">
                               <n-tag size="tiny" type="success">{{ e.edge_type }}</n-tag>
@@ -561,12 +561,12 @@
 
                 <div class="side-section">
                   <div class="side-section__head">
-                    <span class="side-section__title">CodeGraph 查询</span>
+                    <span class="side-section__title">AST 查询</span>
                   </div>
                   <div class="side-inline-controls" style="margin-bottom: 8px">
                     <n-select v-model:value="cgMode" :options="cgModeOptions" size="small" style="width: 108px; flex: 0 0 auto" />
-                    <n-input v-model:value="cgQuery" placeholder="符号 / 表名 / 配置键..." size="small" style="flex: 1; min-width: 120px" @keyup.enter="queryCodeGraph" />
-                    <n-button size="small" type="primary" :loading="cgLoading" @click="queryCodeGraph">查询</n-button>
+                    <n-input v-model:value="cgQuery" placeholder="符号 / 表名 / 配置键..." size="small" style="flex: 1; min-width: 120px" @keyup.enter="queryAst" />
+                    <n-button size="small" type="primary" :loading="cgLoading" @click="queryAst">查询</n-button>
                   </div>
                   <template v-if="cgResult">
                     <div v-if="(cgResult.symbols || []).length > 0" style="margin-bottom: 8px">
@@ -676,7 +676,7 @@ const cgModeOptions = [
 ]
 const cgQuery = ref('')
 const cgResult = ref<any>(null)
-const docCodeGraph = ref<any>(null)
+const docAst = ref<any>(null)
 const cgLoading = ref(false)
 const newRelTarget = ref<string | null>(null)
 const newRelType = ref('references')
@@ -738,11 +738,11 @@ function edgeStatusType(status: string): 'success' | 'info' | 'default' {  if (s
 }
 
 const cgExpandedNames = computed(() => {
-  if (!docCodeGraph.value) return []
+  if (!docAst.value) return []
   const names: string[] = []
-  if ((docCodeGraph.value.symbols || []).length > 0 && docCodeGraph.value.symbols.length <= 10) names.push('symbols')
-  if ((docCodeGraph.value.outgoing_edges || []).length > 0 && docCodeGraph.value.outgoing_edges.length <= 10) names.push('outgoing')
-  if ((docCodeGraph.value.incoming_edges || []).length > 0 && docCodeGraph.value.incoming_edges.length <= 10) names.push('incoming')
+  if ((docAst.value.symbols || []).length > 0 && docAst.value.symbols.length <= 10) names.push('symbols')
+  if ((docAst.value.outgoing_edges || []).length > 0 && docAst.value.outgoing_edges.length <= 10) names.push('outgoing')
+  if ((docAst.value.incoming_edges || []).length > 0 && docAst.value.incoming_edges.length <= 10) names.push('incoming')
   return names
 })
 
@@ -989,7 +989,7 @@ async function loadDoc() {
   relationsLoading.value = false
   conflictBanner.value = ''
   rawSourceInfo.value = null
-  docCodeGraph.value = null
+  docAst.value = null
   viewTarget.value = 'doc'
   try {
     const res = await apiFetch(`/api/docs/${encodeURIComponent(docId.value)}?include_rejected=${includeRejected.value}`)
@@ -1004,18 +1004,18 @@ async function loadDoc() {
     loadRelationSuggestions()
     loadDocTargetOptions()
     if (res.meta?.category === 'code') {
-      apiFetch(`/api/docs/${encodeURIComponent(docId.value)}/codegraph`)
+      apiFetch(`/api/docs/${encodeURIComponent(docId.value)}/ast`)
         .then((cg) => {
-          docCodeGraph.value = cg
+          docAst.value = cg
         })
         .catch(() => {
-          docCodeGraph.value = null
+          docAst.value = null
         })
       const defaultQ = res.meta?.source?.git?.file_path || res.meta?.title || ''
       if (defaultQ) {
         cgQuery.value = defaultQ
         cgMode.value = 'symbol'
-        await queryCodeGraph()
+        await queryAst()
       }
     }
   } catch (e: any) {
@@ -1179,15 +1179,15 @@ async function submitExtract(mode: 'submit' | 'rerun') {
   }
 }
 
-async function queryCodeGraph() {
+async function queryAst() {
   if (!cgQuery.value.trim()) return
   cgLoading.value = true
   try {
     cgResult.value = await apiFetch(
-      `/api/codegraph?q=${encodeURIComponent(cgQuery.value.trim())}&mode=${encodeURIComponent(cgMode.value)}`,
+      `/api/ast?q=${encodeURIComponent(cgQuery.value.trim())}&mode=${encodeURIComponent(cgMode.value)}`,
     )
   } catch (e: any) {
-    message.error(e.message || 'CodeGraph 查询失败')
+    message.error(e.message || 'AST 查询失败')
   } finally {
     cgLoading.value = false
   }
@@ -1333,7 +1333,7 @@ async function removeRelation(r: any, direction: 'out' | 'in' = 'out') {
 function quickQuery(mode: string, q: string) {
   cgMode.value = mode
   cgQuery.value = q
-  queryCodeGraph()
+  queryAst()
 }
 
 watch(docId, loadDoc)

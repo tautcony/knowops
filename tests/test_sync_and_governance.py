@@ -559,7 +559,7 @@ def test_task_1_5_contracts_custom_taxonomy_ingest_type_pipeline_version_and_mig
                     {"formats": [".sql"], "parser": "code_sql"},
                 ],
                 "template": "templates/doc_code.md",
-                "codegraph_enabled": True,
+                "ast_enabled": True,
             }
         },
     }

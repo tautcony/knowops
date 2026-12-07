@@ -1,4 +1,4 @@
-"""Tests for Tasks 3.1–3.4: validate, index, rebuild, committing recovery, and multi-lang CodeGraph."""
+"""Tests for Tasks 3.1–3.4: validate, index, rebuild, committing recovery, and multi-lang AST."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ def _git(cwd: Path, *args: str) -> str:
     return proc.stdout.strip()
 
 
-def test_codegraph_parsers_multilang() -> None:
+def test_ast_parsers_multilang() -> None:
     java_src = """package com.example.auth;
 import java.util.Map;
 public class AuthService extends BaseService implements Signable {
@@ -149,7 +149,7 @@ def test_validate_read_only_and_exit_code_2(tmp_path: Path) -> None:
     assert meta_path.read_text(encoding="utf-8") == corrupted_text
 
 
-def test_index_rebuild_and_repo_codegraph_recompute(tmp_path: Path) -> None:
+def test_index_rebuild_and_repo_ast_recompute(tmp_path: Path) -> None:
     remote_repo = tmp_path / "repo"
     remote_repo.mkdir()
     _git(remote_repo, "init", "-b", "main")
@@ -218,7 +218,7 @@ def test_index_rebuild_and_repo_codegraph_recompute(tmp_path: Path) -> None:
     assert (ws / "kb" / "index" / "catalog.json").is_file()
 
 
-def test_code_auto_mapping_python_and_generic_codegraph(tmp_path: Path) -> None:
+def test_code_auto_mapping_python_and_generic_ast(tmp_path: Path) -> None:
     repo = tmp_path / "poly_repo"
     repo.mkdir()
     _git(repo, "init", "-b", "main")
@@ -309,40 +309,40 @@ def test_code_auto_mapping_python_and_generic_codegraph(tmp_path: Path) -> None:
     assert len(list((ws / "kb" / "docs" / "code" / "general").glob("*/doc.meta.json"))) == 1
     assert len(list((ws / "kb" / "docs" / "product_doc" / "requirement_spec").glob("*/doc.meta.json"))) == 1
 
-    # Query Python symbols and callers/config in CodeGraph
-    py_sym = runner.invoke(app, ["--root", str(ws), "codegraph", "OrderService.process", "--mode", "symbol", "--json"])
+    # Query Python symbols and callers/config in AST
+    py_sym = runner.invoke(app, ["--root", str(ws), "ast", "OrderService.process", "--mode", "symbol", "--json"])
     assert py_sym.exit_code == 0, py_sym.output
     py_data = json.loads(py_sym.output)["data"]
     assert len(py_data["symbols"]) >= 1
     assert py_data["symbols"][0]["lang"] == "python"
 
-    py_callers = runner.invoke(app, ["--root", str(ws), "codegraph", "compute_total", "--mode", "callers", "--json"])
+    py_callers = runner.invoke(app, ["--root", str(ws), "ast", "compute_total", "--mode", "callers", "--json"])
     assert py_callers.exit_code == 0, py_callers.output
     assert len(json.loads(py_callers.output)["data"]["edges"]) >= 1
 
-    py_cfg = runner.invoke(app, ["--root", str(ws), "codegraph", "ORDER_MODE", "--mode", "config", "--json"])
+    py_cfg = runner.invoke(app, ["--root", str(ws), "ast", "ORDER_MODE", "--mode", "config", "--json"])
     assert py_cfg.exit_code == 0, py_cfg.output
     assert len(json.loads(py_cfg.output)["data"]["edges"]) >= 1
 
-    # Query dedicated JS/TS TypeScript symbols & config in CodeGraph
-    ts_sym = runner.invoke(app, ["--root", str(ws), "codegraph", "fetchOrder", "--mode", "symbol", "--json"])
+    # Query dedicated JS/TS TypeScript symbols & config in AST
+    ts_sym = runner.invoke(app, ["--root", str(ws), "ast", "fetchOrder", "--mode", "symbol", "--json"])
     assert ts_sym.exit_code == 0, ts_sym.output
     ts_data = json.loads(ts_sym.output)["data"]
     assert len(ts_data["symbols"]) >= 1
     assert ts_data["symbols"][0]["lang"] == "typescript"
 
-    ts_cfg = runner.invoke(app, ["--root", str(ws), "codegraph", "API_ENDPOINT", "--mode", "config", "--json"])
+    ts_cfg = runner.invoke(app, ["--root", str(ws), "ast", "API_ENDPOINT", "--mode", "config", "--json"])
     assert ts_cfg.exit_code == 0, ts_cfg.output
     assert len(json.loads(ts_cfg.output)["data"]["edges"]) >= 1
 
-    # Query generic Go fallback symbols & config in CodeGraph
-    go_sym = runner.invoke(app, ["--root", str(ws), "codegraph", "runWorker", "--mode", "symbol", "--json"])
+    # Query generic Go fallback symbols & config in AST
+    go_sym = runner.invoke(app, ["--root", str(ws), "ast", "runWorker", "--mode", "symbol", "--json"])
     assert go_sym.exit_code == 0, go_sym.output
     go_data = json.loads(go_sym.output)["data"]
     assert len(go_data["symbols"]) >= 1
     assert go_data["symbols"][0]["lang"] == "go"
 
-    go_cfg = runner.invoke(app, ["--root", str(ws), "codegraph", "WORKER_QUEUE", "--mode", "config", "--json"])
+    go_cfg = runner.invoke(app, ["--root", str(ws), "ast", "WORKER_QUEUE", "--mode", "config", "--json"])
     assert go_cfg.exit_code == 0, go_cfg.output
     assert len(json.loads(go_cfg.output)["data"]["edges"]) >= 1
 
@@ -551,7 +551,7 @@ def test_doc_relation_suggestions_and_web_crud(tmp_path: Path) -> None:
     assert not any(r["target_doc_id"] == code_id and r["relation_type"] == "references" for r in after_doc["relations"]["outgoing"])
 
 
-def test_task_2_1_cross_language_codegraph_resolution(tmp_path: Path) -> None:
+def test_task_2_1_cross_language_ast_resolution(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     runner.invoke(app, ["init", "--dir", str(ws)])
 
@@ -629,7 +629,7 @@ END PKG_BATCH_SETTLE;
     assert p.exit_code == 0, p.output
 
     # Query callers of PKG_BATCH_SETTLE.RUN_DAILY -> both Shell and Java must resolve!
-    cg_callers = runner.invoke(app, ["--root", str(ws), "codegraph", "PKG_BATCH_SETTLE.RUN_DAILY", "--mode", "callers", "--json"])
+    cg_callers = runner.invoke(app, ["--root", str(ws), "ast", "PKG_BATCH_SETTLE.RUN_DAILY", "--mode", "callers", "--json"])
     assert cg_callers.exit_code == 0, cg_callers.output
     edges = json.loads(cg_callers.output)["data"]["edges"]
     resolved_sources = {e["source_symbol_id"] for e in edges if e["resolution_status"] == "resolved"}
@@ -637,7 +637,7 @@ END PKG_BATCH_SETTLE;
     assert any(s.startswith("repo-java::") for s in resolved_sources)
 
     # Query callees of run_daily.sh -> Java, SQL, and PL/SQL all resolved
-    cg_callees = runner.invoke(app, ["--root", str(ws), "codegraph", "run_daily.sh", "--mode", "callees", "--depth", "1", "--json"])
+    cg_callees = runner.invoke(app, ["--root", str(ws), "ast", "run_daily.sh", "--mode", "callees", "--depth", "1", "--json"])
     assert cg_callees.exit_code == 0, cg_callees.output
     callees_edges = json.loads(cg_callees.output)["data"]["edges"]
     resolved_targets = {e["target_name"]: e["resolution_status"] for e in callees_edges}
@@ -646,7 +646,7 @@ END PKG_BATCH_SETTLE;
     assert resolved_targets.get("PKG_BATCH_SETTLE.RUN_DAILY") == "resolved"
 
     # Query table T_ORDERS -> Java BatchRunner reads_table resolved to repo-db::T_ORDERS()
-    cg_tbl = runner.invoke(app, ["--root", str(ws), "codegraph", "T_ORDERS", "--mode", "tables", "--json"])
+    cg_tbl = runner.invoke(app, ["--root", str(ws), "ast", "T_ORDERS", "--mode", "tables", "--json"])
     assert cg_tbl.exit_code == 0, cg_tbl.output
     tbl_edges = json.loads(cg_tbl.output)["data"]["edges"]
     java_reads = [e for e in tbl_edges if e["source_symbol_id"].startswith("repo-java::")]
@@ -670,7 +670,7 @@ END PKG_BATCH_SETTLE;
 
 
 
-def test_task_2_2_incremental_codegraph_invalidation(tmp_path: Path) -> None:
+def test_task_2_2_incremental_ast_invalidation(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     runner.invoke(app, ["init", "--dir", str(ws)])
     code_dir = ws / "kb" / "sources" / "files" / "java"

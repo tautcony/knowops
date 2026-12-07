@@ -180,7 +180,7 @@ def test_init_releases_only_agent_skills_and_updates_agents_md(tmp_path: Path) -
         "openspec-explore",
         "kb-analyze",
         "kb-browse",
-        "kb-codegraph",
+        "kb-ast",
         "kb-expand",
         "kb-fetch",
         "kb-search",

@@ -23,7 +23,7 @@ GOVERNANCE_SKILLS = [
 AGENT_SKILLS = [
     "kb-browse",
     "kb-search",
-    "kb-codegraph",
+    "kb-ast",
     "kb-fetch",
     "kb-expand",
     "kb-analyze",
@@ -48,7 +48,7 @@ VALID_CLI_COMMANDS = {
     "graph",
     "fetch",
     "expand",
-    "codegraph",
+    "ast",
     "tags list",
     "tags facets",
 }
@@ -101,7 +101,7 @@ def test_governance_skills_requirements() -> None:
     gov_dir = REPO_ROOT / "skills" / "governance"
 
     ingest_body = (gov_dir / "gov-ingest" / "SKILL.md").read_text(encoding="utf-8")
-    for kw in ("codegraph_enabled", "code_java", "code_sql", "code_shell", "code_pkg_prc", "<REDACTED:TYPE>"):
+    for kw in ("ast_enabled", "code_java", "code_sql", "code_shell", "code_pkg_prc", "<REDACTED:TYPE>"):
         assert kw in ingest_body
 
     norm_body = (gov_dir / "gov-normalize" / "SKILL.md").read_text(encoding="utf-8")
@@ -166,7 +166,7 @@ def test_kb_fetch_and_analyze_disciplines() -> None:
     for token in (
         "禁止凭摘要下结论",
         "回核",
-        "kb-codegraph",
+        "kb-ast",
         "unresolved",
         "shared_entity_candidates",
         "--revision",

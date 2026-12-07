@@ -1,4 +1,4 @@
-"""Tests for the relationship / CodeGraph visualization API."""
+"""Tests for the relationship / AST visualization API."""
 
 from __future__ import annotations
 
@@ -490,7 +490,7 @@ def test_code_symbol_edge_can_be_reviewed_by_canonical_edge_id(tmp_path: Path) -
     assert edge["edge_id"] not in {item.get("edge_id") for item in graph["edges"]}
 
 
-def test_doc_detail_filters_rejected_codegraph_import_supports(tmp_path: Path) -> None:
+def test_doc_detail_filters_rejected_ast_import_supports(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     init_workspace(ws)
     source = tmp_path / "polyglot"

@@ -1,4 +1,4 @@
-"""Shell script parser for CodeGraph symbol, call, and env/config extraction."""
+"""Shell script parser for AST symbol, call, and env/config extraction."""
 
 from __future__ import annotations
 

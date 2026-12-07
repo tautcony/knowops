@@ -1,6 +1,6 @@
--- KnowOps Lite 本地 SQLite 元数据、关系图与 CodeGraph 建表 DDL
+-- KnowOps Lite 本地 SQLite 元数据、关系图与 AST 建表 DDL
 -- 文件路径: kb/index/index.sqlite（派生数据，已列入 .gitignore，严禁入 Git）
--- 设计原则: 仅存结构化元数据、标签、实体、关联边与代码 CodeGraph，不冗余存储 doc.md 正文；
+-- 设计原则: 仅存结构化元数据、标签、实体、关联边与代码 AST，不冗余存储 doc.md 正文；
 --          自然语言正文检索先通过本库按分类/标签/实体/关联缩圈，再对候选 doc.md 定向 rg(ripgrep)。
 -- 随时可通过 `kb-cli index --rebuild` 在事务内重建；禁止在 WAL 活跃状态下热 rename 替换。
 
@@ -60,7 +60,7 @@ CREATE TABLE IF NOT EXISTS doc_tags (
 
 CREATE INDEX IF NOT EXISTS idx_doc_tags_lower ON doc_tags(tag_lower);
 
--- 2.1 符号级标签倒排表（CodeGraph AST 派生，聚合到所属代码文档）
+-- 2.1 符号级标签倒排表（AST AST 派生，聚合到所属代码文档）
 CREATE TABLE IF NOT EXISTS symbol_tags (
     symbol_id       TEXT NOT NULL,
     tag             TEXT NOT NULL,
@@ -127,7 +127,7 @@ CREATE TABLE IF NOT EXISTS doc_reference_deps (
 
 CREATE INDEX IF NOT EXISTS idx_doc_reference_deps_ref ON doc_reference_deps(reference_doc_id);
 
--- 5. CodeGraph：代码符号节点表（面向 code 类：Java / SQL / Shell / DB PKG\PRC）
+-- 5. AST：代码符号节点表（面向 code 类：Java / SQL / Shell / DB PKG\PRC）
 CREATE TABLE IF NOT EXISTS code_symbols (
     symbol_id       TEXT PRIMARY KEY,             -- 含签名防重载冲突: <repo_id>::<qualified_name>(<param_types>)
     doc_id          TEXT,                         -- 关联的知识库 doc_id（如有）
@@ -148,7 +148,7 @@ CREATE INDEX IF NOT EXISTS idx_code_symbols_qname ON code_symbols(qualified_name
 CREATE INDEX IF NOT EXISTS idx_code_symbols_doc ON code_symbols(doc_id);
 CREATE INDEX IF NOT EXISTS idx_code_symbols_file ON code_symbols(repo_id, file_path);
 
--- 6. CodeGraph：代码调用与引用关系边表（支撑调用链、表读写、配置引用追踪）
+-- 6. AST：代码调用与引用关系边表（支撑调用链、表读写、配置引用追踪）
 CREATE TABLE IF NOT EXISTS code_edges (
     source_symbol_id  TEXT NOT NULL,
     edge_type         TEXT NOT NULL,              -- calls | implements | extends | imports | reads_table | writes_table | uses_config

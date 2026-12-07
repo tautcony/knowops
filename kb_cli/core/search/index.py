@@ -1,4 +1,4 @@
-"""Transactional SQLite index (7 tables), catalog.json export, and repo-scoped CodeGraph rebuild."""
+"""Transactional SQLite index (7 tables), catalog.json export, and repo-scoped AST rebuild."""
 
 from __future__ import annotations
 
@@ -214,7 +214,7 @@ def _upsert_doc_in_tx(
 
 
 def _extract_code_from_doc_or_staging(root: Path, ddir: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
-    """Load CodeGraph symbols/edges from staging or by re-parsing raw source / doc.md."""
+    """Load AST symbols/edges from staging or by re-parsing raw source / doc.md."""
     did = ddir.name
     meta = json.loads((ddir / "doc.meta.json").read_text(encoding="utf-8"))
     src = meta.get("source") or {}
@@ -400,7 +400,7 @@ def _derive_symbol_tags(
     edges: list[dict[str, Any]],
     taxonomy: dict[str, Any] | None,
 ) -> dict[str, list[str]]:
-    """Derive symbol-level tags from symbol kind, parser hints, and CodeGraph edges."""
+    """Derive symbol-level tags from symbol kind, parser hints, and AST edges."""
     per_symbol: dict[str, list[str]] = {}
 
     def _add(symbol_id: str, tags: Any) -> None:
@@ -634,7 +634,7 @@ def run_index(
                 if idx % 25 == 0 or idx == total_docs:
                     _progress(f"Extracting code symbols: {idx}/{total_docs} doc(s)")
 
-            _progress(f"Building CodeGraph edges and symbol tags ({len(all_syms)} symbol(s), {len(all_edges)} edge(s))...")
+            _progress(f"Building AST edges and symbol tags ({len(all_syms)} symbol(s), {len(all_edges)} edge(s))...")
             _insert_symbols_in_tx(session, all_syms)
             by_qname, by_name = _build_symbol_lookup(session)
             _insert_edges_in_tx(session, all_edges, by_qname, by_name)

@@ -176,7 +176,7 @@ def _collect_raw_evidence(session: Any, doc_id: str) -> list[tuple[str, int, str
             if not ev_rows or non_shared:
                 evidence.append((other_id, 4, "", "inferred relation"))
 
-    # Tier 2: active resolved CodeGraph edges between declared symbols of doc_id and other_doc_id.
+    # Tier 2: active resolved AST edges between declared symbols of doc_id and other_doc_id.
     ce = aliased(GraphEdge)
     d1 = aliased(GraphEdge)
     d2 = aliased(GraphEdge)
@@ -211,7 +211,7 @@ def _collect_raw_evidence(session: Any, doc_id: str) -> list[tuple[str, int, str
         )
         .outerjoin(
             GraphEvidence,
-            (GraphEvidence.edge_id == ce.edge_id) & (GraphEvidence.origin == "codegraph"),
+            (GraphEvidence.edge_id == ce.edge_id) & (GraphEvidence.origin == "ast"),
         )
         .outerjoin(s1, func.concat(literal("sym:"), s1.symbol_id) == ce.source_node_id)
         .outerjoin(s2, func.concat(literal("sym:"), s2.symbol_id) == ce.target_node_id)
@@ -234,7 +234,7 @@ def _collect_raw_evidence(session: Any, doc_id: str) -> list[tuple[str, int, str
             except Exception:
                 target_name = None
         anchor = str(target_name or row["s2_name"] or row["s1_name"] or "")
-        evidence.append((other_id, 2, anchor, "codegraph edge"))
+        evidence.append((other_id, 2, anchor, "ast edge"))
 
     # Tier 4: shared exact entities (length >= MIN_ANCHOR_LEN) with valid mentions edges on both ends.
     mentions_states: dict[tuple[str, str], str] = {}

@@ -97,8 +97,8 @@
                     />
                   </n-form-item>
                   <n-form-item>
-                    <template #label><FieldLabel label="CodeGraph 启用" yaml-key="codegraph_enabled" /></template>
-                    <n-switch v-model:value="scnVal.codegraph_enabled" />
+                    <template #label><FieldLabel label="AST 启用" yaml-key="ast_enabled" /></template>
+                    <n-switch v-model:value="scnVal.ast_enabled" />
                   </n-form-item>
                   <n-form-item>
                     <template #label><FieldLabel label="模板路径" yaml-key="template" /></template>
@@ -1397,7 +1397,7 @@ async function loadAllConfigs() {
       }
       for (const sk of Object.keys(cv.scenarios)) {
         const sv = cv.scenarios[sk] || {}
-        sv.codegraph_enabled = Boolean(sv.codegraph_enabled)
+        sv.ast_enabled = Boolean(sv.ast_enabled)
         if (!Array.isArray(sv.parsers)) {
           sv.parsers = []
         }
@@ -1498,7 +1498,7 @@ function addScenario(catKey: string) {
     label: key,
     parser: 'text',
     parsers: [],
-    codegraph_enabled: false,
+    ast_enabled: false,
     template: '',
     default_source_types: [],
     default_tags: [],
@@ -1535,7 +1535,7 @@ function buildCleanTaxonomy() {
       const sv: any = { ...(rawSv as any) }
       if (!sv.extraction_profile) delete sv.extraction_profile
       if (!sv.template) delete sv.template
-      if (!sv.codegraph_enabled) delete sv.codegraph_enabled
+      if (!sv.ast_enabled) delete sv.ast_enabled
       if (!Array.isArray(sv.parsers) || sv.parsers.length === 0) {
         delete sv.parsers
       } else {

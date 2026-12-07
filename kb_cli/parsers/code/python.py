@@ -1,4 +1,4 @@
-"""Python AST parser for CodeGraph symbol, inheritance, call, import, and config extraction."""
+"""Python AST parser for AST symbol, inheritance, call, import, and config extraction."""
 
 from __future__ import annotations
 

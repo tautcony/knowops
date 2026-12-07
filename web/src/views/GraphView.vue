@@ -700,8 +700,8 @@ function originLabel(origin: string): string {
     case 'metadata':
     case 'editorial':
       return '人工关联'
-    case 'codegraph':
-      return 'CodeGraph'
+    case 'ast':
+      return 'AST'
     case 'extraction':
       return '提炼引用'
     case 'metadata_entity':

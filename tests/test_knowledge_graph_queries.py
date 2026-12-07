@@ -201,7 +201,7 @@ def test_edge_query_is_bounded_and_reports_truncation(tmp_path: Path) -> None:
     markdown = query_edges(conn, node_id="doc:s", direction="out", origins=["markdown"], limit=25)
     assert (len(markdown["edges"]), markdown["truncated"]) == (25, True)
     assert all([item["origin"] for item in edge["evidence"]] == ["markdown"] for edge in markdown["edges"])
-    assert query_edges(conn, node_id="doc:s", direction="out", origins=["codegraph"], limit=25) == {
+    assert query_edges(conn, node_id="doc:s", direction="out", origins=["ast"], limit=25) == {
         "edges": [], "truncated": False, "degraded_sources": [],
     }
 
@@ -232,7 +232,7 @@ def test_edge_query_survives_more_matches_than_sqlite_allows_variables(tmp_path:
                 "resolution_state": "resolved",
                 "review_state": "draft",
                 "effective_state": "active",
-                "origins_json": '["codegraph"]',
+                "origins_json": '["ast"]',
                 "updated_at": None,
                 "edge_json": json.dumps(
                     {
@@ -255,11 +255,11 @@ def test_edge_query_survives_more_matches_than_sqlite_allows_variables(tmp_path:
             {
                 "evidence_id": f"edge_{index}:ev",
                 "edge_id": f"edge_{index}",
-                "origin": "codegraph",
+                "origin": "ast",
                 "producer": "p",
                 "source_revision": None,
                 "locator_json": "{}",
-                "evidence_json": json.dumps({"evidence_id": f"edge_{index}:ev", "origin": "codegraph"}),
+                "evidence_json": json.dumps({"evidence_id": f"edge_{index}:ev", "origin": "ast"}),
             }
             for index in range(total)
         ],
@@ -268,7 +268,7 @@ def test_edge_query_survives_more_matches_than_sqlite_allows_variables(tmp_path:
 
     everything = query_edges(conn)
     assert (len(everything["edges"]), everything["truncated"]) == (EDGE_QUERY_LIMIT, True)
-    assert everything["edges"][0]["evidence"][0]["origin"] == "codegraph"
+    assert everything["edges"][0]["evidence"][0]["origin"] == "ast"
 
     narrowed = query_edges(conn, node_id="sym:s1", direction="both")
     assert ([edge["edge_id"] for edge in narrowed["edges"]], narrowed["truncated"]) == (["edge_1"], False)

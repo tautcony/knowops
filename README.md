@@ -6,7 +6,7 @@
 
 - **Git 管理知识**：正文与元数据保存在 `kb/docs/`，支持 Diff、PR 评审与回滚；索引与任务由本地 SQLite 管理。
 - **范围检索原文**：按分类、标签、实体与关联缩圈后调用 ripgrep 检索 Markdown 原文。
-- **CodeGraph 查询**：支持符号定位、调用链追踪、表读写与配置引用查询。
+- **AST 分析查询**：基于内置源码解析提供符号定位、调用链追踪、表读写与配置引用查询（`kb-cli ast`）。
 
 [安装与升级](#1-安装) · [快速开始](#2-快速开始) · [命令总览](#4-命令总览) · [Web 管理端](#7-本地-web-管理端) · [Agent 集成](#8-agent-集成)
 
@@ -75,7 +75,7 @@ Git 仓库用 `--type git`，并提供 `--url` 和 `--branch`。认证时通过 
 | 初始化和技能 | `init`、`skills update` |
 | 注册和检查数据源 | `source add`、`source list`、`source status` |
 | 治理、审核和合并 | `pipeline run`、`update`、`review`、`merge`、`tags retag` |
-| 检索和阅读 | `browse`、`search`、`fetch`、`codegraph`、`graph`、`expand`、`tags list`、`tags facets` |
+| 检索和阅读 | `browse`、`search`、`fetch`、`ast`、`graph`、`expand`、`tags list`、`tags facets` |
 | 提炼任务 | `extract submit`、`extract list`、`extract status`、`extract retry`、`extract cancel`、`extract worker` |
 | 本地服务 | `web`、`mcp` |
 
@@ -98,7 +98,7 @@ Git 仓库用 `--type git`，并提供 `--url` 和 `--branch`。认证时通过 
 └── .agents/skills/            # Agent 查询技能
 ```
 
-新克隆工作区后运行 `kb-cli index --rebuild` 重建索引。构建 CodeGraph 前先运行 `kb-cli sync` 获取源码。
+新克隆工作区后运行 `kb-cli index --rebuild` 重建索引。构建 AST 代码索引前先运行 `kb-cli sync` 获取源码。
 
 ---
 
@@ -131,7 +131,7 @@ kb-cli extract worker --server SERVER_ADDRESS
 `kb-cli init` 安装工作区查询技能，`kb-cli skills update` 更新技能。
 
 ```text
-kb-analyze → kb-browse → kb-search / kb-codegraph → kb-fetch → kb-expand → 带引用的结论
+kb-analyze → kb-browse → kb-search / kb-ast → kb-fetch → kb-expand → 带引用的结论
 ```
 
 ### 本地只读 MCP

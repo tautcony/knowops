@@ -1,4 +1,4 @@
-"""Ingest stage: parser dispatch, pre-persistence redaction, multi-unit splitting, and CodeGraph extraction."""
+"""Ingest stage: parser dispatch, pre-persistence redaction, multi-unit splitting, and AST extraction."""
 
 from __future__ import annotations
 

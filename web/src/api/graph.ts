@@ -41,7 +41,7 @@ export interface GraphEdge {
   scope: 'doc' | 'code'
   effective_state?: string
   origins?: string[]
-  origin: 'metadata' | 'markdown' | 'codegraph' | 'inferred'
+  origin: 'metadata' | 'markdown' | 'ast' | 'inferred'
   readonly: boolean
   weight: number
   note?: string | null
@@ -72,7 +72,7 @@ export interface GraphFacets {
 
 export interface GraphPayload {
   index_ready: boolean
-  codegraph_ready: boolean
+  ast_ready: boolean
   scope: string
   limit: number
   truncated: boolean

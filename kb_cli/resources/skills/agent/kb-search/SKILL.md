@@ -10,7 +10,7 @@ allowed-tools: Bash(kb-cli:*)
 
 ## 只读权限边界
 
-- **仅允许只读命令**：`browse`、`search`、`graph`、`codegraph`、`fetch`、`expand`、`tags list`、`tags facets`、`source status`。
+- **仅允许只读命令**：`browse`、`search`、`graph`、`ast`、`fetch`、`expand`、`tags list`、`tags facets`、`source status`。
 - **严禁**：读取 `kb/sources/archive/`，或调用任何写入命令（`sync`、`ingest`、`normalize`、`meta`、`index`、`merge`、`review`、`update`、`init`、`source add`、`tags retag`、`pipeline run`）。
 
 ## 命令示例
@@ -36,7 +36,7 @@ kb-cli search "timeout" --entity T_SETTLE_DETAIL --related-to <doc_id> --json
 kb-cli search "timeout" --related-to <doc_id> --related-origin metadata --json
 ```
 
-`--related-origin` 与 `graph --origin` 接受 `metadata`、`markdown`、`codegraph`、`extraction`、`metadata_entity`；`editorial` 是 `metadata` 的查询别名，响应统一报告 `metadata`。
+`--related-origin` 与 `graph --origin` 接受 `metadata`、`markdown`、`ast`、`extraction`、`metadata_entity`；`editorial` 是 `metadata` 的查询别名，响应统一报告 `metadata`。
 
 `search --related-to` 默认只匹配未驳回的显式关系；带 `--related-type` 或 `--related-origin` 时也只匹配生效状态为 `active` 的边。需要检查驳回决定时，用 `graph --effective-state rejected` 或 `expand --include-rejected`。
 

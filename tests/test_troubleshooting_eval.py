@@ -177,20 +177,20 @@ def test_troubleshooting_eval_suite(tmp_path: Path) -> None:
     categories_hit = {h["category"] for h in ora_search["data"]["hits"]}
     assert {"code", "product_doc", "test"}.issubset(categories_hit)
 
-    # 2. Code call chains & table/config edges via kb-cli codegraph
-    sym_res = _invoke_json(ws, ["codegraph", "BatchSettleService", "--mode", "symbol"])
+    # 2. Code call chains & table/config edges via kb-cli ast
+    sym_res = _invoke_json(ws, ["ast", "BatchSettleService", "--mode", "symbol"])
     assert any(s["qualified_name"] == "com.example.settle.BatchSettleService.runDaily" for s in sym_res["data"]["symbols"])
 
-    callees_res = _invoke_json(ws, ["codegraph", "executeDaily", "--mode", "callees", "--lang", "java"])
+    callees_res = _invoke_json(ws, ["ast", "executeDaily", "--mode", "callees", "--lang", "java"])
     assert any(e["edge_type"] == "calls" and "runDaily" in e["target_name"] for e in callees_res["data"]["edges"])
 
-    pkg_res = _invoke_json(ws, ["codegraph", "PKG_BATCH_SETTLE.RUN_DAILY", "--mode", "symbol", "--lang", "plsql"])
+    pkg_res = _invoke_json(ws, ["ast", "PKG_BATCH_SETTLE.RUN_DAILY", "--mode", "symbol", "--lang", "plsql"])
     assert any(s["kind"] == "procedure" and s["qualified_name"] == "PKG_BATCH_SETTLE.RUN_DAILY" for s in pkg_res["data"]["symbols"])
 
-    tbl_res = _invoke_json(ws, ["codegraph", "T_SETTLE_DETAIL", "--mode", "tables"])
+    tbl_res = _invoke_json(ws, ["ast", "T_SETTLE_DETAIL", "--mode", "tables"])
     assert any(e["edge_type"] == "reads_table" and e["target_name"] == "T_SETTLE_DETAIL" for e in tbl_res["data"]["edges"])
 
-    cfg_res = _invoke_json(ws, ["codegraph", "batch.settle.fetch_size", "--mode", "config"])
+    cfg_res = _invoke_json(ws, ["ast", "batch.settle.fetch_size", "--mode", "config"])
     assert len(cfg_res["data"]["edges"]) >= 1
 
     # 3. Conflict juxtaposition + pre-persistence redaction + curated.notes + needs_review

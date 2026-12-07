@@ -10,7 +10,7 @@ from typing import Any, Callable
 import typer
 
 from kb_cli import __version__
-from kb_cli.core.search.codegraph import query_codegraph
+from kb_cli.core.search.code_ast import query_ast
 from kb_cli.core.config import init_workspace, require_workspace
 from kb_cli.core.extraction.queue import (
     cancel_job,
@@ -62,7 +62,7 @@ class CLIContext:
 
 app = typer.Typer(
     name="kb-cli",
-    help="File-First Knowledge Base CLI with CodeGraph and Scoped Ripgrep Search.",
+    help="File-First Knowledge Base CLI with AST and Scoped Ripgrep Search.",
     no_args_is_help=True,
 )
 source_app = typer.Typer(help="Manage data sources in kb/sources/registry.yaml.", no_args_is_help=True)
@@ -341,7 +341,7 @@ def cmd_ingest(
     root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
     json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
 ) -> None:
-    """Parse whitelisted plain-text files with pre-persistence redaction and CodeGraph extraction."""
+    """Parse whitelisted plain-text files with pre-persistence redaction and AST extraction."""
     root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
 
     def _exec() -> tuple[dict[str, Any], str]:
@@ -519,7 +519,7 @@ def cmd_index(
     root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
     json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
 ) -> None:
-    """Refresh SQLite index and CodeGraph in a single transaction and export catalog.json."""
+    """Refresh SQLite index and AST in a single transaction and export catalog.json."""
     root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
     warnings: list[str] = []
 
@@ -1009,7 +1009,7 @@ def cmd_search(
     entity: str | None = typer.Option(None, "--entity", help="Entity filter."),
     related_to: str | None = typer.Option(None, "--related-to", help="Filter to docs related to doc_id."),
     related_types: str | None = typer.Option(None, "--related-type", help="Filter related docs by relationship type."),
-    related_origins: str | None = typer.Option(None, "--related-origin", help="Comma-separated evidence origins: metadata|markdown|codegraph|extraction|metadata_entity (editorial is an alias of metadata)."),
+    related_origins: str | None = typer.Option(None, "--related-origin", help="Comma-separated evidence origins: metadata|markdown|ast|extraction|metadata_entity (editorial is an alias of metadata)."),
     relation_direction: str = typer.Option("both", "--relation-direction", help="in|out|both"),
     status: str | None = typer.Option(None, "--status", help="Status filter."),
     top_k: int = typer.Option(10, "--top-k", help="Max hits to return."),
@@ -1173,8 +1173,8 @@ def cmd_expand(
         )
 
 
-@app.command("codegraph")
-def cmd_codegraph(
+@app.command("ast")
+def cmd_ast(
     ctx: typer.Context,
     query: str = typer.Argument(..., help="Symbol, table, or config key query."),
     mode: str = typer.Option("symbol", "--mode", help="symbol|callers|callees|refs|tables|config"),
@@ -1184,7 +1184,7 @@ def cmd_codegraph(
     root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
     json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
 ) -> None:
-    """Query structured CodeGraph symbols and edges."""
+    """Query structured AST symbols and edges."""
     root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
     gen_id: int | None = None
     degraded: list[dict[str, Any]] = []
@@ -1193,7 +1193,7 @@ def cmd_codegraph(
         ws = require_workspace(root)
         with workspace_lock(ws, exclusive=False):
             degraded = compute_degraded_sources(ws)
-            data, gen_id = query_codegraph(
+            data, gen_id = query_ast(
                 ws,
                 query=query,
                 mode=mode,
@@ -1201,10 +1201,10 @@ def cmd_codegraph(
                 lang=lang,
                 depth=depth,
             )
-        text = f"CodeGraph [{mode}]: {len(data['symbols'])} symbol(s), {len(data['edges'])} edge(s)"
+        text = f"AST [{mode}]: {len(data['symbols'])} symbol(s), {len(data['edges'])} edge(s)"
         emit_response(
             json_mode=json_mode,
-            command="codegraph",
+            command="ast",
             ok=True,
             generation_id=gen_id,
             degraded_sources=degraded,
@@ -1214,7 +1214,7 @@ def cmd_codegraph(
     except KBError as exc:
         emit_response(
             json_mode=json_mode,
-            command="codegraph",
+            command="ast",
             ok=False,
             generation_id=gen_id,
             degraded_sources=degraded,
@@ -1230,7 +1230,7 @@ def cmd_graph(
     node_id: str = typer.Argument(..., help="Stable knowledge node ID, such as doc:<doc_id> or sym:<symbol_id>."),
     direction: str = typer.Option("both", "--direction", help="out|in|both"),
     edge_types: str | None = typer.Option(None, "--type", help="Comma-separated relationship types."),
-    origins: str | None = typer.Option(None, "--origin", help="Comma-separated evidence origins: metadata|markdown|codegraph|extraction|metadata_entity (editorial is an alias of metadata)."),
+    origins: str | None = typer.Option(None, "--origin", help="Comma-separated evidence origins: metadata|markdown|ast|extraction|metadata_entity (editorial is an alias of metadata)."),
     depth: int = typer.Option(0, "--depth", min=0, max=6, help="Use a bounded path traversal when greater than zero."),
     budget: int = typer.Option(500, "--budget", min=1, max=5000, help="Maximum number of returned paths (reaching it sets truncated)."),
     actor_id: str | None = typer.Option(None, "--actor", help="Filter relationships reviewed by this actor ID."),

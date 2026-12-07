@@ -1,4 +1,4 @@
-"""Relationship and CodeGraph visualization API.
+"""Relationship and AST visualization API.
 
 Aggregates graph_edges and code_edges into one renderable graph view.
 """
@@ -200,7 +200,7 @@ def build_graph(
     if not index_db_file(root).is_file():
         return {
             "index_ready": False,
-            "codegraph_ready": False,
+            "ast_ready": False,
             "scope": scope,
             "limit": limit,
             "truncated": False,

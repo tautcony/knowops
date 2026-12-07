@@ -91,7 +91,7 @@ run_settle
     _git(repo_dir, "commit", "-m", "Initial sample repo")
 
 
-def test_codegraph_not_ready_before_git_sync(tmp_path: Path) -> None:
+def test_ast_not_ready_before_git_sync(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     runner.invoke(app, ["init", "--dir", str(ws)])
     docs_dir = ws / "kb" / "sources" / "files" / "docs"
@@ -111,14 +111,14 @@ def test_codegraph_not_ready_before_git_sync(tmp_path: Path) -> None:
     (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
     assert runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all"]).exit_code == 0
 
-    # browse works, codegraph returns CODEGRAPH_NOT_READY
+    # browse works, ast returns AST_NOT_READY
     bres = runner.invoke(app, ["--root", str(ws), "browse", "--json"])
     assert bres.exit_code == 0
     assert json.loads(bres.output)["data"]["total"] == 1
 
-    cgres = runner.invoke(app, ["--root", str(ws), "codegraph", "Foo", "--json"])
+    cgres = runner.invoke(app, ["--root", str(ws), "ast", "Foo", "--json"])
     assert cgres.exit_code == 1
-    assert json.loads(cgres.output)["errors"][0]["code"] == "CODEGRAPH_NOT_READY"
+    assert json.loads(cgres.output)["errors"][0]["code"] == "AST_NOT_READY"
 
 
 def test_m0_end_to_end_vertical_slice(tmp_path: Path) -> None:
@@ -183,7 +183,7 @@ def test_m0_end_to_end_vertical_slice(tmp_path: Path) -> None:
     assert p2.exit_code == 0, p2.output
     assert json.loads(p2.output)["data"]["sync"]["total_queued"] == 0
 
-    # 3. Criterion 4: Chinese 2-char search, error code search, regex search, browse, codegraph
+    # 3. Criterion 4: Chinese 2-char search, error code search, regex search, browse, ast
     s_zh = runner.invoke(app, ["--root", str(ws), "search", "鉴权", "--json"])
     assert s_zh.exit_code == 0, s_zh.output
     s_zh_payload = json.loads(s_zh.output)
@@ -202,8 +202,8 @@ def test_m0_end_to_end_vertical_slice(tmp_path: Path) -> None:
     assert zero_payload["data"]["hits"] == []
     assert zero_payload["degraded_sources"][0]["unsupported_count"] == 1
 
-    # CodeGraph queries across languages
-    cg_sym = runner.invoke(app, ["--root", str(ws), "codegraph", "verifyToken", "--mode", "symbol", "--lang", "java", "--json"])
+    # AST queries across languages
+    cg_sym = runner.invoke(app, ["--root", str(ws), "ast", "verifyToken", "--mode", "symbol", "--lang", "java", "--json"])
     assert cg_sym.exit_code == 0, cg_sym.output
     assert len(json.loads(cg_sym.output)["data"]["symbols"]) == 2  # overloaded methods
     graph_declares = runner.invoke(app, ["--root", str(ws), "graph", f"doc:{java_doc_id}", "--depth", "1", "--type", "declares", "--json"])
@@ -211,11 +211,11 @@ def test_m0_end_to_end_vertical_slice(tmp_path: Path) -> None:
     graph_paths = json.loads(graph_declares.output)["data"]["paths"]
     assert graph_paths and graph_paths[0]["edges"][0]["predicate"] == "declares"
 
-    cg_tbl = runner.invoke(app, ["--root", str(ws), "codegraph", "T_AUTH_AUDIT", "--mode", "tables", "--json"])
+    cg_tbl = runner.invoke(app, ["--root", str(ws), "ast", "T_AUTH_AUDIT", "--mode", "tables", "--json"])
     assert cg_tbl.exit_code == 0, cg_tbl.output
     assert len(json.loads(cg_tbl.output)["data"]["edges"]) >= 2
 
-    cg_cfg = runner.invoke(app, ["--root", str(ws), "codegraph", "BATCH_HOME", "--mode", "config", "--lang", "shell", "--json"])
+    cg_cfg = runner.invoke(app, ["--root", str(ws), "ast", "BATCH_HOME", "--mode", "config", "--lang", "shell", "--json"])
     assert cg_cfg.exit_code == 0, cg_cfg.output
     assert len(json.loads(cg_cfg.output)["data"]["edges"]) == 1
 

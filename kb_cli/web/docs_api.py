@@ -1,4 +1,4 @@
-"""Document, catalog, search, CodeGraph, sync, upload, merge, and validation HTTP APIs."""
+"""Document, catalog, search, AST, sync, upload, merge, and validation HTTP APIs."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from kb_cli.core.search.codegraph import get_doc_codegraph, query_codegraph, suggest_doc_relations
+from kb_cli.core.search.code_ast import get_doc_ast, query_ast, suggest_doc_relations
 from kb_cli.core.config import load_config, load_taxonomy
 from kb_cli.core.doc_utils import find_doc_dir, sha256_text, utc_now_iso
 from kb_cli.core.extraction.publication import merge_extraction_job
@@ -615,7 +615,7 @@ def api_get_doc(request: Request, doc_id: str, include_rejected: bool = False) -
             item["source_revision"] = int(row["peer_revision"]) if row["peer_revision"] is not None else None
         return item
 
-    def codegraph_relations(direction: str) -> list[dict[str, Any]]:
+    def ast_relations(direction: str) -> list[dict[str, Any]]:
         from sqlalchemy import func, literal, select
         from sqlalchemy.orm import aliased
         from kb_cli.core.models.index import CodeEdge, CodeSymbol, DocsMeta, GraphEdge
@@ -716,12 +716,12 @@ def api_get_doc(request: Request, doc_id: str, include_rejected: bool = False) -
             rejected = not active_edges
             item: dict[str, Any] = {
                 "relation_type": relation_type,
-                "note": "CodeGraph: " + ", ".join(sorted(group["names"])),
+                "note": "AST: " + ", ".join(sorted(group["names"])),
                 "effective_state": "rejected" if rejected else "active",
                 "resolution": "resolved",
                 "edge_ids": sorted(e["edge_id"] for e in edges_list),
                 "edges": edges_list,
-                **relation_provenance("codegraph"),
+                **relation_provenance("ast"),
             }
             if rejected and group["reasons"]:
                 item["reason"] = "; ".join(sorted(group["reasons"]))
@@ -788,13 +788,13 @@ def api_get_doc(request: Request, doc_id: str, include_rejected: bool = False) -
                 ]
                 if meta.get("category") == "code":
                     seen_out = {(r["target_doc_id"], r["relation_type"]) for r in outgoing}
-                    for relation in codegraph_relations("out"):
+                    for relation in ast_relations("out"):
                         key = (relation["target_doc_id"], relation["relation_type"])
                         if key not in seen_out:
                             seen_out.add(key)
                             outgoing.append(relation)
                     seen_in = {(r["source_doc_id"], r["relation_type"]) for r in incoming}
-                    for relation in codegraph_relations("in"):
+                    for relation in ast_relations("in"):
                         key = (relation["source_doc_id"], relation["relation_type"])
                         if key not in seen_in:
                             seen_in.add(key)
@@ -905,10 +905,10 @@ def api_mutate_knowledge_edge(request: Request, body: KnowledgeEdgeMutation) -> 
     )
 
 
-@router.get("/docs/{doc_id}/codegraph")
-def api_get_doc_codegraph(request: Request, doc_id: str) -> dict[str, Any]:
+@router.get("/docs/{doc_id}/ast")
+def api_get_doc_ast(request: Request, doc_id: str) -> dict[str, Any]:
     root = _root(request)
-    data, gen_id = get_doc_codegraph(root, doc_id)
+    data, gen_id = get_doc_ast(root, doc_id)
     return {"generation_id": gen_id, **data}
 
 
@@ -1119,8 +1119,8 @@ def api_merge_doc(request: Request, doc_id: str, body: DocMergeRequest) -> dict[
         return {"ok": True, **res}
 
 
-@router.get("/codegraph")
-def api_codegraph(
+@router.get("/ast")
+def api_ast(
     request: Request,
     q: str = Query(..., min_length=1),
     mode: str = "symbol",
@@ -1129,7 +1129,7 @@ def api_codegraph(
     depth: int = 2,
 ) -> dict[str, Any]:
     root = _root(request)
-    data, gen_id = query_codegraph(
+    data, gen_id = query_ast(
         root,
         query=q,
         mode=mode,
