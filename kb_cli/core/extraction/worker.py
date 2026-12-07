@@ -654,12 +654,15 @@ def run_worker(
     if log_fn is not None:
         log_fn(f"[{wid}] Started (workspace={root}, poll_interval={poll_interval}s, lease_sec={lease_sec}s)")
 
-    prev_sigterm = None
+    previous_handlers = {}
     if threading.current_thread() is threading.main_thread():
         def _on_sigterm(_signum: int, _frame: Any) -> None:
             raise KeyboardInterrupt
-        prev_sigterm = signal.getsignal(signal.SIGTERM)
-        signal.signal(signal.SIGTERM, _on_sigterm)
+        stop_signals = [signal.SIGTERM]
+        if os.name == "nt":
+            stop_signals.append(signal.SIGBREAK)
+        for stop_signal in stop_signals:
+            previous_handlers[stop_signal] = signal.signal(stop_signal, _on_sigterm)
 
     try:
         while stop_event is None or not stop_event.is_set():
@@ -707,8 +710,8 @@ def run_worker(
         if log_fn is not None:
             log_fn(f"[{wid}] Interrupted, shutting down...")
     finally:
-        if prev_sigterm is not None and threading.current_thread() is threading.main_thread():
-            signal.signal(signal.SIGTERM, prev_sigterm)
+        for stop_signal, handler in previous_handlers.items():
+            signal.signal(stop_signal, handler)
         upsert_worker_heartbeat(root, wid, status="stopped", meta=_meta())
         if log_fn is not None:
             log_fn(f"[{wid}] Stopped (processed {len(processed)} job(s))")

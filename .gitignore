@@ -6,6 +6,7 @@ __pycache__/
 .eggs/
 build/
 dist/
+bundles/
 .venv/
 venv/
 .uv-cache/

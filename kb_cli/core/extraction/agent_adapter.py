@@ -7,12 +7,14 @@ import os
 import re
 import shlex
 import shutil
-import signal
 import subprocess
+import sys
 import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
+
+from kb_cli.core.extraction.process import terminate_process_tree
 
 
 class AgentExecutionError(RuntimeError):
@@ -162,7 +164,7 @@ def resolve_agent_command(raw_cmd: str) -> tuple[list[str], str, dict[str, str]]
         return [resolved], resolved, {}
     direct_which = shutil.which(text)
     if direct_which:
-        return [text], direct_which, {}
+        return [direct_which if sys.platform == "win32" else text], direct_which, {}
     try:
         tokens = shlex.split(text)
     except ValueError:
@@ -186,7 +188,7 @@ def resolve_agent_command(raw_cmd: str) -> tuple[list[str], str, dict[str, str]]
         return [resolved, *cmd_tokens[1:]], resolved, env_overrides
     exe_which = shutil.which(exe)
     if exe_which:
-        return [exe, *cmd_tokens[1:]], exe_which, env_overrides
+        return [exe_which if sys.platform == "win32" else exe, *cmd_tokens[1:]], exe_which, env_overrides
     return None
 
 
@@ -209,6 +211,12 @@ def run_subprocess_with_heartbeat(
     timeout_message: str = "Subprocess timed out; process tree terminated.",
 ) -> SubprocessResult:
     """Run a subprocess in a new session, streaming stdout/stderr and firing heartbeats."""
+    if sys.platform == "win32" and Path(cmd[0]).suffix.lower() in {".bat", ".cmd"}:
+        raise AgentExecutionError(
+            "AGENT_FAILED",
+            "Windows agents that take prompts as arguments require an executable. "
+            "For a Node.js agent, configure node.exe with its JavaScript entry point.",
+        )
     proc = subprocess.Popen(
         cmd,
         cwd=str(cwd),
@@ -216,7 +224,9 @@ def run_subprocess_with_heartbeat(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        start_new_session=True,
+        encoding="utf-8",
+        start_new_session=sys.platform != "win32",
+        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0,
     )
     stdout_lines: list[str] = []
     stderr_lines: list[str] = []
@@ -258,10 +268,7 @@ def run_subprocess_with_heartbeat(
     try:
         proc.wait(timeout=timeout_sec)
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        terminate_process_tree(proc)
         proc.wait()
         stop_hb.set()
         t_out.join(timeout=2.0)
@@ -269,6 +276,10 @@ def run_subprocess_with_heartbeat(
         if t_hb is not None:
             t_hb.join(timeout=1.0)
         raise AgentExecutionError("AGENT_TIMEOUT", timeout_message, transient=True)
+    except KeyboardInterrupt:
+        terminate_process_tree(proc)
+        proc.wait()
+        raise
     finally:
         stop_hb.set()
 

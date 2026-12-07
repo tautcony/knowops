@@ -1,3 +1,5 @@
+include install.sh install.ps1
+include scripts/build_bundle.py scripts/install_bundle.py scripts/launch_bundle.py
 include web/index.html web/package.json web/package-lock.json web/tsconfig.json web/vite.config.ts
 graft web/src
 prune kb_cli/web/static

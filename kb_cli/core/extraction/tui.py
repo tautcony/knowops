@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from kb_cli.core.extraction.process import terminate_process_tree
 from kb_cli.core.extraction.queue import (
     allocate_stable_group_id_from_groups,
     allocate_stable_worker_id_from_workers,
@@ -147,6 +148,9 @@ class WorkerPoolSupervisor:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            encoding="utf-8",
+            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0,
             bufsize=1,
         )
         mw = ManagedWorker(worker_id=wid, proc=proc, started_at=time.monotonic())
@@ -171,10 +175,13 @@ class WorkerPoolSupervisor:
             return
         mw.stopping = True
         try:
-            mw.proc.send_signal(signal.SIGINT)
+            mw.proc.send_signal(signal.CTRL_BREAK_EVENT if sys.platform == "win32" else signal.SIGINT)
         except Exception:
             try:
-                mw.proc.terminate()
+                if sys.platform == "win32":
+                    terminate_process_tree(mw.proc)
+                else:
+                    mw.proc.terminate()
             except Exception:
                 pass
 
@@ -250,6 +257,9 @@ class WorkerPoolSupervisor:
                     mw.proc.wait(timeout=remaining)
                 except subprocess.TimeoutExpired:
                     try:
+                        if sys.platform == "win32":
+                            terminate_process_tree(mw.proc)
+                            continue
                         mw.proc.terminate()
                         mw.proc.wait(timeout=1.0)
                     except Exception:

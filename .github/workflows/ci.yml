@@ -45,7 +45,7 @@ jobs:
         run: uv sync --locked --extra dev --extra mcp
 
       - name: Run ruff lint
-        run: uv run ruff check kb_cli/ tests/
+        run: uv run ruff check kb_cli/ tests/ scripts/
 
       - name: Run pytest
         run: uv run --extra mcp pytest -q
@@ -75,6 +75,20 @@ jobs:
       # `npm run build` is `vue-tsc -b && vite build`, so this is the only type check.
       - name: Typecheck and build frontend
         run: npm --prefix web run build
+
+  windows:
+    name: Native Windows runtime
+    runs-on: windows-2025
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: '3.12'
+      - run: uv run --locked --extra dev --extra mcp pytest -q tests/test_platform_runtime.py
+      - run: uv run --locked --extra mcp kb-cli --help
 
   build:
     name: Build & Package
@@ -123,3 +137,94 @@ jobs:
           name: dist-packages
           path: dist/
           if-no-files-found: error
+
+  offline-bundles:
+    name: Offline bundle (${{ matrix.target }})
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-22.04, target: linux-x64}
+          - {runner: ubuntu-22.04-arm, target: linux-arm64}
+          - {runner: macos-15, target: macos-arm64}
+          - {runner: windows-2025, target: windows-x64}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-packages
+          path: dist/
+      - name: Assemble and test offline archive
+        shell: bash
+        run: |
+          wheels=(dist/*.whl)
+          uv run --locked --no-sync python scripts/build_bundle.py --wheel "${wheels[0]}"
+          archives=(bundles/*)
+          KB_CLI_TEST_BUNDLE="${archives[0]}" uv run --locked --extra dev --extra mcp pytest -q tests/test_installer.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle-${{ matrix.target }}
+          path: bundles/
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [web, build, windows, offline-bundles]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-packages
+          path: dist/
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bundle-*
+          merge-multiple: true
+          path: bundles/
+
+      - name: Publish offline archives and Python packages
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Release tags must use vX.Y.Z"
+            exit 1
+          fi
+          version="${TAG#v}"
+          wheel="dist/kb_cli-${version}-py3-none-any.whl"
+          sdist="dist/kb_cli-${version}.tar.gz"
+          if [[ ! -f "$wheel" || ! -f "$sdist" ]]; then
+            echo "::error::The release tag must match the built package version"
+            exit 1
+          fi
+
+          bundles=(
+            "bundles/kb-cli-${version}-linux-x64.tar.gz"
+            "bundles/kb-cli-${version}-linux-arm64.tar.gz"
+            "bundles/kb-cli-${version}-macos-x64.tar.gz"
+            "bundles/kb-cli-${version}-macos-arm64.tar.gz"
+            "bundles/kb-cli-${version}-windows-x64.zip"
+          )
+          for bundle in "${bundles[@]}"; do
+            if [[ ! -f "$bundle" ]]; then
+              echo "::error::Missing offline archive $bundle"
+              exit 1
+            fi
+          done
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "$wheel" "$sdist" "${bundles[@]}"

@@ -1,85 +1,96 @@
 # kb-cli · KnowOps Lite
 
-> **File-First Knowledge Base CLI with CodeGraph and Scoped Ripgrep Search.**
+**把代码、产品文档、日志和发布记录整理成可用 Git 评审的知识库。**
 
-`kb-cli` 把散落在 Git 仓库、本地目录、导出文件里的代码、产品文档、日志、测试与发布记录，
-治理成**可直接用 Git 管理**的 Markdown 知识库，并提供一个 CLI、一个本地 Web 管理端，
-以及一组供 AI Agent 只读查询的技能。
+`kb-cli` 从 Git 仓库、本地目录或上传文件同步内容，经解析、脱敏和校验后生成 Markdown 与元数据。团队可以用 CLI 和本地 Web 管理端治理资料，也可以让 AI Agent 通过工作区技能或只读 MCP 查询并引用原文。
 
-- 知识真源就是磁盘上的 `kb/docs/<...>/doc.md` + `doc.meta.json`，天然支持 Diff、PR 评审与回滚。
-- 核心只用 Python + SQLite + [ripgrep](https://github.com/BurntSushi/ripgrep)，不需要向量库、消息队列或外部数据库
-  （代码解析另用 tree-sitter / sqlglot，Web 端为 FastAPI + Vue）。
-- 检索走「**结构化缩圈 → 定向 `rg`**」：先用分类/标签/实体/关联缩小候选文档，再在候选 `doc.md` 上直接搜索，
-  因此任意长度的中文词（含 2 字词）、错误码、配置键都能精确命中，且永远读磁盘上的最新原文。
-- 代码类内容（Java / SQL / Shell / PKG\PRC / Python / JS-TS / Vue …）额外构建 **CodeGraph**：
-  符号定义、调用链、表读写、配置引用，用于追查实现链路而不是靠文本切片猜。
+- **用 Git 管理知识。** 正文与元数据保存在 `kb/docs/`，可查看 Diff、发起 PR 评审和回滚。默认使用本地 SQLite 管理索引与任务。
+- **按范围搜索原文。** 先用分类、标签、实体和关联缩小范围，再用 ripgrep 搜索 Markdown，适合查短中文词、错误码和配置键。
+- **追查代码关系。** CodeGraph 查询支持定位符号、追踪调用、查看表读写和配置引用。
+
+[安装与升级](#1-安装) · [快速开始](#2-快速开始) · [命令总览](#4-命令总览) · [Web 管理端](#7-本地-web-管理端) · [Agent 集成](#8-agent-集成)
 
 ---
 
 ## 1. 安装
 
-要求 **Python ≥ 3.10**、Python 包管理器 [uv](https://docs.astral.sh/uv/)（或 pip）。
-仅在**从源码构建带前端的 wheel** 时需要 **Node.js ≥ 20 + npm**。
+### 准备离线包
+
+在能访问仓库的机器上，从 [GitHub Releases](https://github.com/tautcony/knowops/releases) 下载与**目标机**匹配的离线包，然后复制到目标机并解压。文件名格式为 `kb-cli-VERSION-平台.扩展名`。
+
+| 目标机 | 平台后缀 |
+|---|---|
+| macOS Apple Silicon | `macos-arm64.tar.gz` |
+| macOS Intel | `macos-x64.tar.gz` |
+| Linux ARM64（glibc） | `linux-arm64.tar.gz` |
+| Linux x86-64（glibc） | `linux-x64.tar.gz` |
+| Windows x64 | `windows-x64.zip` |
+
+离线包包含 Python 3.12、运行依赖、ripgrep、MCP 和编译好的 Web UI。目标机解压后即可安装，无需联网或安装 Python、uv、Node.js、GitHub CLI。同步 Git 数据源另需 Git，远程仓库与在线模型仍各自需要网络访问。
+
+### 在目标机安装
+
+进入解压后的包目录。macOS 和 Linux 用 Shell 安装：
+
+```sh
+sh ./install.sh
+```
+
+Windows x64 用 PowerShell 安装：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+把安装脚本输出的命令目录加入 `PATH`，再运行 `kb-cli --help`。macOS 和 Linux 的命令目录默认为 `~/.local/bin`，Windows 默认为 `%LOCALAPPDATA%\kb-cli`。可用 `KB_CLI_INSTALL_DIR` 指定安装目录。macOS 和 Linux 还可用 `KB_CLI_BIN_DIR` 指定命令目录。升级和卸载时沿用同一设置。
+
+### 查看版本、升级与卸载
+
+检查版本会显示本机已安装的版本和当前离线包的版本。升级或切换到指定版本时，先停止 Web、Worker 和 MCP 进程，然后运行所选离线包中的安装命令。
+
+| 操作 | macOS / Linux | Windows PowerShell |
+|---|---|---|
+| 查看版本 | `sh ./install.sh --check` | `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Check` |
+| 卸载 | `sh ./install.sh --uninstall` | `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall` |
+
+已有工作区可运行 `kb-cli skills update` 刷新查询技能。索引迁移与重建按发布说明执行。卸载移除安装包管理的程序和命令入口，工作区数据留在原目录。
+
+### 从源码运行或构建离线包
+
+在可联网的构建机上克隆仓库。可编辑安装下，`kb-cli web` 提供 API，页面通过 [Vite 开发服务器](#7-本地-web-管理端)访问。
 
 ```bash
-git clone <this-repo> kb-cli && cd kb-cli
-
-# 开发式安装（可编辑）
-uv venv
-uv pip install -e .
+gh repo clone tautcony/knowops
+cd knowops
+uv sync --extra dev --extra mcp
 uv run kb-cli --help
-
-# 或者直接用 pip
-pip install -e .
 ```
 
-打包发布（会把 `web/` 前端编译进 wheel 的 `kb_cli/web/static/`）：
-
-```bash
-uv build          # 构建过程中自动执行 npm ci + vite build，需要 npm 可用
-```
-
-> 可编辑安装（editable）**不会**编译前端。此时 `kb-cli web` 只提供 API，页面需要用 Vite 开发服务器访问，
-> 见 [第 7 节](#7-本地-web-管理端)。
+在有 Node.js 22、npm 和 uv 的环境运行 `uv build`，构建含 Web UI 的 wheel。然后在与目标机相同的系统和架构上运行 `uv run --no-sync python scripts/build_bundle.py --wheel WHEEL_PATH`，将 `WHEEL_PATH` 换成已构建的 wheel 路径，产物默认写到 `bundles/`。
 
 ---
 
-## 2. 五分钟快速开始
+## 2. 快速开始
 
-在任意一个空目录里初始化工作区（`kb-cli init` 会生成目录骨架、`kb-cli.yaml`、`rules/`、
-`.gitignore`、`.agents/skills/` 与 `AGENTS.md`）：
+### 初始化工作区
 
-```bash
-mkdir my-kb && cd my-kb
-kb-cli init
-```
+进入要用作知识库的目录，运行 `kb-cli init`。这会生成 `kb-cli.yaml`、`rules/`、`.agents/skills/` 和 `AGENTS.md` 中的查询说明。
 
-注册数据源（`git` / `local_dir` / `upload` 三种类型）：
+### 接入数据源
+
+将命令中的 `SOURCE_ID` 和 `SOURCE_PATH` 换成数据源标识与资料目录的路径。分类 `CATEGORY` 和场景 `SCENARIO` 取自工作区的 `rules/taxonomy.yaml`。
 
 ```bash
-# 本地文档目录
-kb-cli source add --id docs --type local_dir --path ../product-docs \
-  --category product_doc --scenario requirement_spec
-
-# Git 代码仓（凭据只写环境变量名，不要写明文）
-kb-cli source add --id core --type git --url git@git.example.com:team/core.git \
-  --branch main --category code
+kb-cli source add --id SOURCE_ID --type local_dir --path 'SOURCE_PATH' \
+  --category CATEGORY --scenario SCENARIO
+kb-cli pipeline run --source SOURCE_ID
 ```
 
-一条命令跑完确定性治理链路（同步 → 解析脱敏 → 标准化 → 元数据 → 校验 → 建索引）：
+Git 仓库用 `--type git` 登记，填写实际的 `--url` 和 `--branch`。需认证时，用 `--auth-env` 指定存放凭据的环境变量名。上传文件可在 Web 管理端的数据源页管理。
 
-```bash
-kb-cli pipeline run --all
-```
+### 查询与管理
 
-然后就可以检索、阅读、起 Web 管理端：
-
-```bash
-kb-cli browse --category product_doc,code
-kb-cli search "限流" --top-k 5 --json
-kb-cli fetch <doc_id> --with-meta
-kb-cli web --open
-```
+用 `kb-cli browse` 查看入库文档，用 `kb-cli search` 搜索关键词，再用 `kb-cli fetch` 加文档 ID 读取原文。安装了带 Web UI 的 wheel 时，运行 `kb-cli web --open` 打开管理端。
 
 ---
 
@@ -326,7 +337,7 @@ kb-analyze  →  kb-browse  →  kb-search / kb-codegraph  →  kb-fetch  →  k
 
 ### 本地只读 MCP
 
-从源码安装 MCP 依赖可运行 `uv sync --extra mcp`。使用已发布的软件包时安装 `kb-cli[mcp]`。
+安装脚本已包含 MCP 依赖。从源码运行时用 `uv sync --extra mcp` 安装；手动安装 wheel 时在文件路径后加 `[mcp]`。
 将宿主的启动命令设为 `kb-cli --root /absolute/path/to/workspace mcp`。例如，使用 `mcpServers` 配置的宿主可填写：
 
 ```json
@@ -365,6 +376,7 @@ extraction:
 ```
 
 Agent 可执行命令的解析优先级为 `agent_bin` > 环境变量 > 内置默认值；模型凭据由 Worker 运行环境注入，YAML 中不写明文密钥。
+在 Windows 上，使用 Pi 或 iCode 命令行适配器时，`agent_bin` 指定原生可执行文件。Node.js Agent 可用 `node.exe` 加 JavaScript 入口文件。
 
 | 环境变量 | 用途 | 默认值 |
 |---|---|---|
@@ -407,9 +419,11 @@ Agent 结果先作为候选保存，通过证据回查与脱敏校验后才渲�
 
 ```bash
 uv sync --extra dev
-uv run pytest -q                   # 148 个用例（含参数化），覆盖 M0 端到端与 Web API
+uv run pytest -q
 uv run pytest tests/test_phase4_web_ui.py -q
 ```
+
+发布时更新 `pyproject.toml` 与 `kb_cli/__init__.py` 中的版本号，运行 `uv lock` 更新锁文件，然后为该提交推送匹配的 `vX.Y.Z` 标签。CI 构建并检查各平台的离线包，然后连同 wheel 和源码包发布到 GitHub Releases。
 
 仓库结构：
 

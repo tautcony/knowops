@@ -405,7 +405,7 @@ def _run_rg_on_files(pattern: str, files: list[Path], *, is_regex: bool) -> dict
     cmd.extend(["-e", pattern, "--"])
     cmd.extend(str(f) for f in files)
 
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    proc = subprocess.run(cmd, capture_output=True, encoding="utf-8", check=False)
     if proc.returncode not in (0, 1):
         raise KBError(
             code="RG_EXECUTION_ERROR",

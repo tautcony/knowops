@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 import os
-import signal
 import subprocess
+import sys
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,6 +21,7 @@ from kb_cli.core.extraction.agent_adapter import (
     resolve_agent_command,
     run_with_repair_loop,
 )
+from kb_cli.core.extraction.process import terminate_process_tree
 
 
 @dataclass
@@ -218,7 +219,9 @@ class _AcpJsonRpcTransport:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            start_new_session=True,
+            encoding="utf-8",
+            start_new_session=sys.platform != "win32",
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0,
         )
         self.events: list[dict[str, Any]] = []
         self.stdout_lines: list[str] = []
@@ -471,11 +474,7 @@ class _AcpJsonRpcTransport:
 
     def kill_tree(self) -> None:
         self._stop_hb.set()
-        try:
-            if self.proc.poll() is None:
-                os.killpg(os.getpgid(self.proc.pid), signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        terminate_process_tree(self.proc)
         try:
             self.proc.wait(timeout=2.0)
         except Exception:
