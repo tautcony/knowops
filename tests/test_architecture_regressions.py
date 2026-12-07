@@ -201,7 +201,7 @@ def test_cli_and_web_merge_publish_same_metadata(extraction_docs: Path, monkeypa
     workspace = extraction_docs
     monkeypatch.setattr(worker, "run_agent", mock_agent)
     results = []
-    with TestClient(create_app(workspace)) as client:
+    with TestClient(create_app(workspace, start_builtin_worker=False)) as client:
         for via_web, doc_id in ((False, "doc-primary"), (True, "doc-secondary")):
             # Introduce human body divergence so extraction transitions to pending_merge.
             rev0 = read_meta(workspace, doc_id)["governance"]["revision"]
@@ -252,7 +252,7 @@ def test_index_retry_reuses_published_revision(
     assert result["status"] == "queued"
     assert result["phase"] == "index"
     assert get_job_status(workspace, job["job_id"])["error_code"] == "INDEX_REFRESH_PENDING"
-    with TestClient(create_app(workspace)) as client:
+    with TestClient(create_app(workspace, start_builtin_worker=False)) as client:
         response = client.post(f"/api/extraction/jobs/{job['job_id']}/cancel")
         assert response.status_code == 409
         assert response.json()["detail"]["code"] == "JOB_PUBLISH_CONFLICT"
@@ -262,7 +262,7 @@ def test_index_retry_reuses_published_revision(
         conn.execute("UPDATE extraction_jobs SET available_at = '' WHERE job_id = ?", (job["job_id"],))
 
     if remote_claim:
-        with TestClient(create_app(workspace)) as client:
+        with TestClient(create_app(workspace, start_builtin_worker=False)) as client:
             response = client.post("/api/extraction/workers/claim", json={"worker_id": "remote-index"})
             assert response.json() == {"job": None}
     else:
@@ -288,7 +288,7 @@ def test_profile_switch_and_existing_explicit_reference(
 
     current = submit_job(workspace, doc_id="doc-primary", profile_id="original", skip_if_current=True)
     assert current["reason"] == "already_current"
-    with TestClient(create_app(workspace)) as client:
+    with TestClient(create_app(workspace, start_builtin_worker=False)) as client:
         current_doc = client.get("/api/docs/doc-primary").json()
         assert current_doc["llm_processing_state"] == "current"
         submitted = client.post("/api/extraction/jobs", json={

@@ -21,7 +21,6 @@
 | 目标机 | 平台后缀 |
 |---|---|
 | macOS Apple Silicon | `macos-arm64.tar.gz` |
-| macOS Intel | `macos-x64.tar.gz` |
 | Linux ARM64（glibc） | `linux-arm64.tar.gz` |
 | Linux x86-64（glibc） | `linux-x64.tar.gz` |
 | Windows x64 | `windows-x64.zip` |

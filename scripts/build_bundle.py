@@ -36,7 +36,8 @@ def _copy_ripgrep(target: str, bundle: Path, scratch: Path) -> None:
     digest_file = scratch / f"{name}.sha256"
     urlretrieve(f"{base_url}/{name}", archive)
     urlretrieve(f"{base_url}/{name}.sha256", digest_file)
-    if hashlib.sha256(archive.read_bytes()).hexdigest() != digest_file.read_text(encoding="ascii").split()[0]:
+    digest_match = re.search(r"\b([0-9a-fA-F]{64})\b", digest_file.read_text(encoding="ascii"))
+    if digest_match is None or hashlib.sha256(archive.read_bytes()).hexdigest().lower() != digest_match.group(1).lower():
         raise ValueError(f"Checksum mismatch for {name}")
 
     binary = "rg.exe" if windows else "rg"

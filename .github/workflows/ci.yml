@@ -217,7 +217,6 @@ jobs:
           bundles=(
             "bundles/kb-cli-${version}-linux-x64.tar.gz"
             "bundles/kb-cli-${version}-linux-arm64.tar.gz"
-            "bundles/kb-cli-${version}-macos-x64.tar.gz"
             "bundles/kb-cli-${version}-macos-arm64.tar.gz"
             "bundles/kb-cli-${version}-windows-x64.zip"
           )
