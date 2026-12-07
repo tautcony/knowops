@@ -38,6 +38,9 @@ dev = [
 mcp = [
     "mcp>=1.28,<2",
 ]
+bundle = [
+    "pyinstaller>=6.20,<7",
+]
 
 [project.scripts]
 kb-cli = "kb_cli.cli:app"

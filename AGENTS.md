@@ -12,7 +12,7 @@
 - 已建 `.venv` + `uv.lock`。**统一用 `uv run ...`**，不要直接 `python`，避免解释器与依赖错位。
 - CI 在 `.github/workflows/ci.yml`：pytest（3.12）+ 前端 `npm run build`（含 `vue-tsc`）+ wheel 打包校验。
   本地没有 ruff/mypy 配置，**提交前仍必须自己跑 pytest**（CI 只做兜底）。
-- 工作区锁在 macOS / Linux 使用 `fcntl.flock`，在 Windows 使用 `LockFileEx`（`kb_cli/core/lock.py`）。Windows x64 使用原生 PowerShell 安装，平台发布矩阵见 `.github/workflows/ci.yml`。
+- 工作区锁在 macOS / Linux 使用 `fcntl.flock`，在 Windows 使用 `LockFileEx`（`kb_cli/core/lock.py`）。发布平台见 `.github/workflows/ci.yml` 的单文件构建矩阵。
 - 本仓库自身也被当作 kb-cli 工作区使用：根目录存在 `kb/`、`.kb-cli/`、`kb-cli.yaml`，它们都已被 `.gitignore` 忽略。
 
 ---

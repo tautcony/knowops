@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from kb_cli.core.cli_process import cli_command
 from kb_cli.core.extraction.process import terminate_process_tree
 from kb_cli.core.extraction.queue import (
     allocate_stable_group_id_from_groups,
@@ -115,7 +116,7 @@ class WorkerPoolSupervisor:
             self._logs.append(f"{stamp} {text}")
 
     def _build_worker_cmd(self, worker_id: str) -> list[str]:
-        cmd = [sys.executable, "-m", "kb_cli.cli"]
+        cmd = cli_command()
         if not self.server_url and self.root is not None:
             cmd.extend(["--root", str(self.root)])
         cmd.extend(

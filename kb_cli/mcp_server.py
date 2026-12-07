@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import inspect
 import json
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +15,7 @@ from mcp.server.stdio import stdio_server
 from typer.core import TyperCommand
 from typer.main import get_command
 
+from kb_cli.core.cli_process import cli_command
 from kb_cli.core.envelope import KBError, make_envelope
 from kb_cli.core.skills_release import READ_ONLY_QUERY_COMMANDS
 
@@ -82,7 +82,7 @@ def serve_mcp(root: Path, app: typer.Typer) -> None:
     @server.call_tool()
     async def call_tool(name: str, arguments: dict[str, Any]) -> types.CallToolResult:
         path, command, tool = queries[name]
-        args = [sys.executable, "-m", "kb_cli.cli", "--root", str(root), "--json", *path]
+        args = [*cli_command(), "--root", str(root), "--json", *path]
         args.extend(_cli_args(command, arguments, tool))
         try:
             result = await anyio.run_process(args, check=False)

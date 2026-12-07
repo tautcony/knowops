@@ -14,7 +14,7 @@
 
 ## 1. 安装
 
-从 [Latest Release](https://github.com/tautcony/knowops/releases/latest) 下载适合目标系统和架构的离线包。复制到目标机，解压后在包目录运行对应脚本。
+从 [Latest Release](https://github.com/tautcony/knowops/releases/latest) 下载对应平台的离线包，解压后运行包内的安装脚本。
 
 **macOS / Linux**
 
@@ -28,13 +28,11 @@ sh ./install.sh
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-如需调整 `PATH`，按安装脚本提示操作。自定义目录见 `--help`。
+安装脚本把程序放入版本目录。macOS 和 Linux 的默认入口是 `~/.local/bin/kb-cli`，目录设置见 `--help`。
 
 ### 查看版本、升级与卸载
 
-给安装脚本加 `--check` 查看版本，或加 `--uninstall` 卸载。卸载保留工作区数据。
-
-升级或切换版本前，停止 Web、Worker 和 MCP 进程，再运行所选离线包里的安装脚本。索引迁移按发布说明执行。
+安装脚本加 `--check` 查看版本，加 `--uninstall` 卸载。升级前停止 Web、Worker 和 MCP，再运行新版安装脚本。旧版多文件包请先用原脚本卸载。
 
 ---
 
@@ -190,10 +188,10 @@ npm --prefix web run dev -- --open
 
 ### 构建与发布
 
-在有 Node.js 22、npm 和 uv 的构建机上运行 `uv build`。在与目标系统和架构相同的机器上，用生成的 wheel 构建离线包，产物默认写入 `bundles/`。
+在有 Node.js 22、npm 和 uv 的构建机上运行 `uv build`。将 wheel 交给同平台的 Python 3.12 构建机，生成单文件离线包，产物默认写入 `bundles/`。
 
 ```bash
-uv run --locked --no-sync python scripts/build_bundle.py --wheel WHEEL_PATH
+uv run --locked --python 3.12 --no-sync python scripts/build_bundle.py --wheel WHEEL_PATH
 ```
 
 发版时更新 `pyproject.toml` 和 `kb_cli/__init__.py` 的版本，运行 `uv lock`，再推送匹配的 `vX.Y.Z` 标签。CI 构建、验证并发布离线包、wheel 和源码包。

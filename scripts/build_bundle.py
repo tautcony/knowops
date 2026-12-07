@@ -1,4 +1,4 @@
-"""Build a relocatable offline release for the current platform."""
+"""Build a single-executable offline release for the current platform."""
 
 from __future__ import annotations
 
@@ -42,7 +42,7 @@ def _copy_ripgrep(target: str, bundle: Path, scratch: Path) -> None:
 
     binary = "rg.exe" if windows else "rg"
     bin_dir = bundle / "bin"
-    bin_dir.mkdir()
+    bin_dir.mkdir(parents=True)
     notices = bundle / "licenses" / "ripgrep"
     notices.mkdir(parents=True)
     files = {binary: bin_dir / binary, "COPYING": notices / "COPYING", "LICENSE-MIT": notices / "LICENSE-MIT",
@@ -83,40 +83,64 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
 
     with TemporaryDirectory(prefix="kb-cli-build-") as directory:
-        scratch = Path(directory)
-        bundle = scratch / name
-        bundle.mkdir()
-        runtimes = scratch / "runtimes"
-        subprocess.run(
-            ["uv", "python", "install", "3.12", "--install-dir", str(runtimes), "--no-bin", "--no-registry"],
-            check=True,
-        )
-        runtime, = (path for path in runtimes.iterdir() if re.match(r"cpython-3\.12\.\d+-", path.name))
-        python_root = bundle / "python"
-        runtime.rename(python_root)
-        python = python_root / ("python.exe" if windows else "bin/python3.12")
+        scratch = Path(directory).resolve()
+        venv = scratch / "venv"
+        subprocess.run(["uv", "venv", "--python", sys.executable, str(venv)], check=True)
+        python = venv / ("Scripts/python.exe" if windows else "bin/python")
 
         requirements = scratch / "requirements.txt"
         subprocess.run(
             ["uv", "export", "--locked", "--no-dev", "--no-emit-project", "--extra", "mcp",
-             "--output-file", str(requirements), "--quiet"],
+             "--extra", "bundle", "--output-file", str(requirements), "--quiet"],
             cwd=_REPO, check=True,
         )
         installer = [
-            "uv", "pip", "install", "--python", str(python), "--break-system-packages",
+            "uv", "pip", "install", "--python", str(python),
             "--no-build", "--no-deps", "--link-mode", "copy",
         ]
         subprocess.run([*installer, "--require-hashes", "-r", str(requirements)], check=True)
         subprocess.run([*installer, str(wheel)], check=True)
 
-        _copy_ripgrep(rg_target, bundle, scratch)
-        for filename in ("launch_bundle.py", "install_bundle.py"):
-            shutil.copy2(_REPO / "scripts" / filename, bundle / filename)
-        install_script = "install.ps1" if windows else "install.sh"
-        shutil.copy2(_REPO / install_script, bundle / install_script)
-        (bundle / "bundle-version").write_text(version + "\n", encoding="ascii")
-        (bundle / "bundle-platform").write_text(platform_name + "\n", encoding="ascii")
-        print(shutil.make_archive(str(out / name), "zip" if windows else "gztar", scratch, name))
+        python_paths = subprocess.check_output(
+            [str(python), "-c", 'import sys, sysconfig; print(sysconfig.get_path("purelib")); print(sys.base_prefix)'],
+            cwd=scratch, encoding="utf-8",
+        ).splitlines()
+        package = Path(python_paths[0]) / "kb_cli"
+        assets = scratch / "assets"
+        _copy_ripgrep(rg_target, assets, scratch)
+        binary = "rg.exe" if windows else "rg"
+        args = [
+            str(python), "-m", "PyInstaller", "--onefile", "--noupx", "--name", "kb-cli",
+            "--distpath", "dist", "--workpath", "build", "--specpath", ".",
+            "--collect-submodules", "uvicorn",
+            "--hidden-import", "sqlalchemy.dialects.mysql.pymysql",
+            "--hidden-import", "sqlalchemy.dialects.sqlite.pysqlite",
+            "--recursive-copy-metadata", "kb-cli",
+            "--recursive-copy-metadata", "mcp",
+            "--add-binary", f"assets/bin/{binary}:bin",
+            "--add-data", "assets/licenses:licenses",
+        ]
+        for resource in ("resources", "migrations", "web/static"):
+            source = (package / resource).relative_to(scratch).as_posix()
+            args.extend(["--add-data", f"{source}:kb_cli/{resource}"])
+        python_license = Path(python_paths[1]) / "LICENSE"
+        if python_license.is_file():
+            shutil.copyfile(python_license, assets / "licenses" / "Python-LICENSE")
+        subprocess.run([*args, str(_REPO / "scripts" / "launch_bundle.py")], cwd=scratch, check=True)
+
+        executable = scratch / "dist" / ("kb-cli.exe" if windows else "kb-cli")
+        install_script = _REPO / ("install.ps1" if windows else "install.sh")
+        if windows:
+            archive = out / f"{name}.zip"
+            with ZipFile(archive, mode="w") as output:
+                output.write(executable, executable.name)
+                output.write(install_script, install_script.name)
+        else:
+            archive = out / f"{name}.tar.gz"
+            with tarfile.open(archive, mode="w:gz", compresslevel=1) as output:
+                output.add(executable, arcname=executable.name)
+                output.add(install_script, arcname=install_script.name)
+        print(archive)
 
 
 if __name__ == "__main__":

@@ -139,7 +139,7 @@ jobs:
           if-no-files-found: error
 
   offline-bundles:
-    name: Offline bundle (${{ matrix.target }})
+    name: Single-file executable (${{ matrix.target }})
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     needs: build
     strategy:
@@ -163,13 +163,13 @@ jobs:
         with:
           name: dist-packages
           path: dist/
-      - name: Assemble and test offline archive
+      - name: Package and test the standalone executable
         shell: bash
         run: |
           wheels=(dist/*.whl)
           uv run --locked --no-sync python scripts/build_bundle.py --wheel "${wheels[0]}"
           archives=(bundles/*)
-          KB_CLI_TEST_BUNDLE="${archives[0]}" uv run --locked --extra dev --extra mcp pytest -q tests/test_installer.py
+          KB_CLI_TEST_BUNDLE="${archives[0]}" uv run --locked --extra dev --extra mcp pytest -q tests/test_offline_bundle.py
       - uses: actions/upload-artifact@v4
         with:
           name: bundle-${{ matrix.target }}
@@ -226,4 +226,5 @@ jobs:
               exit 1
             fi
           done
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "$wheel" "$sdist" "${bundles[@]}"
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            "$wheel" "$sdist" "${bundles[@]}"

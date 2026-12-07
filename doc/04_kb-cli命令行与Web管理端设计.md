@@ -17,7 +17,8 @@
 ## 2. 完整子命令规格
 
 ```text
-kb-cli [--root <workspace_path>] [--json]
+kb-cli [--root <workspace_path>] [--json] [--version]
+├── install [--check | --uninstall]                           # 安装或管理离线可执行文件
 ├── init [--dir <path>] [--skills-dir <rel>] [--no-skills]     # 初始化目录骨架、.gitignore、kb-cli.yaml、Schema、模板与默认配置
 ├── skills update [--skills-dir <rel>]                        # 更新只读查询技能与 AGENTS.md 的 kb-cli 管理区块
 ├── source
@@ -276,7 +277,7 @@ YAML 只保存引用名与相对路径，**不落明文密钥**。运行时通�
 
 ## 4. 本地 Web 管理端设计（`kb-cli web`）
 
-安装 wheel 后，运行 `kb-cli web --open` 启动管理端。FastAPI 同时提供 API 和前端页面。页面从本地 SQLite 任务库与工作区文件读取状态，由独立 Worker 执行提炼。
+离线可执行文件和 wheel 都内置前端，运行 `kb-cli web --open` 启动管理端。FastAPI 同时提供 API 和前端页面。页面从本地 SQLite 任务库与工作区文件读取状态，由独立 Worker 执行提炼。
 
 > **单机安全与并发约束**：
 > - **默认回环、可选令牌鉴权**：默认绑定 `127.0.0.1` 且不启用鉴权，适用于单机单用户本地使用。需要让局域网内的远程 Worker 接入时，显式绑定非回环地址（如 `0.0.0.0`）并提供 `--token` 或 `KB_CLI_WEB_TOKEN`，否则启动直接失败（`AUTH_TOKEN_REQUIRED`）。启用令牌后，除 `/api/health` 外的所有 `/api` 请求必须携带 `X-KB-Token`（或 `Authorization: Bearer`）；SPA 页面会注入 `window.__KB_TOKEN__` 供同源请求使用。仍不提供多用户、角色与权限体系。

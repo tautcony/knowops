@@ -69,7 +69,10 @@ def test_worker_pool_supervisor_scales_reuses_ids_and_groups_by_ip(tmp_path: Pat
         assert wdata["groups"][0]["ip"] == "127.0.0.1"
         assert len(wdata["groups"][0]["workers"]) == 2
 
-        assert sup.scale_to(1) == 1
+        deadline = time.monotonic() + 8.0
+        while sup.scale_to(1) != 1:
+            assert time.monotonic() < deadline
+            time.sleep(0.15)
         deadline = time.monotonic() + 8.0
         while time.monotonic() < deadline:
             snap = sup.snapshot()

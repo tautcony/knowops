@@ -9,6 +9,7 @@ from typing import Any, Callable
 
 import typer
 
+from kb_cli import __version__
 from kb_cli.core.search.codegraph import query_codegraph
 from kb_cli.core.config import init_workspace, require_workspace
 from kb_cli.core.extraction.queue import (
@@ -35,6 +36,7 @@ from kb_cli.core.search.knowledge_graph import (
     validate_graph_query,
 )
 from kb_cli.core.db import open_index_db
+from kb_cli.core.install import install_standalone
 from kb_cli.core.pipeline.ingest import ingest_items
 from kb_cli.core.lock import workspace_lock
 from kb_cli.core.pipeline.merge_review import merge_doc, review_doc
@@ -75,6 +77,12 @@ app.add_typer(pipeline_app, name="pipeline")
 app.add_typer(extract_app, name="extract")
 
 
+def _show_version(value: bool) -> None:
+    if value:
+        typer.echo(__version__)
+        raise typer.Exit()
+
+
 @app.callback()
 def main_callback(
     ctx: typer.Context,
@@ -87,6 +95,9 @@ def main_callback(
         False,
         "--json",
         help="Output structured JSON envelope.",
+    ),
+    version: bool = typer.Option(
+        False, "--version", callback=_show_version, is_eager=True, help="Show the kb-cli version.",
     ),
 ) -> None:
     ctx.obj = CLIContext(root=root, json_mode=json_mode)
@@ -151,6 +162,17 @@ def _run_command(
             human_text=None,
             exit_code=EXIT_ERROR,
         )
+
+
+@app.command("install", epilog="Use KB_CLI_INSTALL_DIR to set the install directory and KB_CLI_BIN_DIR on macOS or Linux.")
+def cmd_install(
+    ctx: typer.Context,
+    check: bool = typer.Option(False, "--check", help="Show the installed and bundled versions."),
+    uninstall: bool = typer.Option(False, "--uninstall", help="Remove the active installation."),
+) -> None:
+    """Install the extracted standalone executable."""
+    _, json_mode = _resolve_ctx(ctx, None, None)
+    _run_command(command_name="install", json_mode=json_mode, fn=lambda: install_standalone(check=check, uninstall=uninstall))
 
 
 @app.command("init")
