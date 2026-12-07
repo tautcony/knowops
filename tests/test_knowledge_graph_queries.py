@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 from collections import deque
 from pathlib import Path
 from typing import Any
 
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session, sessionmaker
 from typer.testing import CliRunner
 
 from kb_cli.cli import app
 from kb_cli.core.config import init_workspace
-from kb_cli.core.db import ensure_index_schema
+from kb_cli.core.db import ensure_index_schema, upsert_rows
+from kb_cli.core.models.index import GraphEdge, GraphEvidence, IndexMeta
 from kb_cli.core.pipeline.runner import run_pipeline
 from kb_cli.core.pipeline.sources import add_source
 from kb_cli.core.search.knowledge_graph import EDGE_QUERY_LIMIT, query_edges, query_paths, stable_node_edge_id
@@ -23,15 +25,21 @@ from kb_cli.web.app import create_app
 SQL_VARIABLE_LIMIT = 32766
 
 
-def _graph(tmp_path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(":memory:")
-    conn.row_factory = sqlite3.Row
-    ensure_index_schema(conn, tmp_path)
-    conn.execute("INSERT OR REPLACE INTO index_meta(key, value) VALUES('graph_projection_state', 'ready')")
-    return conn
+def _graph(tmp_path: Path) -> Session:
+    engine = create_engine("sqlite:///:memory:", future=True)
+    session = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False, future=True)()
+    with session.begin():
+        ensure_index_schema(session, tmp_path)
+        upsert_rows(
+            session,
+            IndexMeta,
+            [{"key": "graph_projection_state", "value": "ready"}],
+            conflict_cols=["key"],
+        )
+    return session
 
 
-def _add_edge(conn: sqlite3.Connection, source: str, target: str, *, predicate: str = "references", actor: str | None = None) -> None:
+def _add_edge(session: Session, source: str, target: str, *, predicate: str = "references", actor: str | None = None) -> None:
     edge_id = stable_node_edge_id(source, predicate, target)
     meta = {
         "edge_id": edge_id, "source_node_id": source, "predicate": predicate, "target_node_id": target,
@@ -39,15 +47,32 @@ def _add_edge(conn: sqlite3.Connection, source: str, target: str, *, predicate: 
         "origins": ["markdown"], "updated_at": None, "note": None,
         "actor": {"actor_id": actor} if actor else None, "reason": None,
     }
-    conn.execute(
-        "INSERT INTO graph_edges(edge_id,source_node_id,predicate,target_node_id,resolution_state,review_state,effective_state,origins_json,updated_at,edge_json)"
-        " VALUES(?,?,?,?,?,?,?,?,?,?)",
-        (edge_id, source, predicate, target, "resolved", meta["review_state"], "active", '["markdown"]', None, json.dumps(meta)),
+    session.add(
+        GraphEdge(
+            edge_id=edge_id,
+            source_node_id=source,
+            predicate=predicate,
+            target_node_id=target,
+            resolution_state="resolved",
+            review_state=meta["review_state"],
+            effective_state="active",
+            origins_json='["markdown"]',
+            updated_at=None,
+            edge_json=json.dumps(meta),
+        )
     )
-    conn.execute(
-        "INSERT INTO graph_evidence(evidence_id,edge_id,origin,producer,source_revision,locator_json,evidence_json) VALUES(?,?,?,?,?,?,?)",
-        (f"{edge_id}:ev", edge_id, "markdown", "p", None, "{}", json.dumps({"evidence_id": f"{edge_id}:ev", "origin": "markdown"})),
+    session.add(
+        GraphEvidence(
+            evidence_id=f"{edge_id}:ev",
+            edge_id=edge_id,
+            origin="markdown",
+            producer="p",
+            source_revision=None,
+            locator_json="{}",
+            evidence_json=json.dumps({"evidence_id": f"{edge_id}:ev", "origin": "markdown"}),
+        )
     )
+    session.flush()
 
 
 def _node_paths(result: dict[str, Any]) -> list[tuple[str, ...]]:
@@ -135,12 +160,18 @@ def test_path_query_reads_only_the_neighbourhood(tmp_path: Path) -> None:
         ("doc:x", "doc:y"), ("doc:y", "doc:z"),
     ):
         _add_edge(conn, source, target)
+    from sqlalchemy import event
+
     statements: list[str] = []
-    conn.set_trace_callback(statements.append)
+
+    def _trace(_conn, _cursor, statement, _parameters, _context, _executemany):
+        statements.append(statement)
+
+    event.listen(conn.bind, "before_cursor_execute", _trace)
     try:
         result = query_paths(conn, start_node_id="doc:s", max_depth=2)
     finally:
-        conn.set_trace_callback(None)
+        event.remove(conn.bind, "before_cursor_execute", _trace)
 
     assert _node_paths(result) == [("doc:s", "doc:a"), ("doc:s", "doc:a", "doc:b")]
     assert all(edge["evidence"] for path in result["paths"] for edge in path["edges"])
@@ -189,23 +220,50 @@ def test_edge_query_filters_by_actor_before_the_cut(tmp_path: Path) -> None:
 def test_edge_query_survives_more_matches_than_sqlite_allows_variables(tmp_path: Path) -> None:
     conn = _graph(tmp_path)
     total = SQL_VARIABLE_LIMIT + 1
-    conn.executemany(
-        "INSERT INTO graph_edges(edge_id,source_node_id,predicate,target_node_id,resolution_state,review_state,effective_state,origins_json,updated_at,edge_json)"
-        " VALUES(?,?,?,?,?,?,?,?,?,?)",
-        (
-            (
-                f"edge_{index}", f"sym:s{index}", "calls", f"sym:t{index}", "resolved", "draft", "active", '["codegraph"]', None,
-                json.dumps({"edge_id": f"edge_{index}", "source_node_id": f"sym:s{index}", "predicate": "calls", "target_node_id": f"sym:t{index}", "effective_state": "active"}),
-            )
+    upsert_rows(
+        conn,
+        GraphEdge,
+        [
+            {
+                "edge_id": f"edge_{index}",
+                "source_node_id": f"sym:s{index}",
+                "predicate": "calls",
+                "target_node_id": f"sym:t{index}",
+                "resolution_state": "resolved",
+                "review_state": "draft",
+                "effective_state": "active",
+                "origins_json": '["codegraph"]',
+                "updated_at": None,
+                "edge_json": json.dumps(
+                    {
+                        "edge_id": f"edge_{index}",
+                        "source_node_id": f"sym:s{index}",
+                        "predicate": "calls",
+                        "target_node_id": f"sym:t{index}",
+                        "effective_state": "active",
+                    }
+                ),
+            }
             for index in range(total)
-        ),
+        ],
+        conflict_cols=["edge_id"],
     )
-    conn.executemany(
-        "INSERT INTO graph_evidence(evidence_id,edge_id,origin,producer,source_revision,locator_json,evidence_json) VALUES(?,?,?,?,?,?,?)",
-        (
-            (f"edge_{index}:ev", f"edge_{index}", "codegraph", "p", None, "{}", json.dumps({"evidence_id": f"edge_{index}:ev", "origin": "codegraph"}))
+    upsert_rows(
+        conn,
+        GraphEvidence,
+        [
+            {
+                "evidence_id": f"edge_{index}:ev",
+                "edge_id": f"edge_{index}",
+                "origin": "codegraph",
+                "producer": "p",
+                "source_revision": None,
+                "locator_json": "{}",
+                "evidence_json": json.dumps({"evidence_id": f"edge_{index}:ev", "origin": "codegraph"}),
+            }
             for index in range(total)
-        ),
+        ],
+        conflict_cols=["evidence_id"],
     )
 
     everything = query_edges(conn)

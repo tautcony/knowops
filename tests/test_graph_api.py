@@ -13,7 +13,7 @@ from typer.testing import CliRunner
 
 from kb_cli.cli import app
 from kb_cli.core.config import init_workspace
-from kb_cli.core.db import ensure_index_schema, migrate_index_db_in_tx
+from kb_cli.core.db import ensure_index_schema
 from kb_cli.core.doc_utils import find_doc_dir, make_doc_id, normalize_source_key
 from kb_cli.core.envelope import EXIT_ERROR, KBError
 from kb_cli.core.lock import workspace_lock

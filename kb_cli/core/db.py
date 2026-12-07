@@ -1,26 +1,55 @@
-"""Unified SQLite schema initialization and migration helpers for kb-cli."""
+"""Unified SQLAlchemy database engine, session, upsert, and migration helpers."""
 
 from __future__ import annotations
 
 import json
-import sqlite3
+import threading
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
-from kb_cli.core.config import load_index_schema_sql
+from sqlalchemy import Engine, create_engine, event, inspect, select, text
+from sqlalchemy.dialects.mysql import insert as mysql_insert
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import NullPool
+
+from kb_cli.core.config import resolve_index_db_url
 from kb_cli.core.envelope import EXIT_ERROR, KBError
 from kb_cli.core.extraction.state import (
     compute_base_fingerprint,
     compute_llm_processing_state,
 )
+from kb_cli.core.migrations import (
+    stamp_index_schema,
+    stamp_jobs_schema,
+    upgrade_index_schema,
+    upgrade_jobs_schema,
+)
+from kb_cli.core.models.index import IndexBase, IndexMeta
+
+# SQLite caps the bound parameters of one statement (32766 on common builds).
+SQL_BATCH_SIZE = 500
+
+_ENGINE_LOCK = threading.Lock()
+_ENGINE_CACHE: dict[tuple[str, bool], Engine] = {}
 
 
 def index_db_file(root: Path) -> Path:
     return root / "kb" / "index" / "index.sqlite"
 
 
-# SQLite caps the bound parameters of one statement (32766 on common builds).
-SQL_BATCH_SIZE = 500
+def is_sqlite_url(url: str) -> bool:
+    return url.startswith("sqlite:")
+
+
+def _sqlite_path_from_url(url: str) -> Path | None:
+    if not is_sqlite_url(url) or ":memory:" in url:
+        return None
+    from sqlalchemy.engine import make_url
+
+    db = make_url(url).database
+    return Path(db) if db else None
 
 
 def chunked(values: Sequence[Any], size: int = SQL_BATCH_SIZE) -> Iterator[Sequence[Any]]:
@@ -29,114 +58,217 @@ def chunked(values: Sequence[Any], size: int = SQL_BATCH_SIZE) -> Iterator[Seque
         yield values[start : start + size]
 
 
-def ensure_column(conn: sqlite3.Connection, table: str, column: str, definition: str) -> bool:
-    """Add `column` to `table` if missing; return True when added."""
-    cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+def create_db_engine(url: str, *, read_only: bool = False) -> Engine:
+    """Create a configured SQLAlchemy Engine for SQLite or server-backed DBs."""
+    if is_sqlite_url(url):
+        if read_only and ":memory:" not in url:
+            db_path = _sqlite_path_from_url(url)
+            if db_path is not None:
+                import sqlite3
+
+                uri = f"{db_path.resolve().as_uri()}?mode=ro"
+                engine = create_engine(
+                    "sqlite://",
+                    creator=lambda: sqlite3.connect(uri, uri=True, timeout=30.0, check_same_thread=False),
+                    poolclass=NullPool,
+                    future=True,
+                )
+            else:
+                engine = create_engine(url, connect_args={"timeout": 30.0}, poolclass=NullPool, future=True)
+        else:
+            engine = create_engine(
+                url,
+                connect_args={"timeout": 30.0, "check_same_thread": False},
+                poolclass=NullPool,
+                future=True,
+            )
+
+        @event.listens_for(engine, "connect")
+        def _set_sqlite_pragmas(dbapi_conn: Any, _conn_record: Any) -> None:
+            cursor = dbapi_conn.cursor()
+            try:
+                if not read_only:
+                    cursor.execute("PRAGMA journal_mode = WAL")
+                    cursor.execute("PRAGMA synchronous = NORMAL")
+                cursor.execute("PRAGMA foreign_keys = ON")
+                cursor.execute("PRAGMA busy_timeout = 30000")
+            finally:
+                cursor.close()
+
+        return engine
+
+    return create_engine(
+        url,
+        pool_pre_ping=True,
+        pool_recycle=3600,
+        future=True,
+    )
+
+
+def get_engine(url: str, *, read_only: bool = False) -> Engine:
+    """Return a cached Engine for `(url, read_only)`."""
+    key = (url, read_only)
+    with _ENGINE_LOCK:
+        engine = _ENGINE_CACHE.get(key)
+        if engine is None:
+            engine = create_db_engine(url, read_only=read_only)
+            _ENGINE_CACHE[key] = engine
+        return engine
+
+
+def dispose_engines() -> None:
+    """Dispose all cached SQLAlchemy engines."""
+    with _ENGINE_LOCK:
+        for engine in _ENGINE_CACHE.values():
+            engine.dispose()
+        _ENGINE_CACHE.clear()
+
+
+def open_session(url: str, *, read_only: bool = False) -> Session:
+    """Create a new SQLAlchemy Session bound to the engine for `url`."""
+    engine = get_engine(url, read_only=read_only)
+    factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False, future=True)
+    return factory()
+
+
+def upsert_rows(
+    session: Session,
+    model: type[Any],
+    rows: Sequence[dict[str, Any]],
+    conflict_cols: Sequence[str],
+    update_cols: Sequence[str] | None = None,
+) -> None:
+    """Dialect-agnostic bulk upsert for SQLite, MySQL, PostgreSQL, and fallback."""
+    if not rows:
+        return
+    table = model.__table__
+    dialect_name = session.bind.dialect.name if session.bind is not None else "sqlite"
+    if update_cols is None:
+        conflict_set = set(conflict_cols)
+        update_cols = [col.name for col in table.columns if col.name not in conflict_set]
+
+    for batch in chunked(list(rows), SQL_BATCH_SIZE):
+        if dialect_name == "sqlite":
+            stmt = sqlite_insert(table).values(batch)
+            if update_cols:
+                stmt = stmt.on_conflict_do_update(
+                    index_elements=list(conflict_cols),
+                    set_={col: stmt.excluded[col] for col in update_cols},
+                )
+            else:
+                stmt = stmt.on_conflict_do_nothing(index_elements=list(conflict_cols))
+            session.execute(stmt)
+        elif dialect_name == "mysql":
+            stmt = mysql_insert(table).values(batch)
+            if update_cols:
+                stmt = stmt.on_duplicate_key_update(**{col: stmt.inserted[col] for col in update_cols})
+            else:
+                stmt = stmt.prefix_with("IGNORE")
+            session.execute(stmt)
+        elif dialect_name == "postgresql":
+            stmt = pg_insert(table).values(batch)
+            if update_cols:
+                stmt = stmt.on_conflict_do_update(
+                    index_elements=list(conflict_cols),
+                    set_={col: stmt.excluded[col] for col in update_cols},
+                )
+            else:
+                stmt = stmt.on_conflict_do_nothing(index_elements=list(conflict_cols))
+            session.execute(stmt)
+        else:
+            for item in batch:
+                session.merge(model(**item))
+
+
+def insert_ignore_rows(
+    session: Session,
+    model: type[Any],
+    rows: Sequence[dict[str, Any]],
+    conflict_cols: Sequence[str],
+) -> None:
+    """Dialect-agnostic bulk INSERT IGNORE / ON CONFLICT DO NOTHING."""
+    if not rows:
+        return
+    table = model.__table__
+    dialect_name = session.bind.dialect.name if session.bind is not None else "sqlite"
+
+    for batch in chunked(list(rows), SQL_BATCH_SIZE):
+        if dialect_name == "sqlite":
+            stmt = sqlite_insert(table).values(batch).on_conflict_do_nothing(index_elements=list(conflict_cols))
+            session.execute(stmt)
+        elif dialect_name == "mysql":
+            stmt = mysql_insert(table).values(batch).prefix_with("IGNORE")
+            session.execute(stmt)
+        elif dialect_name == "postgresql":
+            stmt = pg_insert(table).values(batch).on_conflict_do_nothing(index_elements=list(conflict_cols))
+            session.execute(stmt)
+        else:
+            for item in batch:
+                pk_filter = {col: item[col] for col in conflict_cols}
+                exists = session.execute(select(model).filter_by(**pk_filter)).first()
+                if exists is None:
+                    session.add(model(**item))
+
+
+def _table_exists(session: Session, table: str) -> bool:
+    conn = session.connection()
+    return inspect(conn).has_table(table)
+
+
+def _table_columns(session: Session, table: str) -> set[str]:
+    conn = session.connection()
+    if not inspect(conn).has_table(table):
+        return set()
+    return {col["name"] for col in inspect(conn).get_columns(table)}
+
+
+def _ensure_column_legacy(session: Session, table: str, column: str, definition: str) -> bool:
+    cols = _table_columns(session, table)
     if column in cols:
         return False
-    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+    session.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {definition}"))
     return True
 
 
-_SYMBOL_TAGS_DDL = """
-CREATE TABLE IF NOT EXISTS symbol_tags (
-    symbol_id       TEXT NOT NULL,
-    tag             TEXT NOT NULL,
-    tag_lower       TEXT NOT NULL,
-    namespace       TEXT NOT NULL DEFAULT 'topic',
-    origin          TEXT NOT NULL DEFAULT 'ast',
-    PRIMARY KEY (symbol_id, tag_lower)
-)
-"""
-
-
-_DOC_REFERENCE_DEPS_DDL = """
-CREATE TABLE IF NOT EXISTS doc_reference_deps (
-    dependent_doc_id TEXT NOT NULL,
-    reference_doc_id TEXT NOT NULL,
-    base_fingerprint TEXT NOT NULL DEFAULT '',
-    PRIMARY KEY (dependent_doc_id, reference_doc_id)
-)
-"""
-
-
 def _namespace_of(tag: str) -> str:
-    """Derive the namespace of a tag, falling back to the open `topic` namespace."""
     prefix, sep, _value = tag.partition(":")
     if sep and prefix and prefix[0].islower() and all(ch.isalnum() or ch == "_" for ch in prefix):
         return prefix
     return "topic"
 
 
-def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
-    return (
-        conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone()
-        is not None
-    )
+def _migrate_legacy_index_in_tx(session: Session, root: Path) -> None:
+    """Upgrade pre-Alembic SQLite index databases before stamping Alembic head."""
+    if _table_exists(session, "docs_meta"):
+        _ensure_column_legacy(session, "docs_meta", "source_file_path", "TEXT")
+        _ensure_column_legacy(session, "docs_meta", "markdown_links_json", "TEXT NOT NULL DEFAULT '[]'")
 
-
-def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
-    if not _table_exists(conn, table):
-        return set()
-    return {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
-
-
-def _migrate_step_1_docs_metadata_columns(conn: sqlite3.Connection) -> None:
-    """Step 1: Add independent metadata columns to docs_meta (no dependencies)."""
-    if not _table_exists(conn, "docs_meta"):
-        return
-    ensure_column(conn, "docs_meta", "source_file_path", "TEXT")
-    ensure_column(conn, "docs_meta", "markdown_links_json", "TEXT NOT NULL DEFAULT '[]'")
-
-
-def _migrate_step_2_tag_tables(conn: sqlite3.Connection) -> None:
-    """Step 2: Upgrade doc_tags columns before creating tag indexes, and ensure symbol_tags."""
-    if _table_exists(conn, "doc_tags"):
-        added_namespace = ensure_column(conn, "doc_tags", "namespace", "TEXT NOT NULL DEFAULT 'topic'")
-        ensure_column(conn, "doc_tags", "origin", "TEXT NOT NULL DEFAULT 'rule'")
-        ensure_column(conn, "doc_tags", "confidence", "REAL")
+    if _table_exists(session, "doc_tags"):
+        added_namespace = _ensure_column_legacy(session, "doc_tags", "namespace", "TEXT NOT NULL DEFAULT 'topic'")
+        _ensure_column_legacy(session, "doc_tags", "origin", "TEXT NOT NULL DEFAULT 'rule'")
+        _ensure_column_legacy(session, "doc_tags", "confidence", "REAL")
         if added_namespace:
-            for did, tag, tag_lower in conn.execute("SELECT doc_id, tag, tag_lower FROM doc_tags").fetchall():
-                conn.execute(
-                    "UPDATE doc_tags SET namespace = ? WHERE doc_id = ? AND tag_lower = ?",
-                    (_namespace_of(tag), did, tag_lower),
+            for did, tag, tag_lower in session.execute(
+                text("SELECT doc_id, tag, tag_lower FROM doc_tags")
+            ).fetchall():
+                session.execute(
+                    text("UPDATE doc_tags SET namespace = :ns WHERE doc_id = :did AND tag_lower = :tl"),
+                    {"ns": _namespace_of(tag), "did": did, "tl": tag_lower},
                 )
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_doc_tags_namespace ON doc_tags(namespace)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_doc_tags_origin ON doc_tags(origin)")
-    conn.execute(_SYMBOL_TAGS_DDL)
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_symbol_tags_lower ON symbol_tags(tag_lower)")
+        session.execute(text("CREATE INDEX IF NOT EXISTS idx_doc_tags_namespace ON doc_tags(namespace)"))
+        session.execute(text("CREATE INDEX IF NOT EXISTS idx_doc_tags_origin ON doc_tags(origin)"))
 
-
-def _migrate_step_3_graph_projection(conn: sqlite3.Connection) -> None:
-    """Step 3: Reset superseded graph projection tables and mark projection pending when needed."""
-    graph_edge_cols = _table_columns(conn, "graph_edges")
-    graph_tables_exist = all(_table_exists(conn, t) for t in ("graph_nodes", "graph_edges", "graph_evidence"))
+    graph_edge_cols = _table_columns(session, "graph_edges")
+    graph_tables_exist = all(_table_exists(session, t) for t in ("graph_nodes", "graph_edges", "graph_evidence"))
     graph_schema_reset = not graph_tables_exist
     if graph_edge_cols and not {"resolution_state", "review_state", "origins_json"} <= graph_edge_cols:
-        conn.execute("DROP TABLE IF EXISTS graph_evidence")
-        conn.execute("DROP TABLE IF EXISTS graph_edges")
-        conn.execute("DROP TABLE IF EXISTS graph_nodes")
+        session.execute(text("DROP TABLE IF EXISTS graph_evidence"))
+        session.execute(text("DROP TABLE IF EXISTS graph_edges"))
+        session.execute(text("DROP TABLE IF EXISTS graph_nodes"))
         graph_schema_reset = True
 
-    if not _table_exists(conn, "index_meta"):
-        return
-    projection_state = conn.execute(
-        "SELECT value FROM index_meta WHERE key = 'graph_projection_state'"
-    ).fetchone()
-    if graph_schema_reset or (
-        projection_state is None
-        and graph_tables_exist
-        and not conn.execute("SELECT 1 FROM graph_edges LIMIT 1").fetchone()
-    ):
-        conn.execute(
-            "INSERT OR REPLACE INTO index_meta(key, value) VALUES('graph_projection_state', 'pending')"
-        )
-
-
-def _migrate_step_4_reference_deps(conn: sqlite3.Connection, root: Path) -> None:
-    """Step 4: Backfill docs_meta.base_fingerprint and ensure doc_reference_deps (prerequisite for Step 5)."""
-    if _table_exists(conn, "docs_meta") and ensure_column(conn, "docs_meta", "base_fingerprint", "TEXT"):
-        rows = conn.execute("SELECT doc_id, path FROM docs_meta").fetchall()
+    if _table_exists(session, "docs_meta") and _ensure_column_legacy(session, "docs_meta", "base_fingerprint", "TEXT"):
+        rows = session.execute(text("SELECT doc_id, path FROM docs_meta")).fetchall()
         for did, rel_path in rows:
             meta_path = root / rel_path / "doc.meta.json"
             md_path = root / rel_path / "doc.md"
@@ -153,22 +285,17 @@ def _migrate_step_4_reference_deps(conn: sqlite3.Connection, root: Path) -> None
                 )
             except Exception:
                 continue
-            conn.execute("UPDATE docs_meta SET base_fingerprint = ? WHERE doc_id = ?", (fingerprint, did))
-    conn.execute(_DOC_REFERENCE_DEPS_DDL)
-    conn.execute(
-        """
-        CREATE INDEX IF NOT EXISTS idx_doc_reference_deps_ref
-        ON doc_reference_deps(reference_doc_id)
-        """
-    )
+            session.execute(
+                text("UPDATE docs_meta SET base_fingerprint = :fp WHERE doc_id = :did"),
+                {"fp": fingerprint, "did": did},
+            )
 
+    IndexBase.metadata.create_all(bind=session.connection(), checkfirst=True)
 
-def _migrate_step_5_llm_processing_state(conn: sqlite3.Connection, root: Path) -> None:
-    """Step 5: Backfill docs_meta.llm_processing_state (depends on Step 4 base_fingerprint & doc_reference_deps)."""
-    if not _table_exists(conn, "docs_meta"):
-        return
-    if ensure_column(conn, "docs_meta", "llm_processing_state", "TEXT NOT NULL DEFAULT 'not_processed'"):
-        rows = conn.execute("SELECT doc_id, path FROM docs_meta").fetchall()
+    if _table_exists(session, "docs_meta") and _ensure_column_legacy(
+        session, "docs_meta", "llm_processing_state", "TEXT NOT NULL DEFAULT 'not_processed'"
+    ):
+        rows = session.execute(text("SELECT doc_id, path FROM docs_meta")).fetchall()
         for did, rel_path in rows:
             meta_path = root / rel_path / "doc.meta.json"
             md_path = root / rel_path / "doc.md"
@@ -176,86 +303,115 @@ def _migrate_step_5_llm_processing_state(conn: sqlite3.Connection, root: Path) -
                 try:
                     meta = json.loads(meta_path.read_text(encoding="utf-8"))
                     md_text = md_path.read_text(encoding="utf-8") if md_path.is_file() else None
-                    state = compute_llm_processing_state(meta, md_text, doc_dir=root / rel_path, index_conn=conn)
+                    state = compute_llm_processing_state(meta, md_text, doc_dir=root / rel_path, index_conn=session)
                 except Exception:
                     state = "not_processed"
-                conn.execute("UPDATE docs_meta SET llm_processing_state = ? WHERE doc_id = ?", (state, did))
+                session.execute(
+                    text("UPDATE docs_meta SET llm_processing_state = :st WHERE doc_id = :did"),
+                    {"st": state, "did": did},
+                )
+
+    if _table_exists(session, "index_meta"):
+        projection_state = session.execute(
+            select(IndexMeta.value).where(IndexMeta.key == "graph_projection_state")
+        ).scalar_one_or_none()
+        has_edges = session.execute(text("SELECT 1 FROM graph_edges LIMIT 1")).first() is not None
+        if graph_schema_reset or (projection_state is None and graph_tables_exist and not has_edges):
+            upsert_rows(
+                session,
+                IndexMeta,
+                [{"key": "graph_projection_state", "value": "pending"}],
+                conflict_cols=["key"],
+            )
 
 
-def migrate_index_db_in_tx(conn: sqlite3.Connection, root: Path) -> None:
-    """Run all index schema/column migrations in explicit dependency order inside an active tx."""
-    _migrate_step_1_docs_metadata_columns(conn)
-    _migrate_step_2_tag_tables(conn)
-    _migrate_step_3_graph_projection(conn)
-    _migrate_step_4_reference_deps(conn, root)
-    _migrate_step_5_llm_processing_state(conn, root)
+def ensure_index_schema(session: Session, root: Path | None = None) -> None:
+    """Ensure base index schema is applied via Alembic."""
+    conn = session.connection()
+    if inspect(conn).has_table("alembic_version_index"):
+        upgrade_index_schema(conn)
+        return
+    if inspect(conn).has_table("docs_meta"):
+        if root is not None:
+            _migrate_legacy_index_in_tx(session, root)
+        else:
+            IndexBase.metadata.create_all(bind=conn, checkfirst=True)
+        stamp_index_schema(conn, "head")
+        return
+    upgrade_index_schema(conn)
 
 
-def migrate_jobs_db(conn: sqlite3.Connection) -> None:
-    """Ensure jobs.sqlite schema columns are up-to-date."""
-    ensure_column(conn, "extraction_jobs", "mode", "TEXT NOT NULL DEFAULT 'submit'")
-    ensure_column(conn, "extraction_jobs", "candidate_path", "TEXT")
-    ensure_column(conn, "extraction_jobs", "model", "TEXT")
-    ensure_column(conn, "extraction_jobs", "usage_json", "TEXT")
-    ensure_column(conn, "job_events", "payload_json", "TEXT NOT NULL DEFAULT '{}'")
-    ensure_column(conn, "worker_heartbeats", "active_job_id", "TEXT")
-    ensure_column(conn, "worker_heartbeats", "meta_json", "TEXT NOT NULL DEFAULT '{}'")
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS idempotency_keys (
-            idempotency_key TEXT PRIMARY KEY,
-            request_hash    TEXT NOT NULL,
-            status_code     INTEGER NOT NULL,
-            response_json   TEXT NOT NULL,
-            created_at      TEXT NOT NULL
+def ensure_jobs_schema(session: Session) -> None:
+    """Ensure jobs schema is up-to-date via Alembic (migrating legacy SQLite DBs if present)."""
+    conn = session.connection()
+    if inspect(conn).has_table("alembic_version_jobs"):
+        upgrade_jobs_schema(conn)
+        return
+
+    if inspect(conn).has_table("extraction_jobs"):
+        _ensure_column_legacy(session, "extraction_jobs", "mode", "TEXT NOT NULL DEFAULT 'submit'")
+        _ensure_column_legacy(session, "extraction_jobs", "candidate_path", "TEXT")
+        _ensure_column_legacy(session, "extraction_jobs", "model", "TEXT")
+        _ensure_column_legacy(session, "extraction_jobs", "usage_json", "TEXT")
+        if _ensure_column_legacy(session, "extraction_jobs", "active_doc_id", "TEXT"):
+            session.execute(
+                text(
+                    "UPDATE extraction_jobs SET active_doc_id = doc_id "
+                    "WHERE status IN ('queued', 'running', 'pending_merge')"
+                )
+            )
+            session.execute(
+                text("CREATE UNIQUE INDEX IF NOT EXISTS uq_extraction_jobs_active_doc ON extraction_jobs(active_doc_id)")
+            )
+        _ensure_column_legacy(session, "job_events", "payload_json", "TEXT NOT NULL DEFAULT '{}'")
+        _ensure_column_legacy(session, "worker_heartbeats", "active_job_id", "TEXT")
+        _ensure_column_legacy(session, "worker_heartbeats", "meta_json", "TEXT NOT NULL DEFAULT '{}'")
+        from kb_cli.core.models.jobs import JobsBase
+
+        JobsBase.metadata.create_all(bind=conn, checkfirst=True)
+        stamp_jobs_schema(conn, "head")
+        return
+
+    upgrade_jobs_schema(conn)
+
+
+def _check_legacy_index_schema(session: Session) -> None:
+    """Reject legacy index schemas that require a full ``kb-cli index --rebuild``."""
+    if _table_exists(session, "doc_relations"):
+        raise KBError(
+            code="INDEX_REBUILD_REQUIRED",
+            message="Legacy index schema detected (contains deprecated 'doc_relations' table). Run 'kb-cli index --rebuild' to upgrade.",
+            exit_code=EXIT_ERROR,
         )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS sync_chunk_jobs (
-            chunk_id         TEXT PRIMARY KEY,
-            sync_job_id      TEXT NOT NULL,
-            source_id        TEXT,
-            chunk_index      INTEGER NOT NULL,
-            total_chunks     INTEGER NOT NULL,
-            source_keys_json TEXT NOT NULL,
-            status           TEXT NOT NULL DEFAULT 'queued',
-            worker_id        TEXT,
-            lease_token      TEXT,
-            lease_expires_at TEXT,
-            processed_count  INTEGER NOT NULL DEFAULT 0,
-            failed_count     INTEGER NOT NULL DEFAULT 0,
-            result_json      TEXT NOT NULL DEFAULT '{}',
-            error_message    TEXT,
-            created_at       TEXT NOT NULL,
-            started_at       TEXT,
-            finished_at      TEXT
+    docs_cols = _table_columns(session, "docs_meta")
+    tag_cols = _table_columns(session, "doc_tags")
+    if "tag_type" in docs_cols or "is_curated" in tag_cols:
+        raise KBError(
+            code="INDEX_REBUILD_REQUIRED",
+            message="Legacy index schema detected (contains deprecated 'tag_type' or 'is_curated' column). Run 'kb-cli index --rebuild' to upgrade.",
+            exit_code=EXIT_ERROR,
         )
-        """
+
+
+def _needs_index_migration(session: Session) -> bool:
+    """Fast-path check: return True when any expected table or column is missing."""
+    if not _table_exists(session, "alembic_version_index"):
+        return True
+    docs_cols = _table_columns(session, "docs_meta")
+    tag_cols = _table_columns(session, "doc_tags")
+    graph_edge_cols = _table_columns(session, "graph_edges")
+    has_graph_projection = (
+        all(_table_exists(session, table) for table in ("graph_nodes", "graph_edges", "graph_evidence"))
+        and {"resolution_state", "review_state", "origins_json"} <= graph_edge_cols
     )
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_sync_chunk_status ON sync_chunk_jobs(status, created_at)")
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS sync_jobs (
-            job_id        TEXT PRIMARY KEY,
-            source_id     TEXT NOT NULL,
-            full          INTEGER NOT NULL DEFAULT 0,
-            status        TEXT NOT NULL,
-            progress      INTEGER NOT NULL DEFAULT 0,
-            current_stage TEXT NOT NULL DEFAULT 'queued',
-            created_at    TEXT NOT NULL,
-            started_at    TEXT,
-            finished_at   TEXT,
-            error         TEXT,
-            warning       TEXT,
-            events_json   TEXT NOT NULL DEFAULT '[]',
-            result_json   TEXT
-        )
-        """
+    return (
+        not {"llm_processing_state", "base_fingerprint", "source_file_path", "markdown_links_json"} <= docs_cols
+        or not {"namespace", "origin", "confidence"} <= tag_cols
+        or not _table_exists(session, "symbol_tags")
+        or not _table_exists(session, "doc_reference_deps")
+        or not _table_exists(session, "index_meta")
+        or not has_graph_projection
     )
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_sync_jobs_source ON sync_jobs(source_id, created_at DESC)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_sync_jobs_status ON sync_jobs(status, created_at DESC)")
 
 
 _INDEX_DATA_TABLES = (
@@ -273,75 +429,41 @@ _INDEX_DATA_TABLES = (
 )
 
 
-def ensure_index_schema(conn: sqlite3.Connection, root: Path) -> None:
-    """Ensure base index DDL is applied."""
-    conn.executescript(load_index_schema_sql(root))
+def prepare_index_db(root: Path, *, rebuild: bool = False) -> Session:
+    """Open index DB for indexing, returning a Session with an active transaction."""
+    url = resolve_index_db_url(root)
+    db_path = _sqlite_path_from_url(url)
+    if db_path is not None:
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        db_exists = db_path.is_file()
+    else:
+        db_exists = True
 
-
-def _check_legacy_index_schema(conn: sqlite3.Connection) -> None:
-    """Reject legacy index schemas that require a full ``kb-cli index --rebuild``."""
-    if _table_exists(conn, "doc_relations"):
-        raise KBError(
-            code="INDEX_REBUILD_REQUIRED",
-            message="Legacy index schema detected (contains deprecated 'doc_relations' table). Run 'kb-cli index --rebuild' to upgrade.",
-            exit_code=EXIT_ERROR,
-        )
-    docs_cols = _table_columns(conn, "docs_meta")
-    tag_cols = _table_columns(conn, "doc_tags")
-    if "tag_type" in docs_cols or "is_curated" in tag_cols:
-        raise KBError(
-            code="INDEX_REBUILD_REQUIRED",
-            message="Legacy index schema detected (contains deprecated 'tag_type' or 'is_curated' column). Run 'kb-cli index --rebuild' to upgrade.",
-            exit_code=EXIT_ERROR,
-        )
-
-
-def _needs_index_migration(conn: sqlite3.Connection) -> bool:
-    """Fast-path check: return True when any expected table or column is missing."""
-    docs_cols = _table_columns(conn, "docs_meta")
-    tag_cols = _table_columns(conn, "doc_tags")
-    graph_edge_cols = _table_columns(conn, "graph_edges")
-    has_graph_projection = (
-        all(_table_exists(conn, table) for table in ("graph_nodes", "graph_edges", "graph_evidence"))
-        and {"resolution_state", "review_state", "origins_json"} <= graph_edge_cols
-    )
-    return (
-        not {"llm_processing_state", "base_fingerprint", "source_file_path", "markdown_links_json"} <= docs_cols
-        or not {"namespace", "origin", "confidence"} <= tag_cols
-        or not _table_exists(conn, "symbol_tags")
-        or not _table_exists(conn, "doc_reference_deps")
-        or not _table_exists(conn, "index_meta")
-        or not has_graph_projection
-    )
-
-
-def prepare_index_db(root: Path, *, rebuild: bool = False) -> sqlite3.Connection:
-    """Open index.sqlite for indexing, returning a connection with an active IMMEDIATE transaction."""
-    db_path = index_db_file(root)
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    db_exists = db_path.is_file()
-    conn = sqlite3.connect(str(db_path))
-    conn.row_factory = sqlite3.Row
+    session = open_session(url, read_only=False)
     try:
-        if rebuild:
-            for table in _INDEX_DATA_TABLES:
-                conn.execute(f"DROP TABLE IF EXISTS {table}")
-            ensure_index_schema(conn, root)
-            conn.execute("BEGIN IMMEDIATE")
-        elif db_exists:
-            _check_legacy_index_schema(conn)
-            if _needs_index_migration(conn):
-                conn.execute("BEGIN IMMEDIATE")
-                migrate_index_db_in_tx(conn, root)
-                conn.commit()
-                ensure_index_schema(conn, root)
-            conn.execute("BEGIN IMMEDIATE")
-        else:
-            ensure_index_schema(conn, root)
-            conn.execute("BEGIN IMMEDIATE")
-        return conn
+        with session.begin():
+            if rebuild:
+                for table in _INDEX_DATA_TABLES:
+                    session.execute(text(f"DROP TABLE IF EXISTS {table}"))
+                if _table_exists(session, "alembic_version_index"):
+                    session.execute(text("DROP TABLE IF EXISTS alembic_version_index"))
+                ensure_index_schema(session, root)
+            elif db_exists:
+                _check_legacy_index_schema(session)
+                if _table_exists(session, "docs_meta"):
+                    if _needs_index_migration(session):
+                        _migrate_legacy_index_in_tx(session, root)
+                        ensure_index_schema(session, root)
+                        IndexBase.metadata.create_all(bind=session.connection(), checkfirst=True)
+                else:
+                    ensure_index_schema(session, root)
+            else:
+                ensure_index_schema(session, root)
+
+        session.begin()
+        return session
     except Exception:
-        conn.close()
+        session.close()
         raise
 
 
@@ -351,51 +473,64 @@ def open_index_db(
     create: bool = False,
     check_rebuild_state: bool = False,
     read_only: bool = False,
-) -> tuple[sqlite3.Connection, int | None]:
-    """Open the index, applying schema migrations only on writable connections."""
-    db_path = index_db_file(root)
-    if not create and not db_path.is_file():
-        raise KBError(
-            code="INDEX_NOT_READY",
-            message="Index database not found. Run 'kb-cli index' or 'kb-cli pipeline run' first.",
-            exit_code=EXIT_ERROR,
-        )
-    if create:
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-
-    conn = (
-        sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
-        if read_only else sqlite3.connect(str(db_path))
-    )
-    conn.row_factory = sqlite3.Row
-    try:
+) -> tuple[Session, int | None]:
+    """Open the index Session, applying schema migrations only on writable connections."""
+    url = resolve_index_db_url(root)
+    db_path = _sqlite_path_from_url(url)
+    if db_path is not None:
+        if not create and not db_path.is_file():
+            raise KBError(
+                code="INDEX_NOT_READY",
+                message="Index database not found. Run 'kb-cli index' or 'kb-cli pipeline run' first.",
+                exit_code=EXIT_ERROR,
+            )
         if create:
-            ensure_index_schema(conn, root)
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    session = open_session(url, read_only=read_only)
+    try:
+        if db_path is None and not create and not _table_exists(session, "index_meta"):
+            raise KBError(
+                code="INDEX_NOT_READY",
+                message="Index database not found. Run 'kb-cli index' or 'kb-cli pipeline run' first.",
+                exit_code=EXIT_ERROR,
+            )
+
+        if create:
+            with session.begin():
+                ensure_index_schema(session, root)
         else:
-            _check_legacy_index_schema(conn)
-            if _needs_index_migration(conn):
+            _check_legacy_index_schema(session)
+            if _needs_index_migration(session):
                 if read_only:
                     raise KBError(
                         code="INDEX_NOT_READY",
                         message="Index database needs a schema update. Run 'kb-cli index' first.",
                     )
-                conn.execute("BEGIN IMMEDIATE")
-                migrate_index_db_in_tx(conn, root)
-                ensure_index_schema(conn, root)
-                conn.commit()
+                if session.in_transaction():
+                    session.rollback()
+                with session.begin():
+                    if _table_exists(session, "docs_meta"):
+                        _migrate_legacy_index_in_tx(session, root)
+                    ensure_index_schema(session, root)
+                    IndexBase.metadata.create_all(bind=session.connection(), checkfirst=True)
 
         if check_rebuild_state:
-            row = conn.execute("SELECT value FROM index_meta WHERE key = 'rebuild_state'").fetchone()
-            if row and row["value"] == "in_progress":
+            rebuild_state = session.execute(
+                select(IndexMeta.value).where(IndexMeta.key == "rebuild_state")
+            ).scalar_one_or_none()
+            if rebuild_state == "in_progress":
                 raise KBError(
                     code="INDEX_REBUILDING",
                     message="Index rebuild is currently in progress.",
                     exit_code=EXIT_ERROR,
                 )
 
-        gen_row = conn.execute("SELECT value FROM index_meta WHERE key = 'generation_id'").fetchone()
-        gen_id = int(gen_row["value"]) if gen_row else None
-        return conn, gen_id
+        gen_val = session.execute(
+            select(IndexMeta.value).where(IndexMeta.key == "generation_id")
+        ).scalar_one_or_none()
+        gen_id = int(gen_val) if gen_val is not None else None
+        return session, gen_id
     except Exception:
-        conn.close()
+        session.close()
         raise

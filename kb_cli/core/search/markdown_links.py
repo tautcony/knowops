@@ -5,12 +5,15 @@ from __future__ import annotations
 import json
 import posixpath
 import re
-import sqlite3
 from pathlib import PurePosixPath
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from markdown_it import MarkdownIt
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from kb_cli.core.models.index import DocsMeta
 
 _DOC_ROUTE = re.compile(r"/docs/[a-z0-9][a-z0-9-]{2,96}")
 
@@ -83,7 +86,7 @@ def markdown_link_locations(body: str, source_path: str) -> list[dict[str, int |
     return locations
 
 
-def resolve_markdown_relations(conn: sqlite3.Connection) -> dict[tuple[str, str], str]:
+def resolve_markdown_relations(session: Session) -> dict[tuple[str, str], str]:
     """Map ``(doc_id, link destination)`` to the one active document it resolves to.
 
     This is the single resolution rule for body links. The relationship index and
@@ -92,12 +95,14 @@ def resolve_markdown_relations(conn: sqlite3.Connection) -> dict[tuple[str, str]
     and the target are active, the target is unique among active documents, and it
     is not the linking document itself.
     """
-    rows = conn.execute(
-        """
-        SELECT doc_id, source_id, source_file_path, markdown_links_json
-        FROM docs_meta WHERE status != 'deprecated'
-        """
-    ).fetchall()
+    rows = session.execute(
+        select(
+            DocsMeta.doc_id,
+            DocsMeta.source_id,
+            DocsMeta.source_file_path,
+            DocsMeta.markdown_links_json,
+        ).where(DocsMeta.status != "deprecated")
+    ).all()
     active_ids = {doc_id for doc_id, *_ in rows}
     source_paths: dict[tuple[str, str], str | None] = {}
     for doc_id, source_id, source_path, _ in rows:

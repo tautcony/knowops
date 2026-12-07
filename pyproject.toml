@@ -23,11 +23,15 @@ dependencies = [
     "python-docx>=1.1.0",
     "pypdf>=4.0.0",
     "openpyxl>=3.1.0",
+    "sqlalchemy>=2.0.0",
+    "alembic>=1.13.0",
+    "pymysql>=1.1.0",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0.0",
+    "ruff>=0.8.0",
 ]
 mcp = [
     "mcp>=1.28,<2",
@@ -40,7 +44,27 @@ kb-cli = "kb_cli.cli:app"
 include = ["kb_cli*"]
 
 [tool.setuptools.package-data]
-kb_cli = ["resources/contracts/*", "resources/templates/*", "resources/skills/**/*"]
+kb_cli = ["resources/contracts/*", "resources/templates/*", "resources/skills/**/*", "migrations/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+exclude = ["kb/", ".kb-cli/", "build/", "dist/", "kb_cli/web/static/"]
+
+[tool.ruff.lint]
+select = ["E9", "F821", "F822", "F823", "F811"]
+
+[tool.pyright]
+pythonVersion = "3.12"
+venvPath = "."
+venv = ".venv"
+include = ["kb_cli"]
+exclude = ["kb", ".kb-cli", "build", "dist", "kb_cli/web/static", "web"]
+typeCheckingMode = "basic"
+reportArgumentType = "warning"
+reportOptionalMemberAccess = "warning"
+reportAttributeAccessIssue = "warning"
+reportPossiblyUnboundVariable = "warning"

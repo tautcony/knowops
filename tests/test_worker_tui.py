@@ -99,9 +99,12 @@ def test_worker_pool_supervisor_scales_reuses_ids_and_groups_by_ip(tmp_path: Pat
     finally:
         sup2.stop_all(timeout=5.0)
 
+    from sqlalchemy import select
+    from kb_cli.core.models.jobs import WorkerHeartbeat
+
     conn = open_jobs_db(ws)
     try:
-        rows = conn.execute("SELECT worker_id, status FROM worker_heartbeats").fetchall()
+        rows = conn.execute(select(WorkerHeartbeat.worker_id, WorkerHeartbeat.status)).mappings().all()
         assert len(rows) == 2
         assert all(r["status"] == "stopped" for r in rows)
     finally:
@@ -369,9 +372,12 @@ def test_chunked_parallel_sync_with_workers_and_config_chunk_size(tmp_path: Path
         assert len(rep["meta"]["updated"]) == 5
         assert any("分块" in s for s in stages)
 
+        from sqlalchemy import select
+        from kb_cli.core.models.jobs import SyncChunkJob
+
         conn = open_jobs_db(ws)
         try:
-            chunks = conn.execute("SELECT status FROM sync_chunk_jobs").fetchall()
+            chunks = conn.execute(select(SyncChunkJob.status)).mappings().all()
             assert len(chunks) == 3
             assert all(c["status"] == "succeeded" for c in chunks)
         finally:
@@ -469,9 +475,12 @@ def test_web_sync_job_dispatches_to_workers_without_lock_deadlock(tmp_path: Path
         assert res["ok"] is True
         assert res["ingest"]["processed"] == 3
 
+        from sqlalchemy import select
+        from kb_cli.core.models.jobs import SyncChunkJob
+
         conn = open_jobs_db(ws)
         try:
-            chunks = conn.execute("SELECT status FROM sync_chunk_jobs").fetchall()
+            chunks = conn.execute(select(SyncChunkJob.status)).mappings().all()
             assert len(chunks) == 1
             assert chunks[0]["status"] == "succeeded"
         finally:

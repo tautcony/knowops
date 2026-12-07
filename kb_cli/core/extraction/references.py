@@ -93,15 +93,16 @@ def _anchor_in_text(anchor: str, text: str) -> bool:
 
 
 def _open_index(root: Path) -> Any | None:
-    from kb_cli.core.db import index_db_file, open_index_db
+    from kb_cli.core.config import resolve_index_db_url
+    from kb_cli.core.db import index_db_file, is_sqlite_url, open_index_db
 
-    if not index_db_file(root).is_file():
+    if is_sqlite_url(resolve_index_db_url(root)) and not index_db_file(root).is_file():
         return None
     try:
-        conn, _generation = open_index_db(root, read_only=True)
+        session, _generation = open_index_db(root, read_only=True)
     except Exception:
         return None
-    return conn
+    return session
 
 
 def _read_committed_body(ddir: Path) -> tuple[dict[str, Any], str, str] | None:
@@ -118,26 +119,32 @@ def _read_committed_body(ddir: Path) -> tuple[dict[str, Any], str, str] | None:
     return meta, base_md, redacted
 
 
-def _collect_raw_evidence(conn: Any, doc_id: str) -> list[tuple[str, int, str, str]]:
+def _collect_raw_evidence(session: Any, doc_id: str) -> list[tuple[str, int, str, str]]:
     """Collect unverified candidate evidence tuples (other_doc_id, priority, anchor, reason)."""
+    from sqlalchemy import case, func, literal, or_, select
+    from sqlalchemy.orm import aliased
+    from kb_cli.core.models.index import CodeSymbol, DocEntity, GraphEdge, GraphEvidence
+
     evidence: list[tuple[str, int, str, str]] = []
     doc_node = f"doc:{doc_id}"
 
     # Tiers 1, 3, and 4 from active doc-to-doc graph_edges.
-    for row in conn.execute(
-        """
-        SELECT
-            edge_id,
-            CASE WHEN source_node_id = ? THEN substr(target_node_id, 5) ELSE substr(source_node_id, 5) END AS other_doc_id,
-            origins_json
-        FROM graph_edges
-        WHERE effective_state = 'active'
-          AND source_node_id LIKE 'doc:%'
-          AND target_node_id LIKE 'doc:%'
-          AND (source_node_id = ? OR target_node_id = ?)
-        """,
-        (doc_node, doc_node, doc_node),
-    ).fetchall():
+    other_doc_expr = case(
+        (GraphEdge.source_node_id == doc_node, func.substr(GraphEdge.target_node_id, 5)),
+        else_=func.substr(GraphEdge.source_node_id, 5),
+    )
+    for row in session.execute(
+        select(
+            GraphEdge.edge_id,
+            other_doc_expr.label("other_doc_id"),
+            GraphEdge.origins_json,
+        ).where(
+            GraphEdge.effective_state == "active",
+            GraphEdge.source_node_id.like("doc:%"),
+            GraphEdge.target_node_id.like("doc:%"),
+            or_(GraphEdge.source_node_id == doc_node, GraphEdge.target_node_id == doc_node),
+        )
+    ).mappings().all():
         other_id = str(row["other_doc_id"] or "")
         if not other_id or other_id == doc_id:
             continue
@@ -151,65 +158,115 @@ def _collect_raw_evidence(conn: Any, doc_id: str) -> list[tuple[str, int, str, s
             evidence.append((other_id, 3, "", "extraction relation"))
         if "inferred" in origins:
             # Shared-entity inferred edges are verified with anchors and mentions below.
-            ev_rows = conn.execute(
-                "SELECT json_extract(evidence_json, '$.note') AS note FROM graph_evidence WHERE edge_id = ? AND origin = 'inferred'",
-                (str(row["edge_id"]),),
-            ).fetchall()
-            non_shared = any(not str(ev["note"] or "").startswith("共享实体:") for ev in ev_rows)
+            ev_rows = session.execute(
+                select(GraphEvidence.evidence_json).where(
+                    GraphEvidence.edge_id == str(row["edge_id"]),
+                    GraphEvidence.origin == "inferred",
+                )
+            ).scalars().all()
+            non_shared = False
+            for ev_json in ev_rows:
+                try:
+                    note = (json.loads(ev_json or "{}") or {}).get("note")
+                except Exception:
+                    note = None
+                if not str(note or "").startswith("共享实体:"):
+                    non_shared = True
+                    break
             if not ev_rows or non_shared:
                 evidence.append((other_id, 4, "", "inferred relation"))
 
     # Tier 2: active resolved CodeGraph edges between declared symbols of doc_id and other_doc_id.
-    for row in conn.execute(
-        """
-        SELECT DISTINCT
-            CASE WHEN d1.source_node_id = ? THEN substr(d2.source_node_id, 5) ELSE substr(d1.source_node_id, 5) END AS other_doc_id,
-            COALESCE(json_extract(ev.locator_json, '$.target_name'), s2.name, s1.name, '') AS anchor
-        FROM graph_edges ce
-        JOIN graph_edges d1 ON d1.target_node_id = ce.source_node_id
-            AND d1.predicate = 'declares' AND d1.effective_state = 'active' AND d1.source_node_id LIKE 'doc:%'
-        JOIN graph_edges d2 ON d2.target_node_id = ce.target_node_id
-            AND d2.predicate = 'declares' AND d2.effective_state = 'active' AND d2.source_node_id LIKE 'doc:%'
-        LEFT JOIN graph_evidence ev ON ev.edge_id = ce.edge_id AND ev.origin = 'codegraph'
-        LEFT JOIN code_symbols s1 ON ('sym:' || s1.symbol_id) = ce.source_node_id
-        LEFT JOIN code_symbols s2 ON ('sym:' || s2.symbol_id) = ce.target_node_id
-        WHERE ce.effective_state = 'active'
-          AND ce.resolution_state = 'resolved'
-          AND ce.source_node_id LIKE 'sym:%'
-          AND ce.target_node_id LIKE 'sym:%'
-          AND (d1.source_node_id = ? OR d2.source_node_id = ?)
-          AND d1.source_node_id != d2.source_node_id
-        """,
-        (doc_node, doc_node, doc_node),
-    ).fetchall():
+    ce = aliased(GraphEdge)
+    d1 = aliased(GraphEdge)
+    d2 = aliased(GraphEdge)
+    s1 = aliased(CodeSymbol)
+    s2 = aliased(CodeSymbol)
+    tier2_other = case(
+        (d1.source_node_id == doc_node, func.substr(d2.source_node_id, 5)),
+        else_=func.substr(d1.source_node_id, 5),
+    )
+    for row in session.execute(
+        select(
+            tier2_other.label("other_doc_id"),
+            GraphEvidence.locator_json,
+            s2.name.label("s2_name"),
+            s1.name.label("s1_name"),
+        )
+        .distinct()
+        .select_from(ce)
+        .join(
+            d1,
+            (d1.target_node_id == ce.source_node_id)
+            & (d1.predicate == "declares")
+            & (d1.effective_state == "active")
+            & d1.source_node_id.like("doc:%"),
+        )
+        .join(
+            d2,
+            (d2.target_node_id == ce.target_node_id)
+            & (d2.predicate == "declares")
+            & (d2.effective_state == "active")
+            & d2.source_node_id.like("doc:%"),
+        )
+        .outerjoin(
+            GraphEvidence,
+            (GraphEvidence.edge_id == ce.edge_id) & (GraphEvidence.origin == "codegraph"),
+        )
+        .outerjoin(s1, func.concat(literal("sym:"), s1.symbol_id) == ce.source_node_id)
+        .outerjoin(s2, func.concat(literal("sym:"), s2.symbol_id) == ce.target_node_id)
+        .where(
+            ce.effective_state == "active",
+            ce.resolution_state == "resolved",
+            ce.source_node_id.like("sym:%"),
+            ce.target_node_id.like("sym:%"),
+            or_(d1.source_node_id == doc_node, d2.source_node_id == doc_node),
+            d1.source_node_id != d2.source_node_id,
+        )
+    ).mappings().all():
         other_id = str(row["other_doc_id"] or "")
-        if other_id and other_id != doc_id:
-            evidence.append((other_id, 2, str(row["anchor"] or ""), "codegraph edge"))
+        if not other_id or other_id == doc_id:
+            continue
+        target_name = None
+        if row["locator_json"]:
+            try:
+                target_name = (json.loads(row["locator_json"]) or {}).get("target_name")
+            except Exception:
+                target_name = None
+        anchor = str(target_name or row["s2_name"] or row["s1_name"] or "")
+        evidence.append((other_id, 2, anchor, "codegraph edge"))
 
     # Tier 4: shared exact entities (length >= MIN_ANCHOR_LEN) with valid mentions edges on both ends.
     mentions_states: dict[tuple[str, str], str] = {}
-    for row in conn.execute(
-        """
-        SELECT source_node_id, target_node_id, effective_state
-        FROM graph_edges
-        WHERE predicate = 'mentions' AND source_node_id LIKE 'doc:%' AND target_node_id LIKE 'entity:%'
-        """
-    ).fetchall():
+    for row in session.execute(
+        select(
+            GraphEdge.source_node_id,
+            GraphEdge.target_node_id,
+            GraphEdge.effective_state,
+        ).where(
+            GraphEdge.predicate == "mentions",
+            GraphEdge.source_node_id.like("doc:%"),
+            GraphEdge.target_node_id.like("entity:%"),
+        )
+    ).mappings().all():
         src_doc = str(row["source_node_id"])[4:]
         # target_node_id format: entity:<kind>:<source_id>:<entity>
         parts = str(row["target_node_id"]).split(":", 3)
         if len(parts) == 4:
             mentions_states[(src_doc, parts[3].lower())] = str(row["effective_state"])
 
-    for row in conn.execute(
-        """
-        SELECT e2.doc_id AS other_doc_id, e1.entity AS anchor, e1.entity_lower AS anchor_lower
-        FROM doc_entities e1
-        JOIN doc_entities e2 ON e1.entity_lower = e2.entity_lower AND e1.doc_id != e2.doc_id
-        WHERE e1.doc_id = ? AND LENGTH(e1.entity) >= ?
-        """,
-        (doc_id, MIN_ANCHOR_LEN),
-    ).fetchall():
+    e1 = aliased(DocEntity)
+    e2 = aliased(DocEntity)
+    for row in session.execute(
+        select(
+            e2.doc_id.label("other_doc_id"),
+            e1.entity.label("anchor"),
+            e1.entity_lower.label("anchor_lower"),
+        )
+        .select_from(e1)
+        .join(e2, (e1.entity_lower == e2.entity_lower) & (e1.doc_id != e2.doc_id))
+        .where(e1.doc_id == doc_id, func.length(e1.entity) >= MIN_ANCHOR_LEN)
+    ).mappings().all():
         other_id = str(row["other_doc_id"] or "")
         anchor = str(row["anchor"] or "")
         anchor_lower = str(row["anchor_lower"] or "").lower()
@@ -245,9 +302,12 @@ def select_reference_docs(
         if reviews_warn or edge_reviews_warning(conn):
             return SelectionOutcome(status="index_unavailable", reason="edge reviews corrupt")
 
+        from sqlalchemy import select
+        from kb_cli.core.models.index import DocsMeta
+
         doc_rows = {
             str(row["doc_id"]): dict(row)
-            for row in conn.execute("SELECT doc_id, status FROM docs_meta").fetchall()
+            for row in conn.execute(select(DocsMeta.doc_id, DocsMeta.status)).mappings().all()
         }
         if doc_id not in doc_rows:
             return SelectionOutcome(status="no_match", reason="document is not indexed")

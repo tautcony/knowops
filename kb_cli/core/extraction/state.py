@@ -55,9 +55,12 @@ def _resolve_ref_dir(
         return doc_dir_map[ref_id]
     if index_conn is not None:
         try:
-            row = index_conn.execute("SELECT path FROM docs_meta WHERE doc_id = ?", (ref_id,)).fetchone()
-            if row and row[0]:
-                return root / str(row[0])
+            from sqlalchemy import select
+            from kb_cli.core.models.index import DocsMeta
+
+            rel = index_conn.execute(select(DocsMeta.path).where(DocsMeta.doc_id == ref_id)).scalar_one_or_none()
+            if rel:
+                return root / str(rel)
         except Exception:
             pass
     from kb_cli.core.doc_utils import find_doc_dir

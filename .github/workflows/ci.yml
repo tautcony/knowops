@@ -44,6 +44,9 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked --extra dev --extra mcp
 
+      - name: Run ruff lint
+        run: uv run ruff check kb_cli/ tests/
+
       - name: Run pytest
         run: uv run --extra mcp pytest -q
 

@@ -7,6 +7,7 @@ import sqlite3
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
@@ -347,11 +348,15 @@ def test_extraction_queue_idempotency_events_and_job_scoped_merge(tmp_path: Path
         ),
         encoding="utf-8",
     )
+    from sqlalchemy import update as sa_update
+    from kb_cli.core.models.jobs import ExtractionJob
+
     conn = open_jobs_db(ws)
     try:
         conn.execute(
-            "UPDATE extraction_jobs SET status = 'pending_merge', phase = 'pending_merge', heartbeat_at = ? WHERE job_id = ?",
-            (utc_now_iso(), job_id),
+            sa_update(ExtractionJob)
+            .where(ExtractionJob.job_id == job_id)
+            .values(status="pending_merge", phase="pending_merge", heartbeat_at=utc_now_iso())
         )
         append_job_event(conn, job_id, phase="pending_merge", event_type="candidate_ready", message="Candidate ready for merge.")
         conn.commit()
@@ -748,9 +753,16 @@ def test_web_merge_rejects_stale_base_fingerprint_and_marks_superseded(tmp_path:
         ),
         encoding="utf-8",
     )
+    from sqlalchemy import update as sa_update
+    from kb_cli.core.models.jobs import ExtractionJob
+
     conn = open_jobs_db(ws)
     try:
-        conn.execute("UPDATE extraction_jobs SET status = 'pending_merge', phase = 'publish' WHERE job_id = ?", (job_id,))
+        conn.execute(
+            sa_update(ExtractionJob)
+            .where(ExtractionJob.job_id == job_id)
+            .values(status="pending_merge", phase="publish")
+        )
         conn.commit()
     finally:
         conn.close()
@@ -815,9 +827,16 @@ def test_custom_merge_syncs_extraction_json_and_search_fetch_coordinates_and_sta
         ),
         encoding="utf-8",
     )
+    from sqlalchemy import update as sa_update
+    from kb_cli.core.models.jobs import ExtractionJob
+
     conn = open_jobs_db(ws)
     try:
-        conn.execute("UPDATE extraction_jobs SET status = 'pending_merge', phase = 'publish' WHERE job_id = ?", (job_id,))
+        conn.execute(
+            sa_update(ExtractionJob)
+            .where(ExtractionJob.job_id == job_id)
+            .values(status="pending_merge", phase="publish")
+        )
         conn.commit()
     finally:
         conn.close()
@@ -1408,9 +1427,12 @@ def test_sync_job_recovers_after_restart_and_counts_source_scoped_partial_result
     (raw / "unsupported.bin").write_bytes(b"unsupported")
     job = create_sync_job(ws, source_id="local-prod")
     # Represent the state left in SQLite by a process that stopped mid-run.
+    from sqlalchemy import update as sa_update
+    from kb_cli.core.models.jobs import SyncJob
+
     conn = open_jobs_db(ws)
     try:
-        conn.execute("UPDATE sync_jobs SET status = 'running' WHERE job_id = ?", (job["job_id"],))
+        conn.execute(sa_update(SyncJob).where(SyncJob.job_id == job["job_id"]).values(status="running"))
         conn.commit()
     finally:
         conn.close()
@@ -1666,10 +1688,17 @@ def test_cli_web_submit_retry_parity_and_superseded_guard(tmp_path: Path) -> Non
     job_id = sub.json()["results"][0]["job_id"]
     assert job_id.startswith("enh-")
 
+    from sqlalchemy import update as sa_update
+    from kb_cli.core.models.jobs import ExtractionJob
+
     # Failed job retry copies snapshot directory instead of sharing snapshot_dir.
     conn = open_jobs_db(ws)
     try:
-        conn.execute("UPDATE extraction_jobs SET status = 'failed' WHERE job_id = ?", (job_id,))
+        conn.execute(
+            sa_update(ExtractionJob)
+            .where(ExtractionJob.job_id == job_id)
+            .values(status="failed", active_doc_id=None)
+        )
         conn.commit()
     finally:
         conn.close()
@@ -1684,7 +1713,11 @@ def test_cli_web_submit_retry_parity_and_superseded_guard(tmp_path: Path) -> Non
     # Superseded job cannot be retried via Web or CLI.
     conn = open_jobs_db(ws)
     try:
-        conn.execute("UPDATE extraction_jobs SET status = 'superseded' WHERE job_id = ?", (retry_id,))
+        conn.execute(
+            sa_update(ExtractionJob)
+            .where(ExtractionJob.job_id == retry_id)
+            .values(status="superseded", active_doc_id=None)
+        )
         conn.commit()
     finally:
         conn.close()

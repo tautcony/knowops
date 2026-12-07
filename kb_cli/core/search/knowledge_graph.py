@@ -8,15 +8,28 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import os
-import sqlite3
 from pathlib import Path
 from typing import Any
 
-from kb_cli.core.db import chunked
+from sqlalchemy import delete, exists, func, inspect, literal, or_, select
+from sqlalchemy.orm import Session
+
+from kb_cli.core.db import chunked, upsert_rows
 from kb_cli.core.doc_utils import find_doc_dir, utc_now_iso
 from kb_cli.core.envelope import EXIT_ERROR, KBError
 from kb_cli.core.io_utils import atomic_write_json
 from kb_cli.core.lock import workspace_lock
+from kb_cli.core.models.index import (
+    CodeEdge,
+    CodeSymbol,
+    DocEntity,
+    DocsMeta,
+    DocTag,
+    GraphEdge,
+    GraphEvidence,
+    GraphNode,
+    IndexMeta,
+)
 from kb_cli.core.search.markdown_links import markdown_link_locations, resolve_markdown_relations
 
 VALID_RELATION_TYPES: frozenset[str] = frozenset(
@@ -69,32 +82,30 @@ def _selected_reviews_path(root: Path) -> Path:
     return canonical if canonical.exists() else _legacy_reviews_path(root)
 
 
-def graph_projection_is_pending(conn: sqlite3.Connection) -> bool:
+def graph_projection_is_pending(session: Session) -> bool:
     """Return whether the unified graph projection still needs an index run."""
-    state = conn.execute(
-        "SELECT value FROM index_meta WHERE key = 'graph_projection_state'"
-    ).fetchone()
-    if state:
-        return str(state[0]) == "pending"
+    state = session.execute(
+        select(IndexMeta.value).where(IndexMeta.key == "graph_projection_state")
+    ).scalar_one_or_none()
+    if state is not None:
+        return str(state) == "pending"
 
-    # A marker-less index may have been migrated by an older release. Only the
-    # empty-graph + stored-relations shape is ambiguous and needs re-projection.
-    tables_exist = all(
-        conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
-        is not None
-        for table in ("graph_nodes", "graph_edges", "graph_evidence")
-    )
+    insp = inspect(session.connection())
+    tables_exist = all(insp.has_table(table) for table in ("graph_nodes", "graph_edges", "graph_evidence"))
     if not tables_exist:
         return True
-    return bool(
-        conn.execute("SELECT 1 FROM doc_relations LIMIT 1").fetchone()
-        and not conn.execute("SELECT 1 FROM graph_edges LIMIT 1").fetchone()
-    )
+    if not insp.has_table("doc_relations"):
+        return False
+    has_legacy = session.execute(select(literal(1)).select_from(
+        __import__("sqlalchemy").table("doc_relations")
+    ).limit(1)).first()
+    has_edges = session.execute(select(GraphEdge.edge_id).limit(1)).first()
+    return bool(has_legacy and not has_edges)
 
 
-def require_graph_projection_ready(conn: sqlite3.Connection) -> None:
+def require_graph_projection_ready(session: Session) -> None:
     """Stop graph reads while an index upgrade awaits explicit projection."""
-    if graph_projection_is_pending(conn):
+    if graph_projection_is_pending(session):
         raise KBError(
             code="GRAPH_PROJECTION_PENDING",
             message="The graph projection is pending. Run 'kb-cli index' to build it.",
@@ -151,13 +162,15 @@ def load_edge_reviews(root: Path) -> dict[str, dict[str, Any]]:
     )
 
 
-def edge_reviews_warning(conn: sqlite3.Connection) -> str | None:
+def edge_reviews_warning(session: Session) -> str | None:
     """Return the warning recorded when the last projection ignored unreadable decisions."""
-    row = conn.execute("SELECT value FROM index_meta WHERE key = ?", (_REVIEWS_WARNING_KEY,)).fetchone()
-    if not row or row[0] is None:
+    val = session.execute(
+        select(IndexMeta.value).where(IndexMeta.key == _REVIEWS_WARNING_KEY)
+    ).scalar_one_or_none()
+    if val is None:
         return None
     try:
-        warning = json.loads(row[0])
+        warning = json.loads(val)
     except (TypeError, ValueError):
         return None
     return str(warning) if warning else None
@@ -218,7 +231,7 @@ def clear_edge_review(root: Path, edge_id: str) -> None:
 
 
 def _extract_metadata_evidence(
-    conn: sqlite3.Connection,
+    session: Session,
     root: Path,
     nodes: dict[str, dict[str, Any]],
     doc_cache: dict[str, tuple[Any, Any, Any, Any, str]],
@@ -226,7 +239,7 @@ def _extract_metadata_evidence(
     unresolved: list[dict[str, Any]],
 ) -> None:
     """Extract human-declared relations directly from committed doc.meta.json files."""
-    for row in conn.execute("SELECT doc_id, path FROM docs_meta"):
+    for row in session.execute(select(DocsMeta.doc_id, DocsMeta.path)).mappings().all():
         source = str(row["doc_id"])
         meta_path = root / str(row["path"]) / "doc.meta.json"
         try:
@@ -274,13 +287,13 @@ def _extract_metadata_evidence(
 
 
 def _extract_markdown_evidence(
-    conn: sqlite3.Connection,
+    session: Session,
     doc_cache: dict[str, tuple[Any, Any, Any, Any, str]],
     add_evidence: Any,
     unresolved: list[dict[str, Any]],
 ) -> None:
     """Extract resolved Markdown body link evidence."""
-    target_lookup = resolve_markdown_relations(conn)
+    target_lookup = resolve_markdown_relations(session)
     occurrence_counts: dict[tuple[str, str, int], int] = {}
     for source, (doc_rev, doc_hash, source_file, doc_updated, base_md) in doc_cache.items():
         for item in markdown_link_locations(base_md, str(source_file or "")):
@@ -311,16 +324,29 @@ def _extract_markdown_evidence(
 
 
 def _extract_codegraph_evidence(
-    conn: sqlite3.Connection,
+    session: Session,
     nodes: dict[str, dict[str, Any]],
     add_node: Any,
     add_evidence: Any,
     unresolved: list[dict[str, Any]],
 ) -> None:
     """Extract CodeGraph symbol declarations, call edges, and table read/write edges."""
-    for row in conn.execute(
-        "SELECT symbol_id,doc_id,repo_id,commit_sha,file_path,lang,kind,name,qualified_name,signature,start_line,end_line FROM code_symbols"
-    ):
+    for row in session.execute(
+        select(
+            CodeSymbol.symbol_id,
+            CodeSymbol.doc_id,
+            CodeSymbol.repo_id,
+            CodeSymbol.commit_sha,
+            CodeSymbol.file_path,
+            CodeSymbol.lang,
+            CodeSymbol.kind,
+            CodeSymbol.name,
+            CodeSymbol.qualified_name,
+            CodeSymbol.signature,
+            CodeSymbol.start_line,
+            CodeSymbol.end_line,
+        )
+    ).mappings().all():
         sid = f"sym:{row['symbol_id']}"
         add_node(
             sid,
@@ -356,9 +382,20 @@ def _extract_codegraph_evidence(
                 },
             )
 
-    for row in conn.execute(
-        "SELECT e.source_symbol_id,e.edge_type,e.target_symbol_id,e.target_name,e.resolution_status,e.commit_sha,e.file_path,e.line_no,e.col_no,s.repo_id FROM code_edges e JOIN code_symbols s ON s.symbol_id=e.source_symbol_id"
-    ):
+    for row in session.execute(
+        select(
+            CodeEdge.source_symbol_id,
+            CodeEdge.edge_type,
+            CodeEdge.target_symbol_id,
+            CodeEdge.target_name,
+            CodeEdge.resolution_status,
+            CodeEdge.commit_sha,
+            CodeEdge.file_path,
+            CodeEdge.line_no,
+            CodeEdge.col_no,
+            CodeSymbol.repo_id,
+        ).join(CodeSymbol, CodeSymbol.symbol_id == CodeEdge.source_symbol_id)
+    ).mappings().all():
         source_node = f"sym:{row['source_symbol_id']}"
         if row["target_symbol_id"]:
             target_node = f"sym:{row['target_symbol_id']}"
@@ -407,13 +444,13 @@ def _extract_codegraph_evidence(
 
 
 def _extract_extraction_evidence(
-    conn: sqlite3.Connection,
+    session: Session,
     root: Path,
     nodes: dict[str, dict[str, Any]],
     add_evidence: Any,
 ) -> None:
     """Extract adopted extraction reference citations."""
-    for row in conn.execute("SELECT doc_id,path FROM docs_meta"):
+    for row in session.execute(select(DocsMeta.doc_id, DocsMeta.path)).mappings().all():
         meta_path = root / str(row["path"]) / "doc.meta.json"
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -441,14 +478,16 @@ def _extract_extraction_evidence(
 
 
 def _extract_entity_evidence(
-    conn: sqlite3.Connection,
+    session: Session,
     add_node: Any,
     add_evidence: Any,
 ) -> None:
     """Extract typed metadata entity nodes and mentions evidence."""
-    for row in conn.execute(
-        "SELECT d.doc_id,d.source_id,e.entity,e.entity_kind FROM doc_entities e JOIN docs_meta d ON d.doc_id=e.doc_id"
-    ):
+    for row in session.execute(
+        select(DocsMeta.doc_id, DocsMeta.source_id, DocEntity.entity, DocEntity.entity_kind).join(
+            DocsMeta, DocsMeta.doc_id == DocEntity.doc_id
+        )
+    ).mappings().all():
         if row["entity_kind"] not in {"table", "config_key", "error_code", "api"}:
             continue
         entity_node = f"entity:{row['entity_kind']}:{row['source_id']}:{row['entity']}"
@@ -470,7 +509,7 @@ def _extract_entity_evidence(
 
 
 def _extract_inferred_evidence(
-    conn: sqlite3.Connection,
+    session: Session,
     root: Path,
     nodes: dict[str, dict[str, Any]],
     doc_cache: dict[str, tuple[Any, Any, Any, Any, str]],
@@ -487,15 +526,28 @@ def _extract_inferred_evidence(
 
     doc_rows = {
         str(r["doc_id"]): dict(r)
-        for r in conn.execute(
-            "SELECT doc_id, path, title, category, scenario, status FROM docs_meta WHERE status != 'deprecated'"
-        ).fetchall()
+        for r in session.execute(
+            select(
+                DocsMeta.doc_id,
+                DocsMeta.path,
+                DocsMeta.title,
+                DocsMeta.category,
+                DocsMeta.scenario,
+                DocsMeta.status,
+            ).where(DocsMeta.status != "deprecated")
+        ).mappings().all()
     }
     if not doc_rows:
         return
-    sym_rows = conn.execute(
-        "SELECT doc_id, file_path, name, qualified_name, kind FROM code_symbols"
-    ).fetchall()
+    sym_rows = session.execute(
+        select(
+            CodeSymbol.doc_id,
+            CodeSymbol.file_path,
+            CodeSymbol.name,
+            CodeSymbol.qualified_name,
+            CodeSymbol.kind,
+        )
+    ).mappings().all()
     doc_texts: dict[str, str] = {}
 
     for did, info in doc_rows.items():
@@ -517,7 +569,7 @@ def _extract_inferred_evidence(
         cur_cat = info.get("category")
         if cur_cat != "code" and sym_rows and doc_text.strip():
             for tid, (score, reason) in _collect_doc_to_code_matches(
-                conn,
+                session,
                 doc_text=doc_text,
                 doc_rows=doc_rows,
                 existing_targets=existing_targets,
@@ -526,7 +578,7 @@ def _extract_inferred_evidence(
                 _record(tid, "references", score, reason)
         elif cur_cat == "code" and sym_rows:
             for tid, (rel_type, score, reason) in _collect_code_to_doc_matches(
-                conn,
+                session,
                 root=root,
                 doc_id=did,
                 doc_rows=doc_rows,
@@ -536,7 +588,7 @@ def _extract_inferred_evidence(
                 _record(tid, rel_type, score, reason)
 
         for tid, (rel_type, score, reason) in _collect_shared_entity_matches(
-            conn,
+            session,
             doc_id=did,
             cur_cat=cur_cat,
             doc_rows=doc_rows,
@@ -572,7 +624,7 @@ def _extract_inferred_evidence(
             )
 
 
-def project_graph_in_tx(conn: sqlite3.Connection, root: Path) -> str | None:
+def project_graph_in_tx(session: Session, root: Path) -> str | None:
     """Rebuild the unified graph projection inside the active index transaction.
 
     Returns a warning when stored review decisions were unreadable and therefore
@@ -581,9 +633,18 @@ def project_graph_in_tx(conn: sqlite3.Connection, root: Path) -> str | None:
     nodes: dict[str, dict[str, Any]] = {}
     doc_cache: dict[str, tuple[Any, Any, Any, Any, str]] = {}
 
-    for row in conn.execute(
-        "SELECT doc_id, title, path, revision, content_hash, status, source_file_path, updated_at FROM docs_meta"
-    ):
+    for row in session.execute(
+        select(
+            DocsMeta.doc_id,
+            DocsMeta.title,
+            DocsMeta.path,
+            DocsMeta.revision,
+            DocsMeta.content_hash,
+            DocsMeta.status,
+            DocsMeta.source_file_path,
+            DocsMeta.updated_at,
+        )
+    ).mappings().all():
         doc_id = str(row["doc_id"])
         node_id = f"doc:{doc_id}"
         nodes[node_id] = {
@@ -630,25 +691,32 @@ def project_graph_in_tx(conn: sqlite3.Connection, root: Path) -> str | None:
         detail["evidence_id"] = evidence_id
         edge["evidence"][evidence_id] = detail
 
-    _extract_metadata_evidence(conn, root, nodes, doc_cache, add_evidence, unresolved)
-    _extract_markdown_evidence(conn, doc_cache, add_evidence, unresolved)
-    _extract_codegraph_evidence(conn, nodes, add_node, add_evidence, unresolved)
-    _extract_extraction_evidence(conn, root, nodes, add_evidence)
-    _extract_entity_evidence(conn, add_node, add_evidence)
-    _extract_inferred_evidence(conn, root, nodes, doc_cache, add_evidence)
+    _extract_metadata_evidence(session, root, nodes, doc_cache, add_evidence, unresolved)
+    _extract_markdown_evidence(session, doc_cache, add_evidence, unresolved)
+    _extract_codegraph_evidence(session, nodes, add_node, add_evidence, unresolved)
+    _extract_extraction_evidence(session, root, nodes, add_evidence)
+    _extract_entity_evidence(session, add_node, add_evidence)
+    _extract_inferred_evidence(session, root, nodes, doc_cache, add_evidence)
 
     # Indexing must survive a damaged decision file; the warning is what makes that visible.
     reviews, review_warning = read_edge_reviews(root)
-    conn.execute("DELETE FROM graph_nodes")
-    conn.execute("DELETE FROM graph_edges")
-    conn.execute("DELETE FROM graph_evidence")
+    session.execute(delete(GraphNode))
+    session.execute(delete(GraphEdge))
+    session.execute(delete(GraphEvidence))
 
-    for node_id, node in nodes.items():
-        conn.execute(
-            "INSERT INTO graph_nodes(node_id,node_type,content_revision,content_json) VALUES(?,?,?,?)",
-            (node_id, node["node_type"], node["content_revision"], _json(node["content"])),
-        )
+    node_rows = [
+        {
+            "node_id": node_id,
+            "node_type": node["node_type"],
+            "content_revision": node["content_revision"],
+            "content_json": _json(node["content"]),
+        }
+        for node_id, node in nodes.items()
+    ]
+    upsert_rows(session, GraphNode, node_rows, conflict_cols=["node_id"])
 
+    edge_rows: list[dict[str, Any]] = []
+    evidence_rows: list[dict[str, Any]] = []
     for edge_id, edge in supports.items():
         evidence_map = dict(sorted(edge["evidence"].items()))
         evidence_list = list(evidence_map.values())
@@ -699,59 +767,56 @@ def project_graph_in_tx(conn: sqlite3.Connection, root: Path) -> str | None:
             "actor": review_override.get("actor"),
             "reason": review_override.get("reason"),
         }
-        conn.execute(
-            """
-            INSERT INTO graph_edges(
-                edge_id,source_node_id,predicate,target_node_id,
-                resolution_state,review_state,effective_state,origins_json,updated_at,edge_json
-            ) VALUES(?,?,?,?,?,?,?,?,?,?)
-            """,
-            (
-                edge_id,
-                edge["source_node_id"],
-                edge["predicate"],
-                edge["target_node_id"],
-                resolution_state,
-                review_state,
-                effective_state,
-                _json(origins),
-                updated_at,
-                _json(edge_meta),
-            ),
+        edge_rows.append(
+            {
+                "edge_id": edge_id,
+                "source_node_id": edge["source_node_id"],
+                "predicate": edge["predicate"],
+                "target_node_id": edge["target_node_id"],
+                "resolution_state": resolution_state,
+                "review_state": review_state,
+                "effective_state": effective_state,
+                "origins_json": _json(origins),
+                "updated_at": updated_at,
+                "edge_json": _json(edge_meta),
+            }
         )
         for evidence_id, evidence in evidence_map.items():
-            conn.execute(
-                """
-                INSERT INTO graph_evidence(
-                    evidence_id,edge_id,origin,producer,source_revision,locator_json,evidence_json
-                ) VALUES(?,?,?,?,?,?,?)
-                """,
-                (
-                    evidence_id,
-                    edge_id,
-                    evidence["origin"],
-                    evidence["producer"],
-                    evidence["source_revision"],
-                    _json(evidence["locator"]),
-                    _json(evidence),
-                ),
+            evidence_rows.append(
+                {
+                    "evidence_id": evidence_id,
+                    "edge_id": edge_id,
+                    "origin": evidence["origin"],
+                    "producer": evidence["producer"],
+                    "source_revision": evidence["source_revision"],
+                    "locator_json": _json(evidence["locator"]),
+                    "evidence_json": _json(evidence),
+                }
             )
 
-    conn.execute("INSERT OR REPLACE INTO index_meta(key,value) VALUES('graph_unresolved_json',?)", (_json(unresolved),))
-    conn.execute(
-        "INSERT OR REPLACE INTO index_meta(key,value) VALUES(?,?)",
-        (_REVIEWS_WARNING_KEY, _json(review_warning)),
+    upsert_rows(session, GraphEdge, edge_rows, conflict_cols=["edge_id"])
+    upsert_rows(session, GraphEvidence, evidence_rows, conflict_cols=["evidence_id"])
+    upsert_rows(
+        session,
+        IndexMeta,
+        [
+            {"key": "graph_unresolved_json", "value": _json(unresolved)},
+            {"key": _REVIEWS_WARNING_KEY, "value": _json(review_warning)},
+            {"key": "graph_projection_state", "value": "ready"},
+        ],
+        conflict_cols=["key"],
     )
-    conn.execute("INSERT OR REPLACE INTO index_meta(key,value) VALUES('graph_projection_state','ready')")
     return review_warning
 
 
-def get_unresolved_references(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-    row = conn.execute("SELECT value FROM index_meta WHERE key='graph_unresolved_json'").fetchone()
-    if not row:
+def get_unresolved_references(session: Session) -> list[dict[str, Any]]:
+    val = session.execute(
+        select(IndexMeta.value).where(IndexMeta.key == "graph_unresolved_json")
+    ).scalar_one_or_none()
+    if val is None:
         return []
     try:
-        data = json.loads(row[0])
+        data = json.loads(val)
     except (TypeError, ValueError):
         return []
     return data if isinstance(data, list) else []
@@ -855,35 +920,34 @@ def validate_graph_query(
 EDGE_QUERY_LIMIT = 5000
 
 
-def _list_filters(predicates: list[str] | None, origins: list[str] | None) -> tuple[list[str], list[Any]]:
-    """SQL for the relationship-type and evidence-origin filters, shared by edge and path queries."""
-    clauses: list[str] = []
-    params: list[Any] = []
+def _list_filters(predicates: list[str] | None, origins: list[str] | None) -> list[Any]:
+    """SQLAlchemy filter expressions for relationship-type and evidence-origin filters."""
+    clauses: list[Any] = []
     origins = origin_filter_values(normalize_origins(origins))
     if predicates:
-        clauses.append("e.predicate IN (" + ",".join("?" for _ in predicates) + ")")
-        params.extend(predicates)
+        clauses.append(GraphEdge.predicate.in_(predicates))
     if origins:
-        # Applied in SQL so that a LIMIT never cuts before this filter is considered.
         clauses.append(
-            "EXISTS (SELECT 1 FROM graph_evidence v WHERE v.edge_id = e.edge_id AND v.origin IN ("
-            + ",".join("?" for _ in origins)
-            + "))"
+            exists(
+                select(1).where(
+                    GraphEvidence.edge_id == GraphEdge.edge_id,
+                    GraphEvidence.origin.in_(origins),
+                )
+            )
         )
-        params.extend(origins)
-    return clauses, params
+    return clauses
 
 
-def _evidence_by_edge(conn: sqlite3.Connection, edge_ids: Iterable[str]) -> dict[str, list[dict[str, Any]]]:
+def _evidence_by_edge(session: Session, edge_ids: Iterable[str]) -> dict[str, list[dict[str, Any]]]:
     """Load the evidence of the given edges in batched IN lists, ordered by evidence ID."""
     grouped: dict[str, list[dict[str, Any]]] = {}
     for batch in chunked(sorted(set(edge_ids))):
-        placeholders = ",".join("?" for _ in batch)
-        for edge_id, evidence_json in conn.execute(
-            f"SELECT edge_id, evidence_json FROM graph_evidence WHERE edge_id IN ({placeholders}) "
-            "ORDER BY edge_id, evidence_id",
-            list(batch),
-        ):
+        rows = session.execute(
+            select(GraphEvidence.edge_id, GraphEvidence.evidence_json)
+            .where(GraphEvidence.edge_id.in_(batch))
+            .order_by(GraphEvidence.edge_id, GraphEvidence.evidence_id)
+        ).all()
+        for edge_id, evidence_json in rows:
             item = json.loads(evidence_json)
             if item.get("origin"):
                 item["origin"] = canonical_origin(str(item["origin"]))
@@ -892,7 +956,7 @@ def _evidence_by_edge(conn: sqlite3.Connection, edge_ids: Iterable[str]) -> dict
 
 
 def query_edges(
-    conn: sqlite3.Connection,
+    session: Session,
     *,
     node_id: str | None = None,
     direction: str = "both",
@@ -909,51 +973,48 @@ def query_edges(
 
     At most ``limit`` edges are returned; ``truncated`` says whether more matched.
     """
-    require_graph_projection_ready(conn)
+    require_graph_projection_ready(session)
     limit = max(1, int(limit))
     since, until = validate_graph_query(
         direction=direction, effective_state=effective_state, since=since, until=until
     )
     origins = normalize_origins(origins)
-    where = []
-    params: list[Any] = []
+    where: list[Any] = []
     if effective_state != "any":
-        where.append("e.effective_state = ?")
-        params.append(effective_state)
+        where.append(GraphEdge.effective_state == effective_state)
     if node_id:
         sides = []
         if direction in ("out", "both"):
-            sides.append("e.source_node_id = ?")
+            sides.append(GraphEdge.source_node_id == node_id)
         if direction in ("in", "both"):
-            sides.append("e.target_node_id = ?")
-        where.append("(" + " OR ".join(sides or ["0"]) + ")")
-        params.extend([node_id] * len(sides))
-    list_clauses, list_params = _list_filters(predicates, origins)
-    where.extend(list_clauses)
-    params.extend(list_params)
+            sides.append(GraphEdge.target_node_id == node_id)
+        where.append(or_(*sides) if sides else literal(False))
+    where.extend(_list_filters(predicates, origins))
     if since:
-        where.append("e.updated_at IS NOT NULL AND e.updated_at >= ?")
-        params.append(since)
+        where.append(GraphEdge.updated_at.is_not(None) & (GraphEdge.updated_at >= since))
     if until:
-        where.append("e.updated_at IS NOT NULL AND e.updated_at <= ?")
-        params.append(until)
+        where.append(GraphEdge.updated_at.is_not(None) & (GraphEdge.updated_at <= until))
     if not include_deprecated:
         where.append(
-            "NOT EXISTS (SELECT 1 FROM docs_meta d WHERE d.status = 'deprecated' "
-            "AND (e.source_node_id = ('doc:' || d.doc_id) OR e.target_node_id = ('doc:' || d.doc_id)))"
+            ~exists(
+                select(1).where(
+                    DocsMeta.status == "deprecated",
+                    or_(
+                        GraphEdge.source_node_id == func.concat(literal("doc:"), DocsMeta.doc_id),
+                        GraphEdge.target_node_id == func.concat(literal("doc:"), DocsMeta.doc_id),
+                    ),
+                )
+            )
         )
 
-    where_sql = f"WHERE {' AND '.join(where)}" if where else ""
-    # The actor sits inside the edge payload, so that filter has to read every match
-    # before the cut. Without it the limit applies in SQL.
-    rows = conn.execute(
-        f"SELECT e.* FROM graph_edges e {where_sql} ORDER BY e.edge_id{'' if actor_id else ' LIMIT ?'}",
-        [*params, *([] if actor_id else [limit + 1])],
-    ).fetchall()
+    stmt = select(GraphEdge).where(*where).order_by(GraphEdge.edge_id)
+    if not actor_id:
+        stmt = stmt.limit(limit + 1)
+    rows = session.execute(stmt).scalars().all()
 
-    matched_rows: list[tuple[Any, dict[str, Any]]] = []
+    matched_rows: list[tuple[GraphEdge, dict[str, Any]]] = []
     for row in rows:
-        edge_data = json.loads(row["edge_json"])
+        edge_data = json.loads(row.edge_json)
         edge_data["origins"] = canonicalize_origins(edge_data.get("origins") or [])
         if actor_id and (edge_data.get("actor") or {}).get("actor_id") != actor_id:
             continue
@@ -961,10 +1022,10 @@ def query_edges(
 
     truncated = len(matched_rows) > limit
     matched_rows = matched_rows[:limit]
-    evidence_by_edge = _evidence_by_edge(conn, [str(row["edge_id"]) for row, _ in matched_rows])
+    evidence_by_edge = _evidence_by_edge(session, [str(row.edge_id) for row, _ in matched_rows])
     result: list[dict[str, Any]] = []
     for row, edge_data in matched_rows:
-        evidence = evidence_by_edge.get(str(row["edge_id"]), [])
+        evidence = evidence_by_edge.get(str(row.edge_id), [])
         if origins:
             evidence = [item for item in evidence if item.get("origin") in origins]
         result.append({**edge_data, "evidence": evidence})
@@ -972,7 +1033,7 @@ def query_edges(
 
 
 def _path_adjacency(
-    conn: sqlite3.Connection,
+    session: Session,
     *,
     start_node_id: str,
     predicates: list[str] | None,
@@ -987,24 +1048,20 @@ def _path_adjacency(
     cost follows the queried neighbourhood instead of the size of the graph. Each
     adjacency entry is ``(next_node, edge_row, traversed_reverse)``.
     """
-    where = ["e.effective_state = 'active'"]
+    where: list[Any] = [GraphEdge.effective_state == "active"]
     if not include_deprecated:
         where.append(
-            "NOT EXISTS (SELECT 1 FROM docs_meta d WHERE d.status = 'deprecated' "
-            "AND (e.source_node_id = ('doc:' || d.doc_id) OR e.target_node_id = ('doc:' || d.doc_id)))"
+            ~exists(
+                select(1).where(
+                    DocsMeta.status == "deprecated",
+                    or_(
+                        GraphEdge.source_node_id == func.concat(literal("doc:"), DocsMeta.doc_id),
+                        GraphEdge.target_node_id == func.concat(literal("doc:"), DocsMeta.doc_id),
+                    ),
+                )
+            )
         )
-    params: list[Any] = []
-    list_clauses, list_params = _list_filters(predicates, origins)
-    where.extend(list_clauses)
-    params.extend(list_params)
-    side_columns = [
-        column
-        for column, usable in (
-            ("e.source_node_id", direction in ("out", "both")),
-            ("e.target_node_id", direction in ("in", "both")),
-        )
-        if usable
-    ]
+    where.extend(_list_filters(predicates, origins))
 
     reached = {start_node_id}
     expanded: set[str] = set()
@@ -1015,27 +1072,36 @@ def _path_adjacency(
         if not frontier:
             break
         expanded.update(frontier)
-        level_rows: list[Any] = []
+        level_rows: list[GraphEdge] = []
         for batch in chunked(frontier):
-            sides = " OR ".join(
-                f"{column} IN ({','.join('?' for _ in batch)})" for column in side_columns
-            )
+            side_conds = []
+            if direction in ("out", "both"):
+                side_conds.append(GraphEdge.source_node_id.in_(batch))
+            if direction in ("in", "both"):
+                side_conds.append(GraphEdge.target_node_id.in_(batch))
             level_rows.extend(
-                conn.execute(
-                    f"SELECT e.* FROM graph_edges e WHERE {' AND '.join(where)} AND ({sides}) ORDER BY e.edge_id",
-                    [*params, *(list(batch) * len(side_columns))],
-                ).fetchall()
+                session.execute(
+                    select(GraphEdge).where(*where, or_(*side_conds)).order_by(GraphEdge.edge_id)
+                ).scalars().all()
             )
         new_nodes: set[str] = set()
-        for row in sorted(level_rows, key=lambda item: str(item["edge_id"])):
-            if str(row["edge_id"]) in seen_edges:
+        for row in sorted(level_rows, key=lambda item: str(item.edge_id)):
+            eid = str(row.edge_id)
+            if eid in seen_edges:
                 continue
-            seen_edges.add(str(row["edge_id"]))
-            source, target = str(row["source_node_id"]), str(row["target_node_id"])
+            seen_edges.add(eid)
+            row_dict = {
+                "edge_id": eid,
+                "source_node_id": str(row.source_node_id),
+                "predicate": str(row.predicate),
+                "target_node_id": str(row.target_node_id),
+                "edge_json": row.edge_json,
+            }
+            source, target = row_dict["source_node_id"], row_dict["target_node_id"]
             if direction in ("out", "both"):
-                adjacency.setdefault(source, []).append((target, row, False))
+                adjacency.setdefault(source, []).append((target, row_dict, False))
             if direction in ("in", "both"):
-                adjacency.setdefault(target, []).append((source, row, True))
+                adjacency.setdefault(target, []).append((source, row_dict, True))
             new_nodes.update((source, target))
         if new_nodes <= reached:
             break
@@ -1047,7 +1113,7 @@ def _path_adjacency(
 
 
 def query_paths(
-    conn: sqlite3.Connection,
+    session: Session,
     *,
     start_node_id: str,
     predicates: list[str] | None = None,
@@ -1063,12 +1129,12 @@ def query_paths(
     when that number is reached: whether more paths exist is then unknown, so the
     caller is told the list may be short. The depth bound is not a truncation.
     """
-    require_graph_projection_ready(conn)
+    require_graph_projection_ready(session)
     validate_graph_query(direction=direction)
     depth_limit = max(1, min(int(max_depth), 6))
     budget_limit = max(1, min(int(budget), 5000))
     adjacency = _path_adjacency(
-        conn,
+        session,
         start_node_id=start_node_id,
         predicates=predicates,
         origins=origins,
@@ -1096,7 +1162,7 @@ def query_paths(
                 continue
             queue.append((next_node, [*node_path, next_node], [*edge_refs, (row, reverse)]))
 
-    evidence_by_edge = _evidence_by_edge(conn, [str(row["edge_id"]) for _, refs in found for row, _ in refs])
+    evidence_by_edge = _evidence_by_edge(session, [str(row["edge_id"]) for _, refs in found for row, _ in refs])
     materialized: dict[tuple[str, bool], dict[str, Any]] = {}
 
     def as_edge(row: Any, reverse: bool) -> dict[str, Any]:
@@ -1307,12 +1373,14 @@ def mutate_knowledge_edge(
                     exit_code=EXIT_ERROR,
                 ) from exc
 
-        conn, _gen = open_index_db(root)
+        session, _gen = open_index_db(root)
         try:
-            row = conn.execute("SELECT edge_json FROM graph_edges WHERE edge_id = ?", (edge_id,)).fetchone()
-            current_edge = json.loads(row["edge_json"]) if row else None
+            edge_json_val = session.execute(
+                select(GraphEdge.edge_json).where(GraphEdge.edge_id == edge_id)
+            ).scalar_one_or_none()
+            current_edge = json.loads(edge_json_val) if edge_json_val else None
         finally:
-            conn.close()
+            session.close()
 
         if current_edge and predicate and current_edge.get("predicate") != predicate:
             raise KBError(
@@ -1503,7 +1571,7 @@ def _loads_str_list(raw: Any) -> list[str]:
 
 
 def _select_graph_doc_nodes(
-    conn: sqlite3.Connection,
+    session: Session,
     *,
     category: str | None,
     scenario: str | None,
@@ -1511,40 +1579,65 @@ def _select_graph_doc_nodes(
     query: str | None,
     limit: int,
 ) -> tuple[list[dict[str, Any]], int]:
-    where = ["d.status != 'deprecated'"]
-    params: list[Any] = []
+    conds: list[Any] = [DocsMeta.status != "deprecated"]
     if category:
-        where.append("d.category = ?")
-        params.append(category)
+        conds.append(DocsMeta.category == category)
     if scenario:
-        where.append("d.scenario = ?")
-        params.append(scenario)
+        conds.append(DocsMeta.scenario == scenario)
     if tags:
-        placeholders = ",".join("?" for _ in tags)
-        where.append(
-            "d.doc_id IN (SELECT doc_id FROM doc_tags WHERE tag_lower IN ("
-            f"{placeholders}) GROUP BY doc_id HAVING COUNT(DISTINCT tag_lower) = ?)"
+        lower_tags = [t.lower() for t in tags]
+        conds.append(
+            DocsMeta.doc_id.in_(
+                select(DocTag.doc_id)
+                .where(DocTag.tag_lower.in_(lower_tags))
+                .group_by(DocTag.doc_id)
+                .having(func.count(func.distinct(DocTag.tag_lower)) == len(set(lower_tags)))
+            )
         )
-        params.extend(tag.lower() for tag in tags)
-        params.append(len({tag.lower() for tag in tags}))
     if query:
         like = f"%{query.lower()}%"
-        where.append("(LOWER(d.title) LIKE ? OR LOWER(d.doc_id) LIKE ? OR LOWER(d.summary) LIKE ?)")
-        params.extend([like, like, like])
+        conds.append(
+            or_(
+                func.lower(DocsMeta.title).like(like),
+                func.lower(DocsMeta.doc_id).like(like),
+                func.lower(DocsMeta.summary).like(like),
+            )
+        )
 
-    sql = f"""
-        SELECT d.doc_id, d.title, d.category, d.scenario, d.status, d.update_state,
-               d.tags_json, d.summary, d.path, d.owner, d.updated_at, d.revision,
-               COUNT(*) OVER () AS total_count,
-               (SELECT COUNT(*) FROM graph_edges ge
-                 WHERE ge.effective_state = 'active'
-                   AND (ge.source_node_id = ('doc:' || d.doc_id) OR ge.target_node_id = ('doc:' || d.doc_id))) AS rel_degree
-        FROM docs_meta d
-        WHERE {' AND '.join(where)}
-        ORDER BY rel_degree DESC, d.updated_at DESC, d.doc_id
-        LIMIT ?
-    """
-    rows = conn.execute(sql, [*params, limit]).fetchall()
+    rel_degree = (
+        select(func.count())
+        .select_from(GraphEdge)
+        .where(
+            GraphEdge.effective_state == "active",
+            or_(
+                GraphEdge.source_node_id == func.concat(literal("doc:"), DocsMeta.doc_id),
+                GraphEdge.target_node_id == func.concat(literal("doc:"), DocsMeta.doc_id),
+            ),
+        )
+        .correlate(DocsMeta)
+        .scalar_subquery()
+    )
+    rows = session.execute(
+        select(
+            DocsMeta.doc_id,
+            DocsMeta.title,
+            DocsMeta.category,
+            DocsMeta.scenario,
+            DocsMeta.status,
+            DocsMeta.update_state,
+            DocsMeta.tags_json,
+            DocsMeta.summary,
+            DocsMeta.path,
+            DocsMeta.owner,
+            DocsMeta.updated_at,
+            DocsMeta.revision,
+            func.count().over().label("total_count"),
+            rel_degree.label("rel_degree"),
+        )
+        .where(*conds)
+        .order_by(rel_degree.desc(), DocsMeta.updated_at.desc(), DocsMeta.doc_id)
+        .limit(limit)
+    ).mappings().all()
     total = int(rows[0]["total_count"]) if rows else 0
     nodes = [
         {
@@ -1574,7 +1667,7 @@ def _select_graph_doc_nodes(
 
 
 def _select_graph_symbol_nodes(
-    conn: sqlite3.Connection,
+    session: Session,
     *,
     repo_id: str | None,
     lang: str | None,
@@ -1582,36 +1675,60 @@ def _select_graph_symbol_nodes(
     query: str | None,
     limit: int,
 ) -> tuple[list[dict[str, Any]], int]:
-    where = ["(s.doc_id IS NULL OR COALESCE(d.status, 'draft') != 'deprecated')"]
-    params: list[Any] = []
+    conds: list[Any] = [
+        or_(
+            CodeSymbol.doc_id.is_(None),
+            func.coalesce(DocsMeta.status, "draft") != "deprecated",
+        )
+    ]
     if repo_id:
-        where.append("s.repo_id = ?")
-        params.append(repo_id)
+        conds.append(CodeSymbol.repo_id == repo_id)
     if lang:
-        where.append("s.lang = ?")
-        params.append(lang)
+        conds.append(CodeSymbol.lang == lang)
     if kinds:
-        placeholders = ",".join("?" for _ in kinds)
-        where.append(f"s.kind IN ({placeholders})")
-        params.extend(kinds)
+        conds.append(CodeSymbol.kind.in_(kinds))
     if query:
         like = f"%{query.lower()}%"
-        where.append("(LOWER(s.name) LIKE ? OR LOWER(s.qualified_name) LIKE ? OR LOWER(s.file_path) LIKE ?)")
-        params.extend([like, like, like])
+        conds.append(
+            or_(
+                func.lower(CodeSymbol.name).like(like),
+                func.lower(CodeSymbol.qualified_name).like(like),
+                func.lower(CodeSymbol.file_path).like(like),
+            )
+        )
 
-    sql = f"""
-        SELECT s.symbol_id, s.doc_id, s.repo_id, s.lang, s.kind, s.name,
-               s.qualified_name, s.file_path, s.start_line, s.end_line,
-               COUNT(*) OVER () AS total_count,
-               (SELECT COUNT(*) FROM code_edges e
-                 WHERE e.source_symbol_id = s.symbol_id OR e.target_symbol_id = s.symbol_id) AS rel_degree
-        FROM code_symbols s
-        LEFT JOIN docs_meta d ON d.doc_id = s.doc_id
-        WHERE {' AND '.join(where)}
-        ORDER BY rel_degree DESC, s.qualified_name, s.symbol_id
-        LIMIT ?
-    """
-    rows = conn.execute(sql, [*params, limit]).fetchall()
+    rel_degree = (
+        select(func.count())
+        .select_from(CodeEdge)
+        .where(
+            or_(
+                CodeEdge.source_symbol_id == CodeSymbol.symbol_id,
+                CodeEdge.target_symbol_id == CodeSymbol.symbol_id,
+            )
+        )
+        .correlate(CodeSymbol)
+        .scalar_subquery()
+    )
+    rows = session.execute(
+        select(
+            CodeSymbol.symbol_id,
+            CodeSymbol.doc_id,
+            CodeSymbol.repo_id,
+            CodeSymbol.lang,
+            CodeSymbol.kind,
+            CodeSymbol.name,
+            CodeSymbol.qualified_name,
+            CodeSymbol.file_path,
+            CodeSymbol.start_line,
+            CodeSymbol.end_line,
+            func.count().over().label("total_count"),
+            rel_degree.label("rel_degree"),
+        )
+        .outerjoin(DocsMeta, DocsMeta.doc_id == CodeSymbol.doc_id)
+        .where(*conds)
+        .order_by(rel_degree.desc(), CodeSymbol.qualified_name, CodeSymbol.symbol_id)
+        .limit(limit)
+    ).mappings().all()
     total = int(rows[0]["total_count"]) if rows else 0
     nodes = [
         {
@@ -1662,7 +1779,7 @@ def _apply_graph_quota(
 
 
 def _query_graph_view_edges(
-    conn: sqlite3.Connection,
+    session: Session,
     *,
     node_ids: set[str],
     scope: str,
@@ -1674,27 +1791,25 @@ def _query_graph_view_edges(
         return []
     edges: list[dict[str, Any]] = []
     node_list = sorted(node_ids)
-    # Use a temporary table when node_list is large, or chunked IN clauses
-    conn.execute("CREATE TEMP TABLE IF NOT EXISTS _gv_nodes (node_id TEXT PRIMARY KEY)")
-    conn.execute("DELETE FROM _gv_nodes")
-    conn.executemany("INSERT OR IGNORE INTO _gv_nodes(node_id) VALUES (?)", [(nid,) for nid in node_list])
+    rows: list[GraphEdge] = []
+    for batch in chunked(node_list):
+        rows.extend(
+            session.execute(
+                select(GraphEdge)
+                .where(
+                    GraphEdge.effective_state == "active",
+                    GraphEdge.source_node_id.in_(batch),
+                )
+                .order_by(GraphEdge.edge_id)
+            ).scalars().all()
+        )
 
-    rows = conn.execute(
-        """
-        SELECT ge.edge_id, ge.source_node_id, ge.predicate, ge.target_node_id,
-               ge.resolution_state, ge.effective_state, ge.origins_json, ge.edge_json
-        FROM graph_edges ge
-        JOIN _gv_nodes sn ON ge.source_node_id = sn.node_id
-        JOIN _gv_nodes tn ON ge.target_node_id = tn.node_id
-        WHERE ge.effective_state = 'active'
-        ORDER BY ge.edge_id
-        """
-    ).fetchall()
-
-    for row in rows:
-        src = str(row["source_node_id"])
-        tgt = str(row["target_node_id"])
-        pred = str(row["predicate"])
+    for row in sorted(rows, key=lambda r: str(r.edge_id)):
+        src = str(row.source_node_id)
+        tgt = str(row.target_node_id)
+        if tgt not in node_ids:
+            continue
+        pred = str(row.predicate)
         is_doc_edge = src.startswith("doc:") and tgt.startswith("doc:")
         is_declares = src.startswith("doc:") and tgt.startswith("sym:") and pred == "declares"
         is_code_edge = src.startswith("sym:") and tgt.startswith("sym:")
@@ -1721,8 +1836,8 @@ def _query_graph_view_edges(
         else:
             continue
 
-        edge_data = json.loads(row["edge_json"]) if row["edge_json"] else {}
-        origins = canonicalize_origins(_loads_str_list(row["origins_json"]))
+        edge_data = json.loads(row.edge_json) if row.edge_json else {}
+        origins = canonicalize_origins(_loads_str_list(row.origins_json))
         primary_origin = (
             "metadata"
             if "metadata" in origins
@@ -1731,19 +1846,18 @@ def _query_graph_view_edges(
         edges.append(
             {
                 "id": edge_ui_id,
-                "edge_id": str(row["edge_id"]),
+                "edge_id": str(row.edge_id),
                 "source": src,
                 "target": tgt,
                 "type": pred,
                 "scope": edge_scope,
-                "resolution": str(row["resolution_state"]),
-                "effective_state": str(row["effective_state"]),
+                "resolution": str(row.resolution_state),
+                "effective_state": str(row.effective_state),
                 "origins": origins,
                 "origin": primary_origin,
                 "readonly": primary_origin != "metadata",
                 "weight": 1,
                 "note": edge_data.get("note"),
-                "origin": primary_origin,
                 "origin_label": primary_origin,
                 "origin_kind": "human" if primary_origin == "metadata" else "machine",
             }
@@ -1751,32 +1865,66 @@ def _query_graph_view_edges(
     return edges
 
 
-def _graph_view_facets(conn: sqlite3.Connection) -> dict[str, Any]:
-    def column(sql: str) -> list[str]:
-        return [str(row[0]) for row in conn.execute(sql).fetchall() if row[0]]
-
+def _graph_view_facets(session: Session) -> dict[str, Any]:
     return {
-        "categories": column("SELECT DISTINCT category FROM docs_meta WHERE status != 'deprecated' ORDER BY category"),
-        "scenarios": column("SELECT DISTINCT scenario FROM docs_meta WHERE status != 'deprecated' ORDER BY scenario"),
-        "relation_types": column(
-            "SELECT DISTINCT predicate FROM graph_edges "
-            "WHERE effective_state = 'active' AND source_node_id LIKE 'doc:%' AND target_node_id LIKE 'doc:%' "
-            "ORDER BY predicate"
-        ),
-        "symbol_kinds": column("SELECT DISTINCT kind FROM code_symbols ORDER BY kind"),
-        "langs": column("SELECT DISTINCT lang FROM code_symbols ORDER BY lang"),
-        "repos": column("SELECT DISTINCT repo_id FROM code_symbols ORDER BY repo_id"),
+        "categories": [
+            str(v)
+            for v in session.execute(
+                select(DocsMeta.category).distinct().where(DocsMeta.status != "deprecated").order_by(DocsMeta.category)
+            ).scalars().all()
+            if v
+        ],
+        "scenarios": [
+            str(v)
+            for v in session.execute(
+                select(DocsMeta.scenario).distinct().where(DocsMeta.status != "deprecated").order_by(DocsMeta.scenario)
+            ).scalars().all()
+            if v
+        ],
+        "relation_types": [
+            str(v)
+            for v in session.execute(
+                select(GraphEdge.predicate)
+                .distinct()
+                .where(
+                    GraphEdge.effective_state == "active",
+                    GraphEdge.source_node_id.like("doc:%"),
+                    GraphEdge.target_node_id.like("doc:%"),
+                )
+                .order_by(GraphEdge.predicate)
+            ).scalars().all()
+            if v
+        ],
+        "symbol_kinds": [
+            str(v)
+            for v in session.execute(select(CodeSymbol.kind).distinct().order_by(CodeSymbol.kind)).scalars().all()
+            if v
+        ],
+        "langs": [
+            str(v)
+            for v in session.execute(select(CodeSymbol.lang).distinct().order_by(CodeSymbol.lang)).scalars().all()
+            if v
+        ],
+        "repos": [
+            str(v)
+            for v in session.execute(select(CodeSymbol.repo_id).distinct().order_by(CodeSymbol.repo_id)).scalars().all()
+            if v
+        ],
         "tags": [
-            str(row[0])
-            for row in conn.execute(
-                "SELECT tag FROM doc_tags GROUP BY tag_lower ORDER BY COUNT(*) DESC, tag LIMIT 80"
-            ).fetchall()
+            str(v)
+            for v in session.execute(
+                select(func.min(DocTag.tag))
+                .group_by(DocTag.tag_lower)
+                .order_by(func.count().desc(), func.min(DocTag.tag))
+                .limit(80)
+            ).scalars().all()
+            if v
         ],
     }
 
 
 def build_graph_view(
-    conn: sqlite3.Connection,
+    session: Session,
     *,
     scope: str = "all",
     query: str | None = None,
@@ -1790,8 +1938,8 @@ def build_graph_view(
     lang: str | None = None,
     limit: int = 240,
 ) -> dict[str, Any]:
-    """Build filtered GraphView payload exclusively from SQLite graph_edges and docs_meta."""
-    require_graph_projection_ready(conn)
+    """Build filtered GraphView payload exclusively from graph_edges and docs_meta."""
+    require_graph_projection_ready(session)
     doc_nodes: list[dict[str, Any]] = []
     symbol_nodes: list[dict[str, Any]] = []
     doc_total = 0
@@ -1799,7 +1947,7 @@ def build_graph_view(
 
     if scope in ("all", "docs", "doc"):
         doc_nodes, doc_total = _select_graph_doc_nodes(
-            conn,
+            session,
             category=category,
             scenario=scenario,
             tags=tags or [],
@@ -1808,7 +1956,7 @@ def build_graph_view(
         )
     if scope in ("all", "code"):
         symbol_nodes, sym_total = _select_graph_symbol_nodes(
-            conn,
+            session,
             repo_id=repo_id,
             lang=lang,
             kinds=symbol_kinds or [],
@@ -1820,7 +1968,7 @@ def build_graph_view(
     nodes = doc_nodes + symbol_nodes
     node_ids = {n["id"] for n in nodes}
     edges = _query_graph_view_edges(
-        conn,
+        session,
         node_ids=node_ids,
         scope=scope,
         relation_types=set(relation_types or []),
@@ -1834,8 +1982,8 @@ def build_graph_view(
     for node in nodes:
         node["degree"] = degrees.get(node["id"], 0)
 
-    warning = edge_reviews_warning(conn)
-    codegraph_ready = bool(conn.execute("SELECT 1 FROM code_symbols LIMIT 1").fetchone())
+    warning = edge_reviews_warning(session)
+    codegraph_ready = bool(session.execute(select(CodeSymbol.symbol_id).limit(1)).first())
     return {
         "index_ready": True,
         "codegraph_ready": codegraph_ready,
@@ -1860,6 +2008,6 @@ def build_graph_view(
             "truncated": truncated,
             "limit": limit,
         },
-        "facets": _graph_view_facets(conn),
+        "facets": _graph_view_facets(session),
         "warnings": [warning] if warning else [],
     }

@@ -139,34 +139,29 @@ def test_pricing_api_and_extraction_job_cost(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     init_workspace(ws)
 
+    from kb_cli.core.models.jobs import ExtractionJob
+
     # Seed an extraction job in jobs.sqlite with token usage but no reported cost
     conn = open_jobs_db(ws)
     try:
-        conn.execute(
-            """
-            INSERT INTO extraction_jobs (
-                job_id, doc_id, base_revision, base_fingerprint,
-                profile_id, profile_version, mode, status, phase,
-                attempt, max_attempts, submitted_at, snapshot_dir,
-                model, usage_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                "enh_test001",
-                "doc_1",
-                1,
-                "fp_1",
-                "profile-2",
-                "v1",
-                "submit",
-                "succeeded",
-                "done",
-                1,
-                3,
-                utc_now_iso(),
-                str(ws / ".kb-cli" / "extract" / "enh_test001"),
-                "deepseek-official/deepseek-v4-flash",
-                json.dumps(
+        conn.add(
+            ExtractionJob(
+                job_id="enh_test001",
+                doc_id="doc_1",
+                active_doc_id=None,
+                base_revision=1,
+                base_fingerprint="fp_1",
+                profile_id="profile-2",
+                profile_version="v1",
+                mode="submit",
+                status="succeeded",
+                phase="done",
+                attempt=1,
+                max_attempts=3,
+                submitted_at=utc_now_iso(),
+                snapshot_dir=str(ws / ".kb-cli" / "extract" / "enh_test001"),
+                model="deepseek-official/deepseek-v4-flash",
+                usage_json=json.dumps(
                     {
                         "input_tokens": 1_000_000,
                         "output_tokens": 500_000,
@@ -176,7 +171,7 @@ def test_pricing_api_and_extraction_job_cost(tmp_path: Path) -> None:
                         "cost": 0.0,
                     }
                 ),
-            ),
+            )
         )
         conn.commit()
     finally:

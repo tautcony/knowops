@@ -12,6 +12,9 @@ from typing import Any
 from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
+from sqlalchemy import func, select
+
+from kb_cli.core.models.jobs import ExtractionJob, JobEvent
 
 from kb_cli.core.config import load_config, load_taxonomy
 from kb_cli.core.envelope import KBError
@@ -364,14 +367,14 @@ def api_job_finish(request: Request, job_id: str, body: JobFinishBody) -> dict[s
     if not sdir.is_dir():
         raise HTTPException(status_code=404, detail={"code": "SNAPSHOT_NOT_FOUND", "message": "Job snapshot missing."})
 
-    conn = open_jobs_db(root)
+    session = open_jobs_db(root)
     try:
-        row = conn.execute("SELECT * FROM extraction_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        row = session.execute(select(ExtractionJob).where(ExtractionJob.job_id == job_id)).scalar_one_or_none()
         if not row:
             raise HTTPException(status_code=404, detail={"code": "JOB_NOT_FOUND", "message": f"Job not found: {job_id}"})
         job = row_to_job(row)
     finally:
-        conn.close()
+        session.close()
 
     candidate = body.candidate or {}
     update_job_phase(root, job_id=job_id, lease_token=body.lease_token, phase="validate")
@@ -422,23 +425,25 @@ def api_list_jobs(
     offset: int = 0,
 ) -> dict[str, Any]:
     root = _root(request)
-    conn = open_jobs_db(root)
+    session = open_jobs_db(root)
     try:
-        where: list[str] = []
-        params: list[Any] = []
+        count_stmt = select(func.count()).select_from(ExtractionJob)
+        stmt = select(ExtractionJob)
         if doc_id:
-            where.append("doc_id = ?")
-            params.append(doc_id)
+            count_stmt = count_stmt.where(ExtractionJob.doc_id == doc_id)
+            stmt = stmt.where(ExtractionJob.doc_id == doc_id)
         if status:
-            where.append("status = ?")
-            params.append(status)
-        where_sql = (" WHERE " + " AND ".join(where)) if where else ""
-        total = conn.execute(f"SELECT COUNT(*) FROM extraction_jobs{where_sql}", params).fetchone()[0]
-        rows = conn.execute(
-            f"SELECT * FROM extraction_jobs{where_sql} ORDER BY submitted_at DESC LIMIT ? OFFSET ?",
-            [*params, limit, offset],
-        ).fetchall()
-        heartbeat = get_latest_worker_heartbeat(conn)
+            count_stmt = count_stmt.where(ExtractionJob.status == status)
+            stmt = stmt.where(ExtractionJob.status == status)
+        total = int(session.execute(count_stmt).scalar_one())
+        rows = (
+            session.execute(
+                stmt.order_by(ExtractionJob.submitted_at.desc()).limit(limit).offset(offset)
+            )
+            .scalars()
+            .all()
+        )
+        heartbeat = get_latest_worker_heartbeat(session)
         pricing_models = load_pricing_state(root).get("models") or {}
         return {
             "total": total,
@@ -446,7 +451,7 @@ def api_list_jobs(
             "worker_heartbeat": heartbeat,
         }
     finally:
-        conn.close()
+        session.close()
 
 
 @router.post("/jobs", status_code=202)
@@ -472,26 +477,31 @@ def api_submit_jobs(
 @router.get("/jobs/{job_id}")
 def api_get_job(request: Request, job_id: str, after_event: int = 0) -> dict[str, Any]:
     root = _root(request)
-    conn = open_jobs_db(root)
+    session = open_jobs_db(root)
     try:
-        row = conn.execute("SELECT * FROM extraction_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        row = session.execute(select(ExtractionJob).where(ExtractionJob.job_id == job_id)).scalar_one_or_none()
         if not row:
             raise HTTPException(status_code=404, detail={"code": "JOB_NOT_FOUND", "message": f"Job '{job_id}' not found."})
         pricing_models = load_pricing_state(root).get("models") or {}
         job = _enrich_job_cost(row_to_job(row), pricing_models)
-        event_rows = conn.execute(
-            "SELECT * FROM job_events WHERE job_id = ? AND event_id > ? ORDER BY event_id ASC",
-            (job_id, after_event),
-        ).fetchall()
+        event_rows = (
+            session.execute(
+                select(JobEvent)
+                .where(JobEvent.job_id == job_id, JobEvent.event_id > after_event)
+                .order_by(JobEvent.event_id.asc())
+            )
+            .scalars()
+            .all()
+        )
         events = [
             {
-                "event_id": r["event_id"],
-                "job_id": r["job_id"],
-                "phase": r["phase"],
-                "event_type": r["event_type"],
-                "message": r["message"],
-                "payload": json.loads(r["payload_json"] or "{}"),
-                "created_at": r["created_at"],
+                "event_id": r.event_id,
+                "job_id": r.job_id,
+                "phase": r.phase,
+                "event_type": r.event_type,
+                "message": r.message,
+                "payload": json.loads(r.payload_json or "{}"),
+                "created_at": r.created_at,
             }
             for r in event_rows
         ]
@@ -504,7 +514,7 @@ def api_get_job(request: Request, job_id: str, after_event: int = 0) -> dict[str
             "last_event_id": last_event_id,
         }
     finally:
-        conn.close()
+        session.close()
 
 
 @router.post("/jobs/{job_id}/retry", status_code=202)

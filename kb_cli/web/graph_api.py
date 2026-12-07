@@ -6,14 +6,16 @@ Aggregates graph_edges and code_edges into one renderable graph view.
 from __future__ import annotations
 
 import json
-import sqlite3
 from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Query, Request
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from kb_cli.core.db import chunked, index_db_file
 from kb_cli.core.envelope import KBError
+from kb_cli.core.models.index import DocsMeta, GraphNode
 from kb_cli.core.pipeline.sources import compute_degraded_sources
 from kb_cli.core.search.knowledge_graph import (
     build_graph_view,
@@ -58,10 +60,15 @@ def api_knowledge_edges(
             include_deprecated=include_deprecated,
         )
         data["degraded_sources"] = compute_degraded_sources(root)
-        node_row = conn.execute(
-            "SELECT node_type, content_revision, content_json FROM graph_nodes WHERE node_id = ?",
-            (node_id,),
-        ).fetchone() if node_id else None
+        node_row = (
+            conn.execute(
+                select(GraphNode.node_type, GraphNode.content_revision, GraphNode.content_json).where(
+                    GraphNode.node_id == node_id
+                )
+            ).mappings().first()
+            if node_id
+            else None
+        )
         data["node_version"] = (
             {
                 "node_id": node_id,
@@ -123,14 +130,14 @@ def _root(request: Request) -> Path:
     return Path(request.app.state.workspace_root)
 
 
-def _review_warnings(conn: sqlite3.Connection) -> list[str]:
-    warning = edge_reviews_warning(conn)
+def _review_warnings(session: Session) -> list[str]:
+    warning = edge_reviews_warning(session)
     return [warning] if warning else []
 
 
 def _source_document_revisions(
     root: Path,
-    conn: sqlite3.Connection,
+    session: Session,
     edges: list[dict[str, Any]],
 ) -> dict[str, int]:
     """Read the on-disk revision of every document that sources one of ``edges``.
@@ -145,10 +152,11 @@ def _source_document_revisions(
         return {}
     paths: dict[str, str] = {}
     for batch in chunked(doc_ids):
-        placeholders = ",".join("?" for _ in batch)
         paths.update(
             (row["doc_id"], row["path"])
-            for row in conn.execute(f"SELECT doc_id, path FROM docs_meta WHERE doc_id IN ({placeholders})", list(batch))
+            for row in session.execute(
+                select(DocsMeta.doc_id, DocsMeta.path).where(DocsMeta.doc_id.in_(batch))
+            ).mappings().all()
         )
     revisions: dict[str, int] = {}
     for doc_id, rel_path in paths.items():

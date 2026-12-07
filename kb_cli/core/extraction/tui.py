@@ -18,7 +18,6 @@ from kb_cli.core.extraction.queue import (
     allocate_stable_group_id_from_groups,
     allocate_stable_worker_id_from_workers,
     local_host_slug,
-    open_jobs_db,
 )
 
 
@@ -61,62 +60,49 @@ class WorkerPoolSupervisor:
         self._lock = threading.Lock()
         self._workers: dict[str, ManagedWorker] = {}
         self._logs: deque[str] = deque(maxlen=log_maxlen)
+        self._local_app: Any = None
         self.group_id = group_id or self._allocate_initial_group_id()
 
-    def _fetch_remote_workers_payload(self) -> dict[str, Any] | None:
-        if not self.server_url:
-            return None
+    def _fetch_workers_payload(self) -> dict[str, Any] | None:
         try:
             import httpx
 
-            with httpx.Client(
-                base_url=self.server_url,
-                timeout=5.0,
-                headers={"X-KB-Token": self.auth_token} if self.auth_token else None,
-            ) as client:
+            if self.server_url:
+                with httpx.Client(
+                    base_url=self.server_url,
+                    timeout=5.0,
+                    headers={"X-KB-Token": self.auth_token} if self.auth_token else None,
+                ) as client:
+                    resp = client.get("/api/extraction/workers")
+                    resp.raise_for_status()
+                    return resp.json()
+            if self.root is not None:
+                if self._local_app is None:
+                    from kb_cli.web.app import create_app
+
+                    self._local_app = create_app(self.root)
+                from fastapi.testclient import TestClient
+
+                client = TestClient(self._local_app)
                 resp = client.get("/api/extraction/workers")
                 resp.raise_for_status()
                 return resp.json()
         except Exception:
             return None
+        return None
 
     def _allocate_initial_group_id(self) -> str:
-        if self.server_url:
-            payload = self._fetch_remote_workers_payload()
-            if payload:
-                return allocate_stable_group_id_from_groups(payload.get("groups") or [], host=self.host_slug)
-            return f"grp-{self.host_slug}"
-        if self.root is not None:
-            from kb_cli.core.extraction.queue import allocate_stable_ids_local
-
-            gid, _ = allocate_stable_ids_local(self.root, host=self.host_slug)
-            return gid
+        payload = self._fetch_workers_payload()
+        if payload:
+            return allocate_stable_group_id_from_groups(payload.get("groups") or [], host=self.host_slug)
         return f"grp-{self.host_slug}"
 
     def _allocate_worker_id_unlocked(self) -> str:
         in_use = set(self._workers.keys())
         existing_workers: list[dict[str, Any]] = []
-        if self.server_url:
-            payload = self._fetch_remote_workers_payload()
-            if payload:
-                existing_workers = [w for g in (payload.get("groups") or []) for w in (g.get("workers") or [])]
-        elif self.root is not None:
-            try:
-                conn = open_jobs_db(self.root)
-                try:
-                    from kb_cli.core.extraction.queue import _is_heartbeat_online
-
-                    for row in conn.execute("SELECT worker_id, status, last_heartbeat FROM worker_heartbeats").fetchall():
-                        existing_workers.append(
-                            {
-                                "worker_id": str(row["worker_id"]),
-                                "online": _is_heartbeat_online(row["status"], row["last_heartbeat"]),
-                            }
-                        )
-                finally:
-                    conn.close()
-            except Exception:
-                pass
+        payload = self._fetch_workers_payload()
+        if payload:
+            existing_workers = [w for g in (payload.get("groups") or []) for w in (g.get("workers") or [])]
         return allocate_stable_worker_id_from_workers(existing_workers, host=self.host_slug, in_use=in_use)
 
     def _append_log(self, line: str) -> None:
@@ -237,31 +223,16 @@ class WorkerPoolSupervisor:
             return clamped
 
     def _read_worker_statuses_unlocked(self) -> dict[str, str]:
-        if self.server_url:
-            payload = self._fetch_remote_workers_payload()
-            if payload:
-                return {
-                    str(w["worker_id"]): (
-                        "active" if (w.get("status") == "active" or w.get("active_job_id")) else str(w.get("status") or "idle")
-                    )
-                    for g in (payload.get("groups") or [])
-                    for w in (g.get("workers") or [])
-                }
+        payload = self._fetch_workers_payload()
+        if not payload:
             return {}
-        if self.root is None:
-            return {}
-        try:
-            conn = open_jobs_db(self.root)
-            try:
-                rows = conn.execute("SELECT worker_id, status, active_job_id FROM worker_heartbeats").fetchall()
-                return {
-                    str(r["worker_id"]): ("active" if (r["status"] == "active" or r["active_job_id"]) else str(r["status"]))
-                    for r in rows
-                }
-            finally:
-                conn.close()
-        except Exception:
-            return {}
+        return {
+            str(w["worker_id"]): (
+                "active" if (w.get("status") == "active" or w.get("active_job_id")) else str(w.get("status") or "idle")
+            )
+            for g in (payload.get("groups") or [])
+            for w in (g.get("workers") or [])
+        }
 
     def stop_all(self, timeout: float = 5.0) -> None:
         """Gracefully stop all supervised workers, terminating any stragglers after timeout."""
@@ -310,62 +281,25 @@ class WorkerPoolSupervisor:
         running_by_worker: dict[str, dict[str, Any]] = {}
         active_jobs: list[dict[str, Any]] = []
 
-        if self.server_url:
-            payload = self._fetch_remote_workers_payload()
-            if payload:
-                summary = payload.get("summary") or {}
-                queue_counts.update(summary.get("queue") or {})
-                for g in payload.get("groups") or []:
-                    for w in g.get("workers") or []:
-                        wid = str(w["worker_id"])
-                        hb_map[wid] = {
-                            "status": str(w.get("status") or "idle"),
-                            "last_heartbeat": str(w.get("last_heartbeat_at") or ""),
+        payload = self._fetch_workers_payload()
+        if payload:
+            summary = payload.get("summary") or {}
+            queue_counts.update(summary.get("queue") or {})
+            for g in payload.get("groups") or []:
+                for w in g.get("workers") or []:
+                    wid = str(w["worker_id"])
+                    hb_map[wid] = {
+                        "status": str(w.get("status") or "idle"),
+                        "last_heartbeat": str(w.get("last_heartbeat_at") or ""),
+                    }
+                    if w.get("active_job_id"):
+                        job_item = {
+                            "job_id": w.get("active_job_id"),
+                            "doc_id": w.get("active_doc_id"),
+                            "phase": w.get("active_phase"),
                         }
-                        if w.get("active_job_id"):
-                            running_by_worker[wid] = {
-                                "job_id": w.get("active_job_id"),
-                                "doc_id": w.get("active_doc_id"),
-                                "phase": w.get("active_phase"),
-                            }
-        elif self.root is not None:
-            try:
-                conn = open_jobs_db(self.root)
-                try:
-                    for row in conn.execute("SELECT status, COUNT(*) AS cnt FROM extraction_jobs GROUP BY status").fetchall():
-                        st = str(row["status"])
-                        if st in queue_counts:
-                            queue_counts[st] = int(row["cnt"])
-                    running_by_job_id: dict[str, dict[str, Any]] = {}
-                    for row in conn.execute(
-                        """
-                        SELECT job_id, doc_id, profile_id, status, phase, lease_token, heartbeat_at
-                        FROM extraction_jobs
-                        WHERE status IN ('running', 'queued')
-                        ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END, submitted_at ASC
-                        LIMIT 24
-                        """
-                    ).fetchall():
-                        item = dict(row)
-                        active_jobs.append(item)
-                        if item.get("status") == "running":
-                            running_by_job_id[str(item["job_id"])] = item
-                    for row in conn.execute(
-                        "SELECT worker_id, status, active_job_id, last_heartbeat FROM worker_heartbeats"
-                    ).fetchall():
-                        wid = str(row["worker_id"])
-                        hb_map[wid] = {
-                            "status": str(row["status"]),
-                            "last_heartbeat": str(row["last_heartbeat"]),
-                            "active_job_id": row["active_job_id"],
-                        }
-                        if row["active_job_id"]:
-                            job_item = running_by_job_id.get(str(row["active_job_id"]))
-                            running_by_worker[wid] = job_item or {"job_id": str(row["active_job_id"]), "doc_id": "-", "phase": "-"}
-                finally:
-                    conn.close()
-            except Exception:
-                pass
+                        running_by_worker[wid] = job_item
+                        active_jobs.append(job_item)
 
         workers_out: list[dict[str, Any]] = []
         active_cnt = 0

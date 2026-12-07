@@ -220,14 +220,17 @@ def test_meta_applies_defaults_and_respects_exclusions(tmp_path: Path) -> None:
     updated["llm_tag_details"] = [{"tag": "req:data_model", "confidence": 0.65}]
     meta_path.write_text(json.dumps(updated, ensure_ascii=False, indent=2), encoding="utf-8")
     _run(ws, "index", "--rebuild")
+    from sqlalchemy import inspect as sa_inspect, select
     from kb_cli.core.db import open_index_db
+    from kb_cli.core.models.index import DocTag
 
     conn, _ = open_index_db(ws)
     try:
         row = conn.execute(
-            "SELECT origin, confidence FROM doc_tags WHERE doc_id = ? AND tag = ?",
-            (doc_ids[0], "req:data_model"),
-        ).fetchone()
+            select(DocTag.origin, DocTag.confidence).where(
+                DocTag.doc_id == doc_ids[0], DocTag.tag == "req:data_model"
+            )
+        ).mappings().first()
         assert row is not None
         assert row["origin"] == "llm"
         assert float(row["confidence"]) == 0.65
@@ -255,8 +258,9 @@ def test_meta_applies_defaults_and_respects_exclusions(tmp_path: Path) -> None:
     _run(ws, "index", "--rebuild")
     rebuilt_conn, _ = open_index_db(ws)
     try:
-        docs_cols = {r[1] for r in rebuilt_conn.execute("PRAGMA table_info(docs_meta)").fetchall()}
-        tag_cols = {r[1] for r in rebuilt_conn.execute("PRAGMA table_info(doc_tags)").fetchall()}
+        insp = sa_inspect(rebuilt_conn.connection())
+        docs_cols = {c["name"] for c in insp.get_columns("docs_meta")}
+        tag_cols = {c["name"] for c in insp.get_columns("doc_tags")}
         assert "tag_type" not in docs_cols
         assert "is_curated" not in tag_cols
     finally:

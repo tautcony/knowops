@@ -5,16 +5,28 @@ from __future__ import annotations
 import json
 import re
 import shutil
-import sqlite3
 import subprocess
 from pathlib import Path
 from typing import Any
 
-from kb_cli.core.config import load_config, load_taxonomy
+from sqlalchemy import exists, func, literal, or_, select
+from sqlalchemy.orm import Session, aliased
+
+from kb_cli.core.config import load_config, load_taxonomy, resolve_index_db_url
 from kb_cli.core.doc_utils import find_doc_dir, read_source_code_for_meta
 from kb_cli.core.envelope import EXIT_ERROR, KBError
+from kb_cli.core.models.index import (
+    CodeSymbol,
+    DocEntity,
+    DocsMeta,
+    DocTag,
+    GraphEdge,
+    GraphEvidence,
+    IndexMeta,
+    SymbolTag,
+)
 from kb_cli.core.redact import redact_text
-from kb_cli.core.db import index_db_file, open_index_db
+from kb_cli.core.db import chunked, index_db_file, is_sqlite_url, open_index_db, open_session
 from kb_cli.core.pipeline.meta import extract_sections
 from kb_cli.core.tags import dedupe, expand_preset, normalize_tags
 from kb_cli.core.search.knowledge_graph import (
@@ -64,12 +76,12 @@ def resolve_tag_params(
     return {"tags": required, "exclude_tags": excluded, "tag_mode": mode}
 
 
-def _open_readonly_db(root: Path) -> tuple[sqlite3.Connection, int | None]:
+def _open_readonly_db(root: Path) -> tuple[Session, int | None]:
     return open_index_db(root, check_rebuild_state=True, read_only=True)
 
 
 def query_docs_meta(
-    conn: sqlite3.Connection,
+    session: Session,
     *,
     categories: list[str] | None = None,
     scenarios: list[str] | None = None,
@@ -90,164 +102,165 @@ def query_docs_meta(
     query_text: str | None = None,
     limit: int | None = None,
     offset: int = 0,
-) -> list[sqlite3.Row]:
-    where: list[str] = []
-    joins: list[str] = []
-    params: list[Any] = []
-    having: str | None = None
-    having_params: list[Any] = []
+) -> list[dict[str, Any]]:
+    stmt = select(DocsMeta)
+    use_group_by = False
 
     if tags:
-        joins.append("JOIN doc_tags dt ON d.doc_id = dt.doc_id")
-        placeholders = ",".join("?" for _ in tags)
-        where.append(f"dt.tag_lower IN ({placeholders})")
-        params.extend(t.lower() for t in tags)
+        lower_tags = [t.lower() for t in tags]
+        stmt = stmt.join(DocTag, DocsMeta.doc_id == DocTag.doc_id).where(DocTag.tag_lower.in_(lower_tags))
+        use_group_by = True
         if tag_mode == "any":
-            having = "COUNT(DISTINCT dt.tag_lower) >= 1"
+            stmt = stmt.having(func.count(func.distinct(DocTag.tag_lower)) >= 1)
         else:
-            having = "COUNT(DISTINCT dt.tag_lower) = ?"
-            having_params.append(len(tags))
+            stmt = stmt.having(func.count(func.distinct(DocTag.tag_lower)) == len(tags))
 
     if exclude_tags:
-        placeholders = ",".join("?" for _ in exclude_tags)
-        where.append(f"d.doc_id NOT IN (SELECT doc_id FROM doc_tags WHERE tag_lower IN ({placeholders}))")
-        params.extend(t.lower() for t in exclude_tags)
+        lower_excl = [t.lower() for t in exclude_tags]
+        stmt = stmt.where(~DocsMeta.doc_id.in_(select(DocTag.doc_id).where(DocTag.tag_lower.in_(lower_excl))))
 
     if entity:
-        joins.append("JOIN doc_entities de ON d.doc_id = de.doc_id")
-        where.append("de.entity_lower LIKE ?")
-        params.append(f"%{entity.lower()}%")
+        stmt = stmt.join(DocEntity, DocsMeta.doc_id == DocEntity.doc_id).where(
+            DocEntity.entity_lower.like(f"%{entity.lower()}%")
+        )
 
     if relation_direction not in {"in", "out", "both"}:
         raise KBError(code="INVALID_RELATION_DIRECTION", message="Relation direction must be in, out, or both.")
     if related_to or relation_types or relation_origins:
-        require_graph_projection_ready(conn)
-        non_dep_peer = (
-            ""
+        require_graph_projection_ready(session)
+        peer = aliased(DocsMeta)
+        non_dep_cond = (
+            None
             if include_deprecated
-            else (
-                " AND NOT EXISTS (SELECT 1 FROM docs_meta peer "
-                "WHERE peer.status = 'deprecated' "
-                "AND (e.source_node_id = ('doc:' || peer.doc_id) OR e.target_node_id = ('doc:' || peer.doc_id)))"
+            else ~exists(
+                select(1).where(
+                    peer.status == "deprecated",
+                    or_(
+                        GraphEdge.source_node_id == func.concat(literal("doc:"), peer.doc_id),
+                        GraphEdge.target_node_id == func.concat(literal("doc:"), peer.doc_id),
+                    ),
+                )
             )
         )
+        doc_node_expr = func.concat(literal("doc:"), DocsMeta.doc_id)
         if relation_types or relation_origins:
-            clauses: list[str] = []
-            rel_params: list[Any] = []
+            clauses: list[Any] = []
             if related_to:
+                rel_node = f"doc:{related_to}"
                 if relation_direction in ("in", "both"):
-                    clauses.append("e.source_node_id = ('doc:' || d.doc_id) AND e.target_node_id = ?")
-                    rel_params.append("doc:" + related_to)
+                    clauses.append((GraphEdge.source_node_id == doc_node_expr) & (GraphEdge.target_node_id == rel_node))
                 if relation_direction in ("out", "both"):
-                    clauses.append("e.target_node_id = ('doc:' || d.doc_id) AND e.source_node_id = ?")
-                    rel_params.append("doc:" + related_to)
+                    clauses.append((GraphEdge.target_node_id == doc_node_expr) & (GraphEdge.source_node_id == rel_node))
             else:
                 if relation_direction in ("out", "both"):
-                    clauses.append("e.source_node_id = ('doc:' || d.doc_id)")
+                    clauses.append(GraphEdge.source_node_id == doc_node_expr)
                 if relation_direction in ("in", "both"):
-                    clauses.append("e.target_node_id = ('doc:' || d.doc_id)")
-            extra = ""
+                    clauses.append(GraphEdge.target_node_id == doc_node_expr)
+            edge_conds: list[Any] = [GraphEdge.effective_state == "active", or_(*clauses)]
+            if non_dep_cond is not None:
+                edge_conds.append(non_dep_cond)
             if relation_types:
-                extra += " AND e.predicate IN (" + ",".join("?" for _ in relation_types) + ")"
-                rel_params.extend(relation_types)
+                edge_conds.append(GraphEdge.predicate.in_(relation_types))
             if relation_origins:
                 filter_origins = origin_filter_values(relation_origins) or relation_origins
-                extra += " AND EXISTS (SELECT 1 FROM graph_evidence ge WHERE ge.edge_id=e.edge_id AND ge.origin IN (" + ",".join("?" for _ in filter_origins) + "))"
-                rel_params.extend(filter_origins)
-            where.append(
-                "EXISTS (SELECT 1 FROM graph_edges e WHERE e.effective_state='active'"
-                + non_dep_peer
-                + " AND ("
-                + " OR ".join(clauses or ["0"])
-                + ")"
-                + extra
-                + ")"
-            )
-            params.extend(rel_params)
+                edge_conds.append(
+                    exists(
+                        select(1).where(
+                            GraphEvidence.edge_id == GraphEdge.edge_id,
+                            GraphEvidence.origin.in_(filter_origins),
+                        )
+                    )
+                )
+            stmt = stmt.where(exists(select(1).where(*edge_conds)))
         elif related_to:
             rel_node = f"doc:{related_to}"
+            out_q = select(func.substr(GraphEdge.target_node_id, 5)).where(
+                GraphEdge.effective_state == "active",
+                GraphEdge.source_node_id == rel_node,
+                GraphEdge.target_node_id.like("doc:%"),
+            )
+            in_q = select(func.substr(GraphEdge.source_node_id, 5)).where(
+                GraphEdge.effective_state == "active",
+                GraphEdge.target_node_id == rel_node,
+                GraphEdge.source_node_id.like("doc:%"),
+            )
+            if non_dep_cond is not None:
+                out_q = out_q.where(non_dep_cond)
+                in_q = in_q.where(non_dep_cond)
             if relation_direction == "out":
-                where.append(
-                    "d.doc_id IN (SELECT substr(e.target_node_id, 5) FROM graph_edges e "
-                    "WHERE e.effective_state = 'active' AND e.source_node_id = ? AND e.target_node_id LIKE 'doc:%'"
-                    + non_dep_peer
-                    + ")"
-                )
-                params.append(rel_node)
+                stmt = stmt.where(DocsMeta.doc_id.in_(out_q))
             elif relation_direction == "in":
-                where.append(
-                    "d.doc_id IN (SELECT substr(e.source_node_id, 5) FROM graph_edges e "
-                    "WHERE e.effective_state = 'active' AND e.target_node_id = ? AND e.source_node_id LIKE 'doc:%'"
-                    + non_dep_peer
-                    + ")"
-                )
-                params.append(rel_node)
+                stmt = stmt.where(DocsMeta.doc_id.in_(in_q))
             else:
-                where.append(
-                    "(d.doc_id IN (SELECT substr(e.target_node_id, 5) FROM graph_edges e "
-                    "WHERE e.effective_state = 'active' AND e.source_node_id = ? AND e.target_node_id LIKE 'doc:%'"
-                    + non_dep_peer
-                    + ") OR d.doc_id IN (SELECT substr(e.source_node_id, 5) FROM graph_edges e "
-                    "WHERE e.effective_state = 'active' AND e.target_node_id = ? AND e.source_node_id LIKE 'doc:%'"
-                    + non_dep_peer
-                    + "))"
-                )
-                params.extend([rel_node, rel_node])
+                stmt = stmt.where(or_(DocsMeta.doc_id.in_(out_q), DocsMeta.doc_id.in_(in_q)))
 
     if categories:
-        placeholders = ",".join("?" for _ in categories)
-        where.append(f"d.category IN ({placeholders})")
-        params.extend(categories)
-
+        stmt = stmt.where(DocsMeta.category.in_(categories))
     if scenarios:
-        placeholders = ",".join("?" for _ in scenarios)
-        where.append(f"d.scenario IN ({placeholders})")
-        params.extend(scenarios)
-
+        stmt = stmt.where(DocsMeta.scenario.in_(scenarios))
     if owner:
-        where.append("d.owner = ?")
-        params.append(owner)
-
+        stmt = stmt.where(DocsMeta.owner == owner)
     if status:
-        where.append("d.status = ?")
-        params.append(status)
+        stmt = stmt.where(DocsMeta.status == status)
     elif not include_deprecated:
-        where.append("d.status != 'deprecated'")
-
+        stmt = stmt.where(DocsMeta.status != "deprecated")
     if update_state:
-        where.append("d.update_state = ?")
-        params.append(update_state)
+        stmt = stmt.where(DocsMeta.update_state == update_state)
     if llm_processing_state:
-        where.append("d.llm_processing_state = ?")
-        params.append(llm_processing_state)
+        stmt = stmt.where(DocsMeta.llm_processing_state == llm_processing_state)
     if source_id:
-        where.append("d.source_id = ?")
-        params.append(source_id)
+        stmt = stmt.where(DocsMeta.source_id == source_id)
     if query_text:
         like = f"%{query_text.lower()}%"
-        where.append("(LOWER(d.title) LIKE ? OR LOWER(d.doc_id) LIKE ? OR LOWER(d.summary) LIKE ?)")
-        params.extend([like, like, like])
+        stmt = stmt.where(
+            or_(
+                func.lower(DocsMeta.title).like(like),
+                func.lower(DocsMeta.doc_id).like(like),
+                func.lower(DocsMeta.summary).like(like),
+            )
+        )
 
-    full_sql = "SELECT d.* FROM docs_meta d"
-    if joins:
-        full_sql += " " + " ".join(joins)
-    if where:
-        full_sql += " WHERE " + " AND ".join(where)
-    if having:
-        full_sql += f" GROUP BY d.doc_id HAVING {having}"
-        params.extend(having_params)
-    full_sql += " ORDER BY d.category, d.scenario, d.doc_id"
+    if use_group_by:
+        stmt = stmt.group_by(DocsMeta.doc_id)
+    stmt = stmt.order_by(DocsMeta.category, DocsMeta.scenario, DocsMeta.doc_id)
     if limit is not None:
-        full_sql += " LIMIT ? OFFSET ?"
-        params.extend([int(limit), int(offset)])
-    return conn.execute(full_sql, params).fetchall()
+        stmt = stmt.limit(int(limit)).offset(int(offset))
+
+    objs = session.execute(stmt).scalars().all()
+    return [
+        {
+            "doc_id": d.doc_id,
+            "path": d.path,
+            "title": d.title,
+            "category": d.category,
+            "scenario": d.scenario,
+            "summary": d.summary,
+            "tags_json": d.tags_json,
+            "entities_json": d.entities_json,
+            "owner": d.owner,
+            "status": d.status,
+            "revision": d.revision,
+            "update_state": d.update_state,
+            "source_id": d.source_id,
+            "source_type": d.source_type,
+            "source_key": d.source_key,
+            "content_hash": d.content_hash,
+            "curated_notes": d.curated_notes,
+            "llm_processing_state": d.llm_processing_state,
+            "base_fingerprint": d.base_fingerprint,
+            "source_file_path": d.source_file_path,
+            "markdown_links_json": d.markdown_links_json,
+            "updated_at": d.updated_at,
+        }
+        for d in objs
+    ]
 
 
 _filter_candidates = query_docs_meta
 
 
 def _matching_symbols(
-    conn: sqlite3.Connection,
+    session: Session,
     *,
     tags: list[str] | None,
     tag_mode: str = "all",
@@ -259,14 +272,21 @@ def _matching_symbols(
         return []
     required = {t.lower() for t in tags}
     excluded = {t.lower() for t in (exclude_tags or [])}
-    rows = conn.execute(
-        """
-        SELECT st.symbol_id, st.tag, s.doc_id, s.repo_id, s.file_path, s.lang, s.kind,
-               s.qualified_name, s.name, s.start_line, s.end_line
-        FROM symbol_tags st
-        JOIN code_symbols s ON s.symbol_id = st.symbol_id
-        """
-    ).fetchall()
+    rows = session.execute(
+        select(
+            SymbolTag.symbol_id,
+            SymbolTag.tag,
+            CodeSymbol.doc_id,
+            CodeSymbol.repo_id,
+            CodeSymbol.file_path,
+            CodeSymbol.lang,
+            CodeSymbol.kind,
+            CodeSymbol.qualified_name,
+            CodeSymbol.name,
+            CodeSymbol.start_line,
+            CodeSymbol.end_line,
+        ).join(CodeSymbol, CodeSymbol.symbol_id == SymbolTag.symbol_id)
+    ).mappings().all()
     grouped: dict[str, dict[str, Any]] = {}
     for row in rows:
         entry = grouped.setdefault(
@@ -466,26 +486,23 @@ def search_docs(
         )
         if related_to and not relation_types and not relation_origins:
             rel_node = f"doc:{related_to}"
-            relation_where = (
-                "source_node_id = ? AND target_node_id LIKE 'doc:%'"
-                if relation_direction == "out"
-                else "target_node_id = ? AND source_node_id LIKE 'doc:%'"
-                if relation_direction == "in"
-                else "((source_node_id = ? AND target_node_id LIKE 'doc:%') OR (target_node_id = ? AND source_node_id LIKE 'doc:%'))"
-            )
-            relation_params = [rel_node] if relation_direction != "both" else [rel_node, rel_node]
+            if relation_direction == "out":
+                rel_cond = (GraphEdge.source_node_id == rel_node) & GraphEdge.target_node_id.like("doc:%")
+            elif relation_direction == "in":
+                rel_cond = (GraphEdge.target_node_id == rel_node) & GraphEdge.source_node_id.like("doc:%")
+            else:
+                rel_cond = ((GraphEdge.source_node_id == rel_node) & GraphEdge.target_node_id.like("doc:%")) | (
+                    (GraphEdge.target_node_id == rel_node) & GraphEdge.source_node_id.like("doc:%")
+                )
             related_rows = conn.execute(
-                f"""
-                SELECT substr(source_node_id, 5) AS source_doc_id,
-                       substr(target_node_id, 5) AS target_doc_id,
-                       predicate AS relation_type,
-                       edge_id,
-                       effective_state
-                FROM graph_edges
-                WHERE effective_state = 'active' AND {relation_where}
-                """,
-                relation_params,
-            ).fetchall()
+                select(
+                    func.substr(GraphEdge.source_node_id, 5).label("source_doc_id"),
+                    func.substr(GraphEdge.target_node_id, 5).label("target_doc_id"),
+                    GraphEdge.predicate.label("relation_type"),
+                    GraphEdge.edge_id,
+                    GraphEdge.effective_state,
+                ).where(GraphEdge.effective_state == "active", rel_cond)
+            ).mappings().all()
             related_doc_ids: set[str] = set()
             for relation in related_rows:
                 if relation_direction == "out" or (relation_direction == "both" and relation["source_doc_id"] == related_to):
@@ -506,7 +523,7 @@ def search_docs(
     finally:
         conn.close()
 
-    file_map: dict[str, sqlite3.Row] = {}
+    file_map: dict[str, dict[str, Any]] = {}
     candidate_files: list[Path] = []
     for r in rows:
         ddir = (root / r["path"]).resolve()
@@ -756,13 +773,20 @@ def fetch_doc(
             raise KBError(code="INVALID_LINES", message=f"Line range {start_line}-{end_line} is empty.", exit_code=EXIT_ERROR)
 
     content = "\n".join(md_lines[start_line - 1 : end_line])
-    db_path = index_db_file(root)
+    url = resolve_index_db_url(root)
     gen_id = None
-    if db_path.is_file():
-        conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
-        row = conn.execute("SELECT value FROM index_meta WHERE key = 'generation_id'").fetchone()
-        gen_id = int(row[0]) if row else None
-        conn.close()
+    if not is_sqlite_url(url) or index_db_file(root).is_file():
+        try:
+            sess = open_session(url, read_only=True)
+            try:
+                gen_val = sess.execute(
+                    select(IndexMeta.value).where(IndexMeta.key == "generation_id")
+                ).scalar_one_or_none()
+                gen_id = int(gen_val) if gen_val is not None else None
+            finally:
+                sess.close()
+        except Exception:
+            gen_id = None
 
     data: dict[str, Any] = {
         "doc_id": doc_id,
@@ -795,20 +819,18 @@ def expand_doc(
     include_rejected: bool = False,
     include_deprecated: bool = False,
 ) -> tuple[dict[str, Any], int | None]:
-    conn, gen_id = _open_readonly_db(root)
+    session, gen_id = _open_readonly_db(root)
     try:
-        require_graph_projection_ready(conn)
-        root_row = conn.execute("SELECT * FROM docs_meta WHERE doc_id = ?", (doc_id,)).fetchone()
+        require_graph_projection_ready(session)
+        root_row = session.execute(select(DocsMeta).where(DocsMeta.doc_id == doc_id)).scalar_one_or_none()
         if not root_row:
             raise KBError(code="DOC_NOT_FOUND", message=f"Document '{doc_id}' not found in index.", exit_code=EXIT_ERROR)
 
         explicit: list[dict[str, Any]] = []
         visited = {doc_id}
         frontier = [doc_id]
-        nr_clause = ""
-        dep_clause = "" if include_deprecated else "AND d.status != 'deprecated'"
 
-        def append_relation(row: sqlite3.Row, *, edge_direction: str, source_id: str, target_id: str) -> bool:
+        def append_relation(row: Any, *, edge_direction: str, source_id: str, target_id: str) -> bool:
             edge_id = str(row["edge_id"])
             edge_meta = json.loads(row["edge_json"])
             review_state = str(row["graph_review_state"])
@@ -847,47 +869,55 @@ def expand_doc(
             for cur_id in frontier:
                 cur_node = f"doc:{cur_id}"
                 if direction in ("both", "out"):
-                    out_rows = conn.execute(
-                        f"""
-                        SELECT ge.predicate AS relation_type,
-                               substr(ge.target_node_id, 5) AS target_doc_id,
-                               ge.edge_id,
-                               ge.edge_json,
-                               ge.review_state AS graph_review_state,
-                               ge.resolution_state AS graph_resolution_state,
-                               ge.effective_state AS graph_effective_state,
-                               d.title, d.category, d.status, d.update_state
-                        FROM graph_edges ge
-                        JOIN docs_meta d ON substr(ge.target_node_id, 5) = d.doc_id
-                        WHERE ge.source_node_id = ?
-                          AND ge.target_node_id LIKE 'doc:%'
-                          {dep_clause} {nr_clause}
-                        """,
-                        (cur_node,),
-                    ).fetchall()
-                    for r in out_rows:
+                    out_stmt = (
+                        select(
+                            GraphEdge.predicate.label("relation_type"),
+                            func.substr(GraphEdge.target_node_id, 5).label("target_doc_id"),
+                            GraphEdge.edge_id,
+                            GraphEdge.edge_json,
+                            GraphEdge.review_state.label("graph_review_state"),
+                            GraphEdge.resolution_state.label("graph_resolution_state"),
+                            GraphEdge.effective_state.label("graph_effective_state"),
+                            DocsMeta.title,
+                            DocsMeta.category,
+                            DocsMeta.status,
+                            DocsMeta.update_state,
+                        )
+                        .join(DocsMeta, func.substr(GraphEdge.target_node_id, 5) == DocsMeta.doc_id)
+                        .where(
+                            GraphEdge.source_node_id == cur_node,
+                            GraphEdge.target_node_id.like("doc:%"),
+                        )
+                    )
+                    if not include_deprecated:
+                        out_stmt = out_stmt.where(DocsMeta.status != "deprecated")
+                    for r in session.execute(out_stmt).mappings().all():
                         append_relation(r, edge_direction="out", source_id=cur_id, target_id=str(r["target_doc_id"]))
 
                 if direction in ("both", "in"):
-                    in_rows = conn.execute(
-                        f"""
-                        SELECT ge.predicate AS relation_type,
-                               substr(ge.source_node_id, 5) AS target_doc_id,
-                               ge.edge_id,
-                               ge.edge_json,
-                               ge.review_state AS graph_review_state,
-                               ge.resolution_state AS graph_resolution_state,
-                               ge.effective_state AS graph_effective_state,
-                               d.title, d.category, d.status, d.update_state
-                        FROM graph_edges ge
-                        JOIN docs_meta d ON substr(ge.source_node_id, 5) = d.doc_id
-                        WHERE ge.target_node_id = ?
-                          AND ge.source_node_id LIKE 'doc:%'
-                          {dep_clause} {nr_clause}
-                        """,
-                        (cur_node,),
-                    ).fetchall()
-                    for r in in_rows:
+                    in_stmt = (
+                        select(
+                            GraphEdge.predicate.label("relation_type"),
+                            func.substr(GraphEdge.source_node_id, 5).label("target_doc_id"),
+                            GraphEdge.edge_id,
+                            GraphEdge.edge_json,
+                            GraphEdge.review_state.label("graph_review_state"),
+                            GraphEdge.resolution_state.label("graph_resolution_state"),
+                            GraphEdge.effective_state.label("graph_effective_state"),
+                            DocsMeta.title,
+                            DocsMeta.category,
+                            DocsMeta.status,
+                            DocsMeta.update_state,
+                        )
+                        .join(DocsMeta, func.substr(GraphEdge.source_node_id, 5) == DocsMeta.doc_id)
+                        .where(
+                            GraphEdge.target_node_id == cur_node,
+                            GraphEdge.source_node_id.like("doc:%"),
+                        )
+                    )
+                    if not include_deprecated:
+                        in_stmt = in_stmt.where(DocsMeta.status != "deprecated")
+                    for r in session.execute(in_stmt).mappings().all():
                         append_relation(r, edge_direction="in", source_id=str(r["target_doc_id"]), target_id=str(cur_id))
             frontier = next_frontier
             if not frontier:
@@ -895,17 +925,22 @@ def expand_doc(
 
         candidates: list[dict[str, Any]] = []
         if include_entity_candidates:
-            cand_rows = conn.execute(
-                f"""
-                SELECT DISTINCT e2.entity, e2.doc_id AS target_doc_id, d.title, d.category
-                FROM doc_entities e1
-                JOIN doc_entities e2 ON e1.entity_lower = e2.entity_lower AND e1.doc_id != e2.doc_id
-                JOIN docs_meta d ON e2.doc_id = d.doc_id
-                WHERE e1.doc_id = ? {nr_clause}
-                LIMIT 50
-                """,
-                (doc_id,),
-            ).fetchall()
+            e1 = aliased(DocEntity)
+            e2 = aliased(DocEntity)
+            cand_rows = session.execute(
+                select(
+                    e2.entity,
+                    e2.doc_id.label("target_doc_id"),
+                    DocsMeta.title,
+                    DocsMeta.category,
+                )
+                .distinct()
+                .select_from(e1)
+                .join(e2, (e1.entity_lower == e2.entity_lower) & (e1.doc_id != e2.doc_id))
+                .join(DocsMeta, e2.doc_id == DocsMeta.doc_id)
+                .where(e1.doc_id == doc_id)
+                .limit(50)
+            ).mappings().all()
             for r in cand_rows:
                 candidates.append(
                     {
@@ -922,7 +957,7 @@ def expand_doc(
             "shared_entity_candidates": candidates,
         }, gen_id
     finally:
-        conn.close()
+        session.close()
 
 
 def tag_facets(
@@ -936,23 +971,23 @@ def tag_facets(
     tag_mode: str | None = None,
 ) -> dict[str, Any]:
     """Aggregate document and symbol tag counts grouped by namespace."""
-    from kb_cli.core.config import load_taxonomy
-    from kb_cli.core.db import index_db_file
+    from kb_cli.core.config import load_taxonomy, resolve_index_db_url
+    from kb_cli.core.db import index_db_file, is_sqlite_url
     from kb_cli.core.tags import _labels_by_tag, tag_value
 
-    if not index_db_file(root).is_file():
+    if is_sqlite_url(resolve_index_db_url(root)) and not index_db_file(root).is_file():
         return {"index_ready": False, "namespaces": {}, "generation_id": None}
 
     taxonomy = load_taxonomy(root)
     tag_params = resolve_tag_params(root, tags=tags, preset=preset, tag_mode=tag_mode)
     try:
-        conn, gen_id = _open_readonly_db(root)
+        session, gen_id = _open_readonly_db(root)
     except KBError:
         return {"index_ready": False, "namespaces": {}, "generation_id": None}
 
     try:
         rows = _filter_candidates(
-            conn,
+            session,
             categories=categories,
             scenarios=scenarios,
             tags=tag_params["tags"],
@@ -963,32 +998,23 @@ def tag_facets(
         doc_ids = [r["doc_id"] for r in rows]
 
         doc_counts: dict[tuple[str, str], int] = {}
-        if doc_ids:
-            placeholders = ",".join("?" for _ in doc_ids)
-            for namespace, tag, count in conn.execute(
-                f"""
-                SELECT namespace, tag, COUNT(*) FROM doc_tags
-                WHERE doc_id IN ({placeholders})
-                GROUP BY namespace, tag
-                """,
-                doc_ids,
-            ).fetchall():
-                doc_counts[(namespace, tag)] = int(count)
+        for batch in chunked(doc_ids):
+            for namespace, tag, count in session.execute(
+                select(DocTag.namespace, DocTag.tag, func.count())
+                .where(DocTag.doc_id.in_(batch))
+                .group_by(DocTag.namespace, DocTag.tag)
+            ).all():
+                doc_counts[(namespace, tag)] = doc_counts.get((namespace, tag), 0) + int(count)
 
         symbol_counts: dict[tuple[str, str], int] = {}
-        if doc_ids:
-            placeholders = ",".join("?" for _ in doc_ids)
-            for namespace, tag, count in conn.execute(
-                f"""
-                SELECT st.namespace, st.tag, COUNT(DISTINCT st.symbol_id)
-                FROM symbol_tags st
-                JOIN code_symbols s ON s.symbol_id = st.symbol_id
-                WHERE s.doc_id IN ({placeholders})
-                GROUP BY st.namespace, st.tag
-                """,
-                doc_ids,
-            ).fetchall():
-                symbol_counts[(namespace, tag)] = int(count)
+        for batch in chunked(doc_ids):
+            for namespace, tag, count in session.execute(
+                select(SymbolTag.namespace, SymbolTag.tag, func.count(func.distinct(SymbolTag.symbol_id)))
+                .join(CodeSymbol, CodeSymbol.symbol_id == SymbolTag.symbol_id)
+                .where(CodeSymbol.doc_id.in_(batch))
+                .group_by(SymbolTag.namespace, SymbolTag.tag)
+            ).all():
+                symbol_counts[(namespace, tag)] = symbol_counts.get((namespace, tag), 0) + int(count)
 
         labels = _labels_by_tag(taxonomy)
         namespaces: dict[str, list[dict[str, Any]]] = {}
@@ -1011,4 +1037,4 @@ def tag_facets(
             "namespaces": namespaces,
         }
     finally:
-        conn.close()
+        session.close()

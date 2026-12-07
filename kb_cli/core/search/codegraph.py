@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import json
 import re
-import sqlite3
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
+from sqlalchemy import exists, func, literal, or_, select
+from sqlalchemy.orm import Session, aliased
+
+from kb_cli.core.db import chunked
 from kb_cli.core.doc_utils import find_doc_dir
-
 from kb_cli.core.envelope import EXIT_ERROR, KBError
+from kb_cli.core.models.index import CodeEdge, CodeSymbol, DocEntity, DocsMeta, GraphEdge
 from kb_cli.core.search.knowledge_graph import require_graph_projection_ready
 from kb_cli.core.search.query import _open_readonly_db
 
@@ -30,10 +33,10 @@ def query_codegraph(
     if mode not in valid_modes:
         raise KBError(code="INVALID_MODE", message=f"Invalid mode '{mode}'. Must be one of {valid_modes}.")
 
-    conn, gen_id = _open_readonly_db(root)
+    session, gen_id = _open_readonly_db(root)
     try:
-        require_graph_projection_ready(conn)
-        sym_total = conn.execute("SELECT COUNT(*) FROM code_symbols").fetchone()[0]
+        require_graph_projection_ready(session)
+        sym_total = int(session.execute(select(func.count()).select_from(CodeSymbol)).scalar_one())
         if sym_total == 0:
             raise KBError(
                 code="CODEGRAPH_NOT_READY",
@@ -41,81 +44,90 @@ def query_codegraph(
                 exit_code=EXIT_ERROR,
             )
 
-        nr_filter = ""
-        dep_filter = "" if include_deprecated else "AND (d.status IS NULL OR d.status != 'deprecated')"
-        target_dep_filter = "" if include_deprecated else "AND (td.status IS NULL OR td.status != 'deprecated')"
-        rejected_filter = (
-            ""
-            if include_rejected
-            else (
-                "AND NOT EXISTS (SELECT 1 FROM graph_edges ge "
-                "WHERE ge.source_node_id = ('sym:' || e.source_symbol_id) "
-                "AND ge.predicate = e.edge_type "
-                "AND ge.target_node_id = COALESCE('sym:' || NULLIF(e.target_symbol_id, ''), 'table:' || s.repo_id || ':' || e.target_name) "
-                "AND ge.effective_state = 'rejected')"
+        src_doc = aliased(DocsMeta)
+        tgt_sym = aliased(CodeSymbol)
+        tgt_doc = aliased(DocsMeta)
+
+        def _not_rejected(edge_cls: Any, src_sym_cls: Any):
+            if include_rejected:
+                return None
+            target_expr = func.coalesce(
+                func.concat(literal("sym:"), func.nullif(edge_cls.target_symbol_id, "")),
+                func.concat(literal("table:"), src_sym_cls.repo_id, literal(":"), edge_cls.target_name),
             )
-        )
-        repo_filter = "AND s.repo_id = ?" if repo_id else ""
-        lang_filter = "AND s.lang = ?" if lang else ""
-        extra_params: list[Any] = []
-        if repo_id:
-            extra_params.append(repo_id)
-        if lang:
-            extra_params.append(lang)
+            return ~exists(
+                select(1).where(
+                    GraphEdge.source_node_id == func.concat(literal("sym:"), edge_cls.source_symbol_id),
+                    GraphEdge.predicate == edge_cls.edge_type,
+                    GraphEdge.target_node_id == target_expr,
+                    GraphEdge.effective_state == "rejected",
+                )
+            )
 
-        def _row_to_sym(r: Any) -> dict[str, Any]:
+        def _row_to_sym(s: CodeSymbol) -> dict[str, Any]:
             return {
-                "symbol_id": r["symbol_id"],
-                "doc_id": r["doc_id"],
-                "repo_id": r["repo_id"],
-                "commit_sha": r["commit_sha"],
-                "file_path": r["file_path"],
-                "lang": r["lang"],
-                "kind": r["kind"],
-                "qualified_name": r["qualified_name"],
-                "signature": r["signature"],
-                "start_line": r["start_line"],
-                "end_line": r["end_line"],
+                "symbol_id": s.symbol_id,
+                "doc_id": s.doc_id,
+                "repo_id": s.repo_id,
+                "commit_sha": s.commit_sha,
+                "file_path": s.file_path,
+                "lang": s.lang,
+                "kind": s.kind,
+                "qualified_name": s.qualified_name,
+                "signature": s.signature,
+                "start_line": s.start_line,
+                "end_line": s.end_line,
             }
 
-        def _row_to_edge(r: Any) -> dict[str, Any]:
+        def _row_to_edge(e: CodeEdge) -> dict[str, Any]:
             return {
-                "source_symbol_id": r["source_symbol_id"],
-                "edge_type": r["edge_type"],
-                "target_symbol_id": r["target_symbol_id"],
-                "target_name": r["target_name"],
-                "resolution_status": r["resolution_status"],
-                "commit_sha": r["commit_sha"],
-                "file_path": r["file_path"],
-                "line_no": r["line_no"],
-                "col_no": r["col_no"],
+                "source_symbol_id": e.source_symbol_id,
+                "edge_type": e.edge_type,
+                "target_symbol_id": e.target_symbol_id,
+                "target_name": e.target_name,
+                "resolution_status": e.resolution_status,
+                "commit_sha": e.commit_sha,
+                "file_path": e.file_path,
+                "line_no": e.line_no,
+                "col_no": e.col_no,
             }
+
+        def _common_sym_filters(sym_cls: Any, doc_cls: Any) -> list[Any]:
+            conds: list[Any] = []
+            if repo_id:
+                conds.append(sym_cls.repo_id == repo_id)
+            if lang:
+                conds.append(sym_cls.lang == lang)
+            if not include_deprecated:
+                conds.append(or_(doc_cls.status.is_(None), doc_cls.status != "deprecated"))
+            return conds
 
         symbols: list[dict[str, Any]] = []
         edges: list[dict[str, Any]] = []
+        upper_q = f"%{query.upper()}%"
 
         if mode in ("tables", "config"):
             edge_types = ("reads_table", "writes_table") if mode == "tables" else ("uses_config",)
-            placeholders = ",".join("?" for _ in edge_types)
-            erows = conn.execute(
-                f"""
-                SELECT e.*
-                FROM code_edges e
-                JOIN code_symbols s ON e.source_symbol_id = s.symbol_id
-                LEFT JOIN docs_meta d ON s.doc_id = d.doc_id
-                WHERE e.edge_type IN ({placeholders})
-                  AND UPPER(e.target_name) LIKE UPPER(?)
-                  {repo_filter} {lang_filter} {nr_filter} {dep_filter} {rejected_filter}
-                ORDER BY e.file_path, e.line_no, e.col_no
-                """,
-                [*edge_types, f"%{query}%", *extra_params],
-            ).fetchall()
+            stmt = (
+                select(CodeEdge)
+                .join(CodeSymbol, CodeEdge.source_symbol_id == CodeSymbol.symbol_id)
+                .outerjoin(src_doc, CodeSymbol.doc_id == src_doc.doc_id)
+                .where(
+                    CodeEdge.edge_type.in_(edge_types),
+                    func.upper(CodeEdge.target_name).like(upper_q),
+                    *_common_sym_filters(CodeSymbol, src_doc),
+                )
+            )
+            rej = _not_rejected(CodeEdge, CodeSymbol)
+            if rej is not None:
+                stmt = stmt.where(rej)
+            stmt = stmt.order_by(CodeEdge.file_path, CodeEdge.line_no, CodeEdge.col_no)
+            erows = session.execute(stmt).scalars().all()
             edges = [_row_to_edge(r) for r in erows]
             src_ids = list({e["source_symbol_id"] for e in edges})
-            if src_ids:
-                ph = ",".join("?" for _ in src_ids)
-                srows = conn.execute(f"SELECT * FROM code_symbols WHERE symbol_id IN ({ph})", src_ids).fetchall()
-                symbols = [_row_to_sym(r) for r in srows]
+            for batch in chunked(src_ids):
+                srows = session.execute(select(CodeSymbol).where(CodeSymbol.symbol_id.in_(batch))).scalars().all()
+                symbols.extend(_row_to_sym(r) for r in srows)
             return {
                 "query": query,
                 "mode": mode,
@@ -124,22 +136,21 @@ def query_codegraph(
             }, gen_id
 
         # Symbol lookup first
-        srows = conn.execute(
-            f"""
-            SELECT s.*
-            FROM code_symbols s
-            LEFT JOIN docs_meta d ON s.doc_id = d.doc_id
-            WHERE (
-                UPPER(s.name) LIKE UPPER(?)
-                OR UPPER(s.qualified_name) LIKE UPPER(?)
-                OR UPPER(s.file_path) LIKE UPPER(?)
-                OR s.symbol_id = ?
+        s_stmt = (
+            select(CodeSymbol)
+            .outerjoin(src_doc, CodeSymbol.doc_id == src_doc.doc_id)
+            .where(
+                or_(
+                    func.upper(CodeSymbol.name).like(upper_q),
+                    func.upper(CodeSymbol.qualified_name).like(upper_q),
+                    func.upper(CodeSymbol.file_path).like(upper_q),
+                    CodeSymbol.symbol_id == query,
+                ),
+                *_common_sym_filters(CodeSymbol, src_doc),
             )
-              {repo_filter} {lang_filter} {nr_filter} {dep_filter}
-            ORDER BY s.qualified_name, s.start_line
-            """,
-            [f"%{query}%", f"%{query}%", f"%{query}%", query, *extra_params],
-        ).fetchall()
+            .order_by(CodeSymbol.qualified_name, CodeSymbol.start_line)
+        )
+        srows = session.execute(s_stmt).scalars().all()
         symbols = [_row_to_sym(r) for r in srows]
         seed_ids = [s["symbol_id"] for s in symbols]
 
@@ -162,72 +173,91 @@ def query_codegraph(
             next_frontier: list[str] = []
 
             if mode in ("callers", "refs"):
+                crows: list[CodeEdge] = []
                 if frontier:
-                    ph = ",".join("?" for _ in frontier)
-                    crows = conn.execute(
-                        f"""
-                        SELECT e.* FROM code_edges e
-                        JOIN code_symbols s ON e.source_symbol_id = s.symbol_id
-                        LEFT JOIN docs_meta d ON s.doc_id = d.doc_id
-                        LEFT JOIN code_symbols ts ON e.target_symbol_id = ts.symbol_id
-                        LEFT JOIN docs_meta td ON ts.doc_id = td.doc_id
-                        WHERE (e.target_symbol_id IN ({ph}) OR UPPER(e.target_name) LIKE UPPER(?))
-                          {repo_filter} {lang_filter} {nr_filter} {dep_filter} {target_dep_filter} {rejected_filter}
-                        """,
-                        [*frontier, f"%{query}%", *extra_params],
-                    ).fetchall()
+                    for batch in chunked(frontier):
+                        c_stmt = (
+                            select(CodeEdge)
+                            .join(CodeSymbol, CodeEdge.source_symbol_id == CodeSymbol.symbol_id)
+                            .outerjoin(src_doc, CodeSymbol.doc_id == src_doc.doc_id)
+                            .outerjoin(tgt_sym, CodeEdge.target_symbol_id == tgt_sym.symbol_id)
+                            .outerjoin(tgt_doc, tgt_sym.doc_id == tgt_doc.doc_id)
+                            .where(
+                                or_(
+                                    CodeEdge.target_symbol_id.in_(batch),
+                                    func.upper(CodeEdge.target_name).like(upper_q),
+                                ),
+                                *_common_sym_filters(CodeSymbol, src_doc),
+                            )
+                        )
+                        if not include_deprecated:
+                            c_stmt = c_stmt.where(or_(tgt_doc.status.is_(None), tgt_doc.status != "deprecated"))
+                        rej = _not_rejected(CodeEdge, CodeSymbol)
+                        if rej is not None:
+                            c_stmt = c_stmt.where(rej)
+                        crows.extend(session.execute(c_stmt).scalars().all())
                 else:
-                    crows = conn.execute(
-                        f"""
-                        SELECT e.* FROM code_edges e
-                        JOIN code_symbols s ON e.source_symbol_id = s.symbol_id
-                        LEFT JOIN docs_meta d ON s.doc_id = d.doc_id
-                        LEFT JOIN code_symbols ts ON e.target_symbol_id = ts.symbol_id
-                        LEFT JOIN docs_meta td ON ts.doc_id = td.doc_id
-                        WHERE UPPER(e.target_name) LIKE UPPER(?)
-                          {repo_filter} {lang_filter} {nr_filter} {dep_filter} {target_dep_filter} {rejected_filter}
-                        """,
-                        [f"%{query}%", *extra_params],
-                    ).fetchall()
+                    c_stmt = (
+                        select(CodeEdge)
+                        .join(CodeSymbol, CodeEdge.source_symbol_id == CodeSymbol.symbol_id)
+                        .outerjoin(src_doc, CodeSymbol.doc_id == src_doc.doc_id)
+                        .outerjoin(tgt_sym, CodeEdge.target_symbol_id == tgt_sym.symbol_id)
+                        .outerjoin(tgt_doc, tgt_sym.doc_id == tgt_doc.doc_id)
+                        .where(
+                            func.upper(CodeEdge.target_name).like(upper_q),
+                            *_common_sym_filters(CodeSymbol, src_doc),
+                        )
+                    )
+                    if not include_deprecated:
+                        c_stmt = c_stmt.where(or_(tgt_doc.status.is_(None), tgt_doc.status != "deprecated"))
+                    rej = _not_rejected(CodeEdge, CodeSymbol)
+                    if rej is not None:
+                        c_stmt = c_stmt.where(rej)
+                    crows = list(session.execute(c_stmt).scalars().all())
                 for r in crows:
-                    key = (r["source_symbol_id"], r["edge_type"], r["target_name"], r["line_no"], r["col_no"])
+                    key = (r.source_symbol_id, r.edge_type, r.target_name, r.line_no, r.col_no)
                     if key not in seen_edges:
                         seen_edges.add(key)
                         edges.append(_row_to_edge(r))
-                    if r["source_symbol_id"] not in visited_syms:
-                        visited_syms.add(r["source_symbol_id"])
-                        next_frontier.append(r["source_symbol_id"])
+                    if r.source_symbol_id not in visited_syms:
+                        visited_syms.add(r.source_symbol_id)
+                        next_frontier.append(r.source_symbol_id)
 
             if mode in ("callees", "refs") and frontier:
-                ph = ",".join("?" for _ in frontier)
-                crows = conn.execute(
-                    f"""
-                    SELECT e.* FROM code_edges e
-                    JOIN code_symbols s ON e.source_symbol_id = s.symbol_id
-                    LEFT JOIN docs_meta d ON s.doc_id = d.doc_id
-                    LEFT JOIN code_symbols ts ON e.target_symbol_id = ts.symbol_id
-                    LEFT JOIN docs_meta td ON ts.doc_id = td.doc_id
-                    WHERE e.source_symbol_id IN ({ph})
-                      {repo_filter} {lang_filter} {nr_filter} {dep_filter} {target_dep_filter} {rejected_filter}
-                    """,
-                    [*frontier, *extra_params],
-                ).fetchall()
+                crows = []
+                for batch in chunked(frontier):
+                    c_stmt = (
+                        select(CodeEdge)
+                        .join(CodeSymbol, CodeEdge.source_symbol_id == CodeSymbol.symbol_id)
+                        .outerjoin(src_doc, CodeSymbol.doc_id == src_doc.doc_id)
+                        .outerjoin(tgt_sym, CodeEdge.target_symbol_id == tgt_sym.symbol_id)
+                        .outerjoin(tgt_doc, tgt_sym.doc_id == tgt_doc.doc_id)
+                        .where(
+                            CodeEdge.source_symbol_id.in_(batch),
+                            *_common_sym_filters(CodeSymbol, src_doc),
+                        )
+                    )
+                    if not include_deprecated:
+                        c_stmt = c_stmt.where(or_(tgt_doc.status.is_(None), tgt_doc.status != "deprecated"))
+                    rej = _not_rejected(CodeEdge, CodeSymbol)
+                    if rej is not None:
+                        c_stmt = c_stmt.where(rej)
+                    crows.extend(session.execute(c_stmt).scalars().all())
                 for r in crows:
-                    key = (r["source_symbol_id"], r["edge_type"], r["target_name"], r["line_no"], r["col_no"])
+                    key = (r.source_symbol_id, r.edge_type, r.target_name, r.line_no, r.col_no)
                     if key not in seen_edges:
                         seen_edges.add(key)
                         edges.append(_row_to_edge(r))
-                    if r["target_symbol_id"] and r["target_symbol_id"] not in visited_syms:
-                        visited_syms.add(r["target_symbol_id"])
-                        next_frontier.append(r["target_symbol_id"])
+                    if r.target_symbol_id and r.target_symbol_id not in visited_syms:
+                        visited_syms.add(r.target_symbol_id)
+                        next_frontier.append(r.target_symbol_id)
 
             frontier = next_frontier
 
         # Add any newly discovered symbols to symbols list
         extra_ids = [sid for sid in visited_syms if sid not in {s["symbol_id"] for s in symbols}]
-        if extra_ids:
-            ph = ",".join("?" for _ in extra_ids)
-            for r in conn.execute(f"SELECT * FROM code_symbols WHERE symbol_id IN ({ph})", extra_ids).fetchall():
+        for batch in chunked(extra_ids):
+            for r in session.execute(select(CodeSymbol).where(CodeSymbol.symbol_id.in_(batch))).scalars().all():
                 symbols.append(_row_to_sym(r))
 
         return {
@@ -237,31 +267,32 @@ def query_codegraph(
             "edges": edges,
         }, gen_id
     finally:
-        conn.close()
+        session.close()
 
 
 def get_doc_codegraph(root: Path, doc_id: str) -> tuple[dict[str, Any], int | None]:
     """Return all CodeGraph symbols, outgoing edges, and incoming caller/ref edges for a doc_id."""
-    conn, gen_id = _open_readonly_db(root)
+    session, gen_id = _open_readonly_db(root)
     try:
-        require_graph_projection_ready(conn)
-        srows = conn.execute(
-            "SELECT * FROM code_symbols WHERE doc_id = ? ORDER BY start_line, qualified_name",
-            (doc_id,),
-        ).fetchall()
+        require_graph_projection_ready(session)
+        srows = session.execute(
+            select(CodeSymbol)
+            .where(CodeSymbol.doc_id == doc_id)
+            .order_by(CodeSymbol.start_line, CodeSymbol.qualified_name)
+        ).scalars().all()
         symbols = [
             {
-                "symbol_id": r["symbol_id"],
-                "doc_id": r["doc_id"],
-                "repo_id": r["repo_id"],
-                "commit_sha": r["commit_sha"],
-                "file_path": r["file_path"],
-                "lang": r["lang"],
-                "kind": r["kind"],
-                "qualified_name": r["qualified_name"],
-                "signature": r["signature"],
-                "start_line": r["start_line"],
-                "end_line": r["end_line"],
+                "symbol_id": r.symbol_id,
+                "doc_id": r.doc_id,
+                "repo_id": r.repo_id,
+                "commit_sha": r.commit_sha,
+                "file_path": r.file_path,
+                "lang": r.lang,
+                "kind": r.kind,
+                "qualified_name": r.qualified_name,
+                "signature": r.signature,
+                "start_line": r.start_line,
+                "end_line": r.end_line,
             }
             for r in srows
         ]
@@ -269,77 +300,96 @@ def get_doc_codegraph(root: Path, doc_id: str) -> tuple[dict[str, Any], int | No
         outgoing_edges: list[dict[str, Any]] = []
         incoming_edges: list[dict[str, Any]] = []
         if sym_ids:
-            ph = ",".join("?" for _ in sym_ids)
-            out_rows = conn.execute(
-                f"""
-                SELECT e.*, ts.doc_id AS target_doc_id, ts.qualified_name AS target_qname
-                FROM code_edges e
-                JOIN code_symbols ss ON e.source_symbol_id = ss.symbol_id
-                LEFT JOIN code_symbols ts ON e.target_symbol_id = ts.symbol_id
-                LEFT JOIN docs_meta td ON ts.doc_id = td.doc_id
-                WHERE e.source_symbol_id IN ({ph})
-                  AND (td.status IS NULL OR td.status != 'deprecated')
-                  AND NOT EXISTS (
-                    SELECT 1 FROM graph_edges ge
-                    WHERE ge.source_node_id = ('sym:' || e.source_symbol_id)
-                      AND ge.predicate = e.edge_type
-                      AND ge.target_node_id = COALESCE('sym:' || NULLIF(e.target_symbol_id, ''), 'table:' || ss.repo_id || ':' || e.target_name)
-                      AND ge.effective_state = 'rejected'
-                  )
-                ORDER BY e.line_no, e.col_no
-                """,
-                sym_ids,
-            ).fetchall()
-            outgoing_edges = [
-                {
-                    "source_symbol_id": r["source_symbol_id"],
-                    "edge_type": r["edge_type"],
-                    "target_symbol_id": r["target_symbol_id"],
-                    "target_name": r["target_name"],
-                    "target_doc_id": r["target_doc_id"],
-                    "target_qname": r["target_qname"],
-                    "resolution_status": r["resolution_status"],
-                    "file_path": r["file_path"],
-                    "line_no": r["line_no"],
-                    "col_no": r["col_no"],
-                }
-                for r in out_rows
-            ]
+            ss = aliased(CodeSymbol)
+            ts = aliased(CodeSymbol)
+            td = aliased(DocsMeta)
+            sd = aliased(DocsMeta)
 
-            in_rows = conn.execute(
-                f"""
-                SELECT e.*, ss.doc_id AS source_doc_id, ss.qualified_name AS source_qname
-                FROM code_edges e
-                JOIN code_symbols ss ON e.source_symbol_id = ss.symbol_id
-                LEFT JOIN docs_meta sd ON ss.doc_id = sd.doc_id
-                WHERE e.target_symbol_id IN ({ph}) AND ss.doc_id != ?
-                  AND (sd.status IS NULL OR sd.status != 'deprecated')
-                  AND NOT EXISTS (
-                    SELECT 1 FROM graph_edges ge
-                    WHERE ge.source_node_id = ('sym:' || e.source_symbol_id)
-                      AND ge.predicate = e.edge_type
-                      AND ge.target_node_id = ('sym:' || e.target_symbol_id)
-                      AND ge.effective_state = 'rejected'
-                  )
-                ORDER BY ss.file_path, e.line_no
-                """,
-                [*sym_ids, doc_id],
-            ).fetchall()
-            incoming_edges = [
-                {
-                    "source_symbol_id": r["source_symbol_id"],
-                    "source_doc_id": r["source_doc_id"],
-                    "source_qname": r["source_qname"],
-                    "edge_type": r["edge_type"],
-                    "target_symbol_id": r["target_symbol_id"],
-                    "target_name": r["target_name"],
-                    "resolution_status": r["resolution_status"],
-                    "file_path": r["file_path"],
-                    "line_no": r["line_no"],
-                    "col_no": r["col_no"],
-                }
-                for r in in_rows
-            ]
+            out_target_expr = func.coalesce(
+                func.concat(literal("sym:"), func.nullif(CodeEdge.target_symbol_id, "")),
+                func.concat(literal("table:"), ss.repo_id, literal(":"), CodeEdge.target_name),
+            )
+            out_not_rejected = ~exists(
+                select(1).where(
+                    GraphEdge.source_node_id == func.concat(literal("sym:"), CodeEdge.source_symbol_id),
+                    GraphEdge.predicate == CodeEdge.edge_type,
+                    GraphEdge.target_node_id == out_target_expr,
+                    GraphEdge.effective_state == "rejected",
+                )
+            )
+            for batch in chunked(sym_ids):
+                out_rows = session.execute(
+                    select(
+                        CodeEdge,
+                        ts.doc_id.label("target_doc_id"),
+                        ts.qualified_name.label("target_qname"),
+                    )
+                    .join(ss, CodeEdge.source_symbol_id == ss.symbol_id)
+                    .outerjoin(ts, CodeEdge.target_symbol_id == ts.symbol_id)
+                    .outerjoin(td, ts.doc_id == td.doc_id)
+                    .where(
+                        CodeEdge.source_symbol_id.in_(batch),
+                        or_(td.status.is_(None), td.status != "deprecated"),
+                        out_not_rejected,
+                    )
+                    .order_by(CodeEdge.line_no, CodeEdge.col_no)
+                ).all()
+                for e, target_doc_id, target_qname in out_rows:
+                    outgoing_edges.append(
+                        {
+                            "source_symbol_id": e.source_symbol_id,
+                            "edge_type": e.edge_type,
+                            "target_symbol_id": e.target_symbol_id,
+                            "target_name": e.target_name,
+                            "target_doc_id": target_doc_id,
+                            "target_qname": target_qname,
+                            "resolution_status": e.resolution_status,
+                            "file_path": e.file_path,
+                            "line_no": e.line_no,
+                            "col_no": e.col_no,
+                        }
+                    )
+
+            in_not_rejected = ~exists(
+                select(1).where(
+                    GraphEdge.source_node_id == func.concat(literal("sym:"), CodeEdge.source_symbol_id),
+                    GraphEdge.predicate == CodeEdge.edge_type,
+                    GraphEdge.target_node_id == func.concat(literal("sym:"), CodeEdge.target_symbol_id),
+                    GraphEdge.effective_state == "rejected",
+                )
+            )
+            for batch in chunked(sym_ids):
+                in_rows = session.execute(
+                    select(
+                        CodeEdge,
+                        ss.doc_id.label("source_doc_id"),
+                        ss.qualified_name.label("source_qname"),
+                    )
+                    .join(ss, CodeEdge.source_symbol_id == ss.symbol_id)
+                    .outerjoin(sd, ss.doc_id == sd.doc_id)
+                    .where(
+                        CodeEdge.target_symbol_id.in_(batch),
+                        ss.doc_id != doc_id,
+                        or_(sd.status.is_(None), sd.status != "deprecated"),
+                        in_not_rejected,
+                    )
+                    .order_by(ss.file_path, CodeEdge.line_no)
+                ).all()
+                for e, source_doc_id, source_qname in in_rows:
+                    incoming_edges.append(
+                        {
+                            "source_symbol_id": e.source_symbol_id,
+                            "source_doc_id": source_doc_id,
+                            "source_qname": source_qname,
+                            "edge_type": e.edge_type,
+                            "target_symbol_id": e.target_symbol_id,
+                            "target_name": e.target_name,
+                            "resolution_status": e.resolution_status,
+                            "file_path": e.file_path,
+                            "line_no": e.line_no,
+                            "col_no": e.col_no,
+                        }
+                    )
 
         return {
             "doc_id": doc_id,
@@ -348,23 +398,31 @@ def get_doc_codegraph(root: Path, doc_id: str) -> tuple[dict[str, Any], int | No
             "incoming_edges": incoming_edges,
         }, gen_id
     finally:
-        conn.close()
+        session.close()
 
 
 def _collect_doc_to_code_matches(
-    conn: sqlite3.Connection,
+    session: Session,
     *,
     doc_text: str,
     doc_rows: dict[str, dict[str, Any]],
     existing_targets: set[str],
-    sym_rows: list[sqlite3.Row] | None = None,
+    sym_rows: Sequence[Any] | None = None,
 ) -> dict[str, tuple[float, str]]:
     """Find code doc_ids referenced by a non-code document's text."""
     doc_text_lower = doc_text.lower()
     if sym_rows is None:
-        sym_rows = conn.execute(
-            "SELECT doc_id, file_path, name, qualified_name, kind FROM code_symbols"
-        ).fetchall()
+        resolved_sym_rows: Sequence[Any] = session.execute(
+            select(
+                CodeSymbol.doc_id,
+                CodeSymbol.file_path,
+                CodeSymbol.name,
+                CodeSymbol.qualified_name,
+                CodeSymbol.kind,
+            )
+        ).mappings().all()
+    else:
+        resolved_sym_rows = sym_rows
 
     matches: dict[str, tuple[float, str]] = {}
 
@@ -375,7 +433,7 @@ def _collect_doc_to_code_matches(
         if cur is None or score > cur[0]:
             matches[tid] = (score, reason)
 
-    for sr in sym_rows:
+    for sr in resolved_sym_rows:
         tid = sr["doc_id"]
         if tid in existing_targets or tid not in doc_rows:
             continue
@@ -393,7 +451,7 @@ def _collect_doc_to_code_matches(
 
 
 def _collect_code_to_doc_matches(
-    conn: sqlite3.Connection,
+    session: Session,
     *,
     root: Path,
     doc_id: str,
@@ -402,10 +460,11 @@ def _collect_code_to_doc_matches(
     doc_texts: dict[str, str] | None = None,
 ) -> dict[str, tuple[str, float, str]]:
     """Find non-code doc_ids that reference symbols/paths belonging to code `doc_id`."""
-    own_syms = conn.execute(
-        "SELECT symbol_id, file_path, name, kind FROM code_symbols WHERE doc_id = ?",
-        (doc_id,),
-    ).fetchall()
+    own_syms = session.execute(
+        select(CodeSymbol.symbol_id, CodeSymbol.file_path, CodeSymbol.name, CodeSymbol.kind).where(
+            CodeSymbol.doc_id == doc_id
+        )
+    ).mappings().all()
     if not own_syms:
         return {}
     own_paths = {str(s["file_path"] or "") for s in own_syms if s["file_path"]}
@@ -444,7 +503,7 @@ def _collect_code_to_doc_matches(
 
 
 def _collect_shared_entity_matches(
-    conn: sqlite3.Connection,
+    session: Session,
     *,
     doc_id: str,
     cur_cat: str | None,
@@ -452,25 +511,26 @@ def _collect_shared_entity_matches(
     existing_targets: set[str],
 ) -> dict[str, tuple[str, float, str]]:
     """Find related docs sharing entities with `doc_id` (excluding code <-> code)."""
-    ent_rows = conn.execute(
-        """
-        SELECT e2.doc_id AS other_doc_id, GROUP_CONCAT(DISTINCT e1.entity) AS shared
-        FROM doc_entities e1
-        JOIN doc_entities e2 ON e1.entity_lower = e2.entity_lower AND e1.doc_id != e2.doc_id
-        WHERE e1.doc_id = ? AND LENGTH(e1.entity) >= 4
-        GROUP BY e2.doc_id
-        """,
-        (doc_id,),
-    ).fetchall()
+    e1 = aliased(DocEntity)
+    e2 = aliased(DocEntity)
+    rows = session.execute(
+        select(e2.doc_id, e1.entity)
+        .distinct()
+        .join(e2, (e1.entity_lower == e2.entity_lower) & (e1.doc_id != e2.doc_id))
+        .where(e1.doc_id == doc_id, func.length(e1.entity) >= 4)
+    ).all()
+    grouped: dict[str, list[str]] = {}
+    for other_id, ent in rows:
+        grouped.setdefault(other_id, []).append(ent)
+
     matches: dict[str, tuple[str, float, str]] = {}
-    for er in ent_rows:
-        other_id = er["other_doc_id"]
+    for other_id, ents in grouped.items():
         if other_id in existing_targets or other_id not in doc_rows:
             continue
         other_cat = doc_rows[other_id].get("category")
         if cur_cat == "code" and other_cat == "code":
             continue
-        shared_list = [s for s in str(er["shared"] or "").split(",") if s][:3]
+        shared_list = [s for s in ents if s][:3]
         if shared_list:
             matches[other_id] = (
                 "references",
@@ -500,20 +560,30 @@ def suggest_doc_relations(root: Path, doc_id: str, limit: int = 15) -> list[dict
             doc_text_parts.append(fp.read_text(encoding="utf-8", errors="replace"))
     doc_text = "\n".join(doc_text_parts)
 
-    conn, _ = _open_readonly_db(root)
+    session, _ = _open_readonly_db(root)
     try:
         existing_targets.update(
-            str(row[0])[4:]
-            for row in conn.execute(
-                "SELECT target_node_id FROM graph_edges WHERE source_node_id = ? AND target_node_id LIKE 'doc:%' AND effective_state = 'active'",
-                (f"doc:{doc_id}",),
-            )
+            str(target_nid)[4:]
+            for target_nid in session.execute(
+                select(GraphEdge.target_node_id).where(
+                    GraphEdge.source_node_id == f"doc:{doc_id}",
+                    GraphEdge.target_node_id.like("doc:%"),
+                    GraphEdge.effective_state == "active",
+                )
+            ).scalars().all()
         )
         doc_rows = {
             r["doc_id"]: dict(r)
-            for r in conn.execute(
-                "SELECT doc_id, path, title, category, scenario, status FROM docs_meta WHERE status != 'deprecated'"
-            ).fetchall()
+            for r in session.execute(
+                select(
+                    DocsMeta.doc_id,
+                    DocsMeta.path,
+                    DocsMeta.title,
+                    DocsMeta.category,
+                    DocsMeta.scenario,
+                    DocsMeta.status,
+                ).where(DocsMeta.status != "deprecated")
+            ).mappings().all()
         }
         candidates: dict[str, dict[str, Any]] = {}
 
@@ -536,7 +606,7 @@ def suggest_doc_relations(root: Path, doc_id: str, limit: int = 15) -> list[dict
         cur_cat = meta.get("category")
         if cur_cat != "code":
             for tid, (score, reason) in _collect_doc_to_code_matches(
-                conn,
+                session,
                 doc_text=doc_text,
                 doc_rows=doc_rows,
                 existing_targets=existing_targets,
@@ -544,7 +614,7 @@ def suggest_doc_relations(root: Path, doc_id: str, limit: int = 15) -> list[dict
                 _add_cand(tid, "references", score, reason)
         else:
             for tid, (rel_type, score, reason) in _collect_code_to_doc_matches(
-                conn,
+                session,
                 root=root,
                 doc_id=doc_id,
                 doc_rows=doc_rows,
@@ -553,7 +623,7 @@ def suggest_doc_relations(root: Path, doc_id: str, limit: int = 15) -> list[dict
                 _add_cand(tid, rel_type, score, reason)
 
         for tid, (rel_type, score, reason) in _collect_shared_entity_matches(
-            conn,
+            session,
             doc_id=doc_id,
             cur_cat=cur_cat,
             doc_rows=doc_rows,
@@ -564,4 +634,4 @@ def suggest_doc_relations(root: Path, doc_id: str, limit: int = 15) -> list[dict
         ranked = sorted(candidates.values(), key=lambda c: (-c["score"], c["target_doc_id"]))
         return ranked[:limit]
     finally:
-        conn.close()
+        session.close()

@@ -187,27 +187,33 @@ def _doc_tag_details(root: Path, doc_id: str, meta: dict[str, Any]) -> dict[str,
         return details
 
     origin_field = {"rule": "rule_tags", "ast": "ast_tags", "llm": "llm_tags", "curated": "extra_tags"}
-    conn, _ = open_index_db(root)
+    from sqlalchemy import select
+    from kb_cli.core.models.index import CodeSymbol, DocTag, SymbolTag
+
+    session, _ = open_index_db(root)
     try:
-        for row in conn.execute("SELECT tag, origin FROM doc_tags WHERE doc_id = ? ORDER BY tag", (doc_id,)):
+        for row in session.execute(
+            select(DocTag.tag, DocTag.origin).where(DocTag.doc_id == doc_id).order_by(DocTag.tag)
+        ).mappings().all():
             field = origin_field.get(str(row["origin"]))
             if field and row["tag"] not in details[field]:
                 details[field].append(row["tag"])
             if row["tag"] not in details["effective_tags"]:
                 details["effective_tags"].append(row["tag"])
         details["symbol_tags"] = [
-            r[0]
-            for r in conn.execute(
-                """
-                SELECT DISTINCT st.tag FROM symbol_tags st
-                JOIN code_symbols s ON s.symbol_id = st.symbol_id
-                WHERE s.doc_id = ? ORDER BY st.tag
-                """,
-                (doc_id,),
-            ).fetchall()
+            r
+            for r in session.execute(
+                select(SymbolTag.tag)
+                .distinct()
+                .join(CodeSymbol, CodeSymbol.symbol_id == SymbolTag.symbol_id)
+                .where(CodeSymbol.doc_id == doc_id)
+                .order_by(SymbolTag.tag)
+            )
+            .scalars()
+            .all()
         ]
     finally:
-        conn.close()
+        session.close()
     return details
 
 
@@ -609,40 +615,77 @@ def api_get_doc(request: Request, doc_id: str, include_rejected: bool = False) -
         return item
 
     def codegraph_relations(direction: str) -> list[dict[str, Any]]:
+        from sqlalchemy import func, literal, select
+        from sqlalchemy.orm import aliased
+        from kb_cli.core.models.index import CodeEdge, CodeSymbol, DocsMeta, GraphEdge
+
+        ss = aliased(CodeSymbol)
+        ts = aliased(CodeSymbol)
+        peer_doc = aliased(DocsMeta)
         if direction == "out":
-            query = """
-                SELECT ts.doc_id AS peer_doc_id, e.edge_type, e.target_name,
-                       ss.qualified_name AS source_name, ts.qualified_name AS peer_name,
-                       e.source_symbol_id, e.target_symbol_id,
-                       ge.edge_id, ge.effective_state, ge.edge_json
-                FROM code_edges e
-                JOIN code_symbols ss ON e.source_symbol_id = ss.symbol_id
-                JOIN code_symbols ts ON e.target_symbol_id = ts.symbol_id
-                JOIN docs_meta td ON ts.doc_id = td.doc_id
-                JOIN graph_edges ge ON ge.source_node_id = ('sym:' || e.source_symbol_id)
-                  AND ge.target_node_id = ('sym:' || e.target_symbol_id) AND ge.predicate = e.edge_type
-                WHERE ss.doc_id = ? AND ts.doc_id != ? AND e.resolution_status = 'resolved'
-                  AND td.status != 'deprecated'
-                ORDER BY ts.doc_id, e.edge_type, e.target_name
-            """
+            stmt = (
+                select(
+                    ts.doc_id.label("peer_doc_id"),
+                    CodeEdge.edge_type,
+                    CodeEdge.target_name,
+                    ss.qualified_name.label("source_name"),
+                    ts.qualified_name.label("peer_name"),
+                    CodeEdge.source_symbol_id,
+                    CodeEdge.target_symbol_id,
+                    GraphEdge.edge_id,
+                    GraphEdge.effective_state,
+                    GraphEdge.edge_json,
+                )
+                .join(ss, CodeEdge.source_symbol_id == ss.symbol_id)
+                .join(ts, CodeEdge.target_symbol_id == ts.symbol_id)
+                .join(peer_doc, ts.doc_id == peer_doc.doc_id)
+                .join(
+                    GraphEdge,
+                    (GraphEdge.source_node_id == func.concat(literal("sym:"), CodeEdge.source_symbol_id))
+                    & (GraphEdge.target_node_id == func.concat(literal("sym:"), CodeEdge.target_symbol_id))
+                    & (GraphEdge.predicate == CodeEdge.edge_type),
+                )
+                .where(
+                    ss.doc_id == doc_id,
+                    ts.doc_id != doc_id,
+                    CodeEdge.resolution_status == "resolved",
+                    peer_doc.status != "deprecated",
+                )
+                .order_by(ts.doc_id, CodeEdge.edge_type, CodeEdge.target_name)
+            )
         else:
-            query = """
-                SELECT ss.doc_id AS peer_doc_id, e.edge_type, e.target_name,
-                       ss.qualified_name AS source_name, ts.qualified_name AS peer_name,
-                       e.source_symbol_id, e.target_symbol_id,
-                       ge.edge_id, ge.effective_state, ge.edge_json
-                FROM code_edges e
-                JOIN code_symbols ss ON e.source_symbol_id = ss.symbol_id
-                JOIN code_symbols ts ON e.target_symbol_id = ts.symbol_id
-                JOIN docs_meta sd ON ss.doc_id = sd.doc_id
-                JOIN graph_edges ge ON ge.source_node_id = ('sym:' || e.source_symbol_id)
-                  AND ge.target_node_id = ('sym:' || e.target_symbol_id) AND ge.predicate = e.edge_type
-                WHERE ts.doc_id = ? AND ss.doc_id != ? AND e.resolution_status = 'resolved'
-                  AND sd.status != 'deprecated'
-                ORDER BY ss.doc_id, e.edge_type, e.target_name
-            """
+            stmt = (
+                select(
+                    ss.doc_id.label("peer_doc_id"),
+                    CodeEdge.edge_type,
+                    CodeEdge.target_name,
+                    ss.qualified_name.label("source_name"),
+                    ts.qualified_name.label("peer_name"),
+                    CodeEdge.source_symbol_id,
+                    CodeEdge.target_symbol_id,
+                    GraphEdge.edge_id,
+                    GraphEdge.effective_state,
+                    GraphEdge.edge_json,
+                )
+                .join(ss, CodeEdge.source_symbol_id == ss.symbol_id)
+                .join(ts, CodeEdge.target_symbol_id == ts.symbol_id)
+                .join(peer_doc, ss.doc_id == peer_doc.doc_id)
+                .join(
+                    GraphEdge,
+                    (GraphEdge.source_node_id == func.concat(literal("sym:"), CodeEdge.source_symbol_id))
+                    & (GraphEdge.target_node_id == func.concat(literal("sym:"), CodeEdge.target_symbol_id))
+                    & (GraphEdge.predicate == CodeEdge.edge_type),
+                )
+                .where(
+                    ts.doc_id == doc_id,
+                    ss.doc_id != doc_id,
+                    CodeEdge.resolution_status == "resolved",
+                    peer_doc.status != "deprecated",
+                )
+                .order_by(ss.doc_id, CodeEdge.edge_type, CodeEdge.target_name)
+            )
         groups: dict[tuple[str, str], dict[str, Any]] = {}
-        for row in conn.execute(query, (doc_id, doc_id)).fetchall():
+        for row in conn.execute(stmt).mappings().all():
             peer_id = str(row["peer_doc_id"])
             relation_type = str(row["edge_type"])
             edge_id = str(row["edge_id"])
@@ -685,44 +728,62 @@ def api_get_doc(request: Request, doc_id: str, include_rejected: bool = False) -
             results.append(item)
         return results
 
-    if index_db_file(root).is_file():
+    from kb_cli.core.config import resolve_index_db_url
+    from kb_cli.core.db import is_sqlite_url
+
+    if index_db_file(root).is_file() or not is_sqlite_url(resolve_index_db_url(root)):
         conn, _ = _open_doc_index_readonly(root)
         try:
             if graph_projection_is_pending(conn):
                 relations_status = "projection_pending"
             else:
-                state_filter = "" if include_rejected else "AND ge.effective_state != 'rejected'"
+                from sqlalchemy import func, select
+                from kb_cli.core.models.index import DocsMeta, GraphEdge
+
+                out_stmt = (
+                    select(
+                        GraphEdge.edge_id,
+                        GraphEdge.predicate,
+                        GraphEdge.resolution_state,
+                        GraphEdge.effective_state,
+                        GraphEdge.edge_json,
+                        func.substr(GraphEdge.target_node_id, 5).label("peer_doc_id"),
+                        DocsMeta.revision.label("peer_revision"),
+                    )
+                    .join(DocsMeta, func.substr(GraphEdge.target_node_id, 5) == DocsMeta.doc_id)
+                    .where(
+                        GraphEdge.source_node_id == f"doc:{doc_id}",
+                        GraphEdge.target_node_id.like("doc:%"),
+                        DocsMeta.status != "deprecated",
+                    )
+                )
+                in_stmt = (
+                    select(
+                        GraphEdge.edge_id,
+                        GraphEdge.predicate,
+                        GraphEdge.resolution_state,
+                        GraphEdge.effective_state,
+                        GraphEdge.edge_json,
+                        func.substr(GraphEdge.source_node_id, 5).label("peer_doc_id"),
+                        DocsMeta.revision.label("peer_revision"),
+                    )
+                    .join(DocsMeta, func.substr(GraphEdge.source_node_id, 5) == DocsMeta.doc_id)
+                    .where(
+                        GraphEdge.target_node_id == f"doc:{doc_id}",
+                        GraphEdge.source_node_id.like("doc:%"),
+                        DocsMeta.status != "deprecated",
+                    )
+                )
+                if not include_rejected:
+                    out_stmt = out_stmt.where(GraphEdge.effective_state != "rejected")
+                    in_stmt = in_stmt.where(GraphEdge.effective_state != "rejected")
                 outgoing = [
                     graph_relation_row(r, direction="out")
-                    for r in conn.execute(
-                        f"""
-                        SELECT ge.edge_id, ge.predicate, ge.resolution_state, ge.effective_state, ge.edge_json,
-                               substr(ge.target_node_id, 5) AS peer_doc_id, d.revision AS peer_revision
-                        FROM graph_edges ge
-                        JOIN docs_meta d ON substr(ge.target_node_id, 5) = d.doc_id
-                        WHERE ge.source_node_id = ?
-                          AND ge.target_node_id LIKE 'doc:%'
-                          AND d.status != 'deprecated'
-                          {state_filter}
-                        """,
-                        (f"doc:{doc_id}",),
-                    ).fetchall()
+                    for r in conn.execute(out_stmt).mappings().all()
                 ]
                 incoming = [
                     graph_relation_row(r, direction="in")
-                    for r in conn.execute(
-                        f"""
-                        SELECT ge.edge_id, ge.predicate, ge.resolution_state, ge.effective_state, ge.edge_json,
-                               substr(ge.source_node_id, 5) AS peer_doc_id, d.revision AS peer_revision
-                        FROM graph_edges ge
-                        JOIN docs_meta d ON substr(ge.source_node_id, 5) = d.doc_id
-                        WHERE ge.target_node_id = ?
-                          AND ge.source_node_id LIKE 'doc:%'
-                          AND d.status != 'deprecated'
-                          {state_filter}
-                        """,
-                        (f"doc:{doc_id}",),
-                    ).fetchall()
+                    for r in conn.execute(in_stmt).mappings().all()
                 ]
                 if meta.get("category") == "code":
                     seen_out = {(r["target_doc_id"], r["relation_type"]) for r in outgoing}
@@ -740,12 +801,21 @@ def api_get_doc(request: Request, doc_id: str, include_rejected: bool = False) -
         finally:
             conn.close()
 
-    jobs_conn = open_jobs_db(root)
+    jobs_session = open_jobs_db(root)
     try:
-        job_rows = jobs_conn.execute(
-            "SELECT * FROM extraction_jobs WHERE doc_id = ? ORDER BY submitted_at DESC LIMIT 10",
-            (doc_id,),
-        ).fetchall()
+        from sqlalchemy import select
+        from kb_cli.core.models.jobs import ExtractionJob
+
+        job_rows = (
+            jobs_session.execute(
+                select(ExtractionJob)
+                .where(ExtractionJob.doc_id == doc_id)
+                .order_by(ExtractionJob.submitted_at.desc())
+                .limit(10)
+            )
+            .scalars()
+            .all()
+        )
         recent_jobs = [row_to_job(r) for r in job_rows]
         pending_job = next((j for j in recent_jobs if j["status"] == "pending_merge"), None)
         if pending_job:
@@ -753,7 +823,7 @@ def api_get_doc(request: Request, doc_id: str, include_rejected: bool = False) -
             if cand_md is not None:
                 pending_job["candidate_content"] = cand_md
     finally:
-        jobs_conn.close()
+        jobs_session.close()
 
     ext_md_path = ddir / "extraction.md"
     ext_json_path = ddir / "extraction.json"
@@ -963,17 +1033,22 @@ def api_merge_doc(request: Request, doc_id: str, body: DocMergeRequest) -> dict[
                         "message": "Resolve upstream .proposed changes before merging an Agent extraction candidate.",
                     },
                 )
-            conn = open_jobs_db(root)
+            from sqlalchemy import select
+            from kb_cli.core.models.jobs import ExtractionJob
+
+            session = open_jobs_db(root)
             try:
-                row = conn.execute(
-                    "SELECT status FROM extraction_jobs WHERE job_id = ? AND doc_id = ?", (body.job_id, doc_id),
-                ).fetchone()
+                job_status = session.execute(
+                    select(ExtractionJob.status).where(
+                        ExtractionJob.job_id == body.job_id, ExtractionJob.doc_id == doc_id
+                    )
+                ).scalar_one_or_none()
             finally:
-                conn.close()
-            if not row:
+                session.close()
+            if job_status is None:
                 raise HTTPException(status_code=404, detail={"code": "JOB_NOT_FOUND", "message": f"Job '{body.job_id}' not found for '{doc_id}'."})
-            if row["status"] != "pending_merge":
-                raise HTTPException(status_code=409, detail={"code": "JOB_NOT_PENDING_MERGE", "message": f"Job '{body.job_id}' is in status '{row['status']}'."})
+            if job_status != "pending_merge":
+                raise HTTPException(status_code=409, detail={"code": "JOB_NOT_PENDING_MERGE", "message": f"Job '{body.job_id}' is in status '{job_status}'."})
             if body.action == "custom":
                 raise HTTPException(
                     status_code=400,

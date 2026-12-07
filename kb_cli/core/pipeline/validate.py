@@ -8,7 +8,8 @@ from typing import Any
 
 import jsonschema
 
-from kb_cli.core.config import load_meta_schema, load_taxonomy, validate_workspace_config
+from kb_cli.core.config import load_meta_schema, load_taxonomy, resolve_index_db_url, validate_workspace_config
+from kb_cli.core.db import is_sqlite_url
 from kb_cli.core.doc_utils import find_doc_dir, utc_now_iso
 from kb_cli.core.envelope import EXIT_VALIDATION_FAILED, KBError
 from kb_cli.core.redact import detect_unredacted_secrets
@@ -209,18 +210,27 @@ def get_validation_report(root: Path, *, refresh: bool = False) -> dict[str, Any
     needs_review: list[dict[str, Any]] = []
     deprecated: list[dict[str, Any]] = []
 
-    if index_db_file(root).is_file():
+    if index_db_file(root).is_file() or not is_sqlite_url(resolve_index_db_url(root)):
         try:
-            conn, _ = open_index_db(root, read_only=True)
+            from sqlalchemy import or_, select
+            from kb_cli.core.models.index import DocsMeta
+
+            session, _ = open_index_db(root, read_only=True)
             try:
-                for row in conn.execute(
-                    """
-                    SELECT doc_id, title, category, scenario, revision, status, update_state, updated_at
-                    FROM docs_meta
-                    WHERE update_state = 'needs_review' OR status = 'deprecated'
-                    ORDER BY doc_id
-                    """
-                ).fetchall():
+                for row in session.execute(
+                    select(
+                        DocsMeta.doc_id,
+                        DocsMeta.title,
+                        DocsMeta.category,
+                        DocsMeta.scenario,
+                        DocsMeta.revision,
+                        DocsMeta.status,
+                        DocsMeta.update_state,
+                        DocsMeta.updated_at,
+                    )
+                    .where(or_(DocsMeta.update_state == "needs_review", DocsMeta.status == "deprecated"))
+                    .order_by(DocsMeta.doc_id)
+                ).mappings().all():
                     entry = {
                         "doc_id": row["doc_id"],
                         "title": row["title"] or row["doc_id"],
@@ -236,7 +246,7 @@ def get_validation_report(root: Path, *, refresh: bool = False) -> dict[str, Any
                     if row["status"] == "deprecated":
                         deprecated.append(entry)
             finally:
-                conn.close()
+                session.close()
         except KBError:
             pass
 
@@ -272,25 +282,34 @@ def get_validation_report(root: Path, *, refresh: bool = False) -> dict[str, Any
                 }
             )
 
-    jobs_conn = open_jobs_db(root)
+    jobs_session = open_jobs_db(root)
     try:
-        rows = jobs_conn.execute(
-            "SELECT * FROM extraction_jobs WHERE status = 'pending_merge' ORDER BY submitted_at DESC"
-        ).fetchall()
+        from sqlalchemy import select
+        from kb_cli.core.models.jobs import ExtractionJob
+
+        rows = (
+            jobs_session.execute(
+                select(ExtractionJob)
+                .where(ExtractionJob.status == "pending_merge")
+                .order_by(ExtractionJob.submitted_at.desc())
+            )
+            .scalars()
+            .all()
+        )
         for r in rows:
             pending_merge.append(
                 {
-                    "doc_id": r["doc_id"],
-                    "title": r["doc_id"],
-                    "revision": r["base_revision"],
+                    "doc_id": r.doc_id,
+                    "title": r.doc_id,
+                    "revision": r.base_revision,
                     "merge_kind": "extraction_candidate",
-                    "job_id": r["job_id"],
-                    "profile_id": r["profile_id"],
+                    "job_id": r.job_id,
+                    "profile_id": r.profile_id,
                     "updated_at": row_to_job(r)["created_at"],
                 }
             )
     finally:
-        jobs_conn.close()
+        jobs_session.close()
 
     return {
         "validation": validation,

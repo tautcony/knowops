@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 from pathlib import Path
 from typing import Any
@@ -75,7 +76,47 @@ def load_config(root: Path) -> dict[str, Any]:
     web_cfg.setdefault("port", 8765)
     pipeline_cfg = data.setdefault("pipeline", {})
     pipeline_cfg.setdefault("chunk_size", 50)
+    db_cfg = data.setdefault("database", {})
+    if isinstance(db_cfg, dict):
+        db_cfg.setdefault("index_url", None)
+        db_cfg.setdefault("jobs_url", None)
     return data
+
+
+def resolve_index_db_url(root: Path) -> str:
+    """Resolve the SQLAlchemy connection URL for the index database."""
+    env_url = os.environ.get("KB_CLI_INDEX_DB_URL", "").strip()
+    if env_url:
+        return env_url
+    try:
+        cfg = load_config(root)
+        cfg_url = (cfg.get("database") or {}).get("index_url")
+        if cfg_url and str(cfg_url).strip():
+            return str(cfg_url).strip()
+    except KBError:
+        pass
+    db_path = (root / "kb" / "index" / "index.sqlite").resolve()
+    from sqlalchemy.engine import URL
+
+    return URL.create("sqlite", database=db_path.as_posix()).render_as_string(hide_password=False)
+
+
+def resolve_jobs_db_url(root: Path) -> str:
+    """Resolve the SQLAlchemy connection URL for the jobs database."""
+    env_url = os.environ.get("KB_CLI_JOBS_DB_URL", "").strip()
+    if env_url:
+        return env_url
+    try:
+        cfg = load_config(root)
+        cfg_url = (cfg.get("database") or {}).get("jobs_url")
+        if cfg_url and str(cfg_url).strip():
+            return str(cfg_url).strip()
+    except KBError:
+        pass
+    db_path = (root / ".kb-cli" / "jobs.sqlite").resolve()
+    from sqlalchemy.engine import URL
+
+    return URL.create("sqlite", database=db_path.as_posix()).render_as_string(hide_password=False)
 
 
 _REQUIRED_TAG_SECTIONS = ("tag_taxonomy", "tag_aliases", "tag_presets")

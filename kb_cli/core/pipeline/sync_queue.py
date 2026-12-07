@@ -1,4 +1,4 @@
-"""Persistent parent sync jobs and sync_chunk_jobs in .kb-cli/jobs.sqlite (SQLite WAL)."""
+"""Persistent parent sync jobs and sync_chunk_jobs in jobs database (SQLite / MySQL)."""
 
 from __future__ import annotations
 
@@ -10,8 +10,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy.orm import Session
+
+from kb_cli.core.db import chunked, insert_ignore_rows
 from kb_cli.core.doc_utils import utc_now_iso
 from kb_cli.core.extraction.queue import open_jobs_db
+from kb_cli.core.models.jobs import SyncChunkJob, SyncJob
 
 _MAX_FINISHED_JOBS = 50
 _ACTIVE_STATUSES = ("queued", "running")
@@ -38,7 +43,7 @@ def _cleanup_legacy_sync_artifacts(root: Path) -> None:
 
 
 def import_legacy_sync_jobs(root: Path) -> int:
-    """One-time import of legacy kb/sources/sync-jobs.json into .kb-cli/jobs.sqlite."""
+    """One-time import of legacy kb/sources/sync-jobs.json into jobs database."""
     legacy_file = _legacy_jobs_path(root)
     if not legacy_file.is_file():
         _cleanup_legacy_sync_artifacts(root)
@@ -54,73 +59,63 @@ def import_legacy_sync_jobs(root: Path) -> int:
         return 0
 
     now = utc_now_iso()
-    imported = 0
-    conn = open_jobs_db(root)
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        for item in raw:
-            if not isinstance(item, dict) or not item.get("job_id"):
-                continue
-            job_id = str(item["job_id"])
-            status = str(item.get("status") or "failed")
-            progress = int(item.get("progress") or 0)
-            stage = str(item.get("current_stage") or status)
-            error = item.get("error")
-            finished_at = item.get("finished_at")
-            events = list(item.get("events") or [])
-            if status in _ACTIVE_STATUSES:
-                status = "failed"
-                stage = "failed"
-                progress = 100
-                error = error or "Legacy sync job interrupted before SQLite migration."
-                finished_at = finished_at or now
-                events.append(
-                    {
-                        "seq": len(events) + 1,
-                        "stage": "failed",
-                        "progress": 100,
-                        "message": error,
-                        "created_at": now,
-                    }
-                )
-            result = item.get("result")
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO sync_jobs (
-                    job_id, source_id, full, status, progress, current_stage,
-                    created_at, started_at, finished_at, error, warning,
-                    events_json, result_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    job_id,
-                    str(item.get("source_id") or ""),
-                    1 if item.get("full") else 0,
-                    status,
-                    progress,
-                    stage,
-                    str(item.get("created_at") or now),
-                    item.get("started_at"),
-                    finished_at,
-                    error,
-                    item.get("warning"),
-                    json.dumps(events, ensure_ascii=False),
-                    json.dumps(result, ensure_ascii=False) if result is not None else None,
-                ),
+    rows: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict) or not item.get("job_id"):
+            continue
+        job_id = str(item["job_id"])
+        status = str(item.get("status") or "failed")
+        progress = int(item.get("progress") or 0)
+        stage = str(item.get("current_stage") or status)
+        error = item.get("error")
+        finished_at = item.get("finished_at")
+        events = list(item.get("events") or [])
+        if status in _ACTIVE_STATUSES:
+            status = "failed"
+            stage = "failed"
+            progress = 100
+            error = error or "Legacy sync job interrupted before SQLite migration."
+            finished_at = finished_at or now
+            events.append(
+                {
+                    "seq": len(events) + 1,
+                    "stage": "failed",
+                    "progress": 100,
+                    "message": error,
+                    "created_at": now,
+                }
             )
-            imported += 1
-        conn.execute("COMMIT")
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
+        result = item.get("result")
+        rows.append(
+            {
+                "job_id": job_id,
+                "source_id": str(item.get("source_id") or ""),
+                "full": 1 if item.get("full") else 0,
+                "status": status,
+                "progress": progress,
+                "current_stage": stage,
+                "created_at": str(item.get("created_at") or now),
+                "started_at": item.get("started_at"),
+                "finished_at": finished_at,
+                "error": error,
+                "warning": item.get("warning"),
+                "events_json": json.dumps(events, ensure_ascii=False),
+                "result_json": json.dumps(result, ensure_ascii=False) if result is not None else None,
+            }
+        )
+
+    session = open_jobs_db(root)
+    try:
+        with session.begin():
+            insert_ignore_rows(session, SyncJob, rows, conflict_cols=["job_id"])
     finally:
-        conn.close()
+        session.close()
 
     _cleanup_legacy_sync_artifacts(root)
-    return imported
+    return len(rows)
 
 
-def _open_sync_db(root: Path) -> Any:
+def _open_sync_db(root: Path) -> Session:
     import_legacy_sync_jobs(root)
     return open_jobs_db(root)
 
@@ -149,39 +144,40 @@ def extract_job_counts(job: dict[str, Any]) -> dict[str, int] | None:
     }
 
 
-def _row_to_sync_job(row: Any) -> dict[str, Any]:
-    result = json.loads(row["result_json"]) if row["result_json"] else None
+def _row_to_sync_job(row: SyncJob) -> dict[str, Any]:
+    result = json.loads(row.result_json) if row.result_json else None
     job = {
-        "job_id": row["job_id"],
-        "source_id": row["source_id"],
-        "full": bool(row["full"]),
-        "status": row["status"],
-        "progress": int(row["progress"]),
-        "current_stage": row["current_stage"],
-        "created_at": row["created_at"],
-        "started_at": row["started_at"],
-        "finished_at": row["finished_at"],
-        "error": row["error"],
-        "warning": row["warning"],
-        "events": json.loads(row["events_json"] or "[]"),
+        "job_id": row.job_id,
+        "source_id": row.source_id,
+        "full": bool(row.full),
+        "status": row.status,
+        "progress": int(row.progress),
+        "current_stage": row.current_stage,
+        "created_at": row.created_at,
+        "started_at": row.started_at,
+        "finished_at": row.finished_at,
+        "error": row.error,
+        "warning": row.warning,
+        "events": json.loads(row.events_json or "[]"),
         "result": result,
     }
     job["counts"] = extract_job_counts(job)
     return job
 
 
-def _prune_finished_jobs_in_tx(conn: Any) -> None:
-    rows = conn.execute(
-        """
-        SELECT job_id FROM sync_jobs
-        WHERE status NOT IN ('queued', 'running')
-        ORDER BY created_at DESC
-        LIMIT -1 OFFSET ?
-        """,
-        (_MAX_FINISHED_JOBS,),
-    ).fetchall()
-    for row in rows:
-        conn.execute("DELETE FROM sync_jobs WHERE job_id = ?", (row["job_id"],))
+def _prune_finished_jobs_in_tx(session: Session) -> None:
+    finished_ids = (
+        session.execute(
+            select(SyncJob.job_id)
+            .where(SyncJob.status.not_in(["queued", "running"]))
+            .order_by(SyncJob.created_at.desc())
+        )
+        .scalars()
+        .all()
+    )
+    to_delete = finished_ids[_MAX_FINISHED_JOBS:]
+    for batch in chunked(to_delete):
+        session.execute(delete(SyncJob).where(SyncJob.job_id.in_(batch)))
 
 
 def create_sync_job(root: Path, *, source_id: str, full: bool = False) -> dict[str, Any]:
@@ -196,36 +192,35 @@ def create_sync_job(root: Path, *, source_id: str, full: bool = False) -> dict[s
             "created_at": now,
         }
     ]
-    conn = _open_sync_db(root)
+    session = _open_sync_db(root)
     try:
-        conn.execute("BEGIN IMMEDIATE")
-        conn.execute(
-            """
-            INSERT INTO sync_jobs (
-                job_id, source_id, full, status, progress, current_stage,
-                created_at, events_json
-            ) VALUES (?, ?, ?, 'queued', 0, 'queued', ?, ?)
-            """,
-            (job_id, source_id, 1 if full else 0, now, json.dumps(events, ensure_ascii=False)),
-        )
-        _prune_finished_jobs_in_tx(conn)
-        conn.execute("COMMIT")
-        row = conn.execute("SELECT * FROM sync_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        with session.begin():
+            job = SyncJob(
+                job_id=job_id,
+                source_id=source_id,
+                full=1 if full else 0,
+                status="queued",
+                progress=0,
+                current_stage="queued",
+                created_at=now,
+                events_json=json.dumps(events, ensure_ascii=False),
+            )
+            session.add(job)
+            session.flush()
+            _prune_finished_jobs_in_tx(session)
+        row = session.execute(select(SyncJob).where(SyncJob.job_id == job_id)).scalar_one()
         return _row_to_sync_job(row)
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
     finally:
-        conn.close()
+        session.close()
 
 
 def get_sync_job(root: Path, job_id: str) -> dict[str, Any] | None:
-    conn = _open_sync_db(root)
+    session = _open_sync_db(root)
     try:
-        row = conn.execute("SELECT * FROM sync_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        row = session.execute(select(SyncJob).where(SyncJob.job_id == job_id)).scalar_one_or_none()
         return _row_to_sync_job(row) if row else None
     finally:
-        conn.close()
+        session.close()
 
 
 def list_sync_jobs(
@@ -234,39 +229,44 @@ def list_sync_jobs(
     limit: int = 30,
     offset: int = 0,
 ) -> tuple[list[dict[str, Any]], int]:
-    conn = _open_sync_db(root)
+    session = _open_sync_db(root)
     try:
-        where = "WHERE source_id = ?" if source_id else ""
-        params: list[Any] = [source_id] if source_id else []
-        total = int(conn.execute(f"SELECT COUNT(*) FROM sync_jobs {where}", params).fetchone()[0])
+        count_stmt = select(func.count()).select_from(SyncJob)
+        stmt = select(SyncJob)
+        if source_id:
+            count_stmt = count_stmt.where(SyncJob.source_id == source_id)
+            stmt = stmt.where(SyncJob.source_id == source_id)
+        total = int(session.execute(count_stmt).scalar_one())
+        stmt = stmt.order_by(SyncJob.created_at.desc())
         if limit > 0:
-            rows = conn.execute(
-                f"SELECT * FROM sync_jobs {where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
-                [*params, limit, offset],
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                f"SELECT * FROM sync_jobs {where} ORDER BY created_at DESC LIMIT -1 OFFSET ?",
-                [*params, offset],
-            ).fetchall()
+            stmt = stmt.limit(limit).offset(offset)
+        elif offset > 0:
+            stmt = stmt.offset(offset)
+        rows = session.execute(stmt).scalars().all()
         items = [
             {k: v for k, v in _row_to_sync_job(r).items() if k != "result"}
             for r in rows
         ]
         return items, total
     finally:
-        conn.close()
+        session.close()
 
 
 def list_active_sync_jobs(root: Path) -> list[dict[str, Any]]:
-    conn = _open_sync_db(root)
+    session = _open_sync_db(root)
     try:
-        rows = conn.execute(
-            "SELECT * FROM sync_jobs WHERE status IN ('queued', 'running') ORDER BY created_at ASC"
-        ).fetchall()
+        rows = (
+            session.execute(
+                select(SyncJob)
+                .where(SyncJob.status.in_(["queued", "running"]))
+                .order_by(SyncJob.created_at.asc())
+            )
+            .scalars()
+            .all()
+        )
         return [_row_to_sync_job(r) for r in rows]
     finally:
-        conn.close()
+        session.close()
 
 
 def append_sync_event(
@@ -284,55 +284,39 @@ def append_sync_event(
     finished_at: str | None = None,
 ) -> None:
     now = utc_now_iso()
-    conn = _open_sync_db(root)
+    session = _open_sync_db(root)
     try:
-        conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute("SELECT * FROM sync_jobs WHERE job_id = ?", (job_id,)).fetchone()
-        if row:
-            events = json.loads(row["events_json"] or "[]")
-            events.append(
-                {
-                    "seq": len(events) + 1,
-                    "stage": stage,
-                    "progress": progress,
-                    "message": message,
-                    "created_at": now,
-                }
-            )
-            conn.execute(
-                """
-                UPDATE sync_jobs
-                SET current_stage = ?,
-                    progress = ?,
-                    status = COALESCE(?, status),
-                    started_at = COALESCE(?, started_at),
-                    finished_at = COALESCE(?, finished_at),
-                    error = COALESCE(?, error),
-                    warning = COALESCE(?, warning),
-                    result_json = COALESCE(?, result_json),
-                    events_json = ?
-                WHERE job_id = ?
-                """,
-                (
-                    stage,
-                    progress,
-                    status,
-                    started_at,
-                    finished_at,
-                    error,
-                    warning,
-                    json.dumps(result, ensure_ascii=False) if result is not None else None,
-                    json.dumps(events, ensure_ascii=False),
-                    job_id,
-                ),
-            )
-            _prune_finished_jobs_in_tx(conn)
-        conn.execute("COMMIT")
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
+        with session.begin():
+            row = session.execute(select(SyncJob).where(SyncJob.job_id == job_id)).scalar_one_or_none()
+            if row:
+                events = json.loads(row.events_json or "[]")
+                events.append(
+                    {
+                        "seq": len(events) + 1,
+                        "stage": stage,
+                        "progress": progress,
+                        "message": message,
+                        "created_at": now,
+                    }
+                )
+                row.current_stage = stage
+                row.progress = progress
+                if status is not None:
+                    row.status = status
+                if started_at is not None:
+                    row.started_at = started_at
+                if finished_at is not None:
+                    row.finished_at = finished_at
+                if error is not None:
+                    row.error = error
+                if warning is not None:
+                    row.warning = warning
+                if result is not None:
+                    row.result_json = json.dumps(result, ensure_ascii=False)
+                row.events_json = json.dumps(events, ensure_ascii=False)
+                _prune_finished_jobs_in_tx(session)
     finally:
-        conn.close()
+        session.close()
 
 
 def enqueue_sync_chunks(
@@ -346,42 +330,48 @@ def enqueue_sync_chunks(
 
     Idempotent per `sync_job_id`: calling twice with the same id returns the rows already queued.
     """
-    conn = open_jobs_db(root)
+    session = open_jobs_db(root)
     now = utc_now_iso()
     chunk_ids: list[str] = []
     total = len(chunks)
     try:
-        conn.execute("BEGIN IMMEDIATE")
-        existing = conn.execute(
-            "SELECT chunk_id FROM sync_chunk_jobs WHERE sync_job_id = ? ORDER BY chunk_index ASC",
-            (sync_job_id,),
-        ).fetchall()
-        if existing:
-            conn.execute("COMMIT")
-            return [str(row[0]) for row in existing]
-        cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        conn.execute(
-            "DELETE FROM sync_chunk_jobs WHERE status IN ('succeeded', 'failed') AND finished_at IS NOT NULL AND finished_at < ?",
-            (cutoff,),
-        )
-        for idx, keys in enumerate(chunks, start=1):
-            cid = f"syncchk_{uuid.uuid4().hex[:10]}"
-            chunk_ids.append(cid)
-            conn.execute(
-                """
-                INSERT INTO sync_chunk_jobs (
-                    chunk_id, sync_job_id, source_id, chunk_index, total_chunks,
-                    source_keys_json, status, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?)
-                """,
-                (cid, sync_job_id, source_id, idx, total, json.dumps(keys, ensure_ascii=False), now),
+        with session.begin():
+            existing = (
+                session.execute(
+                    select(SyncChunkJob.chunk_id)
+                    .where(SyncChunkJob.sync_job_id == sync_job_id)
+                    .order_by(SyncChunkJob.chunk_index.asc())
+                )
+                .scalars()
+                .all()
             )
-        conn.execute("COMMIT")
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
+            if existing:
+                return [str(cid) for cid in existing]
+            cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            session.execute(
+                delete(SyncChunkJob).where(
+                    SyncChunkJob.status.in_(["succeeded", "failed"]),
+                    SyncChunkJob.finished_at.is_not(None),
+                    SyncChunkJob.finished_at < cutoff,
+                )
+            )
+            for idx, keys in enumerate(chunks, start=1):
+                cid = f"syncchk_{uuid.uuid4().hex[:10]}"
+                chunk_ids.append(cid)
+                session.add(
+                    SyncChunkJob(
+                        chunk_id=cid,
+                        sync_job_id=sync_job_id,
+                        source_id=source_id,
+                        chunk_index=idx,
+                        total_chunks=total,
+                        source_keys_json=json.dumps(keys, ensure_ascii=False),
+                        status="queued",
+                        created_at=now,
+                    )
+                )
     finally:
-        conn.close()
+        session.close()
     return chunk_ids
 
 
@@ -392,45 +382,60 @@ def claim_next_sync_chunk(
     lease_sec: int = 300,
 ) -> dict[str, Any] | None:
     """Atomically claim the next queued or expired sync chunk job."""
-    conn = open_jobs_db(root)
+    session = open_jobs_db(root)
     now_dt = datetime.now(timezone.utc)
     now = now_dt.isoformat().replace("+00:00", "Z")
     lease_expires = (now_dt + timedelta(seconds=lease_sec)).isoformat().replace("+00:00", "Z")
     lease_token = uuid.uuid4().hex
     try:
-        conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute(
-            """
-            SELECT * FROM sync_chunk_jobs
-            WHERE status = 'queued'
-               OR (status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
-            ORDER BY created_at ASC, chunk_index ASC
-            LIMIT 1
-            """,
-            (now,),
-        ).fetchone()
-        if not row:
-            conn.execute("COMMIT")
-            return None
-        conn.execute(
-            """
-            UPDATE sync_chunk_jobs
-            SET status = 'running', worker_id = ?, lease_token = ?, lease_expires_at = ?,
-                started_at = COALESCE(started_at, ?)
-            WHERE chunk_id = ?
-            """,
-            (worker_id, lease_token, lease_expires, now, row["chunk_id"]),
-        )
-        updated = conn.execute("SELECT * FROM sync_chunk_jobs WHERE chunk_id = ?", (row["chunk_id"],)).fetchone()
-        conn.execute("COMMIT")
-        out = dict(updated)
-        out["source_keys"] = json.loads(out["source_keys_json"])
-        return out
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
+        with session.begin():
+            stmt = (
+                select(SyncChunkJob)
+                .where(
+                    or_(
+                        SyncChunkJob.status == "queued",
+                        (SyncChunkJob.status == "running")
+                        & SyncChunkJob.lease_expires_at.is_not(None)
+                        & (SyncChunkJob.lease_expires_at <= now),
+                    )
+                )
+                .order_by(SyncChunkJob.created_at.asc(), SyncChunkJob.chunk_index.asc())
+                .limit(1)
+            )
+            if session.bind is not None and session.bind.dialect.name != "sqlite":
+                stmt = stmt.with_for_update(skip_locked=True)
+            row = session.execute(stmt).scalar_one_or_none()
+            if not row:
+                return None
+            row.status = "running"
+            row.worker_id = worker_id
+            row.lease_token = lease_token
+            row.lease_expires_at = lease_expires
+            if row.started_at is None:
+                row.started_at = now
+            out = {
+                "chunk_id": row.chunk_id,
+                "sync_job_id": row.sync_job_id,
+                "source_id": row.source_id,
+                "chunk_index": row.chunk_index,
+                "total_chunks": row.total_chunks,
+                "source_keys_json": row.source_keys_json,
+                "status": row.status,
+                "worker_id": row.worker_id,
+                "lease_token": row.lease_token,
+                "lease_expires_at": row.lease_expires_at,
+                "processed_count": row.processed_count,
+                "failed_count": row.failed_count,
+                "result_json": row.result_json,
+                "error_message": row.error_message,
+                "created_at": row.created_at,
+                "started_at": row.started_at,
+                "finished_at": row.finished_at,
+                "source_keys": json.loads(row.source_keys_json),
+            }
+            return out
     finally:
-        conn.close()
+        session.close()
 
 
 def finish_sync_chunk(
@@ -445,45 +450,64 @@ def finish_sync_chunk(
     error_message: str | None = None,
 ) -> None:
     """Mark a sync chunk job succeeded or failed."""
-    conn = open_jobs_db(root)
+    session = open_jobs_db(root)
     now = utc_now_iso()
     try:
-        conn.execute(
-            """
-            UPDATE sync_chunk_jobs
-            SET status = ?, processed_count = ?, failed_count = ?,
-                result_json = ?, error_message = ?, finished_at = ?,
-                lease_token = NULL, lease_expires_at = NULL
-            WHERE chunk_id = ? AND lease_token = ?
-            """,
-            (
-                "succeeded" if ok else "failed",
-                processed_count,
-                failed_count,
-                json.dumps(result or {}, ensure_ascii=False),
-                error_message,
-                now,
-                chunk_id,
-                lease_token,
-            ),
-        )
+        with session.begin():
+            session.execute(
+                update(SyncChunkJob)
+                .where(SyncChunkJob.chunk_id == chunk_id, SyncChunkJob.lease_token == lease_token)
+                .values(
+                    status="succeeded" if ok else "failed",
+                    processed_count=processed_count,
+                    failed_count=failed_count,
+                    result_json=json.dumps(result or {}, ensure_ascii=False),
+                    error_message=error_message,
+                    finished_at=now,
+                    lease_token=None,
+                    lease_expires_at=None,
+                )
+            )
     finally:
-        conn.close()
+        session.close()
 
 
 def get_sync_chunks_status(root: Path, sync_job_id: str) -> list[dict[str, Any]]:
     """Return all sync_chunk_jobs belonging to `sync_job_id`."""
-    conn = open_jobs_db(root)
+    session = open_jobs_db(root)
     try:
-        rows = conn.execute(
-            "SELECT * FROM sync_chunk_jobs WHERE sync_job_id = ? ORDER BY chunk_index ASC",
-            (sync_job_id,),
-        ).fetchall()
+        rows = (
+            session.execute(
+                select(SyncChunkJob)
+                .where(SyncChunkJob.sync_job_id == sync_job_id)
+                .order_by(SyncChunkJob.chunk_index.asc())
+            )
+            .scalars()
+            .all()
+        )
         out = []
         for r in rows:
-            item = dict(r)
-            item["result"] = json.loads(item.get("result_json") or "{}")
+            item = {
+                "chunk_id": r.chunk_id,
+                "sync_job_id": r.sync_job_id,
+                "source_id": r.source_id,
+                "chunk_index": r.chunk_index,
+                "total_chunks": r.total_chunks,
+                "source_keys_json": r.source_keys_json,
+                "status": r.status,
+                "worker_id": r.worker_id,
+                "lease_token": r.lease_token,
+                "lease_expires_at": r.lease_expires_at,
+                "processed_count": r.processed_count,
+                "failed_count": r.failed_count,
+                "result_json": r.result_json,
+                "error_message": r.error_message,
+                "created_at": r.created_at,
+                "started_at": r.started_at,
+                "finished_at": r.finished_at,
+                "result": json.loads(r.result_json or "{}"),
+            }
             out.append(item)
         return out
     finally:
-        conn.close()
+        session.close()
