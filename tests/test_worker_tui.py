@@ -194,7 +194,7 @@ def test_remote_worker_reuses_workspace_for_separate_snapshots(tmp_path: Path, m
         meta_paths[Path(meta["source"]["raw_path"]).name] = path
     primary_meta = meta_paths["alpha.md"]
     reference_id = meta_paths["retry.md"].parent.name
-    client = TestClient(create_app(ws))
+    client = TestClient(create_app(ws, start_builtin_worker=False))
     monkeypatch.setattr(httpx, "Client", lambda **kwargs: client)
     cache = tmp_path / "cache"
     monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
@@ -487,4 +487,17 @@ def test_web_sync_job_dispatches_to_workers_without_lock_deadlock(tmp_path: Path
             conn.close()
     finally:
         sup.stop_all(timeout=5.0)
+
+
+def test_extract_json_from_text_handles_prose_prefixed_raw_json() -> None:
+    from kb_cli.core.extraction.agent_adapter import extract_json_from_text
+
+    text = (
+        "我会按快照清单读取主输入并运行校验脚本，标签格式例如 {\"tag\": \"role:dev\"}。"
+        '{\n  "schema_version": "1.0",\n  "suggested_tags": [],\n  "items": [{"kind": "fact", "title": "T", "content": "C", "evidences": []}]\n}'
+    )
+    cand = extract_json_from_text(text)
+    assert cand is not None
+    assert cand["schema_version"] == "1.0"
+    assert len(cand["items"]) == 1
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import json
 import os
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -16,7 +17,13 @@ from kb_cli.core.envelope import KBError
 from kb_cli.web.config_api import router as config_router
 from kb_cli.web.docs_api import router as docs_router
 from kb_cli.web.extraction_api import router as extraction_router
-from kb_cli.core.extraction.queue import get_latest_worker_heartbeat, get_worker_summary, open_jobs_db
+from kb_cli.core.extraction.queue import (
+    get_latest_worker_heartbeat,
+    get_worker_summary,
+    local_host_slug,
+    open_jobs_db,
+)
+from kb_cli.core.extraction.worker import run_worker
 from kb_cli.web.graph_api import router as graph_router
 from kb_cli.web.pricing_api import router as pricing_router
 from kb_cli.web.sync_jobs import resume_sync_jobs
@@ -52,6 +59,7 @@ def create_app(
     static_dir: Path | None = None,
     *,
     auth_token: str | None = None,
+    start_builtin_worker: bool = True,
 ) -> FastAPI:
     """Create FastAPI app bound to a kb-cli workspace root.
 
@@ -65,8 +73,42 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        resume_sync_jobs(root)
-        yield
+        stop_event: threading.Event | None = None
+        worker_thread: threading.Thread | None = None
+        if start_builtin_worker:
+            host_slug = local_host_slug()
+            stop_event = threading.Event()
+            ready_event = threading.Event()
+
+            def _run_builtin_worker() -> None:
+                try:
+                    run_worker(
+                        root,
+                        worker_id=f"worker-web-{host_slug}",
+                        group_id=f"web-{host_slug}",
+                        group_type="web",
+                        poll_interval=0.5,
+                        stop_event=stop_event,
+                        ready_event=ready_event,
+                    )
+                except Exception:
+                    ready_event.set()
+
+            worker_thread = threading.Thread(
+                target=_run_builtin_worker,
+                name="kb-web-builtin-worker",
+                daemon=True,
+            )
+            worker_thread.start()
+            ready_event.wait(timeout=2.0)
+        try:
+            resume_sync_jobs(root)
+            yield
+        finally:
+            if stop_event is not None:
+                stop_event.set()
+            if worker_thread is not None:
+                worker_thread.join(timeout=5.0)
 
     app = FastAPI(title="kb-cli Web", version="0.1.0", docs_url="/api/docs-openapi", redoc_url=None, lifespan=lifespan)
     app.state.workspace_root = root

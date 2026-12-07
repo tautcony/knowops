@@ -249,17 +249,17 @@ const columns = [
   {
     title: '最近同步',
     key: 'last_sync_at',
-    width: 185,
+    width: 228,
     render: (row: any) =>
       h(
         'div',
         {
           title: row.last_error || undefined,
-          style: 'display: flex; align-items: center; gap: 6px; white-space: nowrap; font-size: 12px',
+          style: 'display: flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; font-size: 12px',
         },
         [
-          h('span', null, row.last_sync_at || '尚未同步'),
-          row.last_error ? h(NTag, { type: 'error', size: 'tiny' }, { default: () => '有错误' }) : null,
+          h('span', { style: 'white-space: nowrap' }, row.last_sync_at || '尚未同步'),
+          row.last_error ? h(NTag, { type: 'error', size: 'tiny', style: 'flex-shrink: 0' }, { default: () => '有错误' }) : null,
         ],
       ),
   },

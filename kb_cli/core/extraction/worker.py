@@ -548,15 +548,31 @@ def process_one_sync_chunk(
             result=res,
         )
         return {"job_id": chunk_id, "status": "succeeded", "processed_count": p_cnt, "failed_count": f_cnt}
-    except Exception as exc:
+    except KBError as exc:
         finish_sync_chunk(
             root,
             chunk_id=chunk_id,
             lease_token=lease_token,
             ok=False,
-            error_message=str(exc),
+            error_message=exc.message,
+            result={
+                "error_code": exc.code,
+                "error_message": exc.message,
+                "error_exit_code": exc.exit_code,
+                "error_details": exc.details,
+            },
         )
-        return {"job_id": chunk_id, "status": "failed", "error_code": "SYNC_CHUNK_ERROR", "error": str(exc)}
+        return {"job_id": chunk_id, "status": "failed", "error_code": exc.code, "error": exc.message}
+    except Exception as exc:
+        err_msg = str(exc) or type(exc).__name__
+        finish_sync_chunk(
+            root,
+            chunk_id=chunk_id,
+            lease_token=lease_token,
+            ok=False,
+            error_message=err_msg,
+        )
+        return {"job_id": chunk_id, "status": "failed", "error_code": "SYNC_CHUNK_ERROR", "error": err_msg}
     finally:
         stop_beat.set()
 
@@ -566,6 +582,7 @@ def run_worker(
     *,
     worker_id: str | None = None,
     group_id: str | None = None,
+    group_type: str | None = None,
     once: bool = False,
     max_jobs: int | None = None,
     poll_interval: float = 1.0,
@@ -573,6 +590,8 @@ def run_worker(
     pi_bin: str | None = None,
     log_fn: Callable[[str], None] | None = None,
     heartbeat_interval_sec: float | None = None,
+    stop_event: threading.Event | None = None,
+    ready_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Run extraction worker loop (or single pass when once=True)."""
     host_slug = local_host_slug()
@@ -584,11 +603,12 @@ def run_worker(
     processed: list[dict[str, Any]] = []
     succeeded_count = 0
     failed_count = 0
+    resolved_group_type = group_type or ("tui" if group_id else "standalone")
 
     def _meta() -> dict[str, Any]:
         return {
             "group_id": group_id or f"standalone-{host_slug}",
-            "group_type": "tui" if group_id else "standalone",
+            "group_type": resolved_group_type,
             "host": host_slug,
             "ip": "127.0.0.1",
             "pid": os.getpid(),
@@ -599,6 +619,8 @@ def run_worker(
         }
 
     upsert_worker_heartbeat(root, wid, status="idle", meta=_meta())
+    if ready_event is not None:
+        ready_event.set()
     last_heartbeat_at = time.monotonic()
     # Keep the worker visible to cluster/dispatch logic (45s staleness window) even while
     # it is blocked polling an empty queue or crunching a long sync chunk.
@@ -616,10 +638,17 @@ def run_worker(
     def _idle_wait(seconds: float) -> None:
         deadline = time.monotonic() + max(0.0, seconds)
         while True:
+            if stop_event is not None and stop_event.is_set():
+                return
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return
-            time.sleep(min(remaining, heartbeat_interval))
+            wait_sec = min(remaining, heartbeat_interval)
+            if stop_event is not None:
+                if stop_event.wait(wait_sec):
+                    return
+            else:
+                time.sleep(wait_sec)
             _heartbeat_if_due()
 
     if log_fn is not None:
@@ -633,7 +662,7 @@ def run_worker(
         signal.signal(signal.SIGTERM, _on_sigterm)
 
     try:
-        while True:
+        while stop_event is None or not stop_event.is_set():
             sync_res = process_one_sync_chunk(root, worker_id=wid, lease_sec=lease_sec, log_fn=log_fn)
             if sync_res is not None:
                 processed.append(sync_res)
@@ -648,6 +677,10 @@ def run_worker(
                     break
                 if once:
                     break
+                continue
+
+            if stop_event is not None and stop_event.is_set():
+                break
 
             res = process_one_job(root, worker_id=wid, lease_sec=lease_sec, pi_bin=pi_bin, log_fn=log_fn)
             if res is not None:

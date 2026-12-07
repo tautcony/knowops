@@ -1787,7 +1787,7 @@ def test_remote_worker_streams_turn_events_and_normalized_usage(tmp_path: Path, 
     from kb_cli.core.extraction.worker import run_remote_worker
 
     ws, doc_id = _setup_workspace(tmp_path)
-    app = create_app(ws)
+    app = create_app(ws, start_builtin_worker=False)
     client = TestClient(app)
     rev = client.get(f"/api/docs/{doc_id}").json()["meta"]["governance"]["revision"]
 
@@ -1947,3 +1947,84 @@ def test_machine_body_hash_all_seven_scenarios_and_relation_preservation(tmp_pat
     assert "Upstream v5." in doc8["content"]
     assert doc8["meta"]["governance"]["machine_body_hash"] == compute_body_hash(doc8["content"])
     assert any(r["target_doc_id"] == other_id for r in doc8["meta"]["relations"])
+
+
+def test_web_builtin_worker_handles_sync_chunks_and_shuts_down(tmp_path: Path) -> None:
+    from time import monotonic, sleep
+
+    from sqlalchemy import select
+    from kb_cli.core.models.jobs import SyncChunkJob
+
+    ws, _ = _setup_workspace(tmp_path)
+    raw = tmp_path / "local_docs"
+    (raw / "via_worker.md").write_text("# Worker Sync\n\nbuiltin_worker_token\n", encoding="utf-8")
+
+    with TestClient(create_app(ws)) as client:
+        health = client.get("/api/health").json()
+        assert health["worker_summary"]["total"] >= 1
+        workers = health["worker_summary"]["workers"]
+        builtin = next((w for w in workers if str(w["worker_id"]).startswith("worker-web-")), None)
+        assert builtin is not None
+        assert builtin["status"] in ("idle", "active")
+
+        enqueue_res = client.post("/api/sources/local-prod/sync/jobs")
+        assert enqueue_res.status_code == 202
+        job_id = enqueue_res.json()["job"]["job_id"]
+
+        deadline = monotonic() + 10.0
+        while True:
+            detail = client.get(f"/api/sources/sync/jobs/{job_id}").json()["job"]
+            if detail["status"] not in ("queued", "running"):
+                break
+            assert monotonic() < deadline
+            sleep(0.05)
+
+        assert detail["status"] == "succeeded"
+        assert any("Worker" in ev["message"] for ev in detail["events"])
+        assert client.get("/api/search", params={"q": "builtin_worker_token"}).json()["hits"]
+
+        conn = open_jobs_db(ws)
+        try:
+            chunks = conn.execute(select(SyncChunkJob)).scalars().all()
+        finally:
+            conn.close()
+        assert len(chunks) >= 1
+        assert all(c.status == "succeeded" for c in chunks)
+        assert any(str(c.worker_id).startswith("worker-web-") for c in chunks)
+
+    health_after = TestClient(create_app(ws, start_builtin_worker=False)).get("/api/health").json()
+    assert health_after["worker_summary"]["total"] == 0
+
+
+def test_web_builtin_worker_preserves_kb_error_on_sync_chunk_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from time import monotonic, sleep
+    import kb_cli.core.pipeline.runner as runner_mod
+    from kb_cli.core.envelope import KBError
+
+    ws, _ = _setup_workspace(tmp_path)
+    raw = tmp_path / "local_docs"
+    (raw / "fail_chunk.md").write_text("# Fail Chunk\n\nboom\n", encoding="utf-8")
+
+    def _fail_batch(*args, **kwargs):
+        raise KBError(code="VALIDATION_FAILED", message="Validation failed with 3 violation(s).", exit_code=2)
+
+    monkeypatch.setattr(runner_mod, "process_sync_chunk", _fail_batch)
+
+    with TestClient(create_app(ws)) as client:
+        enqueue_res = client.post("/api/sources/local-prod/sync/jobs")
+        assert enqueue_res.status_code == 202
+        job_id = enqueue_res.json()["job"]["job_id"]
+
+        deadline = monotonic() + 10.0
+        while True:
+            detail = client.get(f"/api/sources/sync/jobs/{job_id}").json()["job"]
+            if detail["status"] not in ("queued", "running"):
+                break
+            assert monotonic() < deadline
+            sleep(0.05)
+
+        assert detail["status"] == "failed"
+        assert "Validation failed with 3 violation(s)." in (detail["error"] or "")
+        assert (detail.get("result") or {}).get("error_code") == "VALIDATION_FAILED"

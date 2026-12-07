@@ -504,7 +504,7 @@ def cmd_index(
     def _exec() -> tuple[dict[str, Any], str]:
         ws = require_workspace(root)
         with workspace_lock(ws, exclusive=True):
-            rep = run_index(ws, doc_id=doc_id, rebuild=rebuild)
+            rep = run_index(ws, doc_id=doc_id, rebuild=rebuild, on_progress=(None if json_mode else typer.echo))
         # Index-time warnings belong in the envelope rather than the report payload.
         warnings.extend(rep.pop("warnings", []))
         return rep, f"Indexed {rep['indexed_docs']} doc(s), gen={rep['generation_id']}, symbols={rep['code_symbols']}, edges={rep['code_edges']}"

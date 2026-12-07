@@ -493,3 +493,29 @@ def test_extraction_snapshot_injects_tag_taxonomy(tmp_path: Path) -> None:
     payload = json.loads(snapshot.read_text(encoding="utf-8"))
     assert "role" in payload["tag_taxonomy"]
     assert payload["tag_aliases"]["运维"] == "role:ops"
+
+
+def test_legacy_tag_type_cleaned_by_index_rebuild_and_pipeline(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    doc_ids = _pipeline(ws, {"spec.md": ("# Spec\n\nInitial content.\n", "product_doc/tech_design")})
+    meta_path = next((ws / "kb" / "docs").glob(f"*/*/{doc_ids[0]}/doc.meta.json"))
+    legacy_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    legacy_meta["tag_type"] = "doc"
+    meta_path.write_text(json.dumps(legacy_meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # index --rebuild must strip legacy tag_type so validate passes afterwards
+    _run(ws, "index", "--rebuild")
+    rebuilt_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert "tag_type" not in rebuilt_meta
+    val_rep = _run(ws, "validate")
+    assert val_rep["passed"] is True
+
+    # Pipeline meta must also strip legacy tag_type from untouched docs before validating
+    legacy_meta["tag_type"] = "doc"
+    meta_path.write_text(json.dumps(legacy_meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    second = ws / "sources" / "second.md"
+    second.write_text("# Second\n\nSecond doc.\n", encoding="utf-8")
+    _ingest(ws, second, "product_doc/tech_design")
+    _run(ws, "normalize", "--all")
+    _run(ws, "meta", "--all")
+    assert "tag_type" not in json.loads(meta_path.read_text(encoding="utf-8"))

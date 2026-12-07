@@ -23,6 +23,9 @@ class KBError(Exception):
     exit_code: int = EXIT_ERROR
     details: dict[str, Any] = field(default_factory=dict)
 
+    def __str__(self) -> str:
+        return self.message
+
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "code": self.code,

@@ -34,7 +34,7 @@ _ENV_ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
 
 
 def extract_json_from_text(text: str) -> dict[str, Any] | None:
-    """Extract candidate JSON object from raw text or ```json ... ``` fenced block."""
+    """Extract candidate JSON object from raw text, fenced block, or prose-prefixed JSON."""
     stripped = text.strip()
     if stripped.startswith("{") and stripped.endswith("}"):
         try:
@@ -50,7 +50,21 @@ def extract_json_from_text(text: str) -> dict[str, Any] | None:
                 return obj
         except Exception:
             continue
-    return None
+    decoder = json.JSONDecoder()
+    pos = 0
+    found: dict[str, Any] | None = None
+    while True:
+        idx = text.find("{", pos)
+        if idx < 0:
+            break
+        try:
+            obj, end = decoder.raw_decode(text, idx)
+            if isinstance(obj, dict) and "items" in obj:
+                found = obj
+            pos = max(end, idx + 1)
+        except Exception:
+            pos = idx + 1
+    return found
 
 
 def extract_text_from_content(content: Any) -> str:

@@ -205,9 +205,22 @@ def run_pipeline(
                 if len(done_rows) >= total_chunks:
                     failed_chunks = [r for r in done_rows if r["status"] == "failed"]
                     if failed_chunks:
-                        message = failed_chunks[0].get("error_message") or "Sync chunk failed on worker."
+                        first_err = failed_chunks[0]
+                        err_res = first_err.get("result") or {}
+                        err_code = str(err_res.get("error_code") or "SYNC_CHUNK_FAILED")
+                        message = str(
+                            first_err.get("error_message")
+                            or err_res.get("error_message")
+                            or "Sync chunk failed on worker."
+                        )
+                        err_details = {**result, **(err_res.get("error_details") or {})}
                         _record_sync_error(root, source_id, message)
-                        raise KBError(code="SYNC_CHUNK_FAILED", message=message, details=result)
+                        raise KBError(
+                            code=err_code,
+                            message=message,
+                            exit_code=int(err_res.get("error_exit_code") or 1),
+                            details=err_details,
+                        )
                     chunk_results = [r["result"] for r in done_rows]
                     break
 

@@ -7,13 +7,14 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from dataclasses import asdict
 from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from kb_cli.core.config import load_taxonomy, resolve_index_db_url
+from kb_cli.core.pipeline.meta import strip_deprecated_meta_fields
 from kb_cli.core.db import (
     chunked,
     index_db_file,
@@ -567,8 +568,13 @@ def run_index(
     *,
     doc_id: str | None = None,
     rebuild: bool = False,
+    on_progress: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Refresh or rebuild kb/index/index.sqlite and export matching catalog.json."""
+    def _progress(msg: str) -> None:
+        if on_progress is not None:
+            on_progress(msg)
+
     db_path = index_db_path(root)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     docs_root = root / "kb" / "docs"
@@ -576,6 +582,8 @@ def run_index(
     # Callers own the exclusive workspace lock. Migrate before opening the
     # projection transaction so its reader sees only the selected canonical map.
     migrate_legacy_edge_reviews(root)
+    if rebuild:
+        strip_deprecated_meta_fields(root)
 
     if doc_id:
         ddir = find_doc_dir(root, doc_id)
@@ -599,6 +607,8 @@ def run_index(
         ast_tags_by_doc: dict[str, list[str]] = {}
 
         if rebuild:
+            total_docs = len(doc_dirs)
+            _progress(f"Rebuilding index for {total_docs} document(s)...")
             upsert_rows(
                 session,
                 IndexMeta,
@@ -615,13 +625,16 @@ def run_index(
 
             all_syms: list[dict[str, Any]] = []
             all_edges: list[dict[str, Any]] = []
-            for ddir in doc_dirs:
+            for idx, ddir in enumerate(doc_dirs, start=1):
                 meta = json.loads((ddir / "doc.meta.json").read_text(encoding="utf-8"))
                 if meta.get("category") == "code" and (meta.get("governance") or {}).get("status") != "deprecated":
                     syms, edgs, _ = _extract_code_from_doc_or_staging(root, ddir)
                     all_syms.extend(syms)
                     all_edges.extend(edgs)
+                if idx % 25 == 0 or idx == total_docs:
+                    _progress(f"Extracting code symbols: {idx}/{total_docs} doc(s)")
 
+            _progress(f"Building CodeGraph edges and symbol tags ({len(all_syms)} symbol(s), {len(all_edges)} edge(s))...")
             _insert_symbols_in_tx(session, all_syms)
             by_qname, by_name = _build_symbol_lookup(session)
             _insert_edges_in_tx(session, all_edges, by_qname, by_name)
@@ -637,9 +650,12 @@ def run_index(
                     ast_tags=ast_tags_by_doc.get(ddir.name),
                 )
                 indexed_docs_count += 1
+                if indexed_docs_count % 25 == 0 or indexed_docs_count == total_docs:
+                    _progress(f"Indexing documents: {indexed_docs_count}/{total_docs} doc(s)")
 
             # Second pass: reference freshness is judged only after every committed
             # fingerprint is known, so traversal order cannot change the exported state.
+            _progress("Projecting knowledge graph and exporting catalog...")
             _refresh_reference_dependents(session, root, {ddir.name for ddir in doc_dirs})
         else:
             existing_versions = {

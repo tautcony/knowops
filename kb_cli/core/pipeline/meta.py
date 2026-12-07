@@ -205,6 +205,44 @@ def _build_meta_dict(
     return meta
 
 
+def strip_deprecated_meta_fields(root: Path) -> int:
+    """Migrate deprecated legacy fields (``tag_type``, ``llm_tag_details``, bare ``llm_tags``) in doc metadata."""
+    docs_root = root / "kb" / "docs"
+    if not docs_root.is_dir():
+        return 0
+    taxonomy: dict[str, Any] | None = None
+    cleaned = 0
+    for meta_path in docs_root.glob("*/*/*/doc.meta*.json"):
+        try:
+            raw = meta_path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        if '"tag_type"' not in raw and '"llm_tag_details"' not in raw and '"llm_tags"' not in raw:
+            continue
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(data, dict):
+            continue
+        changed = False
+        if "tag_type" in data:
+            data.pop("tag_type", None)
+            changed = True
+        raw_llm = data.get("llm_tags")
+        has_bare_llm = isinstance(raw_llm, list) and any(not isinstance(item, dict) for item in raw_llm)
+        if "llm_tag_details" in data or has_bare_llm:
+            if taxonomy is None:
+                taxonomy = load_taxonomy(root)
+            data["llm_tags"] = normalize_llm_tags(data, taxonomy)
+            data.pop("llm_tag_details", None)
+            changed = True
+        if changed:
+            atomic_write_text(meta_path, json.dumps(data, ensure_ascii=False, indent=2))
+            cleaned += 1
+    return cleaned
+
+
 def apply_meta_items(
     root: Path,
     *,
@@ -304,6 +342,7 @@ def apply_meta_items(
         prepared.append((sdir, ddir, new_meta, md_text, locked_meta))
 
     if validate:
+        strip_deprecated_meta_fields(root)
         result["validation"] = validate_docs(
             root,
             doc_id=doc_id,
@@ -317,6 +356,7 @@ def apply_meta_items(
         meta_path = ddir / "doc.meta.json"
         md_path = ddir / "doc.md"
         if locked_meta is not None:
+            locked_meta.pop("tag_type", None)
             atomic_write_text(ddir / "doc.md.proposed", md_text)
             atomic_write_text(ddir / "doc.meta.proposed.json", json.dumps(new_meta, ensure_ascii=False, indent=2))
             locked_meta["governance"]["revision"] = new_meta["governance"]["revision"]
