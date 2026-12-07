@@ -121,23 +121,24 @@ def _prepare_doc_payload(
     list[dict[str, Any]],
     list[dict[str, int | str]],
 ]:
-    if meta is None:
-        meta = json.loads((ddir / "doc.meta.json").read_text(encoding="utf-8"))
-    did = meta["doc_id"]
+    resolved_meta: dict[str, Any] = (
+        json.loads((ddir / "doc.meta.json").read_text(encoding="utf-8")) if meta is None else meta
+    )
+    did = resolved_meta["doc_id"]
     rel_doc_path = ddir.relative_to(ddir.parents[4]).as_posix()
 
-    effective = effective_tags(meta, taxonomy, ast_tags=ast_tags)
+    effective = effective_tags(resolved_meta, taxonomy, ast_tags=ast_tags)
     merged_tags = [item["tag"] for item in effective]
-    curated = meta.get("curated") or {}
-    entities = list(meta.get("entities") or [])
-    gov = meta.get("governance") or {}
-    src = meta.get("source") or {}
+    curated = resolved_meta.get("curated") or {}
+    entities = list(resolved_meta.get("entities") or [])
+    gov = resolved_meta.get("governance") or {}
+    src = resolved_meta.get("source") or {}
     md_path = ddir / "doc.md"
     md_text = md_path.read_text(encoding="utf-8") if md_path.is_file() else None
     base_fingerprint = (
         compute_base_fingerprint(
-            category=str(meta.get("category") or ""),
-            scenario=str(meta.get("scenario") or ""),
+            category=str(resolved_meta.get("category") or ""),
+            scenario=str(resolved_meta.get("scenario") or ""),
             source_content_hash=str(src.get("content_hash") or ""),
             base_md=md_text,
         )
@@ -151,10 +152,10 @@ def _prepare_doc_payload(
     meta_row = {
         "doc_id": did,
         "path": rel_doc_path,
-        "title": meta["title"],
-        "category": meta["category"],
-        "scenario": meta["scenario"],
-        "summary": meta["summary"],
+        "title": resolved_meta["title"],
+        "category": resolved_meta["category"],
+        "scenario": resolved_meta["scenario"],
+        "summary": resolved_meta["summary"],
         "tags_json": json.dumps(merged_tags, ensure_ascii=False),
         "entities_json": json.dumps(entities, ensure_ascii=False),
         "owner": gov.get("owner"),
@@ -173,7 +174,7 @@ def _prepare_doc_payload(
         "updated_at": src.get("ingested_at") or utc_now_iso(),
     }
     ref_rows = []
-    for reference in ((meta.get("extraction") or {}).get("last_applied") or {}).get("references") or []:
+    for reference in ((resolved_meta.get("extraction") or {}).get("last_applied") or {}).get("references") or []:
         if not isinstance(reference, dict):
             continue
         ref_doc_id = str(reference.get("doc_id") or "")
@@ -206,7 +207,7 @@ def _prepare_doc_payload(
         }
         for ent in entities
     ]
-    return ddir, meta, md_text, meta_row, ref_rows, tag_rows, entity_rows, link_locs
+    return ddir, resolved_meta, md_text, meta_row, ref_rows, tag_rows, entity_rows, link_locs
 
 
 def _upsert_docs_batch_in_tx(
