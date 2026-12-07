@@ -23,7 +23,7 @@
 # 依赖与测试
 uv sync --extra dev
 uv run pytest -q
-uv run pytest tests/test_phase4_web_ui.py -q      # 只跑 Web/队列相关
+uv run pytest tests/test_web_*.py -q             # 只跑 Web 相关
 uv run pytest -q -k "codegraph"                  # 按名称过滤
 
 # CLI
@@ -105,7 +105,7 @@ uv build
 2. 在 `cli.py` 定义 Typer 命令，调用 `_run_command(command_name=..., json_mode=..., fn=...)`。
 3. 同步更新 `doc/04_kb-cli命令行与Web管理端设计.md` 的命令树，以及 `skills/governance/` 和
    `kb_cli/resources/skills/` 中引用该命令的示例。
-4. 补测试：优先 `tests/test_phase1.py` / `test_phase2.py` / `test_init_and_sources.py` 的风格，
+4. 补测试：优先 `tests/test_sync_and_governance.py` / `test_extraction_pipeline.py` / `test_init_and_sources.py` 的风格，
    用 `typer.testing.CliRunner` 断言 `--json` 信封。
 
 ### 5.2 新增解析器
@@ -134,7 +134,7 @@ uv build
 - 写操作：进 `workspace_lock(ws, exclusive=True)`，返回 `config_revision` / `revision` 供前端做乐观锁。
 - 前端：`web/src/api/client.ts` 加请求 → `views/*.vue` 建页面 → `router/index.ts` 注册并补 `pageTitles`。
   Markdown 渲染必须过 `DOMPurify`，Mermaid 保持 `securityLevel: 'strict'`。
-- 验证：`npm --prefix web run build`（含 `vue-tsc` 类型检查）+ `test_phase4_web_ui.py`。
+- 验证：`npm --prefix web run build`（含 `vue-tsc` 类型检查）+ `tests/test_web_*.py`。
 
 ### 5.5 技能与 AGENTS 区块
 
@@ -163,7 +163,7 @@ uv build
 
 ## 7. 测试策略
 
-- 全部测试在 `tests/`，当前 `pytest --collect-only` 共 218 个用例（含参数化），覆盖：M0 端到端（`test_e2e_m0.py`）、初始化与数据源、
+- 全部测试在 `tests/`，覆盖：端到端主链路（`test_e2e_pipeline.py`）、初始化与数据源、
   同步与治理、校验/索引/CodeGraph、富文档解析、Web UI 与提炼队列、技能结构校验、排障评测。
 - 大多数用例是**端到端**的：用 `tmp_path` 建临时工作区、造本地 git 仓库、跑真实 SQLite 与文件系统。
   新增测试请沿用这个模式，**不要把仓库根目录的 `kb/` 当测试夹具**。

@@ -14,7 +14,6 @@ from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
 from kb_cli.cli import app
-from kb_cli.core.db import open_index_db
 from kb_cli.core.doc_utils import sha256_file
 from kb_cli.web.app import create_app
 
@@ -100,7 +99,7 @@ def test_mcp_tools_match_cli_over_stdio(workspace: Path) -> None:
     doc_id = hit["doc_id"]
     revision = hit["revision"]
     code_doc = _cli(workspace, "browse", "--category", "code")["data"]["docs"][0]["doc_id"]
-    with TestClient(create_app(workspace)) as http:
+    with TestClient(create_app(workspace, start_builtin_worker=False)) as http:
         added = http.post("/api/knowledge/edges", json={
             "source_doc_id": doc_id,
             "target_doc_id": code_doc,
@@ -191,7 +190,7 @@ def test_mcp_graph_reports_pending_legacy_projection(workspace: Path) -> None:
         conn.execute("DELETE FROM index_meta WHERE key='graph_projection_state'")
 
     # Document detail performs the supported exclusive schema migration, leaving the projection pending.
-    with TestClient(create_app(workspace)) as http:
+    with TestClient(create_app(workspace, start_builtin_worker=False)) as http:
         assert http.get(f"/api/docs/{doc_id}").status_code == 200
     params = StdioServerParameters(command=sys.executable, args=["-m", "kb_cli.cli", "--root", str(workspace), "mcp"])
 

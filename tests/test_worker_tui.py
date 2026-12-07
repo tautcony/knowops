@@ -271,13 +271,13 @@ def test_idle_worker_renews_heartbeat_between_polls(tmp_path: Path, monkeypatch)
     started = time.monotonic()
 
     def fake_sleep(_sec: float) -> None:
-        if time.monotonic() - started > 1.6:
+        if time.monotonic() - started > 0.25:
             raise KeyboardInterrupt
-        real_sleep(0.02)
+        real_sleep(0.01)
 
     monkeypatch.setattr(worker_mod.time, "sleep", fake_sleep)
 
-    worker_mod.run_worker(ws, worker_id="worker-hb", poll_interval=0.4, heartbeat_interval_sec=0.4)
+    worker_mod.run_worker(ws, worker_id="worker-hb", poll_interval=0.05, heartbeat_interval_sec=0.05)
 
     assert beats.count("idle") >= 3, beats
 

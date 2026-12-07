@@ -1,22 +1,26 @@
-"""Comprehensive tests for Phase 2: rich parsers, multi-unit splitting, extraction queue, Pi adapter, validator, and lifecycle."""
+"""Tests for extraction profiles, queue lifecycle, Pi/ACP adapters, candidate validation, and merge."""
 
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 import stat
 import threading
-import zlib
 from pathlib import Path
 
-import docx
-import openpyxl
 import pytest
 import yaml
 from typer.testing import CliRunner
 
+from fastapi.testclient import TestClient
+
 from kb_cli.cli import app
+from kb_cli.core.config import init_workspace
+from kb_cli.core.doc_utils import utc_now_iso
+from kb_cli.core.extraction.queue import append_job_event, extraction_job_dir, open_jobs_db
+from kb_cli.core.pipeline.runner import run_pipeline
+from kb_cli.core.pipeline.sources import add_source
+from kb_cli.web.app import create_app
 from kb_cli.core.extraction.agent_adapter import AgentExecutionError, run_pi_cli_agent
 from kb_cli.core.extraction.profiles import resolve_profile
 from kb_cli.core.extraction.queue import (
@@ -26,24 +30,9 @@ from kb_cli.core.extraction.queue import (
     renew_lease,
     submit_job,
 )
-from kb_cli.core.extraction.state import (
-    compute_llm_processing_state,
-)
+from kb_cli.core.extraction.state import compute_llm_processing_state
 from kb_cli.core.extraction.validator import validate_candidate
 from kb_cli.core.extraction.worker import run_worker
-from kb_cli.parsers.base import BaseParser
-from kb_cli.parsers.ops.config_kv import ConfigKvParser
-from kb_cli.parsers.docs.api import DocApiParser
-from kb_cli.parsers.docs.diagram import DocDiagramParser
-from kb_cli.parsers.docs.office import DocOfficeParser
-from kb_cli.parsers.docs.table import DocTableParser
-from kb_cli.parsers.ops.log_pattern import LogPatternParser
-from kb_cli.parsers.models import ParserContext
-from kb_cli.parsers.ops.release_artifact import ReleaseArtifactParser
-from kb_cli.parsers.ops.release_log import ReleaseLogParser
-from kb_cli.parsers.ops.release_scan import ReleaseScanParser
-from kb_cli.parsers.ops.test_excel import TestExcelParser
-from kb_cli.parsers.ops.test_issue import TestIssueParser
 
 runner = CliRunner()
 
@@ -53,41 +42,6 @@ def _invoke_json(ws: Path, args: list[str], expect_exit: int = 0) -> dict:
     assert res.exit_code == expect_exit, f"cmd={args} exit={res.exit_code} out={res.output}"
     return json.loads(res.output)
 
-
-def _make_minimal_pdf(text: str) -> bytes:
-    """Build a minimal valid single-page PDF containing extractable ASCII text."""
-    safe = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
-    stream = f"BT /F1 12 Tf 72 720 Td ({safe}) Tj ET".encode("latin-1")
-    objs = [
-        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
-        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
-        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n",
-        f"4 0 obj\n<< /Length {len(stream)} >>\nstream\n".encode("latin-1") + stream + b"\nendstream\nendobj\n",
-        b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
-    ]
-    out = bytearray(b"%PDF-1.4\n")
-    offsets = []
-    for o in objs:
-        offsets.append(len(out))
-        out.extend(o)
-    xref_pos = len(out)
-    out.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("latin-1"))
-    for off in offsets:
-        out.extend(f"{off:010d} 00000 n \n".encode("latin-1"))
-    out.extend(f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("latin-1"))
-    return bytes(out)
-
-
-def _make_minimal_png(width: int = 2, height: int = 2) -> bytes:
-    import struct
-
-    def chunk(tag: bytes, data: bytes) -> bytes:
-        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-
-    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-    raw_scanlines = b"".join(b"\x00" + b"\xff\x00\x00" * width for _ in range(height))
-    idat = zlib.compress(raw_scanlines)
-    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
 
 
 def _write_mock_pi_script(path: Path, mode: str = "success") -> Path:
@@ -154,6 +108,7 @@ print(json.dumps({"type": "result", "candidate": {"schema_version": "1.0", "item
     return path
 
 
+
 def _setup_workspace_with_profile(ws: Path, *, bind_scenario: str | None = None) -> None:
     _invoke_json(ws, ["init"])
     cfg = yaml.safe_load((ws / "kb-cli.yaml").read_text(encoding="utf-8"))
@@ -184,265 +139,6 @@ def _setup_workspace_with_profile(ws: Path, *, bind_scenario: str | None = None)
         tax["categories"]["product_doc"]["scenarios"][bind_scenario]["extraction_profile"] = "project-knowledge"
         (ws / "rules" / "taxonomy.yaml").write_text(yaml.safe_dump(tax, allow_unicode=True), encoding="utf-8")
 
-
-# ---------------------------------------------------------------------------
-# Task 1.1 & 1.2: BaseParser multi-unit splitting, doc_office, doc_table
-# ---------------------------------------------------------------------------
-
-
-def test_task_1_1_and_1_2_multisheet_incremental_split_and_soft_delete(tmp_path: Path) -> None:
-    ws = tmp_path / "ws"
-    _invoke_json(ws, ["init"])
-    docs_dir = ws / "kb" / "sources" / "files" / "dict"
-    docs_dir.mkdir(parents=True)
-
-    xlsx_path = docs_dir / "core_dict.xlsx"
-    wb = openpyxl.Workbook()
-    ws1 = wb.active
-    ws1.title = "Sheet1"
-    ws1.append(["Field", "Type", "Desc"])
-    ws1.append(["user_id", "VARCHAR(32)", "User ID"])
-    ws2 = wb.create_sheet("Sheet2")
-    ws2.append(["Field", "Type", "Desc"])
-    ws2.append(["order_id", "VARCHAR(64)", "Order ID"])
-    ws3 = wb.create_sheet("Sheet3")
-    ws3.append(["Field", "Type", "Desc"])
-    ws3.append(["legacy_col", "INT", "Deprecated column"])
-    wb.save(xlsx_path)
-
-    reg = {
-        "version": "1.1",
-        "sources": [
-            {
-                "source_id": "dict-src",
-                "source_type": "local_dir",
-                "path": "kb/sources/files/dict",
-                "path_mappings": [
-                    {"glob": "**/*", "category": "product_doc", "scenario": "data_dictionary", "owner": "data-owner"}
-                ],
-            }
-        ],
-    }
-    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
-
-    p1 = _invoke_json(ws, ["pipeline", "run", "--all"])
-    assert p1["data"]["ingest"]["processed"] == 3
-    assert p1["data"]["index"]["indexed_docs"] == 3
-
-    state = json.loads((ws / "kb" / "sources" / "sync-state.json").read_text(encoding="utf-8"))
-    parent_file = next(iter(state["sources"]["dict-src"]["files"].values()))
-    units = parent_file["units"]
-    assert len(units) == 3
-    sheet1_doc_id = units["sheet1"]["doc_id"]
-    sheet2_doc_id = units["sheet2"]["doc_id"]
-    sheet3_doc_id = units["sheet3"]["doc_id"]
-
-    # Modify ONLY Sheet2 and remove Sheet3
-    wb2 = openpyxl.Workbook()
-    s1 = wb2.active
-    s1.title = "Sheet1"
-    s1.append(["Field", "Type", "Desc"])
-    s1.append(["user_id", "VARCHAR(32)", "User ID"])
-    s2 = wb2.create_sheet("Sheet2")
-    s2.append(["Field", "Type", "Desc"])
-    s2.append(["order_id", "VARCHAR(64)", "Updated Order ID"])
-    wb2.save(xlsx_path)
-
-    p2 = _invoke_json(ws, ["pipeline", "run", "--all"])
-    assert p2["data"]["ingest"]["skipped_units"] == 1  # Sheet1 skipped
-    assert p2["data"]["ingest"]["processed"] == 1      # Sheet2 reprocessed
-    assert p2["data"]["ingest"]["deprecated_units"] == 1  # Sheet3 deprecated
-    assert p2["data"]["meta"]["updated"] == [sheet2_doc_id]
-
-    sheet3_meta = json.loads((ws / "kb" / "docs" / "product_doc" / "data_dictionary" / sheet3_doc_id / "doc.meta.json").read_text(encoding="utf-8"))
-    assert sheet3_meta["governance"]["status"] == "deprecated"
-    sheet1_meta = json.loads((ws / "kb" / "docs" / "product_doc" / "data_dictionary" / sheet1_doc_id / "doc.meta.json").read_text(encoding="utf-8"))
-    assert sheet1_meta["governance"]["revision"] == 1
-
-
-def test_task_1_2_doc_office_docx_and_pdf(tmp_path: Path) -> None:
-    d_path = tmp_path / "req_spec.docx"
-    document = docx.Document()
-    document.add_heading("1. Overview", level=1)
-    document.add_paragraph("System handles reimbursement approval with code KP_REIMB_001. " + ("x" * 1400))
-    document.add_heading("2. Constraints", level=1)
-    tbl = document.add_table(rows=2, cols=2)
-    tbl.cell(0, 0).text = "Limit"
-    tbl.cell(0, 1).text = "Value"
-    tbl.cell(1, 0).text = "MaxAmount"
-    tbl.cell(1, 1).text = "5000 " + ("y" * 1400)
-    document.save(str(d_path))
-
-    parser = DocOfficeParser()
-    assert isinstance(parser, BaseParser)
-    units = parser.parse(d_path, ParserContext(category="product_doc", scenario="requirement_spec"))
-    assert len(units) == 2
-    assert units[0].sub_key is not None
-    assert "KP_REIMB_001" in units[0].entities
-    assert "MaxAmount" in units[1].content
-
-    pdf_path = tmp_path / "design.pdf"
-    pdf_path.write_bytes(_make_minimal_pdf("Architecture design ORA-01555"))
-    pdf_units = parser.parse(pdf_path, ParserContext(category="product_doc", scenario="tech_design"))
-    assert len(pdf_units) == 1
-    assert "ORA-01555" in pdf_units[0].content
-
-    # Empty/scanned PDF should raise clear ValueError
-    empty_pdf = tmp_path / "scanned.pdf"
-    empty_pdf.write_bytes(_make_minimal_pdf(""))
-    with pytest.raises(ValueError, match="no extractable text"):
-        parser.parse(empty_pdf, ParserContext(category="product_doc", scenario="tech_design"))
-
-
-# ---------------------------------------------------------------------------
-# Task 1.3 & 1.4: doc_api, doc_diagram, domain parsers, normalize --reprocess
-# ---------------------------------------------------------------------------
-
-
-def test_task_1_3_doc_api_and_doc_diagram(tmp_path: Path) -> None:
-    api_path = tmp_path / "orders_openapi.json"
-    spec = {
-        "openapi": "3.0.0",
-        "info": {"title": "Order Service API", "version": "2.0.0"},
-        "paths": {
-            "/orders/{id}": {
-                "get": {
-                    "operationId": "getOrder",
-                    "summary": "Fetch order by ID",
-                    "responses": {"200": {"description": "OK"}, "404": {"description": "KP_ORD_404"}},
-                }
-            }
-        },
-        "components": {"schemas": {"Order": {"properties": {"id": {"type": "string"}}, "required": ["id"]}}},
-    }
-    api_path.write_text(json.dumps(spec), encoding="utf-8")
-    api_units = DocApiParser().parse(api_path, ParserContext(category="product_doc", scenario="online_api"))
-    assert len(api_units) == 1
-    assert "/orders/{id}" in api_units[0].content
-    assert "KP_ORD_404" in api_units[0].entities
-
-    # Diagram localization end-to-end
-    ws = tmp_path / "ws"
-    _invoke_json(ws, ["init"])
-    diag_dir = ws / "kb" / "sources" / "files" / "arch"
-    diag_dir.mkdir(parents=True)
-    (diag_dir / "system_arch.png").write_bytes(_make_minimal_png(16, 8))
-    (diag_dir / "flow.svg").write_text(
-        '<svg xmlns="http://www.w3.org/2000/svg"><text>GatewayService</text><text>OrderDB</text></svg>',
-        encoding="utf-8",
-    )
-    reg = {
-        "version": "1.1",
-        "sources": [
-            {
-                "source_id": "arch-src",
-                "source_type": "local_dir",
-                "path": "kb/sources/files/arch",
-                "path_mappings": [
-                    {"glob": "**/*", "category": "product_doc", "scenario": "overall_arch", "owner": "arch"}
-                ],
-            }
-        ],
-    }
-    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
-    res = _invoke_json(ws, ["pipeline", "run", "--all"])
-    assert res["data"]["index"]["indexed_docs"] == 2
-
-    arch_docs = list((ws / "kb" / "docs" / "product_doc" / "overall_arch").iterdir())
-    assert len(arch_docs) == 2
-    assert any((d / "assets" / "system_arch.png").is_file() for d in arch_docs)
-    assert any("./assets/system_arch.png" in (d / "doc.md").read_text(encoding="utf-8") for d in arch_docs)
-    assert any("GatewayService" in (d / "doc.md").read_text(encoding="utf-8") for d in arch_docs)
-
-
-def test_task_1_4_domain_parsers_and_normalize_reprocess(tmp_path: Path) -> None:
-    from kb_cli.core.pipeline.ingest import _redact_unit
-
-    log_f = tmp_path / "app.log"
-    log_f.write_text("2026-01-01 ERROR KP_TX_900 password=Secret999! NullPointerException\n", encoding="utf-8")
-    lu = _redact_unit(LogPatternParser().parse(log_f, ParserContext(category="log", scenario="online_log"))[0])
-    assert "Secret999!" not in lu.content
-    assert lu.redacted_count >= 1
-    assert "KP_TX_900" in lu.entities
-
-    cfg_f = tmp_path / "app.properties"
-    cfg_f.write_text("db.host=10.0.0.1\ndb.password=MyPass123\n", encoding="utf-8")
-    cu = _redact_unit(ConfigKvParser().parse(cfg_f, ParserContext(category="other", scenario="config_files"))[0])
-    assert "MyPass123" not in cu.content
-    assert cu.redacted_count >= 1
-    assert "db.host" in cu.entities
-
-    tc_f = tmp_path / "cases.csv"
-    tc_f.write_text("id,title,expected\nTC-001,Login,Success\n", encoding="utf-8")
-    tu = TestExcelParser().parse(tc_f, ParserContext(category="test", scenario="standard_test_cases"))[0]
-    assert "TC-001" in tu.entities
-
-    iss_f = tmp_path / "bug.md"
-    iss_f.write_text("# BUG-101\n\nOccurred with ERR_DISK_FULL.\n", encoding="utf-8")
-    iu = TestIssueParser().parse(iss_f, ParserContext(category="test", scenario="defect_drill_prod_issues"))[0]
-    assert "ERR_DISK_FULL" in iu.entities
-
-    rel_log = tmp_path / "deploy.log"
-    rel_log.write_text("Deploying v2.3.1 FAILED\ntoken=tok_abc123456789\n", encoding="utf-8")
-    rlu = _redact_unit(ReleaseLogParser().parse(rel_log, ParserContext(category="release", scenario="deploy_log"))[0])
-    assert "v2.3.1" in rlu.entities
-    assert "tok_abc123456789" not in rlu.content
-    assert rlu.redacted_count >= 1
-
-    art_f = tmp_path / "bom.json"
-    art_f.write_text(json.dumps({"artifacts": [{"name": "core-api", "version": "1.2.0"}]}), encoding="utf-8")
-    au = ReleaseArtifactParser().parse(art_f, ParserContext(category="release", scenario="artifact_version"))[0]
-    assert "core-api" in au.entities
-
-    scan_f = tmp_path / "scan.sarif"
-    scan_f.write_text(
-        json.dumps({"runs": [{"results": [{"ruleId": "SEC-001", "level": "error", "message": {"text": "SQLi"}}]}]}),
-        encoding="utf-8",
-    )
-    su = ReleaseScanParser().parse(scan_f, ParserContext(category="release", scenario="pipeline_scan_issues"))[0]
-    assert "SEC-001" in su.entities
-
-    # Verify normalize/meta do NOT have --with-llm and normalize --reprocess --category works with human lock
-    help_norm = runner.invoke(app, ["normalize", "--help"])
-    assert "--with-llm" not in help_norm.output
-    help_meta = runner.invoke(app, ["meta", "--help"])
-    assert "--with-llm" not in help_meta.output
-
-    ws = tmp_path / "ws_reproc"
-    _invoke_json(ws, ["init"])
-    pdir = ws / "kb" / "sources" / "files" / "p"
-    pdir.mkdir(parents=True)
-    (pdir / "req.md").write_text("# Req\n\n### Skipped Heading\n\n```\nunclosed\n", encoding="utf-8")
-    reg = {
-        "version": "1.1",
-        "sources": [
-            {
-                "source_id": "p",
-                "source_type": "local_dir",
-                "path": "kb/sources/files/p",
-                "path_mappings": [{"glob": "**/*", "category": "product_doc", "scenario": "requirement_spec"}],
-            }
-        ],
-    }
-    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
-    _invoke_json(ws, ["pipeline", "run", "--all"])
-    doc_dir_p = next((ws / "kb" / "docs" / "product_doc" / "requirement_spec").iterdir())
-    did = doc_dir_p.name
-    # Lock human edits and inject an unnormalized heading
-    _invoke_json(ws, ["review", did, "--lock"])
-    (doc_dir_p / "doc.md").write_text(
-        "# Req\n\n#### Deep\n",
-        encoding="utf-8",
-    )
-    rep = _invoke_json(ws, ["normalize", "--reprocess", "--category", "product_doc"])
-    assert did in rep["data"]["proposed"]
-    assert (doc_dir_p / "doc.md.proposed").is_file()
-    assert "## Skipped Heading" in (doc_dir_p / "doc.md.proposed").read_text(encoding="utf-8")
-
-
-# ---------------------------------------------------------------------------
-# Task 2.1, 2.2, 2.3, 3.1, 3.2: Profiles, Queue, Pi Adapter, Validator, Merge
-# ---------------------------------------------------------------------------
 
 
 def test_task_2_1_profiles_taxonomy_binding_and_skills(tmp_path: Path) -> None:
@@ -500,6 +196,7 @@ def test_task_2_1_profiles_taxonomy_binding_and_skills(tmp_path: Path) -> None:
     assert subprocess.run([sys.executable, str(script), "candidate.json"], cwd=str(snap)).returncode == 0
 
 
+
 def test_task_2_2_queue_uniqueness_lease_retry_cancel(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     _setup_workspace_with_profile(ws, bind_scenario="requirement_spec")
@@ -554,6 +251,7 @@ def test_task_2_2_queue_uniqueness_lease_retry_cancel(tmp_path: Path) -> None:
     assert st["data"]["status"] == "cancelled"
 
 
+
 def test_task_2_3_pi_adapter_mock_and_timeout_kill(tmp_path: Path) -> None:
     snap = tmp_path / "snap"
     (snap / "inputs").mkdir(parents=True)
@@ -586,6 +284,7 @@ def test_task_2_3_pi_adapter_mock_and_timeout_kill(tmp_path: Path) -> None:
         )
     assert exc_info.value.code == "AGENT_TIMEOUT"
     assert exc_info.value.transient is True
+
 
 
 def test_task_3_1_validator_and_state_machine(tmp_path: Path) -> None:
@@ -622,6 +321,7 @@ def test_task_3_1_validator_and_state_machine(tmp_path: Path) -> None:
         inputs_map,
     )
     assert len(errs) >= 3
+
 
 
 def test_task_3_2_pipeline_with_llm_merge_job_stale_and_superseded(tmp_path: Path) -> None:
@@ -708,6 +408,7 @@ def test_task_3_2_pipeline_with_llm_merge_job_stale_and_superseded(tmp_path: Pat
     _invoke_json(ws, ["pipeline", "run", "--all"])
     run_worker(ws, once=True, pi_bin=str(mock_pi_ok))
     assert get_job_status(ws, jid_sup)["status"] == "superseded"
+
 
 
 def test_pi_list_content_message_update_coalescing_and_acp(tmp_path: Path) -> None:
@@ -1002,6 +703,7 @@ for raw in sys.stdin:
     assert "/tmp/snap" in tool_events[2]["payload"]["result_preview"]
 
 
+
 def test_acp_in_session_validation_repair(tmp_path: Path) -> None:
     import yaml
     from kb_cli.core.extraction.queue import get_job_status, submit_job
@@ -1096,6 +798,7 @@ for raw in sys.stdin:
         assert (ws / ".kb-cli" / "extract" / task["job_id"] / "candidate.json").is_file()
 
 
+
 def test_migrate_inline_extractions_idempotent(tmp_path: Path) -> None:
     ws = tmp_path / "ws_migrate_inline"
     _invoke_json(ws, ["init"])
@@ -1123,3 +826,420 @@ def test_migrate_inline_extractions_idempotent(tmp_path: Path) -> None:
     second = _invoke_json(ws, ["migrate-inline-extractions"])
     assert second["data"]["modified_docs"] == 0
     assert second["data"]["doc_ids"] == []
+
+
+def _setup_workspace(tmp_path: Path) -> tuple[Path, str]:
+    ws = tmp_path / "ws"
+    init_workspace(ws)
+
+    # Add extraction profiles to kb-cli.yaml while keeping comments
+    kb_yaml = ws / "kb-cli.yaml"
+    kb_yaml.write_text(
+        """# Workspace config comment
+version: "1.1"
+web:
+  port: 8765
+search:
+  default_status: "published"
+  include_needs_review: true # keep reviewable
+extraction:
+  max_concurrent_jobs: 1
+  profiles:
+    project-knowledge:
+      agent: pi
+      model: "openai/gpt-4o-mini"
+      startup_prompt: |
+        Extract business rules.
+      skills:
+        - extract-project-knowledge
+      timeout_sec: 1800
+      max_attempts: 3
+""",
+        encoding="utf-8",
+    )
+
+    # Create a local_dir source with one markdown doc
+    src_dir = tmp_path / "local_docs"
+    src_dir.mkdir()
+    (src_dir / "expense_spec.md").write_text(
+        "# Expense Spec\n\n## Approval Rules\nExpenses above 5000 require VP approval.\n",
+        encoding="utf-8",
+    )
+    add_source(
+        ws,
+        source_id="local-prod",
+        source_type="local_dir",
+        path=str(src_dir),
+        category="product_doc",
+        scenario="requirement_spec",
+    )
+    run_pipeline(ws, source_id="local-prod")
+
+    # Find generated doc_id
+    meta_files = list((ws / "kb" / "docs").glob("*/*/*/doc.meta.json"))
+    assert len(meta_files) == 1
+    meta = json.loads(meta_files[0].read_text(encoding="utf-8"))
+    return ws, meta["doc_id"]
+
+
+
+def test_extraction_queue_idempotency_events_and_job_scoped_merge(tmp_path: Path) -> None:
+    ws, doc_id = _setup_workspace(tmp_path)
+    client = TestClient(create_app(ws))
+
+    doc = client.get(f"/api/docs/{doc_id}").json()
+    rev = doc["meta"]["governance"]["revision"]
+
+    # Profiles
+    prof_res = client.get("/api/extraction/profiles")
+    assert prof_res.status_code == 200
+    assert "project-knowledge" in prof_res.json()["profiles"]
+
+    # Single doc with stale revision -> 409
+    stale_sub = client.post(
+        "/api/extraction/jobs",
+        json={"docs": [{"doc_id": doc_id, "expected_revision": rev + 5}], "profile_id": "project-knowledge"},
+    )
+    assert stale_sub.status_code == 409
+
+    # Idempotent submission
+    idem_key = "test-idem-001"
+    body = {"docs": [{"doc_id": doc_id, "expected_revision": rev}], "profile_id": "project-knowledge", "mode": "submit"}
+    sub1 = client.post("/api/extraction/jobs", headers={"Idempotency-Key": idem_key}, json=body)
+    assert sub1.status_code == 202
+    job_id = sub1.json()["results"][0]["job_id"]
+    assert sub1.json()["results"][0]["outcome"] == "queued"
+
+    # Replay with same Idempotency-Key returns identical response
+    sub2 = client.post("/api/extraction/jobs", headers={"Idempotency-Key": idem_key}, json=body)
+    assert sub2.status_code == 202
+    assert sub2.json() == sub1.json()
+
+    # Batch submission without idem key shows already_active + revision_conflict
+    batch = client.post(
+        "/api/extraction/jobs",
+        json={
+            "docs": [
+                {"doc_id": doc_id, "expected_revision": rev},
+                {"doc_id": "missing-doc", "expected_revision": 1},
+            ],
+            "profile_id": "project-knowledge",
+        },
+    )
+    assert batch.status_code == 202
+    outcomes = {r["doc_id"]: r["outcome"] for r in batch.json()["results"]}
+    assert outcomes[doc_id] == "already_active"
+    assert outcomes["missing-doc"] == "not_found"
+
+    # Incremental after_event cursor
+    detail1 = client.get(f"/api/extraction/jobs/{job_id}?after_event=0").json()
+    assert len(detail1["events"]) == 1
+    cursor = detail1["last_event_id"]
+
+    # Simulate worker producing a pending_merge candidate + second event
+    jdir = extraction_job_dir(ws, job_id)
+    (jdir / "candidate.validated.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "items": [
+                    {
+                        "kind": "fact",
+                        "title": "Rule 1",
+                        "content": "Validated rule content.",
+                        "evidences": [{"input_id": "primary", "start_line": 1, "end_line": 1, "quote": doc["content"].splitlines()[0]}],
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    from sqlalchemy import update as sa_update
+    from kb_cli.core.models.jobs import ExtractionJob
+
+    conn = open_jobs_db(ws)
+    try:
+        conn.execute(
+            sa_update(ExtractionJob)
+            .where(ExtractionJob.job_id == job_id)
+            .values(status="pending_merge", phase="pending_merge", heartbeat_at=utc_now_iso())
+        )
+        append_job_event(conn, job_id, phase="pending_merge", event_type="candidate_ready", message="Candidate ready for merge.")
+        conn.commit()
+    finally:
+        conn.close()
+
+    detail2 = client.get(f"/api/extraction/jobs/{job_id}?after_event={cursor}").json()
+    assert len(detail2["events"]) == 1
+    assert detail2["events"][0]["event_type"] == "candidate_ready"
+
+    # Merge via job_id
+    merge_res = client.post(
+        f"/api/docs/{doc_id}/merge",
+        json={"expected_revision": rev, "action": "accept_candidate", "job_id": job_id},
+    )
+    assert merge_res.status_code == 200
+    assert merge_res.json()["revision"] == rev + 1
+
+    # Verify job is succeeded and doc has standalone extraction.md without inline markers
+    after_job = client.get(f"/api/extraction/jobs/{job_id}").json()
+    assert after_job["job"]["status"] == "succeeded"
+    after_doc = client.get(f"/api/docs/{doc_id}").json()
+    assert "<!-- kb-cli:extraction:start -->" not in after_doc["content"]
+    assert "## Agent 知识提炼" in (after_doc["extraction_md"] or "")
+    assert after_doc["llm_processing_state"] == "current"
+
+    # Verify Web save does not re-inject inline extraction markers
+    save_res = client.put(
+        f"/api/docs/{doc_id}",
+        json={"expected_revision": after_doc["meta"]["governance"]["revision"], "content": doc["content"] + "\nHuman note.\n"},
+    )
+    assert save_res.status_code == 200
+    saved_doc = client.get(f"/api/docs/{doc_id}").json()
+    assert "<!-- kb-cli:extraction:start -->" not in saved_doc["content"]
+    assert "## Agent 知识提炼" in (saved_doc["extraction_md"] or "")
+
+
+
+def test_web_submitted_job_claimed_by_worker_and_heartbeat_visible(tmp_path: Path) -> None:
+    from kb_cli.core.extraction.queue import claim_next_job, upsert_worker_heartbeat
+
+    ws, doc_id = _setup_workspace(tmp_path)
+    client = TestClient(create_app(ws))
+    doc = client.get(f"/api/docs/{doc_id}").json()
+    rev = doc["meta"]["governance"]["revision"]
+
+    sub = client.post(
+        "/api/extraction/jobs",
+        json={"docs": [{"doc_id": doc_id, "expected_revision": rev}], "profile_id": "project-knowledge"},
+    )
+    assert sub.status_code == 202
+    job_id = sub.json()["results"][0]["job_id"]
+
+    claimed = claim_next_job(ws, worker_id="worker-test-1")
+    assert claimed is not None
+    assert claimed["job_id"] == job_id
+
+    upsert_worker_heartbeat(ws, "worker-test-1", status="idle")
+    health = client.get("/api/health").json()
+    assert health["worker_heartbeat"] is not None
+    assert health["worker_heartbeat"]["worker_id"] == "worker-test-1"
+    assert health["worker_heartbeat"]["last_heartbeat_at"]
+
+
+
+def test_web_enqueue_worker_mock_pi_validate_and_web_merge_e2e(tmp_path: Path) -> None:
+    from kb_cli.core.extraction.worker import process_one_job
+
+    ws, doc_id = _setup_workspace(tmp_path)
+    client = TestClient(create_app(ws))
+
+    # Human edit diverges from machine_body_hash so worker produces pending_merge with candidate.validated.json
+    doc_before = client.get(f"/api/docs/{doc_id}").json()
+    rev = doc_before["meta"]["governance"]["revision"]
+    put_res = client.put(
+        f"/api/docs/{doc_id}",
+        json={"expected_revision": rev, "content": doc_before["content"] + "\nHuman note.\n"},
+    )
+    assert put_res.status_code == 200
+    rev = put_res.json()["revision"]
+
+    # Create mock Pi executable that writes valid candidate JSON citing primary.md
+    mock_pi = tmp_path / "mock_pi.py"
+    mock_pi.write_text(
+        """#!/usr/bin/env python3
+import json, os
+from pathlib import Path
+
+snap = Path(os.environ["KB_EXTRACT_SNAPSHOT_DIR"])
+primary_lines = (snap / "inputs" / "primary.md").read_text(encoding="utf-8").splitlines()
+snippet = next((ln for ln in primary_lines if ln.strip()), "Overview")
+line_no = next((i + 1 for i, ln in enumerate(primary_lines) if ln == snippet), 1)
+payload = {
+    "schema_version": "1.0",
+    "items": [
+        {
+            "kind": "fact",
+            "title": "Extracted Rule",
+            "content": f"Verified: {snippet}",
+            "evidences": [
+                {"input_id": "primary", "start_line": line_no, "end_line": line_no, "quote": snippet}
+            ],
+        }
+    ],
+}
+print(json.dumps({
+    "type": "message_end",
+    "message": {
+        "role": "assistant",
+        "provider": "anthropic",
+        "model": "claude-sonnet-4-20250514",
+        "content": [{"type": "text", "text": "Extraction complete."}],
+        "usage": {"input": 120, "output": 45, "totalTokens": 165, "cost": {"total": 0.0012}},
+    },
+}), flush=True)
+print(json.dumps({"type": "result", "candidate": payload}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    mock_pi.chmod(0o755)
+
+    sub = client.post(
+        "/api/extraction/jobs",
+        json={"docs": [{"doc_id": doc_id, "expected_revision": rev}], "profile_id": "project-knowledge"},
+    )
+    assert sub.status_code == 202
+    job_id = sub.json()["results"][0]["job_id"]
+
+    w_res = process_one_job(ws, worker_id="w-e2e", lease_sec=60, pi_bin=str(mock_pi))
+    assert w_res is not None
+    assert w_res["status"] == "pending_merge"
+
+    job_detail = client.get(f"/api/extraction/jobs/{job_id}").json()["job"]
+    assert job_detail["model"] == "anthropic/claude-sonnet-4-20250514"
+    assert job_detail["usage"]["input_tokens"] == 120
+    assert job_detail["usage"]["output_tokens"] == 45
+    assert job_detail["usage"]["total_tokens"] == 165
+
+    # Web GET /api/docs/{doc_id} must render candidate.validated.json into candidate_content
+    doc_pending = client.get(f"/api/docs/{doc_id}").json()
+    assert doc_pending["pending_extraction_job"]["job_id"] == job_id
+    assert "Extracted Rule" in doc_pending["pending_extraction_job"]["candidate_content"]
+
+    # Web GET /api/reports/validation must include pending_merge without KeyError
+    rep = client.get("/api/reports/validation")
+    assert rep.status_code == 200
+    assert any(p["job_id"] == job_id for p in rep.json()["pending_merge"])
+
+    # Web POST /api/docs/{doc_id}/merge must accept worker's candidate.validated.json
+    merge_res = client.post(
+        f"/api/docs/{doc_id}/merge",
+        json={"expected_revision": rev, "action": "accept_candidate", "job_id": job_id},
+    )
+    assert merge_res.status_code == 200
+    doc_after = client.get(f"/api/docs/{doc_id}").json()
+    assert doc_after["llm_processing_state"] == "current"
+    assert "<!-- kb-cli:extraction:start -->" not in doc_after["content"]
+    assert "## Agent 知识提炼" in (doc_after["extraction_md"] or "")
+    assert len(doc_after["extraction"]["items"]) == 1
+
+
+
+def test_cli_web_submit_retry_parity_and_superseded_guard(tmp_path: Path) -> None:
+    ws, doc_id = _setup_workspace(tmp_path)
+    client = TestClient(create_app(ws))
+
+    profs = client.get("/api/extraction/profiles").json()
+    assert "acp" in profs["available_agents"]
+
+    rev = client.get(f"/api/docs/{doc_id}").json()["meta"]["governance"]["revision"]
+    sub = client.post(
+        "/api/extraction/jobs",
+        json={"docs": [{"doc_id": doc_id, "expected_revision": rev}], "profile_id": "project-knowledge"},
+    )
+    assert sub.status_code == 202
+    job_id = sub.json()["results"][0]["job_id"]
+    assert job_id.startswith("enh-")
+
+    from sqlalchemy import update as sa_update
+    from kb_cli.core.models.jobs import ExtractionJob
+
+    # Failed job retry copies snapshot directory instead of sharing snapshot_dir.
+    conn = open_jobs_db(ws)
+    try:
+        conn.execute(
+            sa_update(ExtractionJob)
+            .where(ExtractionJob.job_id == job_id)
+            .values(status="failed", active_doc_id=None)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    retried = client.post(f"/api/extraction/jobs/{job_id}/retry")
+    assert retried.status_code == 202
+    retry_id = retried.json()["job_id"]
+    assert retry_id.startswith("enh-") and retry_id != job_id
+    assert retried.json()["snapshot_dir"] != str(extraction_job_dir(ws, job_id))
+    assert (Path(retried.json()["snapshot_dir"]) / "inputs" / "manifest.json").is_file()
+
+    # Superseded job cannot be retried via Web or CLI.
+    conn = open_jobs_db(ws)
+    try:
+        conn.execute(
+            sa_update(ExtractionJob)
+            .where(ExtractionJob.job_id == retry_id)
+            .values(status="superseded", active_doc_id=None)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    sup_retry = client.post(f"/api/extraction/jobs/{retry_id}/retry")
+    assert sup_retry.status_code == 409
+    assert sup_retry.json()["detail"]["code"] == "INVALID_JOB_STATE"
+
+
+
+def test_remote_worker_streams_turn_events_and_normalized_usage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+    from kb_cli.core.extraction.worker import run_remote_worker
+
+    ws, doc_id = _setup_workspace(tmp_path)
+    app = create_app(ws, start_builtin_worker=False)
+    client = TestClient(app)
+    rev = client.get(f"/api/docs/{doc_id}").json()["meta"]["governance"]["revision"]
+
+    sub = client.post(
+        "/api/extraction/jobs",
+        json={"docs": [{"doc_id": doc_id, "expected_revision": rev}], "profile_id": "project-knowledge"},
+    )
+    assert sub.status_code == 202
+    job_id = sub.json()["results"][0]["job_id"]
+
+    mock_pi = tmp_path / "mock_remote_pi.py"
+    mock_pi.write_text(
+        """#!/usr/bin/env python3
+import json, os
+from pathlib import Path
+
+snap = Path(os.environ["KB_EXTRACT_SNAPSHOT_DIR"])
+primary_lines = (snap / "inputs" / "primary.md").read_text(encoding="utf-8").splitlines()
+snippet = next((ln for ln in primary_lines if ln.strip()), "Overview")
+line_no = next((i + 1 for i, ln in enumerate(primary_lines) if ln == snippet), 1)
+print(json.dumps({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "Analyzing document..."}}), flush=True)
+print(json.dumps({
+    "type": "message_end",
+    "message": {
+        "role": "assistant",
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "content": [{"type": "text", "text": "Analyzing document... done."}],
+        "usage": {"inputTokens": 200, "outputTokens": 50, "totalTokens": 250, "cost": 0.0025},
+    },
+}), flush=True)
+print(json.dumps({"type": "agent_end", "messages": [{"role": "assistant"}]}), flush=True)
+print(json.dumps({"type": "result", "candidate": {
+    "schema_version": "1.0",
+    "items": [{"kind": "fact", "title": "Remote Rule", "content": "Extracted remotely.", "evidences": [{"input_id": "primary", "start_line": line_no, "end_line": line_no, "quote": snippet}]}],
+}}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    mock_pi.chmod(0o755)
+
+    # Route httpx.Client used by run_remote_worker through FastAPI TestClient
+    monkeypatch.setattr(httpx, "Client", lambda *args, **kwargs: TestClient(app))
+    res = run_remote_worker("http://testserver:8765", worker_id="w-remote-test", once=True, pi_bin=str(mock_pi))
+    assert res["processed_count"] == 1
+    assert res["results"][0]["status"] == "succeeded"
+
+    detail = client.get(f"/api/extraction/jobs/{job_id}").json()
+    assert detail["job"]["model"] == "openai/gpt-4o-mini"
+    assert detail["job"]["usage"]["input_tokens"] == 200
+    assert detail["job"]["usage"]["output_tokens"] == 50
+    assert detail["job"]["usage"]["total_tokens"] == 250
+    event_types = [e["event_type"] for e in detail["events"]]
+    assert "message_update" in event_types
+    assert "agent_end" in event_types
+

@@ -549,3 +549,317 @@ def test_doc_relation_suggestions_and_web_crud(tmp_path: Path) -> None:
     assert del_res.status_code == 200, del_res.text
     after_doc = client.get(f"/api/docs/{spec_id}").json()
     assert not any(r["target_doc_id"] == code_id and r["relation_type"] == "references" for r in after_doc["relations"]["outgoing"])
+
+
+def test_task_2_1_cross_language_codegraph_resolution(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    runner.invoke(app, ["init", "--dir", str(ws)])
+
+    sh_dir = ws / "kb" / "sources" / "files" / "shell"
+    java_dir = ws / "kb" / "sources" / "files" / "java"
+    db_dir = ws / "kb" / "sources" / "files" / "db"
+    sh_dir.mkdir(parents=True)
+    java_dir.mkdir(parents=True)
+    db_dir.mkdir(parents=True)
+
+    (sh_dir / "run_daily.sh").write_text(
+        """#!/bin/bash
+java -cp app.jar com.example.BatchRunner
+sqlplus user/pass@db <<EOF
+@init.sql
+EXEC PKG_BATCH_SETTLE.RUN_DAILY();
+EOF
+""",
+        encoding="utf-8",
+    )
+    (java_dir / "BatchRunner.java").write_text(
+        """package com.example;
+public class BatchRunner {
+    public void execute(Connection conn) {
+        conn.prepareCall("{call PKG_BATCH_SETTLE.RUN_DAILY(?)}");
+        jdbc.query("SELECT id FROM T_ORDERS WHERE status = 'NEW'");
+    }
+}
+""",
+        encoding="utf-8",
+    )
+    (db_dir / "pkg_settle.pkg").write_text(
+        """CREATE OR REPLACE PACKAGE BODY PKG_BATCH_SETTLE AS
+  PROCEDURE RUN_DAILY(p_date IN DATE) IS
+  BEGIN
+    INSERT INTO T_BATCH_RES SELECT * FROM T_ORDERS;
+  END RUN_DAILY;
+END PKG_BATCH_SETTLE;
+""",
+        encoding="utf-8",
+    )
+    (db_dir / "init.sql").write_text(
+        "CREATE TABLE T_ORDERS (id INT, status VARCHAR(20));\n",
+        encoding="utf-8",
+    )
+
+    reg = {
+        "version": "1.1",
+        "sources": [
+            {
+                "source_id": "repo-shell",
+                "source_type": "local_dir",
+                "path": "kb/sources/files/shell",
+                "path_mappings": [{"glob": "**/*.sh", "category": "code", "scenario": "shell"}],
+            },
+            {
+                "source_id": "repo-java",
+                "source_type": "local_dir",
+                "path": "kb/sources/files/java",
+                "path_mappings": [{"glob": "**/*.java", "category": "code", "scenario": "java"}],
+            },
+            {
+                "source_id": "repo-db",
+                "source_type": "local_dir",
+                "path": "kb/sources/files/db",
+                "path_mappings": [
+                    {"glob": "**/*.pkg", "category": "code", "scenario": "db_pkg_prc"},
+                    {"glob": "**/*.sql", "category": "code", "scenario": "sql"},
+                ],
+            },
+        ],
+    }
+    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
+    p = runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all", "--json"])
+    assert p.exit_code == 0, p.output
+
+    # Query callers of PKG_BATCH_SETTLE.RUN_DAILY -> both Shell and Java must resolve!
+    cg_callers = runner.invoke(app, ["--root", str(ws), "codegraph", "PKG_BATCH_SETTLE.RUN_DAILY", "--mode", "callers", "--json"])
+    assert cg_callers.exit_code == 0, cg_callers.output
+    edges = json.loads(cg_callers.output)["data"]["edges"]
+    resolved_sources = {e["source_symbol_id"] for e in edges if e["resolution_status"] == "resolved"}
+    assert any(s.startswith("repo-shell::") for s in resolved_sources)
+    assert any(s.startswith("repo-java::") for s in resolved_sources)
+
+    # Query callees of run_daily.sh -> Java, SQL, and PL/SQL all resolved
+    cg_callees = runner.invoke(app, ["--root", str(ws), "codegraph", "run_daily.sh", "--mode", "callees", "--depth", "1", "--json"])
+    assert cg_callees.exit_code == 0, cg_callees.output
+    callees_edges = json.loads(cg_callees.output)["data"]["edges"]
+    resolved_targets = {e["target_name"]: e["resolution_status"] for e in callees_edges}
+    assert resolved_targets.get("com.example.BatchRunner") == "resolved"
+    assert resolved_targets.get("init.sql") == "resolved"
+    assert resolved_targets.get("PKG_BATCH_SETTLE.RUN_DAILY") == "resolved"
+
+    # Query table T_ORDERS -> Java BatchRunner reads_table resolved to repo-db::T_ORDERS()
+    cg_tbl = runner.invoke(app, ["--root", str(ws), "codegraph", "T_ORDERS", "--mode", "tables", "--json"])
+    assert cg_tbl.exit_code == 0, cg_tbl.output
+    tbl_edges = json.loads(cg_tbl.output)["data"]["edges"]
+    java_reads = [e for e in tbl_edges if e["source_symbol_id"].startswith("repo-java::")]
+    assert len(java_reads) == 1
+    assert java_reads[0]["resolution_status"] == "resolved"
+    assert java_reads[0]["target_symbol_id"] == "repo-db::T_ORDERS()"
+
+    java_meta = next((ws / "kb" / "docs").glob("code/java/*/doc.meta.json"))
+    java_doc_id = json.loads(java_meta.read_text(encoding="utf-8"))["doc_id"]
+    typed_path = runner.invoke(app, [
+        "--root", str(ws), "graph", f"doc:{java_doc_id}", "--depth", "3",
+        "--type", "declares,reads_table", "--json",
+    ])
+    assert typed_path.exit_code == 0, typed_path.output
+    paths = json.loads(typed_path.output)["data"]["paths"]
+    assert any(
+        path["edges"][-1]["predicate"] == "reads_table"
+        and path["edges"][-1]["target_node_id"] == "sym:repo-db::T_ORDERS()"
+        for path in paths
+    )
+
+
+
+def test_task_2_2_incremental_codegraph_invalidation(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    runner.invoke(app, ["init", "--dir", str(ws)])
+    code_dir = ws / "kb" / "sources" / "files" / "java"
+    code_dir.mkdir(parents=True)
+
+    (code_dir / "Caller.java").write_text(
+        "package p;\npublic class Caller { public void run() { Target.ping(); } }\n",
+        encoding="utf-8",
+    )
+    (code_dir / "Target.java").write_text(
+        "package p;\npublic class Target { public static void ping() {} }\n",
+        encoding="utf-8",
+    )
+    (code_dir / "Unrelated.java").write_text(
+        "package p;\npublic class Unrelated { public void helper() {} }\n",
+        encoding="utf-8",
+    )
+
+    reg = {
+        "version": "1.1",
+        "sources": [
+            {
+                "source_id": "core",
+                "source_type": "local_dir",
+                "path": "kb/sources/files/java",
+                "path_mappings": [{"glob": "**/*.java", "category": "code", "scenario": "java"}],
+            }
+        ],
+    }
+    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
+    assert runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all"]).exit_code == 0
+
+    db_path = ws / "kb" / "index" / "index.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    row = conn.execute(
+        "SELECT target_symbol_id, resolution_status FROM code_edges WHERE target_name = 'Target.ping'"
+    ).fetchone()
+    assert row == ("core::p.Target.ping()", "resolved")
+    conn.close()
+
+    # Modify Target.java: rename ping() -> pong()
+    (code_dir / "Target.java").write_text(
+        "package p;\npublic class Target { public static void pong() {} }\n",
+        encoding="utf-8",
+    )
+    assert runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all"]).exit_code == 0
+
+    conn = sqlite3.connect(str(db_path))
+    # Old Target.ping symbol must be gone; Caller's edge must be invalidated to unresolved
+    assert conn.execute("SELECT COUNT(*) FROM code_symbols WHERE symbol_id = 'core::p.Target.ping()'").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM code_symbols WHERE symbol_id = 'core::p.Target.pong()'").fetchone()[0] == 1
+    assert conn.execute("SELECT COUNT(*) FROM code_symbols WHERE symbol_id = 'core::p.Unrelated.helper()'").fetchone()[0] == 1
+    edge_after = conn.execute(
+        "SELECT target_symbol_id, resolution_status FROM code_edges WHERE target_name = 'Target.ping'"
+    ).fetchone()
+    assert edge_after == (None, "unresolved")
+    conn.close()
+
+    # Update Caller.java to call Target.pong() -> old Target.ping edge removed, new edge resolved
+    (code_dir / "Caller.java").write_text(
+        "package p;\npublic class Caller { public void run() { Target.pong(); } }\n",
+        encoding="utf-8",
+    )
+    assert runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all"]).exit_code == 0
+
+    conn = sqlite3.connect(str(db_path))
+    assert conn.execute("SELECT COUNT(*) FROM code_edges WHERE target_name = 'Target.ping'").fetchone()[0] == 0
+    edge_pong = conn.execute(
+        "SELECT target_symbol_id, resolution_status FROM code_edges WHERE target_name = 'Target.pong'"
+    ).fetchone()
+    assert edge_pong == ("core::p.Target.pong()", "resolved")
+    conn.close()
+
+
+
+def test_index_read_only_and_migrate_relations(tmp_path: Path) -> None:
+    import sqlite3
+
+    ws = tmp_path / "ws-rel-sot"
+    assert runner.invoke(app, ["init", "--dir", str(ws)]).exit_code == 0
+
+    src_dir = ws / "kb" / "sources" / "files" / "src"
+    src_dir.mkdir(parents=True)
+    (src_dir / "OrderService.java").write_text(
+        "package com.acme;\npublic class OrderService { public void createOrder() {} }\n",
+        encoding="utf-8",
+    )
+    docs_dir = ws / "kb" / "sources" / "files" / "docs"
+    docs_dir.mkdir(parents=True)
+    (docs_dir / "order_spec.md").write_text(
+        "# Order Spec\n\n## 1. Overview\n\nCalls OrderService.createOrder for order creation.\n",
+        encoding="utf-8",
+    )
+
+    reg = {
+        "version": "1.1",
+        "sources": [
+            {
+                "source_id": "code-src",
+                "source_type": "local_dir",
+                "path": "kb/sources/files/src",
+                "path_mappings": [{"glob": "**/*.java", "category": "code", "scenario": "java"}],
+            },
+            {
+                "source_id": "doc-src",
+                "source_type": "local_dir",
+                "path": "kb/sources/files/docs",
+                "path_mappings": [{"glob": "**/*.md", "category": "product_doc", "scenario": "tech_design"}],
+            },
+        ],
+    }
+    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
+    assert runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all"]).exit_code == 0
+
+    # Snapshot all kb/docs files before index --rebuild
+    docs_root = ws / "kb" / "docs"
+    before_bytes = {
+        p.relative_to(docs_root): p.read_bytes()
+        for p in sorted(docs_root.rglob("*"))
+        if p.is_file()
+    }
+    reb = runner.invoke(app, ["--root", str(ws), "index", "--rebuild", "--json"])
+    assert reb.exit_code == 0, reb.output
+    after_bytes = {
+        p.relative_to(docs_root): p.read_bytes()
+        for p in sorted(docs_root.rglob("*"))
+        if p.is_file()
+    }
+    assert after_bytes == before_bytes
+
+    # Verify origin="inferred" is projected in graph_edges without touching doc.meta.json
+    db_path = ws / "kb" / "index" / "index.sqlite"
+    with sqlite3.connect(str(db_path)) as conn:
+        assert conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='doc_relations'").fetchone() is None
+        inferred = conn.execute(
+            "SELECT edge_id, origins_json FROM graph_edges WHERE origins_json LIKE '%\"inferred\"%'"
+        ).fetchall()
+        assert len(inferred) >= 1
+
+    # Test migrate-relations --drop-legacy-drafts --dry-run, apply, and idempotency
+    meta_files = sorted(docs_root.glob("*/*/*/doc.meta.json"))
+    spec_meta_path = next(p for p in meta_files if "order_spec" in p.read_text(encoding="utf-8"))
+    code_doc_id = next(
+        json.loads(p.read_text(encoding="utf-8"))["doc_id"]
+        for p in meta_files
+        if p != spec_meta_path
+    )
+    spec_meta = json.loads(spec_meta_path.read_text(encoding="utf-8"))
+    spec_meta["relations"] = [
+        {"type": "references", "target_doc_id": code_doc_id, "status": "draft", "note": "legacy auto"},
+        {"type": "implements", "target_doc_id": code_doc_id, "status": "confirmed", "note": "human"},
+    ]
+    spec_meta_path.write_text(json.dumps(spec_meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    dry = json.loads(
+        runner.invoke(app, ["--root", str(ws), "migrate-relations", "--drop-legacy-drafts", "--dry-run", "--json"]).output
+    )["data"]
+    assert dry["modified_docs"] == 1
+    assert dry["dropped_draft_count"] == 1
+    assert dry["stripped_status_count"] == 1
+    assert len(json.loads(spec_meta_path.read_text(encoding="utf-8"))["relations"]) == 2
+
+    applied = json.loads(
+        runner.invoke(app, ["--root", str(ws), "migrate-relations", "--drop-legacy-drafts", "--json"]).output
+    )["data"]
+    assert applied["modified_docs"] == 1
+    migrated_rels = json.loads(spec_meta_path.read_text(encoding="utf-8"))["relations"]
+    assert migrated_rels == [{"type": "implements", "target_doc_id": code_doc_id, "note": "human"}]
+
+    # Idempotent rerun
+    rerun = json.loads(
+        runner.invoke(app, ["--root", str(ws), "migrate-relations", "--drop-legacy-drafts", "--json"]).output
+    )["data"]
+    assert rerun["modified_docs"] == 0
+
+    # Rebuild and verify inferred edge remains in graph_edges
+    assert runner.invoke(app, ["--root", str(ws), "index", "--rebuild"]).exit_code == 0
+    with sqlite3.connect(str(db_path)) as conn:
+        inferred2 = conn.execute(
+            "SELECT edge_id FROM graph_edges WHERE origins_json LIKE '%\"inferred\"%'"
+        ).fetchall()
+        assert len(inferred2) >= 1
+
+    # Legacy doc_relations table triggers INDEX_REBUILD_REQUIRED
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute("CREATE TABLE doc_relations (source_doc_id TEXT, relation_type TEXT, target_doc_id TEXT)")
+        conn.commit()
+    browse_res = runner.invoke(app, ["--root", str(ws), "browse", "--json"])
+    assert browse_res.exit_code != 0
+    assert json.loads(browse_res.output)["errors"][0]["code"] == "INDEX_REBUILD_REQUIRED"
+    assert runner.invoke(app, ["--root", str(ws), "index", "--rebuild"]).exit_code == 0
+

@@ -8,12 +8,13 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
 from kb_cli.cli import app
+from kb_cli.cli import app as cli_app
 from kb_cli.core.config import init_workspace
-from kb_cli.core.db import ensure_index_schema
 from kb_cli.core.doc_utils import find_doc_dir, make_doc_id, normalize_source_key
 from kb_cli.core.envelope import EXIT_ERROR, KBError
 from kb_cli.core.lock import workspace_lock
@@ -1601,3 +1602,192 @@ def test_include_deprecated_diagnostic_override(tmp_path: Path) -> None:
     assert len(_cli_json(ws, "expand", a, "--include-deprecated")["data"]["explicit_relations"]) == 1
     assert len(client.get("/api/knowledge/edges", params={"node_id": f"doc:{a}", "include_deprecated": "true"}).json()["edges"]) == 1
     assert len(client.get("/api/knowledge/paths", params={"start_node_id": f"doc:{a}", "include_deprecated": "true"}).json()["paths"]) == 1
+
+
+def test_knowledge_edges_add_edit_delete_and_error_contracts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kb_cli.core.pipeline.merge_review import merge_doc
+    from kb_cli.core.search import index as index_mod
+    from kb_cli.core.search.knowledge_graph import stable_edge_id
+
+    runner = CliRunner()
+    ws = tmp_path / "ws-edges"
+    assert runner.invoke(cli_app, ["init", "--dir", str(ws)]).exit_code == 0
+    docs_dir = ws / "kb" / "sources" / "files" / "docs"
+    docs_dir.mkdir(parents=True)
+    (docs_dir / "a.md").write_text("# Doc A\n\n## 1. Overview\n\nMentions ERR_SHARED_01.\n", encoding="utf-8")
+    (docs_dir / "b.md").write_text("# Doc B\n\n## 1. Overview\n\nAlso mentions ERR_SHARED_01.\n", encoding="utf-8")
+    (docs_dir / "c.md").write_text("# Doc C\n\n## 1. Overview\n\nStandalone doc.\n", encoding="utf-8")
+    (docs_dir / "dep.md").write_text("# Doc Dep\n\n## 1. Overview\n\nWill be deprecated.\n", encoding="utf-8")
+
+    reg = {
+        "version": "1.1",
+        "sources": [
+            {
+                "source_id": "docs",
+                "source_type": "local_dir",
+                "path": "kb/sources/files/docs",
+                "path_mappings": [{"glob": "**/*.md", "category": "product_doc", "scenario": "tech_design"}],
+            }
+        ],
+    }
+    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
+    assert runner.invoke(cli_app, ["--root", str(ws), "pipeline", "run", "--all"]).exit_code == 0
+
+    client = TestClient(create_app(ws))
+    cat = client.get("/api/catalog").json()["docs"]
+    by_title = {d["title"]: d["doc_id"] for d in cat}
+    doc_a, doc_b, doc_c, doc_dep = by_title["Doc A"], by_title["Doc B"], by_title["Doc C"], by_title["Doc Dep"]
+    assert runner.invoke(cli_app, ["--root", str(ws), "review", doc_dep, "--status", "deprecated"]).exit_code == 0
+    assert runner.invoke(cli_app, ["--root", str(ws), "index"]).exit_code == 0
+
+    # Legacy actions and legacy routes are removed
+    for legacy_act in ("confirm", "withdraw", "reject", "restore"):
+        r_leg = client.post("/api/knowledge/edges", json={
+            "source_doc_id": doc_a, "target_doc_id": doc_c, "predicate": "references",
+            "expected_revision": 1, "action": legacy_act,
+        })
+        assert r_leg.status_code == 400
+        assert r_leg.json()["detail"]["code"] == "INVALID_ACTION"
+    assert client.post(f"/api/docs/{doc_a}/relations", json={
+        "target_doc_id": doc_c, "relation_type": "references", "expected_revision": 1,
+    }).status_code in (404, 405)
+
+    # 409 DOC_DEPRECATED on add
+    r_dep = client.post("/api/knowledge/edges", json={
+        "source_doc_id": doc_a, "target_doc_id": doc_dep, "predicate": "references",
+        "expected_revision": 1, "action": "add",
+    })
+    assert r_dep.status_code == 409
+    assert r_dep.json()["detail"]["code"] == "DOC_DEPRECATED"
+
+    # 1. Pure human edge: add, edit (and 409 REVISION_MISMATCH), physical delete with zero tombstone
+    r_add = client.post("/api/knowledge/edges", json={
+        "source_doc_id": doc_a, "target_doc_id": doc_c, "predicate": "depends_on",
+        "expected_revision": 1, "action": "add", "note": "initial",
+    })
+    assert r_add.status_code == 200
+    assert r_add.json()["revision"] == 2
+    ac_edge_id = r_add.json()["edge_id"]
+
+    r_stale = client.post("/api/knowledge/edges", json={
+        "edge_id": ac_edge_id, "predicate": "depends_on", "expected_revision": 1,
+        "action": "edit", "note": "stale",
+    })
+    assert r_stale.status_code == 409
+    assert r_stale.json()["detail"]["code"] == "REVISION_MISMATCH"
+
+    r_edit = client.post("/api/knowledge/edges", json={
+        "edge_id": ac_edge_id, "predicate": "depends_on", "expected_revision": 2,
+        "action": "edit", "note": "updated note",
+    })
+    assert r_edit.status_code == 200
+    assert r_edit.json()["revision"] == 3
+
+    r_del_human = client.post("/api/knowledge/edges", json={
+        "edge_id": ac_edge_id, "expected_revision": 3, "action": "delete",
+    })
+    assert r_del_human.status_code == 200
+    assert r_del_human.json()["revision"] == 4
+    reviews_path = ws / "kb" / "edge-reviews.json"
+    assert not reviews_path.exists() or ac_edge_id not in json.loads(reviews_path.read_text(encoding="utf-8"))
+    assert runner.invoke(cli_app, ["--root", str(ws), "index", "--rebuild"]).exit_code == 0
+    assert not any(
+        e["edge_id"] == ac_edge_id
+        for e in client.get("/api/knowledge/edges", params={"node_id": f"doc:{doc_a}"}).json()["edges"]
+    )
+
+    # 2. Pure machine edge (doc -> entity): delete preserves document revision
+    entity_edges = [
+        e for e in client.get("/api/knowledge/edges", params={"node_id": f"doc:{doc_a}"}).json()["edges"]
+        if str(e["target_node_id"]).startswith("entity:")
+    ]
+    assert entity_edges
+    ent_edge_id = entity_edges[0]["edge_id"]
+    rev_before = client.get(f"/api/docs/{doc_a}").json()["meta"]["governance"]["revision"]
+    r_del_mach = client.post("/api/knowledge/edges", json={"edge_id": ent_edge_id, "expected_revision": rev_before, "action": "delete"})
+    assert r_del_mach.status_code == 200
+    assert client.get(f"/api/docs/{doc_a}").json()["meta"]["governance"]["revision"] == rev_before
+
+    # 3. Mixed edge (metadata + inferred): add -> delete writes exclusion first, retry completes cleanup, re-add clears exclusion
+    rev_a = client.get(f"/api/docs/{doc_a}").json()["meta"]["governance"]["revision"]
+    r_mix_add = client.post("/api/knowledge/edges", json={
+        "source_doc_id": doc_a, "target_doc_id": doc_b, "predicate": "references",
+        "expected_revision": rev_a, "action": "add", "note": "mixed",
+    })
+    assert r_mix_add.status_code == 200
+    mix_edge_id = r_mix_add.json()["edge_id"]
+    rev_a = r_mix_add.json()["revision"]
+
+    # Simulate interrupted delete: exclusion persisted in edge-reviews.json while relations[] still has the entry
+    from kb_cli.core.search.knowledge_graph import save_edge_review
+    save_edge_review(ws, mix_edge_id, review_state="rejected", actor={"actor_id": "test"})
+    assert runner.invoke(cli_app, ["--root", str(ws), "index"]).exit_code == 0
+    r_retry = client.post("/api/knowledge/edges", json={
+        "edge_id": mix_edge_id, "source_doc_id": doc_a, "target_doc_id": doc_b,
+        "predicate": "references", "expected_revision": rev_a, "action": "delete",
+    })
+    assert r_retry.status_code == 200
+    assert r_retry.json()["revision"] == rev_a + 1
+    rev_a = r_retry.json()["revision"]
+    # Second retry is idempotent 200
+    r_idem = client.post("/api/knowledge/edges", json={
+        "edge_id": mix_edge_id, "source_doc_id": doc_a, "target_doc_id": doc_b,
+        "predicate": "references", "expected_revision": rev_a, "action": "delete",
+    })
+    assert r_idem.status_code == 200
+
+    # Re-add clears prior exclusion on the mixed edge
+    r_readd = client.post("/api/knowledge/edges", json={
+        "source_doc_id": doc_a, "target_doc_id": doc_b, "predicate": "references",
+        "expected_revision": rev_a, "action": "add", "note": "restored",
+    })
+    assert r_readd.status_code == 200
+    rev_a = r_readd.json()["revision"]
+    assert mix_edge_id not in json.loads(reviews_path.read_text(encoding="utf-8"))
+
+    # 4. 404 EDGE_NOT_FOUND for unknown edge_id
+    r_404 = client.post("/api/knowledge/edges", json={
+        "edge_id": "edge_does_not_exist", "action": "delete",
+    })
+    assert r_404.status_code == 404
+    assert r_404.json()["detail"]["code"] == "EDGE_NOT_FOUND"
+
+    # 5. Simulated post-write index refresh failure -> 503 GRAPH_PROJECTION_PENDING -> kb-cli index recovery
+    with monkeypatch.context() as mp:
+        mp.setattr(index_mod, "run_index", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom")))
+        r_pend = client.post("/api/knowledge/edges", json={
+            "source_doc_id": doc_a, "target_doc_id": doc_c, "predicate": "references",
+            "expected_revision": rev_a, "action": "add",
+        })
+        assert r_pend.status_code == 503
+        assert r_pend.json()["detail"]["code"] == "GRAPH_PROJECTION_PENDING"
+    assert runner.invoke(cli_app, ["--root", str(ws), "index"]).exit_code == 0
+    rev_a = client.get(f"/api/docs/{doc_a}").json()["meta"]["governance"]["revision"]
+
+    # 6. Post-staging relation edits survive merge --accept-proposed (Task 4.3)
+    put_edit = client.put(f"/api/docs/{doc_a}", json={"expected_revision": rev_a, "content": "# Doc A\n\n## 1. Overview\n\nHuman edit before upstream v2.\n"})
+    assert put_edit.status_code == 200
+    (docs_dir / "a.md").write_text("# Doc A\n\n## 1. Overview\n\nUpstream v2.\n", encoding="utf-8")
+    runner.invoke(cli_app, ["--root", str(ws), "pipeline", "run", "--all"])
+    rev_locked = client.get(f"/api/docs/{doc_a}").json()["meta"]["governance"]["revision"]
+    r_post_stage = client.post("/api/knowledge/edges", json={
+        "source_doc_id": doc_a, "target_doc_id": doc_c, "predicate": "implements",
+        "expected_revision": rev_locked, "action": "add", "note": "post-stage",
+    })
+    assert r_post_stage.status_code == 200
+    merge_doc(ws, doc_id=doc_a, accept_proposed=True)
+    merged_rels = client.get(f"/api/docs/{doc_a}").json()["meta"]["relations"]
+    assert any(r["type"] == "implements" and r["target_doc_id"] == doc_c for r in merged_rels)
+
+    # 7. EDGE_REVIEWS_CORRUPT blocks mutations
+    reviews_path.write_text("{corrupt json", encoding="utf-8")
+    r_corrupt = client.post("/api/knowledge/edges", json={
+        "edge_id": stable_edge_id(doc_a, "implements", doc_c),
+        "expected_revision": client.get(f"/api/docs/{doc_a}").json()["meta"]["governance"]["revision"],
+        "action": "delete",
+    })
+    assert r_corrupt.status_code == 409
+    assert r_corrupt.json()["detail"]["code"] == "EDGE_REVIEWS_CORRUPT"
+

@@ -54,7 +54,7 @@ from pathlib import Path
 from kb_cli.core.lock import workspace_lock
 with workspace_lock(Path.cwd(), exclusive=True):
     Path("child-ready").touch()
-    time.sleep(60)
+    time.sleep(10)
 """
     parent = f"""
 import subprocess, sys
@@ -63,7 +63,7 @@ child.wait()
 """
     with pytest.raises(AgentExecutionError, match="process tree terminated"):
         run_subprocess_with_heartbeat(
-            [sys.executable, "-c", parent], cwd=tmp_path, env=dict(os.environ), timeout_sec=3,
+            [sys.executable, "-c", parent], cwd=tmp_path, env=dict(os.environ), timeout_sec=0.5,
         )
     assert (tmp_path / "child-ready").exists()
     probe = "from pathlib import Path; from kb_cli.core.lock import workspace_lock\nwith workspace_lock(Path.cwd()): pass"

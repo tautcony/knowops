@@ -10,7 +10,7 @@ from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.orm import sessionmaker
 
 from kb_cli.core.config import init_workspace, resolve_index_db_url, resolve_jobs_db_url
-from kb_cli.core.db import ensure_index_schema, ensure_jobs_schema, upsert_rows
+from kb_cli.core.db import ensure_index_schema, ensure_jobs_schema
 from kb_cli.core.models.index import DocsMeta, IndexBase, IndexMeta
 from kb_cli.core.models.jobs import ExtractionJob, JobsBase
 

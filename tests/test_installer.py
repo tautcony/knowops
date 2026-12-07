@@ -37,13 +37,12 @@ def test_offline_bundle_lifecycle(tmp_path: Path) -> None:
         install = [str(powershell), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                    "-File", str(bundle / "install.ps1")]
         launcher = install_root / "kb-cli.cmd"
-        check, uninstall = "-Check", "-Uninstall"
         system_path = str(Path(os.environ["SystemRoot"]) / "System32")
     else:
         install = ["/bin/sh", str(bundle / "install.sh")]
         launcher = bin_dir / "kb-cli"
-        check, uninstall = "--check", "--uninstall"
         system_path = "/usr/bin:/bin"
+    check, uninstall = "--check", "--uninstall"
     env = os.environ | {
         "PATH": system_path,
         "KB_CLI_INSTALL_DIR": str(install_root),
@@ -51,11 +50,18 @@ def test_offline_bundle_lifecycle(tmp_path: Path) -> None:
         "UV_OFFLINE": "1",
     }
 
-    def run(*command: str | Path) -> str:
+    def run(*command: str | Path, expected_code: int = 0) -> str:
         result = subprocess.run(command, cwd=workspace, env=env, capture_output=True, encoding="utf-8", timeout=60)
-        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.returncode == expected_code, result.stdout + result.stderr
         return result.stdout
 
+    help_text = run(*install, "--help")
+    assert check in help_text and uninstall in help_text
+    assert "KB_CLI_INSTALL_DIR" in help_text
+    assert "KB_CLI_BIN_DIR" in help_text
+    assert "on macOS and Linux" in help_text
+    run(*install, "--invalid-option", expected_code=2)
+    run(*install, check, uninstall, expected_code=2)
     assert "Installed: none" in run(*install, check)
     run(*install)
     assert "File-First Knowledge Base CLI" in run(launcher, "--help")

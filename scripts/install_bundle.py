@@ -90,7 +90,17 @@ def _remove_inactive(versions: Path, active: str | None) -> bool:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        prog="install.ps1" if sys.platform == "win32" else "install.sh",
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Environment variables\n"
+            "  KB_CLI_INSTALL_DIR  Override the installation directory.\n"
+            "  KB_CLI_BIN_DIR      Override the command directory on macOS and Linux.\n\n"
+            "Use the same values for installation, upgrades, and uninstall."
+        ),
+    )
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--check", action="store_true", help="Show the installed and bundled versions.")
     action.add_argument("--uninstall", action="store_true", help="Remove the managed installation.")

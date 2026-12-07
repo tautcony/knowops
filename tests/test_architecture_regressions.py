@@ -314,7 +314,7 @@ def test_custom_parser_routing_without_core_allowlist(workspace: Path) -> None:
     from kb_cli.core.pipeline.normalize import normalize_items
     from kb_cli.core.pipeline.sync import sync_sources
     from kb_cli.parsers.base import _PARSER_REGISTRY, TextBaseParser, register_parser
-    from kb_cli.parsers.models import ParsedUnit, ParserContext
+    from kb_cli.parsers.models import ParsedUnit
 
     class CustomProtoParser(TextBaseParser):
         name = "custom_protox"
