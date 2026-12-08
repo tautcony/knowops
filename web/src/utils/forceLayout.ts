@@ -25,19 +25,71 @@ export interface SimNode extends LayoutNodeInput {
   vy: number
 }
 
-const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5))
+/**
+ * Deterministic hash -> [0, 1).
+ *
+ * The seed position of a node is derived from its id, so a workspace always
+ * lays out the same way across reloads while the nodes still start at
+ * unrelated angles.
+ */
+function hashUnit(seed: string): number {
+  let h = 2166136261
+  for (let i = 0; i < seed.length; i += 1) {
+    h ^= seed.charCodeAt(i)
+    h = Math.imul(h, 16777619)
+  }
+  h ^= h >>> 15
+  h = Math.imul(h, 2246822507)
+  h ^= h >>> 13
+  return (h >>> 0) / 4294967296
+}
 
 export function nodeRadius(degree: number): number {
   return Math.min(17, 4.5 + Math.sqrt(Math.max(degree, 0)) * 1.55)
 }
 
+const GRID_SIZE = 64
+
+// Quadtree cell layout: origin, size, centre of mass, mass and single body at a
+// fixed stride, so one cell occupies exactly one 64-byte cache line.
+const Q_STRIDE = 8
+const Q_X = 0
+const Q_Y = 1
+const Q_SIZE = 2
+const Q_CX = 3
+const Q_CY = 4
+const Q_MASS = 5
+const Q_BODY = 6
+
 export class ForceLayout {
   readonly nodes: SimNode[]
-  private readonly edges: LayoutEdgeInput[]
-  private readonly index = new Map<string, SimNode>()
   width: number
   height: number
   alpha = 1
+
+  // Endpoints and their static rest length / stiffness are resolved once, so a
+  // tick walks flat arrays instead of hashing two node ids per edge.
+  private readonly edgeSrc: Int32Array
+  private readonly edgeDst: Int32Array
+  private readonly edgeRest: Float64Array
+  private readonly edgeStiff: Float64Array
+
+  // Barnes-Hut quadtree stored as one flat buffer: a cell is an index, and its
+  // fields sit at a fixed stride so a traversal step touches one cache line.
+  // Children live in `qChild` (4 slots per cell). Rebuilding the tree every
+  // tick therefore allocates nothing.
+  private qCell = new Float64Array(0)
+  private qChild = new Int32Array(0)
+  private qCount = 0
+  private readonly qStack = new Int32Array(256)
+
+  // Collision buckets as a hash grid: `gridHead` is the bucket table, `gridNext`
+  // chains the nodes of a bucket, and the cell coordinates are kept so a hash
+  // collision never pairs nodes from different cells.
+  private gridHead = new Int32Array(0)
+  private gridNext = new Int32Array(0)
+  private gridGx = new Int32Array(0)
+  private gridGy = new Int32Array(0)
 
   private ellipseRatio(): number {
     const n = this.nodes.length
@@ -56,7 +108,6 @@ export class ForceLayout {
   ) {
     this.width = Math.max(width, 320)
     this.height = Math.max(height, 240)
-    this.edges = edges.filter((edge) => edge.source !== edge.target)
 
     const cx = this.width / 2
     const cy = this.height / 2
@@ -69,17 +120,62 @@ export class ForceLayout {
     const ex = 1 + (aspect - 1) * scaleT * 0.9
     const ey = 1 / Math.sqrt(ex)
 
+    const indexById = new Map<string, number>()
     this.nodes = nodes.map((node, i) => {
       const prev = previous?.get(node.id)
       const rank = orderMap.get(node.id) ?? i
-      const angle = rank * GOLDEN_ANGLE
-      const spread = base * Math.sqrt((rank + 1) / Math.max(nodes.length, 1))
+      // Degree rank drives the radius so hubs start near the centre; the angle
+      // comes from the node id, so the seed is a scattered cloud rather than a
+      // regular spiral.
+      const angle = hashUnit(node.id) * Math.PI * 2
+      const total = Math.max(nodes.length, 1)
+      const radialJitter = (hashUnit(`${node.id}#r`) - 0.5) * 0.8
+      const u = Math.min(1, Math.max(0.5 / total, (rank + 0.5 + radialJitter) / total))
+      // A log-normal radial wobble gives the seed clumps and voids, so the
+      // first painted frame reads as a simulation in motion instead of a
+      // uniform disc with a hard rim.
+      const wobble = Math.exp((hashUnit(`${node.id}#w`) - 0.5) * 0.7)
+      const spread = base * Math.sqrt(u) * wobble
       const x = prev?.x ?? cx + Math.cos(angle) * spread * ex
       const y = prev?.y ?? cy + Math.sin(angle) * spread * ey
       const sim: SimNode = { ...node, degree: node.degree ?? 0, x, y, vx: 0, vy: 0 }
-      this.index.set(node.id, sim)
+      indexById.set(node.id, i)
       return sim
     })
+
+    const pairs = edges.filter((edge) => edge.source !== edge.target)
+    const src = new Int32Array(pairs.length)
+    const dst = new Int32Array(pairs.length)
+    const weights = new Float32Array(pairs.length)
+    let count = 0
+    for (const edge of pairs) {
+      const si = indexById.get(edge.source)
+      const ti = indexById.get(edge.target)
+      if (si === undefined || ti === undefined) continue
+      src[count] = si
+      dst[count] = ti
+      weights[count] = edge.weight
+      count += 1
+    }
+    this.edgeSrc = src.slice(0, count)
+    this.edgeDst = dst.slice(0, count)
+
+    // Spring length and stiffness depend only on the two endpoints, so they are
+    // resolved once here instead of per tick per edge.
+    const restBase = nodes.length > 400 ? 84 : 56
+    this.edgeRest = new Float64Array(count)
+    this.edgeStiff = new Float64Array(count)
+    for (let e = 0; e < count; e += 1) {
+      const s = this.nodes[this.edgeSrc[e]]
+      const t = this.nodes[this.edgeDst[e]]
+      const minDeg = Math.min(s.degree, t.degree)
+      const isPeripheral = minDeg <= 2
+      this.edgeRest[e] =
+        (isPeripheral ? 42 : restBase) +
+        12 * Math.log2(1 + Math.min(weights[e], 12)) +
+        (s.radius + t.radius) * 1.25
+      this.edgeStiff[e] = isPeripheral ? 0.028 : 0.015 * Math.max(0.35, 1 / Math.sqrt(Math.max(1, minDeg * 0.3)))
+    }
   }
 
   reheat(value = 0.55): void {
@@ -144,7 +240,14 @@ export class ForceLayout {
       return
     }
 
-    // Barnes-Hut quadtree for O(N log N) long-range repulsion.
+    const root = this.buildQuadtree()
+    this.applyQuadtreeRepulsion(root, repulsion, alpha, rxBoost, ryBoost)
+    this.applyCollisions(minGap, alpha)
+  }
+
+  private buildQuadtree(): number {
+    const nodes = this.nodes
+    const n = nodes.length
     let minX = Infinity
     let minY = Infinity
     let maxX = -Infinity
@@ -157,130 +260,190 @@ export class ForceLayout {
       if (p.y > maxY) maxY = p.y
     }
     const span = Math.max(maxX - minX, maxY - minY, 1) + 2
-    interface QuadCell {
-      x: number
-      y: number
-      size: number
-      cx: number
-      cy: number
-      mass: number
-      body: number
-      nw: QuadCell | null
-      ne: QuadCell | null
-      sw: QuadCell | null
-      se: QuadCell | null
-    }
-    const makeCell = (x: number, y: number, size: number): QuadCell => ({
-      x,
-      y,
-      size,
-      cx: 0,
-      cy: 0,
-      mass: 0,
-      body: -1,
-      nw: null,
-      ne: null,
-      sw: null,
-      se: null,
-    })
-    const root = makeCell(minX - 1, minY - 1, span)
-    const insertBody = (cell: QuadCell, idx: number, depth: number): void => {
-      const p = nodes[idx]
-      const w = 1 + Math.min(1.2, (p.radius - 5) * 0.08)
-      if (cell.mass === 0) {
-        cell.cx = p.x
-        cell.cy = p.y
-        cell.mass = w
-        cell.body = idx
-        return
-      }
-      if (cell.body >= 0 && depth < 16) {
-        const oldIdx = cell.body
-        cell.body = -1
-        insertIntoChild(cell, oldIdx, depth + 1)
-      }
-      const total = cell.mass + w
-      cell.cx = (cell.cx * cell.mass + p.x * w) / total
-      cell.cy = (cell.cy * cell.mass + p.y * w) / total
-      cell.mass = total
-      if (depth < 16) {
-        insertIntoChild(cell, idx, depth + 1)
-      }
-    }
-    const insertIntoChild = (cell: QuadCell, idx: number, depth: number): void => {
-      const p = nodes[idx]
-      const half = cell.size * 0.5
-      const east = p.x >= cell.x + half
-      const south = p.y >= cell.y + half
-      if (!south && !east) {
-        if (!cell.nw) cell.nw = makeCell(cell.x, cell.y, half)
-        insertBody(cell.nw, idx, depth)
-      } else if (!south && east) {
-        if (!cell.ne) cell.ne = makeCell(cell.x + half, cell.y, half)
-        insertBody(cell.ne, idx, depth)
-      } else if (south && !east) {
-        if (!cell.sw) cell.sw = makeCell(cell.x, cell.y + half, half)
-        insertBody(cell.sw, idx, depth)
-      } else {
-        if (!cell.se) cell.se = makeCell(cell.x + half, cell.y + half, half)
-        insertBody(cell.se, idx, depth)
-      }
-    }
-    for (let i = 0; i < n; i += 1) {
-      insertBody(root, i, 0)
-    }
 
+    const need = n * 3 + 256
+    if (this.qCell.length < need * Q_STRIDE) {
+      let capacity = Math.max(1024, this.qCell.length / Q_STRIDE)
+      while (capacity < need) capacity *= 2
+      this.qCell = new Float64Array(capacity * Q_STRIDE)
+      this.qChild = new Int32Array(capacity * 4)
+    }
+    this.qCount = 0
+    const root = this.createCell(minX - 1, minY - 1, span)
+    for (let i = 0; i < n; i += 1) {
+      this.insertBody(root, i, 0)
+    }
+    return root
+  }
+
+  private createCell(x: number, y: number, size: number): number {
+    const cell = this.qCount
+    this.qCount += 1
+    const base = cell * Q_STRIDE
+    const q = this.qCell
+    q[base + Q_X] = x
+    q[base + Q_Y] = y
+    q[base + Q_SIZE] = size
+    q[base + Q_CX] = 0
+    q[base + Q_CY] = 0
+    q[base + Q_MASS] = 0
+    q[base + Q_BODY] = -1
+    const c = cell * 4
+    this.qChild[c] = -1
+    this.qChild[c + 1] = -1
+    this.qChild[c + 2] = -1
+    this.qChild[c + 3] = -1
+    return cell
+  }
+
+  private insertBody(cell: number, idx: number, depth: number): void {
+    const q = this.qCell
+    const base = cell * Q_STRIDE
+    const p = this.nodes[idx]
+    const w = 1 + Math.min(1.2, (p.radius - 5) * 0.08)
+    if (q[base + Q_MASS] === 0) {
+      q[base + Q_CX] = p.x
+      q[base + Q_CY] = p.y
+      q[base + Q_MASS] = w
+      q[base + Q_BODY] = idx
+      return
+    }
+    if (q[base + Q_BODY] >= 0 && depth < 16) {
+      const oldIdx = q[base + Q_BODY]
+      q[base + Q_BODY] = -1
+      this.insertIntoChild(cell, oldIdx, depth + 1)
+    }
+    const mass = q[base + Q_MASS]
+    const total = mass + w
+    q[base + Q_CX] = (q[base + Q_CX] * mass + p.x * w) / total
+    q[base + Q_CY] = (q[base + Q_CY] * mass + p.y * w) / total
+    q[base + Q_MASS] = total
+    if (depth < 16) {
+      this.insertIntoChild(cell, idx, depth + 1)
+    }
+  }
+
+  private insertIntoChild(cell: number, idx: number, depth: number): void {
+    // The tree depth is capped, so the cell budget is only exhausted by
+    // degenerate coordinates; keeping the centroid at the parent is a safe
+    // approximation in that case.
+    if (this.qCount >= this.qCell.length / Q_STRIDE) return
+    const q = this.qCell
+    const base = cell * Q_STRIDE
+    const p = this.nodes[idx]
+    const half = q[base + Q_SIZE] * 0.5
+    const east = p.x >= q[base + Q_X] + half
+    const south = p.y >= q[base + Q_Y] + half
+    const slot = cell * 4 + (south ? 2 : 0) + (east ? 1 : 0)
+    let child = this.qChild[slot]
+    if (child < 0) {
+      child = this.createCell(
+        q[base + Q_X] + (east ? half : 0),
+        q[base + Q_Y] + (south ? half : 0),
+        half,
+      )
+      this.qChild[slot] = child
+    }
+    this.insertBody(child, idx, depth)
+  }
+
+  private applyQuadtreeRepulsion(root: number, repulsion: number, alpha: number, rxBoost: number, ryBoost: number): void {
+    const nodes = this.nodes
+    const n = nodes.length
+    const q = this.qCell
+    const child = this.qChild
     const thetaSq = 0.85 * 0.85
-    const stack: QuadCell[] = []
+    const stack = this.qStack
     for (let i = 0; i < n; i += 1) {
       const a = nodes[i]
-      stack.length = 0
-      stack.push(root)
-      while (stack.length > 0) {
-        const cell = stack.pop()!
-        if (cell.mass === 0 || cell.body === i) continue
-        const dx = cell.cx - a.x
-        const dy = cell.cy - a.y
+      let top = 0
+      stack[top] = root
+      top += 1
+      while (top > 0) {
+        top -= 1
+        const cell = stack[top]
+        const base = cell * Q_STRIDE
+        const mass = q[base + Q_MASS]
+        if (mass === 0 || q[base + Q_BODY] === i) continue
+        const dx = q[base + Q_CX] - a.x
+        const dy = q[base + Q_CY] - a.y
         const d2 = Math.max(dx * dx + dy * dy, 1)
-        const isLeaf = cell.nw === null && cell.ne === null && cell.sw === null && cell.se === null
-        if (isLeaf || (cell.size * cell.size) < thetaSq * d2) {
+        const c = cell * 4
+        const size = q[base + Q_SIZE]
+        const nw = child[c]
+        const ne = child[c + 1]
+        const sw = child[c + 2]
+        const se = child[c + 3]
+        const isLeaf = nw < 0 && ne < 0 && sw < 0 && se < 0
+        if (isLeaf || size * size < thetaSq * d2) {
           const d = Math.sqrt(d2)
-          const force = Math.min(110, (repulsion * cell.mass) / d2)
+          const force = Math.min(110, (repulsion * mass) / d2)
           a.vx -= (dx / d) * force * rxBoost * alpha
           a.vy -= (dy / d) * force * ryBoost * alpha
         } else {
-          if (cell.nw) stack.push(cell.nw)
-          if (cell.ne) stack.push(cell.ne)
-          if (cell.sw) stack.push(cell.sw)
-          if (cell.se) stack.push(cell.se)
+          if (nw >= 0) {
+            stack[top] = nw
+            top += 1
+          }
+          if (ne >= 0) {
+            stack[top] = ne
+            top += 1
+          }
+          if (sw >= 0) {
+            stack[top] = sw
+            top += 1
+          }
+          if (se >= 0) {
+            stack[top] = se
+            top += 1
+          }
         }
       }
     }
+  }
 
-    // Spatial hash grid for O(N) local collision resolution.
-    const gridSize = 64
-    const buckets = new Map<number, number[]>()
-    const hashKey = (gx: number, gy: number): number => ((gx + 32768) << 16) ^ (gy + 32768)
+  private applyCollisions(minGap: number, alpha: number): void {
+    const nodes = this.nodes
+    const n = nodes.length
+    if (this.gridNext.length < n) {
+      this.gridNext = new Int32Array(n)
+      this.gridGx = new Int32Array(n)
+      this.gridGy = new Int32Array(n)
+    }
+    let buckets = 1
+    while (buckets < n * 2) buckets <<= 1
+    if (this.gridHead.length !== buckets) this.gridHead = new Int32Array(buckets)
+
+    const head = this.gridHead
+    const next = this.gridNext
+    const gxOf = this.gridGx
+    const gyOf = this.gridGy
+    const mask = buckets - 1
+    head.fill(-1)
     for (let i = 0; i < n; i += 1) {
       const p = nodes[i]
-      const key = hashKey(Math.floor(p.x / gridSize), Math.floor(p.y / gridSize))
-      let bucket = buckets.get(key)
-      if (!bucket) {
-        bucket = []
-        buckets.set(key, bucket)
-      }
-      bucket.push(i)
+      const gx = Math.floor(p.x / GRID_SIZE)
+      const gy = Math.floor(p.y / GRID_SIZE)
+      gxOf[i] = gx
+      gyOf[i] = gy
+      const h = (Math.imul(gx, 73856093) ^ Math.imul(gy, 19349663)) & mask
+      next[i] = head[h]
+      head[h] = i
     }
+
     for (let i = 0; i < n; i += 1) {
       const a = nodes[i]
-      const gx = Math.floor(a.x / gridSize)
-      const gy = Math.floor(a.y / gridSize)
+      const gx = gxOf[i]
+      const gy = gyOf[i]
       for (let ox = -1; ox <= 1; ox += 1) {
         for (let oy = -1; oy <= 1; oy += 1) {
-          const bucket = buckets.get(hashKey(gx + ox, gy + oy))
-          if (!bucket) continue
-          for (const j of bucket) {
-            if (j <= i) continue
+          const keyX = gx + ox
+          const keyY = gy + oy
+          const h = (Math.imul(keyX, 73856093) ^ Math.imul(keyY, 19349663)) & mask
+          for (let j = head[h]; j >= 0; j = next[j]) {
+            // Two different cells can hash to the same bucket, so the cell
+            // coordinates are verified before a pair is treated as neighbours.
+            if (j <= i || gxOf[j] !== keyX || gyOf[j] !== keyY) continue
             const b = nodes[j]
             let dx = b.x - a.x
             let dy = b.y - a.y
@@ -320,20 +483,17 @@ export class ForceLayout {
 
     this.applyRepulsionAndCollision(ideal, ex)
 
-    const restBase = n > 400 ? 84 : 56
-    for (const edge of this.edges) {
-      const s = this.index.get(edge.source)
-      const t = this.index.get(edge.target)
-      if (!s || !t) continue
+    const src = this.edgeSrc
+    const dst = this.edgeDst
+    const rest = this.edgeRest
+    const stiff = this.edgeStiff
+    for (let e = 0; e < src.length; e += 1) {
+      const s = nodes[src[e]]
+      const t = nodes[dst[e]]
       const dx = t.x - s.x
       const dy = t.y - s.y
       const d = Math.max(Math.sqrt(dx * dx + dy * dy), 0.01)
-      const minDeg = Math.min(s.degree, t.degree)
-      const isPeripheral = minDeg <= 2
-      const rest = (isPeripheral ? 42 : restBase) + 12 * Math.log2(1 + Math.min(edge.weight, 12)) + (s.radius + t.radius) * 1.25
-      const hubAtten = Math.max(0.35, 1 / Math.sqrt(Math.max(1, minDeg * 0.3)))
-      const stiffness = isPeripheral ? 0.028 : 0.015 * hubAtten
-      const force = (d - rest) * stiffness * alpha
+      const force = (d - rest[e]) * stiff[e] * alpha
       const ux = dx / d
       const uy = dy / d
       s.vx += ux * force
@@ -344,14 +504,15 @@ export class ForceLayout {
 
     const gxFactor = 1 / (ex * ex)
     const gyFactor = Math.min(1.4, Math.sqrt(ex))
-    for (const node of nodes) {
+    for (let i = 0; i < n; i += 1) {
+      const node = nodes[i]
       const gravity = node.degree <= 1 ? 0.024 : 0.005
       node.vx += (cx - node.x) * gravity * gxFactor * alpha
       node.vy += (cy - node.y) * gravity * gyFactor * alpha
 
       node.vx *= 0.85
       node.vy *= 0.85
-      const speed = Math.hypot(node.vx, node.vy)
+      const speed = Math.sqrt(node.vx * node.vx + node.vy * node.vy)
       if (speed > 14) {
         node.vx = (node.vx / speed) * 14
         node.vy = (node.vy / speed) * 14

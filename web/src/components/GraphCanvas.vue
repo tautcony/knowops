@@ -28,9 +28,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { GraphEdge, GraphNode } from '../api/graph'
-import { ForceLayout, nodeRadius, type SimNode } from '../utils/forceLayout'
+import { nodeRadius, type SimNode } from '../utils/forceLayout'
+import { ForceLayoutRunner, type LayoutRunner } from '../utils/layoutRunner'
 import { colorForEdge, colorForGroup, groupLabel } from '../utils/graphTheme'
 
 const props = withDefaults(
@@ -51,7 +52,6 @@ const emit = defineEmits<{
 
 const wrapRef = ref<HTMLDivElement | null>(null)
 const canvasRef = ref<HTMLCanvasElement | null>(null)
-const layout = shallowRef<ForceLayout | null>(null)
 const hoverId = ref<string | null>(null)
 const hoverPos = ref<{ x: number; y: number }>({ x: 0, y: 0 })
 const view = ref({ x: 0, y: 0, k: 1 })
@@ -71,6 +71,62 @@ let downX = 0
 let downY = 0
 let moved = false
 let hasFitted = false
+
+// Above these edge counts the canvas degrades detail instead of dropping
+// frames: fainter strokes, no per-edge widths, no dash phase changes.
+const THIN_OVERVIEW_EDGES = 800
+const SKIP_INACTIVE_DASH_EDGES = 1500
+const STRAIGHT_ONLY_EDGES = 1200
+const LABEL_LIMIT = 90
+const EMPTY_DASH: number[] = []
+
+interface EdgeSlot {
+  color: string
+  dashed: boolean
+  alphaBase: number
+  width: number
+  widthThin: number
+  /** Edge indices drawn by this slot, in stable paint order. */
+  indices: number[]
+}
+
+/**
+ * Everything derived from props.nodes / props.edges, rebuilt once per graph
+ * change. `draw()` only reads it.
+ */
+interface GraphPrep {
+  edgeCount: number
+  straightOnly: boolean
+  edges: GraphEdge[]
+  slots: EdgeSlot[]
+  sourceIdx: Int32Array
+  targetIdx: Int32Array
+  edgeSlot: Int32Array
+  edgeColor: string[]
+  /** Per-edge parallel-edge curvature offset (already signed, 0 for straight). */
+  curveOffset: Float32Array
+  /** Node index -> incident edge indices. */
+  incident: Map<number, number[]>
+  /** Node indices sorted by degree, desc. */
+  order: Int32Array
+  hasInfo: Uint8Array
+  degrees: Int32Array
+  nodeColor: string[]
+  nodeDoc: Uint8Array
+  labels: string[]
+}
+
+let runner: LayoutRunner | null = null
+let framePrep: GraphPrep | null = null
+let pendingFit = false
+// False until the first physics frame is available. A fresh seed is only a
+// snapshot of the cloud, so it must never reach the screen as if it were a
+// simulated state.
+let layoutReady = false
+// True once a simulated frame has been painted: while a new layout warms up the
+// previous frame stays on screen instead of clearing to a blank backdrop.
+let painted = false
+let neighborCache: { id: string | null; set: Set<string> } | null = null
 
 const infoMap = computed(() => new Map(props.nodes.map((node) => [node.id, node])))
 const highlightSet = computed(() => new Set(props.highlightIds))
@@ -145,44 +201,290 @@ function drawGrid(ctx: CanvasRenderingContext2D, k: number): void {
   }
 }
 
-function edgePairKey(a: string, b: string): string {
-  return a < b ? `${a}|${b}` : `${b}|${a}`
+function buildPrep(edgeList: GraphEdge[], nodeList: GraphNode[]): GraphPrep {
+  const nodeCount = nodeList.length
+  const indexById = new Map<string, number>()
+  const hasInfo = new Uint8Array(nodeCount)
+  const degrees = new Int32Array(nodeCount)
+  const nodeColor = new Array<string>(nodeCount)
+  const nodeDoc = new Uint8Array(nodeCount)
+  const labels = new Array<string>(nodeCount)
+
+  for (let i = 0; i < nodeCount; i += 1) {
+    const node = nodeList[i]
+    indexById.set(node.id, i)
+    hasInfo[i] = 1
+    degrees[i] = node.degree
+    nodeColor[i] = colorForGroup(node.kind, node.group)
+    nodeDoc[i] = node.kind === 'doc' ? 1 : 0
+    labels[i] = truncateLabel(node.label)
+  }
+
+  const order = new Int32Array(nodeCount)
+  for (let i = 0; i < nodeCount; i += 1) order[i] = i
+  order.sort((a, b) => degrees[b] - degrees[a])
+
+  const edgeCount = edgeList.length
+  const sourceIdx = new Int32Array(edgeCount).fill(-1)
+  const targetIdx = new Int32Array(edgeCount).fill(-1)
+  const edgeSlot = new Int32Array(edgeCount).fill(-1)
+  const edgeColor = new Array<string>(edgeCount).fill('#9aa8a0')
+  const curveOffset = new Float32Array(edgeCount)
+  const incident = new Map<number, number[]>()
+  const span = Math.max(nodeCount, 1)
+
+  // Self loops and edges pointing at filtered-out nodes never get painted.
+  const pairTotals = new Map<number, number>()
+  const painted: number[] = []
+  for (let i = 0; i < edgeCount; i += 1) {
+    const edge = edgeList[i]
+    const si = indexById.get(edge.source)
+    const ti = indexById.get(edge.target)
+    if (si === undefined || ti === undefined || si === ti) continue
+    sourceIdx[i] = si
+    targetIdx[i] = ti
+    painted.push(i)
+    const pairKey = si < ti ? si * span + ti : ti * span + si
+    pairTotals.set(pairKey, (pairTotals.get(pairKey) ?? 0) + 1)
+  }
+
+  const pairSeen = new Map<number, number>()
+  for (const i of painted) {
+    const si = sourceIdx[i]
+    const ti = targetIdx[i]
+    const pairKey = si < ti ? si * span + ti : ti * span + si
+    const total = pairTotals.get(pairKey) ?? 1
+    const rank = pairSeen.get(pairKey) ?? 0
+    pairSeen.set(pairKey, rank + 1)
+    if (total > 1) {
+      const dirSign = edgeList[i].source < edgeList[i].target ? 1 : -1
+      curveOffset[i] = (rank - (total - 1) / 2) * 18 * dirSign
+    }
+  }
+
+  const skipInactiveDash = edgeCount > SKIP_INACTIVE_DASH_EDGES
+  const slotMap = new Map<string, number>()
+  const slots: EdgeSlot[] = []
+  for (const i of painted) {
+    const edge = edgeList[i]
+    const color = colorForEdge(edge.type)
+    const alphaBase = edge.type === 'declares' ? 0.22 : 0.38
+    const width = 0.85 + Math.min(2.0, Math.log2(1 + edge.weight) * 0.65)
+    const widthBucket = Math.round(width * 4)
+    const dashed = edge.origin === 'inferred' && !skipInactiveDash
+    const slotKey = `${color}|${alphaBase}|${dashed ? 1 : 0}|${widthBucket}`
+    let slot = slotMap.get(slotKey)
+    if (slot === undefined) {
+      slot = slots.length
+      slotMap.set(slotKey, slot)
+      slots.push({ color, dashed, alphaBase, width: widthBucket / 4, widthThin: 0.62, indices: [] })
+    }
+    slots[slot].indices.push(i)
+    edgeSlot[i] = slot
+    edgeColor[i] = color
+
+    const si = sourceIdx[i]
+    const ti = targetIdx[i]
+    const sourceList = incident.get(si)
+    if (sourceList) sourceList.push(i)
+    else incident.set(si, [i])
+    const targetList = incident.get(ti)
+    if (targetList) targetList.push(i)
+    else incident.set(ti, [i])
+  }
+
+  return {
+    edgeCount,
+    straightOnly: edgeCount > STRAIGHT_ONLY_EDGES,
+    edges: edgeList,
+    slots,
+    sourceIdx,
+    targetIdx,
+    edgeSlot,
+    edgeColor,
+    curveOffset,
+    incident,
+    order,
+    hasInfo,
+    degrees,
+    nodeColor,
+    nodeDoc,
+    labels,
+  }
+}
+
+/** Neighbour ids of the active node, memoised per active id. */
+function neighborsFor(id: string | null): Set<string> {
+  if (neighborCache && neighborCache.id === id) return neighborCache.set
+  const set = new Set<string>()
+  const prep = framePrep
+  if (id && prep) {
+    set.add(id)
+    const idx = runner?.indexById.get(id)
+    const incident = idx === undefined ? undefined : prep.incident.get(idx)
+    if (incident) {
+      for (const i of incident) {
+        const edge = prep.edges[i]
+        set.add(edge.source === id ? edge.target : edge.source)
+      }
+    }
+  }
+  neighborCache = { id, set }
+  return set
+}
+
+function controlPoint(
+  nodes: SimNode[],
+  prep: GraphPrep,
+  i: number,
+): { sx: number; sy: number; tx: number; ty: number; cx: number; cy: number; curved: boolean } {
+  const s = nodes[prep.sourceIdx[i]]
+  const t = nodes[prep.targetIdx[i]]
+  const offset = prep.straightOnly ? 0 : prep.curveOffset[i]
+  const mx = (s.x + t.x) / 2
+  const my = (s.y + t.y) / 2
+  if (offset === 0) {
+    return { sx: s.x, sy: s.y, tx: t.x, ty: t.y, cx: mx, cy: my, curved: false }
+  }
+  const dx = t.x - s.x
+  const dy = t.y - s.y
+  const dist = Math.max(Math.hypot(dx, dy), 1)
+  return { sx: s.x, sy: s.y, tx: t.x, ty: t.y, cx: mx + (-dy / dist) * offset, cy: my + (dx / dist) * offset, curved: true }
+}
+
+function appendEdgePath(ctx: CanvasRenderingContext2D, nodes: SimNode[], prep: GraphPrep, i: number): void {
+  const p = controlPoint(nodes, prep, i)
+  ctx.moveTo(p.sx, p.sy)
+  if (p.curved) ctx.quadraticCurveTo(p.cx, p.cy, p.tx, p.ty)
+  else ctx.lineTo(p.tx, p.ty)
+}
+
+/** One beginPath() + N sub-paths + one stroke() per colour bucket. */
+function appendSlotPath(ctx: CanvasRenderingContext2D, nodes: SimNode[], prep: GraphPrep, slot: EdgeSlot): void {
+  const indices = slot.indices
+  const sourceIdx = prep.sourceIdx
+  const targetIdx = prep.targetIdx
+  if (prep.straightOnly) {
+    for (let n = 0; n < indices.length; n += 1) {
+      const i = indices[n]
+      const s = nodes[sourceIdx[i]]
+      const t = nodes[targetIdx[i]]
+      ctx.moveTo(s.x, s.y)
+      ctx.lineTo(t.x, t.y)
+    }
+    return
+  }
+  for (let n = 0; n < indices.length; n += 1) {
+    const i = indices[n]
+    const s = nodes[sourceIdx[i]]
+    const t = nodes[targetIdx[i]]
+    ctx.moveTo(s.x, s.y)
+    const offset = prep.curveOffset[i]
+    if (offset === 0) {
+      ctx.lineTo(t.x, t.y)
+      continue
+    }
+    const dx = t.x - s.x
+    const dy = t.y - s.y
+    const dist = Math.max(Math.hypot(dx, dy), 1)
+    ctx.quadraticCurveTo((s.x + t.x) / 2 + (-dy / dist) * offset, (s.y + t.y) / 2 + (dx / dist) * offset, t.x, t.y)
+  }
+}
+
+function appendArrowPath(ctx: CanvasRenderingContext2D, nodes: SimNode[], prep: GraphPrep, i: number, kScale: number): void {
+  const p = controlPoint(nodes, prep, i)
+  const target = nodes[prep.targetIdx[i]]
+  const angle = Math.atan2(p.ty - p.cy, p.tx - p.cx)
+  const tipX = target.x - Math.cos(angle) * (target.radius + 1.5)
+  const tipY = target.y - Math.sin(angle) * (target.radius + 1.5)
+  const size = 5.5 / kScale
+  ctx.moveTo(tipX, tipY)
+  ctx.lineTo(tipX - Math.cos(angle - 0.38) * size, tipY - Math.sin(angle - 0.38) * size)
+  ctx.lineTo(tipX - Math.cos(angle + 0.38) * size, tipY - Math.sin(angle + 0.38) * size)
+  ctx.closePath()
+}
+
+/**
+ * Highlighted edges of the active node. Bounded by that node's degree, so the
+ * small per-bucket grouping here stays cheap even on hub nodes.
+ */
+function drawActiveEdges(
+  ctx: CanvasRenderingContext2D,
+  nodes: SimNode[],
+  prep: GraphPrep,
+  activeIdx: number,
+  dashPattern: number[],
+  kScale: number,
+): void {
+  const incident = prep.incident.get(activeIdx)
+  if (!incident || incident.length === 0) return
+
+  const buckets = new Map<number, number[]>()
+  for (const i of incident) {
+    const key = prep.edgeSlot[i] * 2 + (prep.edges[i].origin === 'inferred' ? 1 : 0)
+    const list = buckets.get(key)
+    if (list) list.push(i)
+    else buckets.set(key, [i])
+  }
+
+  for (const [key, list] of buckets) {
+    const slot = prep.slots[key >> 1]
+    ctx.globalAlpha = 0.9
+    ctx.strokeStyle = slot.color
+    ctx.lineWidth = slot.width / kScale
+    ctx.setLineDash((key & 1) === 1 ? dashPattern : EMPTY_DASH)
+    ctx.beginPath()
+    for (const i of list) appendEdgePath(ctx, nodes, prep, i)
+    ctx.stroke()
+  }
+  ctx.setLineDash(EMPTY_DASH)
+
+  const arrowColors = new Map<string, number[]>()
+  for (const i of incident) {
+    const color = prep.edgeColor[i]
+    const list = arrowColors.get(color)
+    if (list) list.push(i)
+    else arrowColors.set(color, [i])
+  }
+  for (const [color, list] of arrowColors) {
+    ctx.fillStyle = color
+    ctx.globalAlpha = 0.92
+    ctx.beginPath()
+    for (const i of list) appendArrowPath(ctx, nodes, prep, i, kScale)
+    ctx.fill()
+  }
 }
 
 function draw(): void {
   const canvas = canvasRef.value
-  const sim = layout.value
-  if (!canvas || !sim) return
+  const sim = runner
+  const prep = framePrep
+  if (!canvas || !sim || !prep) return
   const ctx = canvas.getContext('2d')
   if (!ctx) return
+  const nodes = sim.nodes
+
+  // While a new layout warms up in the runner, keep the previous frame on
+  // screen. Only a cold start (nothing painted yet) shows the empty backdrop.
+  if (!layoutReady && painted) return
 
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
   ctx.clearRect(0, 0, width, height)
   ctx.fillStyle = '#f7faf8'
   ctx.fillRect(0, 0, width, height)
 
-  const infos = infoMap.value
-  const nodeMap = new Map(sim.nodes.map((node) => [node.id, node]))
-  const activeId = hoverId.value ?? props.selectedId
-  const activeNeighbors = new Set<string>()
-  if (activeId) {
-    activeNeighbors.add(activeId)
-    for (const edge of props.edges) {
-      if (edge.source === activeId) activeNeighbors.add(edge.target)
-      if (edge.target === activeId) activeNeighbors.add(edge.source)
-    }
-  }
-  const k = view.value.k
-  const highlights = highlightSet.value
+  if (!layoutReady) return
+  painted = true
 
-  // Precompute parallel edge offsets
-  const pairTotals = new Map<string, number>()
-  for (const edge of props.edges) {
-    if (edge.source === edge.target) continue
-    const key = edgePairKey(edge.source, edge.target)
-    pairTotals.set(key, (pairTotals.get(key) ?? 0) + 1)
-  }
-  const pairSeen = new Map<string, number>()
+  const k = view.value.k
+  const kScale = Math.max(k, 0.35)
+  const activeId = hoverId.value ?? props.selectedId
+  const activeIdx = activeId ? (sim.indexById.get(activeId) ?? -1) : -1
+  const selectedIdx = props.selectedId ? (sim.indexById.get(props.selectedId) ?? -1) : -1
+  const activeNeighbors = neighborsFor(activeId)
+  const highlights = highlightSet.value
+  const edgeCount = prep.edgeCount
+  const dashPattern = [4 / kScale, 3 / kScale]
 
   ctx.save()
   ctx.translate(view.value.x, view.value.y)
@@ -190,106 +492,77 @@ function draw(): void {
 
   drawGrid(ctx, k)
 
-  const edgeDensityFade = props.edges.length > 2500 ? 0.24 : props.edges.length > 800 ? 0.42 : 1.0
-  const thinOverview = props.edges.length > 800
-  const skipInactiveDash = props.edges.length > 1500
+  const edgeDensityFade = edgeCount > 2500 ? 0.24 : edgeCount > 800 ? 0.42 : 1.0
+  const thinOverview = edgeCount > 800
 
-  for (const edge of props.edges) {
-    const source = nodeMap.get(edge.source)
-    const target = nodeMap.get(edge.target)
-    if (!source || !target || source.id === target.id) continue
-
-    const key = edgePairKey(edge.source, edge.target)
-    const total = pairTotals.get(key) ?? 1
-    const idx = pairSeen.get(key) ?? 0
-    pairSeen.set(key, idx + 1)
-
-    const isActive = activeId !== null && (edge.source === activeId || edge.target === activeId)
-    const baseAlpha = (edge.type === 'declares' ? 0.22 : 0.38) * edgeDensityFade
-    ctx.globalAlpha = activeId ? (isActive ? 0.9 : 0.04) : baseAlpha
-    ctx.strokeStyle = colorForEdge(edge.type)
-    const baseWidth = thinOverview && !isActive ? 0.62 : 0.85 + Math.min(2.0, Math.log2(1 + edge.weight) * 0.65)
-    ctx.lineWidth = baseWidth / Math.max(k, 0.35)
-
-    let ctrlX = (source.x + target.x) / 2
-    let ctrlY = (source.y + target.y) / 2
-    let curved = false
-
-    if (total > 1) {
-      curved = true
-      const dx = target.x - source.x
-      const dy = target.y - source.y
-      const dist = Math.max(Math.hypot(dx, dy), 1)
-      const dirSign = edge.source < edge.target ? 1 : -1
-      const offsetRank = idx - (total - 1) / 2
-      const curveOffset = offsetRank * 18 * dirSign
-      ctrlX += (-dy / dist) * curveOffset
-      ctrlY += (dx / dist) * curveOffset
+  // Edges are painted bucket by bucket: each colour/alpha/dash slot builds one
+  // path from all of its edges, so a dense graph costs a handful of stroke()
+  // calls per frame.
+  if (activeId) {
+    for (const slot of prep.slots) {
+      ctx.globalAlpha = 0.04
+      ctx.strokeStyle = slot.color
+      ctx.lineWidth = slot.widthThin / kScale
+      ctx.setLineDash(slot.dashed ? dashPattern : EMPTY_DASH)
+      ctx.beginPath()
+      appendSlotPath(ctx, nodes, prep, slot)
+      ctx.stroke()
     }
-
-    ctx.beginPath()
-    if (edge.origin === 'inferred' && (isActive || !skipInactiveDash)) {
-      ctx.setLineDash([4 / Math.max(k, 0.35), 3 / Math.max(k, 0.35)])
-    } else {
-      ctx.setLineDash([])
-    }
-    ctx.moveTo(source.x, source.y)
-    if (curved) {
-      ctx.quadraticCurveTo(ctrlX, ctrlY, target.x, target.y)
-    } else {
-      ctx.lineTo(target.x, target.y)
-    }
-    ctx.stroke()
-    ctx.setLineDash([])
-
-    if (isActive) {
-      drawArrow(ctx, curved ? ctrlX : source.x, curved ? ctrlY : source.y, target, colorForEdge(edge.type), k)
+    if (activeIdx >= 0) drawActiveEdges(ctx, nodes, prep, activeIdx, dashPattern, kScale)
+  } else {
+    for (const slot of prep.slots) {
+      ctx.globalAlpha = slot.alphaBase * edgeDensityFade
+      ctx.strokeStyle = slot.color
+      ctx.lineWidth = (thinOverview ? slot.widthThin : slot.width) / kScale
+      ctx.setLineDash(slot.dashed ? dashPattern : EMPTY_DASH)
+      ctx.beginPath()
+      appendSlotPath(ctx, nodes, prep, slot)
+      ctx.stroke()
     }
   }
+  ctx.setLineDash(EMPTY_DASH)
   ctx.globalAlpha = 1
 
-  for (const node of sim.nodes) {
-    const info = infos.get(node.id)
-    if (!info) continue
-    const isActive = node.id === activeId
-    const isSelected = node.id === props.selectedId
+  for (let i = 0; i < nodes.length; i += 1) {
+    if (prep.hasInfo[i] === 0) continue
+    const node = nodes[i]
+    const isActive = i === activeIdx
+    const isSelected = i === selectedIdx
     const isHighlighted = highlights.has(node.id)
     const dimmed = activeId !== null && !activeNeighbors.has(node.id) && !isHighlighted
     ctx.globalAlpha = dimmed ? 0.16 : 1
 
-    const color = colorForGroup(info.kind, info.group)
-    if (info.kind === 'doc') {
-      const size = node.radius * 1.82
-      drawRoundedRectPath(ctx, node.x, node.y, size, Math.max(3, node.radius * 0.42))
+    if (prep.nodeDoc[i] === 1) {
+      drawRoundedRectPath(ctx, node.x, node.y, node.radius * 1.82, Math.max(3, node.radius * 0.42))
     } else {
       ctx.beginPath()
       ctx.arc(node.x, node.y, node.radius, 0, Math.PI * 2)
     }
 
-    ctx.fillStyle = color
+    ctx.fillStyle = prep.nodeColor[i]
     ctx.fill()
-    ctx.lineWidth = (isSelected ? 2.4 : 1.4) / Math.max(k, 0.35)
+    ctx.lineWidth = (isSelected ? 2.4 : 1.4) / kScale
     ctx.strokeStyle = isSelected ? '#143d27' : 'rgba(255, 255, 255, 0.94)'
     ctx.stroke()
 
     if (isHighlighted && !isSelected) {
       ctx.beginPath()
-      ctx.arc(node.x, node.y, node.radius + 4.5 / Math.max(k, 0.35), 0, Math.PI * 2)
+      ctx.arc(node.x, node.y, node.radius + 4.5 / kScale, 0, Math.PI * 2)
       ctx.strokeStyle = '#eab308'
-      ctx.lineWidth = 2 / Math.max(k, 0.35)
+      ctx.lineWidth = 2 / kScale
       ctx.stroke()
     }
 
     if (isSelected || isActive) {
-      const ringR = node.radius + 4 / Math.max(k, 0.35)
-      if (info.kind === 'doc') {
+      const ringR = node.radius + 4 / kScale
+      if (prep.nodeDoc[i] === 1) {
         drawRoundedRectPath(ctx, node.x, node.y, ringR * 1.88, Math.max(4, ringR * 0.44))
       } else {
         ctx.beginPath()
         ctx.arc(node.x, node.y, ringR, 0, Math.PI * 2)
       }
       ctx.strokeStyle = isSelected ? '#258252' : 'rgba(37, 130, 82, 0.55)'
-      ctx.lineWidth = (isSelected ? 1.8 : 1.3) / Math.max(k, 0.35)
+      ctx.lineWidth = (isSelected ? 1.8 : 1.3) / kScale
       ctx.stroke()
     }
   }
@@ -300,27 +573,33 @@ function draw(): void {
   ctx.font = '11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif'
   const minDegreeForZoom = k >= 1.8 ? 0 : k >= 1.25 ? 2 : k >= 0.85 ? 5 : 8
 
-  const labels = sim.nodes
-    .filter((node) => infos.has(node.id))
-    .sort((a, b) => {
-      const aPri = a.id === props.selectedId || a.id === activeId ? 10000 : highlights.has(a.id) ? 5000 : 0
-      const bPri = b.id === props.selectedId || b.id === activeId ? 10000 : highlights.has(b.id) ? 5000 : 0
-      if (aPri !== bPri) return bPri - aPri
-      return (infos.get(b.id)?.degree ?? 0) - (infos.get(a.id)?.degree ?? 0)
-    })
-    .slice(0, 90)
+  const chosen: number[] = []
+  const picked = new Set<number>()
+  const pick = (idx: number): void => {
+    if (idx < 0 || chosen.length >= LABEL_LIMIT || picked.has(idx) || prep.hasInfo[idx] === 0) return
+    picked.add(idx)
+    chosen.push(idx)
+  }
+  pick(selectedIdx)
+  pick(activeIdx)
+  for (const id of highlights) {
+    if (chosen.length >= LABEL_LIMIT) break
+    const idx = sim.indexById.get(id)
+    if (idx !== undefined) pick(idx)
+  }
+  const order = prep.order
+  for (let n = 0; n < order.length && chosen.length < LABEL_LIMIT; n += 1) pick(order[n])
 
   const occupied: Array<{ x1: number; y1: number; x2: number; y2: number }> = []
 
-  for (const node of labels) {
-    const info = infos.get(node.id)
-    if (!info) continue
-    const isActive = node.id === activeId
-    const isSelected = node.id === props.selectedId
+  for (const i of chosen) {
+    const node = nodes[i]
+    const isActive = i === activeIdx
+    const isSelected = i === selectedIdx
     const isHighlighted = highlights.has(node.id)
     const isActiveNeighbor = activeId !== null && activeNeighbors.has(node.id)
 
-    if (!isActive && !isSelected && !isHighlighted && !(isActiveNeighbor && k >= 0.7) && info.degree < minDegreeForZoom) {
+    if (!isActive && !isSelected && !isHighlighted && !(isActiveNeighbor && k >= 0.7) && prep.degrees[i] < minDegreeForZoom) {
       continue
     }
 
@@ -328,8 +607,8 @@ function draw(): void {
     const sy = node.y * k + view.value.y
     if (sx < -120 || sx > width + 120 || sy < -24 || sy > height + 24) continue
 
-    const dimmed = activeId !== null && !activeNeighbors.has(node.id) && !isHighlighted
-    const text = truncateLabel(info.label)
+    const dimmed = activeId !== null && !isActiveNeighbor && !isHighlighted
+    const text = prep.labels[i]
     const tx = sx + node.radius * k + 6
     const textWidth = ctx.measureText(text).width
     const box = { x1: tx - 4, y1: sy - 9, x2: tx + textWidth + 6, y2: sy + 9 }
@@ -365,61 +644,59 @@ function draw(): void {
   ctx.globalAlpha = 1
 }
 
-function drawArrow(
-  ctx: CanvasRenderingContext2D,
-  fromX: number,
-  fromY: number,
-  target: SimNode,
-  color: string,
-  k: number,
-): void {
-  const angle = Math.atan2(target.y - fromY, target.x - fromX)
-  const tipX = target.x - Math.cos(angle) * (target.radius + 1.5)
-  const tipY = target.y - Math.sin(angle) * (target.radius + 1.5)
-  const size = 5.5 / Math.max(k, 0.35)
-  ctx.beginPath()
-  ctx.moveTo(tipX, tipY)
-  ctx.lineTo(tipX - Math.cos(angle - 0.38) * size, tipY - Math.sin(angle - 0.38) * size)
-  ctx.lineTo(tipX - Math.cos(angle + 0.38) * size, tipY - Math.sin(angle + 0.38) * size)
-  ctx.closePath()
-  ctx.fillStyle = color
-  ctx.globalAlpha = 0.92
-  ctx.fill()
-}
-
 function rebuild(keepPositions = true, autoFit = false): void {
-  cancelSliceSettle()
-  const previous = keepPositions
-    ? new Map((layout.value?.nodes ?? []).map((node) => [node.id, { x: node.x, y: node.y }]))
-    : undefined
-  const sim = new ForceLayout(
-    props.nodes.map((node) => ({ id: node.id, radius: nodeRadius(node.degree), degree: node.degree })),
-    props.edges.map((edge) => ({ source: edge.source, target: edge.target, weight: edge.weight })),
+  const previous =
+    keepPositions && runner && runner.nodes.length > 0
+      ? new Map(runner.nodes.map((node) => [node.id, { x: node.x, y: node.y }]))
+      : undefined
+
+  if (!runner) {
+    runner = new ForceLayoutRunner()
+    runner.onFrame = () => {
+      // The runner only ever reports simulated positions, so the first frame it
+      // delivers is safe to paint.
+      layoutReady = true
+      // Before the initial framing lands, re-frame on every delivered frame so
+      // the graph stays in view while it grows.
+      if (pendingFit) {
+        fit()
+        return
+      }
+      scheduleDraw()
+    }
+    runner.onReady = () => {
+      layoutReady = true
+      if (!pendingFit) return
+      pendingFit = false
+      hasFitted = true
+      fit()
+    }
+  }
+
+  pendingFit = autoFit && props.nodes.length > 0
+  // A seeded-from-previous layout is already a physics state, so it may be
+  // painted at once; a fresh seed is only a snapshot of the cloud and waits for
+  // the first warm-up frame from the runner.
+  layoutReady = previous !== undefined
+  // Build the frame cache first: the inline fallback can emit a frame while
+  // `build` runs, and it must not index the previous graph's arrays.
+  framePrep = buildPrep(props.edges, props.nodes)
+  neighborCache = null
+  hoverId.value = null
+  const nodeCount = props.nodes.length
+  runner.build({
+    nodes: props.nodes.map((node) => ({ id: node.id, radius: nodeRadius(node.degree), degree: node.degree })),
+    edges: props.edges.map((edge) => ({ source: edge.source, target: edge.target, weight: edge.weight })),
     width,
     height,
     previous,
-  )
-  layout.value = sim
-  hoverId.value = null
-  if (autoFit && sim.nodes.length > 0) {
-    if (sim.nodes.length <= SETTLE_SYNC_MAX_NODES) {
-      // Settle the initial layout before framing so nodes don't drift out of view afterward.
-      sim.settle(180)
-      fit()
-      hasFitted = true
-      startLoop()
-    } else {
-      const targetTicks = sim.nodes.length > 2500 ? 60 : 90
-      settleInSlices(sim, targetTicks, true, () => {
-        fit()
-        hasFitted = true
-        startLoop()
-      })
-    }
-  } else {
-    sim.reheat(0.85)
-    startLoop()
-  }
+    // Warm-up budget: large graphs settle on fewer ticks to reach a first frame.
+    preTicks: nodeCount > 2500 ? 60 : nodeCount > 1200 ? 90 : 180,
+  })
+  // Frame an existing layout right away; a fresh one is framed by `onReady`
+  // once the first physics frame lands.
+  if (pendingFit && layoutReady) fit()
+  scheduleDraw()
 }
 
 function resize(): void {
@@ -432,11 +709,16 @@ function resize(): void {
   width = Math.max(320, Math.round(rect.width))
   height = Math.max(240, Math.round(rect.height))
   dpr = window.devicePixelRatio || 1
+  if (previousWidth !== width || previousHeight !== height) {
+    // Resizing the backing store wipes the canvas, so the next draw may not
+    // skip a still-blank surface.
+    painted = false
+  }
   canvas.width = Math.round(width * dpr)
   canvas.height = Math.round(height * dpr)
   canvas.style.width = `${width}px`
   canvas.style.height = `${height}px`
-  layout.value?.setSize(width, height)
+  runner?.setSize(width, height)
   if (previousWidth !== width || previousHeight !== height) {
     setView({
       ...view.value,
@@ -446,77 +728,41 @@ function resize(): void {
   }
 }
 
-// Graphs above this size are settled across animation frames instead of in one
-// synchronous burst, keeping the first paint responsive.
-const SETTLE_SYNC_MAX_NODES = 1200
-const SETTLE_FRAME_BUDGET_MS = 8
-let settleRaf = 0
-
-function cancelSliceSettle(): void {
-  if (settleRaf) {
-    cancelAnimationFrame(settleRaf)
-    settleRaf = 0
-  }
-}
-
-function settleInSlices(sim: ForceLayout, maxTicks: number, autoFit: boolean, done: () => void): void {
-  cancelSliceSettle()
-  let ticks = 0
-  if (autoFit) {
-    fit()
-  }
-  const run = () => {
-    settleRaf = 0
-    const startedAt = performance.now()
-    while (ticks < maxTicks && sim.alpha > 0.03 && performance.now() - startedAt < SETTLE_FRAME_BUDGET_MS) {
-      sim.tick()
-      ticks += 1
-    }
-    if (autoFit) {
-      fit()
-    } else {
-      draw()
-    }
-    if (ticks < maxTicks && sim.alpha > 0.03) {
-      settleRaf = requestAnimationFrame(run)
-    } else {
-      done()
-    }
-  }
-  settleRaf = requestAnimationFrame(run)
-}
-
-function startLoop(): void {
-  if (raf === 0) raf = requestAnimationFrame(step)
-}
-
-function step(): void {
-  raf = 0
-  const sim = layout.value
-  if (!sim) return
-  if (sim.alpha > 0.02) {
-    sim.tick()
-    if (sim.nodes.length < 500) sim.tick()
+// Frames arrive from the layout runner at its own cadence; coalesce them into a
+// single paint per animation frame.
+function scheduleDraw(): void {
+  if (raf !== 0) return
+  raf = requestAnimationFrame(() => {
+    raf = 0
     draw()
-    raf = requestAnimationFrame(step)
-  } else {
-    sim.alpha = 0
-    draw()
-  }
+  })
 }
 
 function fit(): void {
-  const sim = layout.value
-  if (!sim || sim.nodes.length === 0) return
-  const bounds = sim.bounds()
+  const nodes = runner?.nodes
+  if (!nodes || nodes.length === 0) return
+  let minX = Infinity
+  let minY = Infinity
+  let maxX = -Infinity
+  let maxY = -Infinity
+  for (const node of nodes) {
+    const left = node.x - node.radius
+    const right = node.x + node.radius
+    const top = node.y - node.radius
+    const bottom = node.y + node.radius
+    if (left < minX) minX = left
+    if (right > maxX) maxX = right
+    if (top < minY) minY = top
+    if (bottom > maxY) maxY = bottom
+  }
   const pad = 72
-  const boxWidth = Math.max(bounds.maxX - bounds.minX, 1)
-  const boxHeight = Math.max(bounds.maxY - bounds.minY, 1)
+  const boxWidth = Math.max(maxX - minX, 1)
+  const boxHeight = Math.max(maxY - minY, 1)
   const k = clamp(Math.min((width - pad * 2) / boxWidth, (height - pad * 2) / boxHeight), 0.14, 1.55)
   setView({
     k,
-    x: width / 2 - ((bounds.minX + bounds.maxX) / 2) * k,
-    y: height / 2 - ((bounds.minY + bounds.maxY) / 2) * k,
+    x: width / 2 - ((minX + maxX) / 2) * k,
+    y: height / 2 - ((minY + maxY) / 2) * k,
   })
   draw()
 }
@@ -535,9 +781,7 @@ function zoomBy(factor: number): void {
 }
 
 function panTo(id: string): void {
-  const sim = layout.value
-  if (!sim) return
-  const node = sim.nodes.find((n) => n.id === id)
+  const node = runner?.nodeById.get(id)
   if (!node) return
   if (animRaf) cancelAnimationFrame(animRaf)
   const targetK = Math.max(view.value.k, 1.05)
@@ -580,13 +824,13 @@ function pointerPosition(event: PointerEvent | WheelEvent): { px: number; py: nu
 }
 
 function pick(px: number, py: number): SimNode | null {
-  const sim = layout.value
-  if (!sim) return null
+  const nodes = runner?.nodes
+  if (!nodes) return null
   const wx = (px - view.value.x) / view.value.k
   const wy = (py - view.value.y) / view.value.k
   let best: SimNode | null = null
   let bestDistance = Infinity
-  for (const node of sim.nodes) {
+  for (const node of nodes) {
     const distance = Math.hypot(node.x - wx, node.y - wy)
     const hitRadius = Math.max(node.radius + 4, 9 / view.value.k)
     if (distance < hitRadius && distance < bestDistance) {
@@ -627,8 +871,8 @@ function onPointerMove(event: PointerEvent): void {
     dragNode.y = wy
     dragNode.vx = 0
     dragNode.vy = 0
-    layout.value?.reheat(0.2)
-    startLoop()
+    runner?.pin(dragNode.id, wx, wy)
+    scheduleDraw()
     return
   }
   if (panning) {
@@ -693,7 +937,11 @@ function onWheel(event: WheelEvent): void {
 }
 
 function signature(): string {
-  return `${props.nodes.map((node) => node.id).join('|')}::${props.edges.map((edge) => edge.id).join('|')}`
+  // Edge type/origin feed the prep caches (colour buckets, dash pattern), so a
+  // style change with stable ids must still rebuild.
+  const nodes = props.nodes.map((node) => node.id).join('|')
+  const edges = props.edges.map((edge) => `${edge.id}:${edge.type}:${edge.origin}`).join('|')
+  return `${nodes}::${edges}`
 }
 
 watch(signature, () => rebuild(true, !hasFitted && props.nodes.length > 0))
@@ -716,9 +964,13 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   if (raf) cancelAnimationFrame(raf)
+  raf = 0
   if (animRaf) cancelAnimationFrame(animRaf)
-  cancelSliceSettle()
   resizeObserver?.disconnect()
+  runner?.dispose()
+  runner = null
+  framePrep = null
+  neighborCache = null
 })
 
 defineExpose({

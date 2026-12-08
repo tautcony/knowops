@@ -25,4 +25,8 @@ export default defineConfig({
       '/api': `http://127.0.0.1:${process.env.KB_CLI_WEB_PORT || '8765'}`,
     },
   },
+  // The force-layout worker is constructed as a module worker.
+  worker: {
+    format: 'es',
+  },
 })
