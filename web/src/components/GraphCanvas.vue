@@ -30,9 +30,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { GraphEdge, GraphNode } from '../api/graph'
-import { nodeRadius, type SimNode } from '../utils/forceLayout'
+import type { SimNode } from '../utils/forceLayout'
+import { buildPrep, flattenPreviousPositions, type EdgeSlot, type GraphPrep } from '../utils/graphPrep'
 import { ForceLayoutRunner, type LayoutRunner } from '../utils/layoutRunner'
-import { colorForEdge, colorForGroup, groupLabel } from '../utils/graphTheme'
+import { colorForGroup, groupLabel } from '../utils/graphTheme'
 
 const props = withDefaults(
   defineProps<{
@@ -70,55 +71,26 @@ let lastY = 0
 let downX = 0
 let downY = 0
 let moved = false
-let hasFitted = false
 
 // Above these edge counts the canvas degrades detail instead of dropping
 // frames: fainter strokes, no per-edge widths, no dash phase changes.
 const THIN_OVERVIEW_EDGES = 800
-const SKIP_INACTIVE_DASH_EDGES = 1500
-const STRAIGHT_ONLY_EDGES = 1200
 const LABEL_LIMIT = 90
 const EMPTY_DASH: number[] = []
-
-interface EdgeSlot {
-  color: string
-  dashed: boolean
-  alphaBase: number
-  width: number
-  widthThin: number
-  /** Edge indices drawn by this slot, in stable paint order. */
-  indices: number[]
-}
-
-/**
- * Everything derived from props.nodes / props.edges, rebuilt once per graph
- * change. `draw()` only reads it.
- */
-interface GraphPrep {
-  edgeCount: number
-  straightOnly: boolean
-  edges: GraphEdge[]
-  slots: EdgeSlot[]
-  sourceIdx: Int32Array
-  targetIdx: Int32Array
-  edgeSlot: Int32Array
-  edgeColor: string[]
-  /** Per-edge parallel-edge curvature offset (already signed, 0 for straight). */
-  curveOffset: Float32Array
-  /** Node index -> incident edge indices. */
-  incident: Map<number, number[]>
-  /** Node indices sorted by degree, desc. */
-  order: Int32Array
-  hasInfo: Uint8Array
-  degrees: Int32Array
-  nodeColor: string[]
-  nodeDoc: Uint8Array
-  labels: string[]
-}
+// Zoom range; the lower bound lets the largest supported graph fit the viewport
+// at once.
+const MIN_ZOOM = 0.04
+const MAX_ZOOM = 4
+// Smallest on-screen node radius, so an overview zoom still draws a cloud rather
+// than letting every node fall below a pixel.
+const MIN_NODE_PX = 1
 
 let runner: LayoutRunner | null = null
 let framePrep: GraphPrep | null = null
 let pendingFit = false
+// True while a fresh layout is still settling: the camera follows the cloud as
+// it contracts and releases the view once the simulation rests.
+let followFit = false
 // False until the first physics frame is available. A fresh seed is only a
 // snapshot of the cloud, so it must never reach the screen as if it were a
 // simulated state.
@@ -162,10 +134,6 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value))
 }
 
-function truncateLabel(text: string, max = 24): string {
-  return text.length > max ? `${text.slice(0, max - 1)}…` : text
-}
-
 function setView(next: { x: number; y: number; k: number }): void {
   view.value = next
   emit('zoomChange', next.k)
@@ -201,118 +169,6 @@ function drawGrid(ctx: CanvasRenderingContext2D, k: number): void {
   }
 }
 
-function buildPrep(edgeList: GraphEdge[], nodeList: GraphNode[]): GraphPrep {
-  const nodeCount = nodeList.length
-  const indexById = new Map<string, number>()
-  const hasInfo = new Uint8Array(nodeCount)
-  const degrees = new Int32Array(nodeCount)
-  const nodeColor = new Array<string>(nodeCount)
-  const nodeDoc = new Uint8Array(nodeCount)
-  const labels = new Array<string>(nodeCount)
-
-  for (let i = 0; i < nodeCount; i += 1) {
-    const node = nodeList[i]
-    indexById.set(node.id, i)
-    hasInfo[i] = 1
-    degrees[i] = node.degree
-    nodeColor[i] = colorForGroup(node.kind, node.group)
-    nodeDoc[i] = node.kind === 'doc' ? 1 : 0
-    labels[i] = truncateLabel(node.label)
-  }
-
-  const order = new Int32Array(nodeCount)
-  for (let i = 0; i < nodeCount; i += 1) order[i] = i
-  order.sort((a, b) => degrees[b] - degrees[a])
-
-  const edgeCount = edgeList.length
-  const sourceIdx = new Int32Array(edgeCount).fill(-1)
-  const targetIdx = new Int32Array(edgeCount).fill(-1)
-  const edgeSlot = new Int32Array(edgeCount).fill(-1)
-  const edgeColor = new Array<string>(edgeCount).fill('#9aa8a0')
-  const curveOffset = new Float32Array(edgeCount)
-  const incident = new Map<number, number[]>()
-  const span = Math.max(nodeCount, 1)
-
-  // Self loops and edges pointing at filtered-out nodes never get painted.
-  const pairTotals = new Map<number, number>()
-  const painted: number[] = []
-  for (let i = 0; i < edgeCount; i += 1) {
-    const edge = edgeList[i]
-    const si = indexById.get(edge.source)
-    const ti = indexById.get(edge.target)
-    if (si === undefined || ti === undefined || si === ti) continue
-    sourceIdx[i] = si
-    targetIdx[i] = ti
-    painted.push(i)
-    const pairKey = si < ti ? si * span + ti : ti * span + si
-    pairTotals.set(pairKey, (pairTotals.get(pairKey) ?? 0) + 1)
-  }
-
-  const pairSeen = new Map<number, number>()
-  for (const i of painted) {
-    const si = sourceIdx[i]
-    const ti = targetIdx[i]
-    const pairKey = si < ti ? si * span + ti : ti * span + si
-    const total = pairTotals.get(pairKey) ?? 1
-    const rank = pairSeen.get(pairKey) ?? 0
-    pairSeen.set(pairKey, rank + 1)
-    if (total > 1) {
-      const dirSign = edgeList[i].source < edgeList[i].target ? 1 : -1
-      curveOffset[i] = (rank - (total - 1) / 2) * 18 * dirSign
-    }
-  }
-
-  const skipInactiveDash = edgeCount > SKIP_INACTIVE_DASH_EDGES
-  const slotMap = new Map<string, number>()
-  const slots: EdgeSlot[] = []
-  for (const i of painted) {
-    const edge = edgeList[i]
-    const color = colorForEdge(edge.type)
-    const alphaBase = edge.type === 'declares' ? 0.22 : 0.38
-    const width = 0.85 + Math.min(2.0, Math.log2(1 + edge.weight) * 0.65)
-    const widthBucket = Math.round(width * 4)
-    const dashed = edge.origin === 'inferred' && !skipInactiveDash
-    const slotKey = `${color}|${alphaBase}|${dashed ? 1 : 0}|${widthBucket}`
-    let slot = slotMap.get(slotKey)
-    if (slot === undefined) {
-      slot = slots.length
-      slotMap.set(slotKey, slot)
-      slots.push({ color, dashed, alphaBase, width: widthBucket / 4, widthThin: 0.62, indices: [] })
-    }
-    slots[slot].indices.push(i)
-    edgeSlot[i] = slot
-    edgeColor[i] = color
-
-    const si = sourceIdx[i]
-    const ti = targetIdx[i]
-    const sourceList = incident.get(si)
-    if (sourceList) sourceList.push(i)
-    else incident.set(si, [i])
-    const targetList = incident.get(ti)
-    if (targetList) targetList.push(i)
-    else incident.set(ti, [i])
-  }
-
-  return {
-    edgeCount,
-    straightOnly: edgeCount > STRAIGHT_ONLY_EDGES,
-    edges: edgeList,
-    slots,
-    sourceIdx,
-    targetIdx,
-    edgeSlot,
-    edgeColor,
-    curveOffset,
-    incident,
-    order,
-    hasInfo,
-    degrees,
-    nodeColor,
-    nodeDoc,
-    labels,
-  }
-}
-
 /** Neighbour ids of the active node, memoised per active id. */
 function neighborsFor(id: string | null): Set<string> {
   if (neighborCache && neighborCache.id === id) return neighborCache.set
@@ -321,10 +177,11 @@ function neighborsFor(id: string | null): Set<string> {
   if (id && prep) {
     set.add(id)
     const idx = runner?.indexById.get(id)
-    const incident = idx === undefined ? undefined : prep.incident.get(idx)
-    if (incident) {
-      for (const i of incident) {
-        const edge = prep.edges[i]
+    if (idx !== undefined) {
+      const from = prep.incidentStart[idx]
+      const to = prep.incidentStart[idx + 1]
+      for (let k = from; k < to; k += 1) {
+        const edge = prep.edges[prep.incidentEdges[k]]
         set.add(edge.source === id ? edge.target : edge.source)
       }
     }
@@ -416,11 +273,13 @@ function drawActiveEdges(
   dashPattern: number[],
   kScale: number,
 ): void {
-  const incident = prep.incident.get(activeIdx)
-  if (!incident || incident.length === 0) return
+  const from = prep.incidentStart[activeIdx]
+  const to = prep.incidentStart[activeIdx + 1]
+  if (to <= from) return
 
   const buckets = new Map<number, number[]>()
-  for (const i of incident) {
+  for (let k = from; k < to; k += 1) {
+    const i = prep.incidentEdges[k]
     const key = prep.edgeSlot[i] * 2 + (prep.edges[i].origin === 'inferred' ? 1 : 0)
     const list = buckets.get(key)
     if (list) list.push(i)
@@ -440,7 +299,8 @@ function drawActiveEdges(
   ctx.setLineDash(EMPTY_DASH)
 
   const arrowColors = new Map<string, number[]>()
-  for (const i of incident) {
+  for (let k = from; k < to; k += 1) {
+    const i = prep.incidentEdges[k]
     const color = prep.edgeColor[i]
     const list = arrowColors.get(color)
     if (list) list.push(i)
@@ -523,9 +383,11 @@ function draw(): void {
   ctx.setLineDash(EMPTY_DASH)
   ctx.globalAlpha = 1
 
+  const minRadius = MIN_NODE_PX / k
   for (let i = 0; i < nodes.length; i += 1) {
     if (prep.hasInfo[i] === 0) continue
     const node = nodes[i]
+    const radius = node.radius < minRadius ? minRadius : node.radius
     const isActive = i === activeIdx
     const isSelected = i === selectedIdx
     const isHighlighted = highlights.has(node.id)
@@ -533,10 +395,10 @@ function draw(): void {
     ctx.globalAlpha = dimmed ? 0.16 : 1
 
     if (prep.nodeDoc[i] === 1) {
-      drawRoundedRectPath(ctx, node.x, node.y, node.radius * 1.82, Math.max(3, node.radius * 0.42))
+      drawRoundedRectPath(ctx, node.x, node.y, radius * 1.82, Math.max(3, radius * 0.42))
     } else {
       ctx.beginPath()
-      ctx.arc(node.x, node.y, node.radius, 0, Math.PI * 2)
+      ctx.arc(node.x, node.y, radius, 0, Math.PI * 2)
     }
 
     ctx.fillStyle = prep.nodeColor[i]
@@ -547,14 +409,14 @@ function draw(): void {
 
     if (isHighlighted && !isSelected) {
       ctx.beginPath()
-      ctx.arc(node.x, node.y, node.radius + 4.5 / kScale, 0, Math.PI * 2)
+      ctx.arc(node.x, node.y, radius + 4.5 / kScale, 0, Math.PI * 2)
       ctx.strokeStyle = '#eab308'
       ctx.lineWidth = 2 / kScale
       ctx.stroke()
     }
 
     if (isSelected || isActive) {
-      const ringR = node.radius + 4 / kScale
+      const ringR = radius + 4 / kScale
       if (prep.nodeDoc[i] === 1) {
         drawRoundedRectPath(ctx, node.x, node.y, ringR * 1.88, Math.max(4, ringR * 0.44))
       } else {
@@ -644,11 +506,24 @@ function draw(): void {
   ctx.globalAlpha = 1
 }
 
+/**
+ * Frame cache keyed by the props arrays themselves. A relayout re-simulates the
+ * same graph, so the derived arrays must not be rebuilt on the thread that has
+ * to stay responsive; only a new payload invalidates them.
+ */
+let prepCache: { nodes: GraphNode[]; edges: GraphEdge[]; prep: GraphPrep } | null = null
+
+function graphPrep(): GraphPrep {
+  const cached = prepCache
+  if (cached && cached.nodes === props.nodes && cached.edges === props.edges) return cached.prep
+  const prep = buildPrep(props.edges, props.nodes)
+  prepCache = { nodes: props.nodes, edges: props.edges, prep }
+  return prep
+}
+
 function rebuild(keepPositions = true, autoFit = false): void {
   const previous =
-    keepPositions && runner && runner.nodes.length > 0
-      ? new Map(runner.nodes.map((node) => [node.id, { x: node.x, y: node.y }]))
-      : undefined
+    keepPositions && runner ? flattenPreviousPositions(runner.nodes, props.nodes) : undefined
 
   if (!runner) {
     runner = new ForceLayoutRunner()
@@ -656,10 +531,11 @@ function rebuild(keepPositions = true, autoFit = false): void {
       // The runner only ever reports simulated positions, so the first frame it
       // delivers is safe to paint.
       layoutReady = true
-      // Before the initial framing lands, re-frame on every delivered frame so
-      // the graph stays in view while it grows.
-      if (pendingFit) {
+      if (pendingFit || followFit) {
+        // Re-frame on every delivered frame so the graph stays in view while it
+        // settles; the final frame leaves the camera on the resting layout.
         fit()
+        if (runner?.alpha === 0) followFit = false
         return
       }
       scheduleDraw()
@@ -668,30 +544,39 @@ function rebuild(keepPositions = true, autoFit = false): void {
       layoutReady = true
       if (!pendingFit) return
       pendingFit = false
-      hasFitted = true
+      followFit = true
       fit()
     }
   }
 
   pendingFit = autoFit && props.nodes.length > 0
+  // A re-layout keeps whatever camera the user has; only the first load follows
+  // the simulation from its seed, and only until it rests.
+  followFit = false
   // A seeded-from-previous layout is already a physics state, so it may be
   // painted at once; a fresh seed is only a snapshot of the cloud and waits for
   // the first warm-up frame from the runner.
   layoutReady = previous !== undefined
   // Build the frame cache first: the inline fallback can emit a frame while
   // `build` runs, and it must not index the previous graph's arrays.
-  framePrep = buildPrep(props.edges, props.nodes)
+  framePrep = graphPrep()
   neighborCache = null
   hoverId.value = null
   const nodeCount = props.nodes.length
   runner.build({
-    nodes: props.nodes.map((node) => ({ id: node.id, radius: nodeRadius(node.degree), degree: node.degree })),
-    edges: props.edges.map((edge) => ({ source: edge.source, target: edge.target, weight: edge.weight })),
+    ids: framePrep.ids,
+    radius: framePrep.radius,
+    degree: framePrep.degrees,
+    edgeSrc: framePrep.edgeSrc,
+    edgeDst: framePrep.edgeDst,
+    edgeWeight: framePrep.edgeWeight,
     width,
     height,
     previous,
-    // Warm-up budget: large graphs settle on fewer ticks to reach a first frame.
-    preTicks: nodeCount > 2500 ? 60 : nodeCount > 1200 ? 90 : 180,
+    // Warm-up budget: the first paint only needs the graph to look like it is
+    // already moving, and large graphs cost the most per tick, so they get the
+    // shortest budget.
+    preTicks: nodeCount > 2500 ? 6 : nodeCount > 1200 ? 8 : 12,
   })
   // Frame an existing layout right away; a fresh one is framed by `onReady`
   // once the first physics frame lands.
@@ -738,6 +623,10 @@ function scheduleDraw(): void {
   })
 }
 
+/**
+ * Frame the whole graph: the default view is an overview, so every node lands
+ * inside the viewport and the user zooms in from there.
+ */
 function fit(): void {
   const nodes = runner?.nodes
   if (!nodes || nodes.length === 0) return
@@ -758,7 +647,7 @@ function fit(): void {
   const pad = 72
   const boxWidth = Math.max(maxX - minX, 1)
   const boxHeight = Math.max(maxY - minY, 1)
-  const k = clamp(Math.min((width - pad * 2) / boxWidth, (height - pad * 2) / boxHeight), 0.14, 1.55)
+  const k = clamp(Math.min((width - pad * 2) / boxWidth, (height - pad * 2) / boxHeight), MIN_ZOOM, 1.55)
   setView({
     k,
     x: width / 2 - ((minX + maxX) / 2) * k,
@@ -767,10 +656,20 @@ function fit(): void {
   draw()
 }
 
+/**
+ * Hands the viewport to the user: the layout stops re-framing, so a pan or zoom
+ * survives the next physics frame.
+ */
+function takeView(): void {
+  pendingFit = false
+  followFit = false
+}
+
 function zoomBy(factor: number): void {
+  takeView()
   const cx = width / 2
   const cy = height / 2
-  const nextK = clamp(view.value.k * factor, 0.12, 4)
+  const nextK = clamp(view.value.k * factor, MIN_ZOOM, MAX_ZOOM)
   const ratio = nextK / view.value.k
   setView({
     k: nextK,
@@ -781,6 +680,7 @@ function zoomBy(factor: number): void {
 }
 
 function panTo(id: string): void {
+  takeView()
   const node = runner?.nodeById.get(id)
   if (!node) return
   if (animRaf) cancelAnimationFrame(animRaf)
@@ -866,7 +766,10 @@ function onPointerMove(event: PointerEvent): void {
   const { px, py, wx, wy } = pointerPosition(event)
   hoverPos.value = { x: px, y: py }
   if (dragNode) {
-    if (Math.hypot(px - downX, py - downY) > 3) moved = true
+    if (!moved && Math.hypot(px - downX, py - downY) > 3) {
+      moved = true
+      takeView()
+    }
     dragNode.x = wx
     dragNode.y = wy
     dragNode.vx = 0
@@ -876,7 +779,10 @@ function onPointerMove(event: PointerEvent): void {
     return
   }
   if (panning) {
-    if (Math.hypot(px - downX, py - downY) > 3) moved = true
+    if (!moved && Math.hypot(px - downX, py - downY) > 3) {
+      moved = true
+      takeView()
+    }
     setView({ ...view.value, x: view.value.x + (px - lastX), y: view.value.y + (py - lastY) })
     lastX = px
     lastY = py
@@ -924,9 +830,10 @@ function onDoubleClick(event: MouseEvent): void {
 }
 
 function onWheel(event: WheelEvent): void {
+  takeView()
   const { px, py } = pointerPosition(event)
   const factor = Math.exp(-event.deltaY * 0.0015)
-  const nextK = clamp(view.value.k * factor, 0.12, 4)
+  const nextK = clamp(view.value.k * factor, MIN_ZOOM, MAX_ZOOM)
   const ratio = nextK / view.value.k
   setView({
     k: nextK,
@@ -936,15 +843,18 @@ function onWheel(event: WheelEvent): void {
   draw()
 }
 
-function signature(): string {
-  // Edge type/origin feed the prep caches (colour buckets, dash pattern), so a
-  // style change with stable ids must still rebuild.
-  const nodes = props.nodes.map((node) => node.id).join('|')
-  const edges = props.edges.map((edge) => `${edge.id}:${edge.type}:${edge.origin}`).join('|')
-  return `${nodes}::${edges}`
-}
+const nodeSignature = computed(() => props.nodes.map((node) => node.id).join('|'))
+// Edge type/origin feed the prep caches (colour buckets, dash pattern), so a
+// style change with stable ids must still rebuild.
+const edgeSignature = computed(() =>
+  props.edges.map((edge) => `${edge.id}:${edge.type}:${edge.origin}`).join('|'),
+)
 
-watch(signature, () => rebuild(true, !hasFitted && props.nodes.length > 0))
+watch([nodeSignature, edgeSignature], ([nodeKey], [previousNodeKey]) => {
+  // A different node set is a different graph: frame it with the same fit the
+  // view action uses.
+  rebuild(true, nodeKey !== previousNodeKey)
+})
 watch(
   () => [props.selectedId, props.highlightIds],
   () => draw(),

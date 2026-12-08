@@ -6,49 +6,11 @@
  * layout quality can be compared across changes. Run with `npm run bench`;
  * pass `--expose-gc` through `node` to also report allocation churn.
  */
-import { ForceLayout, nodeRadius, type LayoutEdgeInput, type LayoutNodeInput } from '../src/utils/forceLayout.ts'
+import { ForceLayout, type LayoutEdgeInput, type LayoutNodeInput } from '../src/utils/forceLayout.ts'
+import { HEIGHT, WIDTH, makeGraph, selectSizes } from './graph.ts'
+import { printTable, type Column } from './table.ts'
 
-// Six edges per node at every size, so per-tick cost can be compared across
-// rows without the edge density changing underneath the measurement.
-const SIZES: Array<[number, number]> = [
-  [1000, 6000],
-  [3000, 18000],
-  [10000, 60000],
-  [30000, 180000],
-]
-const WIDTH = 1400
-const HEIGHT = 860
 const CAN_GC = typeof globalThis.gc === 'function'
-
-function rng(seed: number): () => number {
-  let s = seed >>> 0
-  return () => {
-    s = (Math.imul(s, 1664525) + 1013904223) >>> 0
-    return s / 4294967296
-  }
-}
-
-function makeGraph(n: number, m: number): { nodes: LayoutNodeInput[]; edges: LayoutEdgeInput[] } {
-  const rand = rng(42)
-  const degree = new Array<number>(n).fill(0)
-  const pairs: Array<[number, number]> = []
-  // Self-pairs are rejected, so retry instead of dropping them: a row then
-  // holds exactly the edge count it reports.
-  let guard = m * 4
-  while (pairs.length < m && guard > 0) {
-    guard -= 1
-    const a = Math.min(n - 1, Math.floor(n * rand() * rand()))
-    const b = Math.min(n - 1, Math.floor(n * rand()))
-    if (a === b) continue
-    pairs.push([a, b])
-    degree[a] += 1
-    degree[b] += 1
-  }
-  return {
-    nodes: degree.map((d, i) => ({ id: `n${i}`, radius: nodeRadius(d), degree: d })),
-    edges: pairs.map(([a, b]) => ({ source: `n${a}`, target: `n${b}`, weight: 1 })),
-  }
-}
 
 /** Node pairs closer than their radii plus the collision gap, as a ratio. */
 function overlapRatio(sim: ForceLayout): number {
@@ -170,23 +132,10 @@ function measure(n: number, m: number): Row {
   }
 }
 
-const only = Number(process.argv[2] ?? NaN)
-const sizes = Number.isFinite(only) ? SIZES.filter(([n]) => n === only) : SIZES
-if (sizes.length === 0) {
-  console.error(`no bench size matches ${only}; available: ${SIZES.map(([n]) => n).join(', ')}`)
-  process.exit(1)
-}
-
 const rows: Row[] = []
-for (const [n, m] of sizes) rows.push(measure(n, m))
+for (const [n, m] of selectSizes(process.argv)) rows.push(measure(n, m))
 
-interface Column {
-  header: string
-  left?: boolean
-  value: (row: Row) => string
-}
-
-const columns: Column[] = [
+const columns: Column<Row>[] = [
   { header: 'nodes / edges', left: true, value: (r) => r.size },
   { header: 'tick ms', value: (r) => r.tickMs.toFixed(2) },
   { header: 'settle ms', value: (r) => r.settleMs.toFixed(0) },
@@ -197,18 +146,5 @@ const columns: Column[] = [
   { header: 'heap / tick', value: (r) => (r.churnMB === null ? '-' : `${r.churnMB.toFixed(3)} MB`) },
 ]
 
-// Column widths follow the widest cell, so the table stays aligned for every
-// node count and for the optional MB suffix on the last column.
-const cells = rows.map((row) => columns.map((column) => column.value(row)))
-const widths = columns.map((column, c) =>
-  Math.max(column.header.length, ...cells.map((row) => row[c].length)),
-)
-const format = (values: string[]): string =>
-  values
-    .map((value, c) => (columns[c].left ? value.padEnd(widths[c]) : value.padStart(widths[c])))
-    .join('  ')
-
-console.log(format(columns.map((column) => column.header)))
-console.log(widths.map((width) => '-'.repeat(width)).join('  '))
-for (const row of cells) console.log(format(row))
+printTable(columns, rows)
 if (!CAN_GC) console.log('\nheap / tick needs --expose-gc; skipped in this run.')

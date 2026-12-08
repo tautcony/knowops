@@ -9,13 +9,52 @@
  */
 import { ForceLayout, type LayoutEdgeInput, type LayoutNodeInput, type SimNode } from './forceLayout'
 
+/**
+ * Compact build request: node ids plus typed arrays for the numeric fields.
+ * At 10000 nodes / 54000 edges a per-object payload costs more to clone across
+ * the worker boundary than the whole first physics slice, so the graph travels
+ * as indices and is expanded inside the worker.
+ */
 export interface LayoutBuildSpec {
-  nodes: LayoutNodeInput[]
-  edges: LayoutEdgeInput[]
+  ids: string[]
+  radius: Float32Array
+  degree: Int32Array
+  edgeSrc: Int32Array
+  edgeDst: Int32Array
+  edgeWeight: Float64Array
   width: number
   height: number
-  previous?: Map<string, { x: number; y: number }>
+  /** x,y pairs per node; NaN marks a node without a previous position. */
+  previous?: Float32Array
   preTicks: number
+}
+
+/** Expand a compact spec into the object shape ForceLayout consumes. */
+function expandSpec(spec: LayoutBuildSpec): { nodes: LayoutNodeInput[]; edges: LayoutEdgeInput[] } {
+  const ids = spec.ids
+  const nodes: LayoutNodeInput[] = new Array(ids.length)
+  for (let i = 0; i < ids.length; i += 1) {
+    nodes[i] = { id: ids[i], radius: spec.radius[i], degree: spec.degree[i] }
+  }
+  const count = spec.edgeSrc.length
+  const edges: LayoutEdgeInput[] = new Array(count)
+  for (let e = 0; e < count; e += 1) {
+    edges[e] = { source: ids[spec.edgeSrc[e]], target: ids[spec.edgeDst[e]], weight: spec.edgeWeight[e] }
+  }
+  return { nodes, edges }
+}
+
+/** Restore previous positions from the flat payload into the Map form. */
+function previousMap(spec: LayoutBuildSpec): Map<string, { x: number; y: number }> | undefined {
+  const flat = spec.previous
+  if (!flat) return undefined
+  const map = new Map<string, { x: number; y: number }>()
+  for (let i = 0; i < spec.ids.length; i += 1) {
+    const x = flat[i * 2]
+    if (Number.isNaN(x)) continue
+    map.set(spec.ids[i], { x, y: flat[i * 2 + 1] })
+  }
+  return map
 }
 
 export interface LayoutRunner {
@@ -34,6 +73,7 @@ export interface LayoutRunner {
 
 interface WorkerFrameMessage {
   t: 'frame'
+  gen: number
   alpha: number
   ready: boolean
   pos: Float32Array
@@ -60,11 +100,14 @@ export class ForceLayoutRunner implements LayoutRunner {
   onReady: (() => void) | null = null
 
   private sim: ForceLayout | null = null
+  private spec: LayoutBuildSpec | null = null
   private worker: Worker | null = null
   private workerFailed = false
-  private workerReady = false
   private localRaf = 0
-  private paceRaf = 0
+  /** Build id of the layout in flight; a frame from an earlier build is stale
+   * and is dropped. */
+  private generation = 0
+  private ackRaf = 0
 
   constructor() {
     this.worker = createLayoutWorker()
@@ -76,11 +119,63 @@ export class ForceLayoutRunner implements LayoutRunner {
 
   build(spec: LayoutBuildSpec): void {
     this.stopLocalLoop()
-    this.stopPacing()
-    this.workerReady = false
-    // The seed layout is built locally as well: it gives the canvas usable
-    // positions (and a stable node order) before the worker's first frame.
-    const sim = new ForceLayout(spec.nodes, spec.edges, spec.width, spec.height, spec.previous)
+    // An ack queued for the previous build must not reach the new one: it would
+    // release a frame the canvas has not painted yet.
+    this.cancelAck()
+    this.spec = spec
+
+    // The canvas needs a node array with stable order and identity, not a
+    // simulation: positions arrive with the worker's first frame. Building the
+    // full layout here as well would repeat the worker's setup on the thread
+    // that has to stay responsive.
+    const ids = spec.ids
+    const count = ids.length
+    const nodes: SimNode[] = new Array(count)
+    const previous = spec.previous
+    const halfWidth = spec.width / 2
+    const halfHeight = spec.height / 2
+    this.nodeById.clear()
+    this.indexById.clear()
+    for (let i = 0; i < count; i += 1) {
+      const x = previous ? previous[i * 2] : NaN
+      const node: SimNode = {
+        id: ids[i],
+        radius: spec.radius[i],
+        degree: spec.degree[i],
+        x: Number.isNaN(x) ? halfWidth : x,
+        y: Number.isNaN(x) ? halfHeight : previous![i * 2 + 1],
+        vx: 0,
+        vy: 0,
+      }
+      nodes[i] = node
+      this.nodeById.set(node.id, node)
+      this.indexById.set(node.id, i)
+    }
+    this.nodes = nodes
+    this.alpha = 0
+
+    if (this.worker) {
+      this.generation += 1
+      this.worker.postMessage({
+        t: 'build',
+        gen: this.generation,
+        ids,
+        radius: spec.radius,
+        degree: spec.degree,
+        edgeSrc: spec.edgeSrc,
+        edgeDst: spec.edgeDst,
+        edgeWeight: spec.edgeWeight,
+        width: spec.width,
+        height: spec.height,
+        previous: spec.previous ?? null,
+        preTicks: spec.preTicks,
+      })
+      return
+    }
+
+    // No worker: run the layout on this thread instead.
+    const expanded = expandSpec(spec)
+    const sim = new ForceLayout(expanded.nodes, expanded.edges, spec.width, spec.height, previousMap(spec))
     this.sim = sim
     this.nodes = sim.nodes
     this.nodeById.clear()
@@ -90,21 +185,6 @@ export class ForceLayoutRunner implements LayoutRunner {
       this.nodeById.set(node.id, node)
       this.indexById.set(node.id, i)
     }
-    this.alpha = sim.alpha
-
-    if (this.worker) {
-      this.worker.postMessage({
-        t: 'build',
-        nodes: spec.nodes,
-        edges: spec.edges,
-        width: spec.width,
-        height: spec.height,
-        previous: spec.previous ?? null,
-        preTicks: spec.preTicks,
-      })
-      return
-    }
-
     sim.settle(spec.preTicks)
     this.alpha = sim.alpha
     this.onReady?.()
@@ -139,7 +219,7 @@ export class ForceLayoutRunner implements LayoutRunner {
 
   dispose(): void {
     this.stopLocalLoop()
-    this.stopPacing()
+    this.cancelAck()
     if (this.worker) {
       this.worker.onmessage = null
       this.worker.onerror = null
@@ -155,6 +235,7 @@ export class ForceLayoutRunner implements LayoutRunner {
 
   private applyFrame(data: WorkerFrameMessage): void {
     if (!data || data.t !== 'frame' || !data.pos) return
+    if (data.gen !== this.generation) return
     const nodes = this.nodes
     const positions = data.pos
     const count = Math.min(nodes.length, positions.length >> 1)
@@ -164,32 +245,29 @@ export class ForceLayoutRunner implements LayoutRunner {
       node.y = positions[i * 2 + 1]
     }
     this.alpha = data.alpha
-    if (data.ready) {
-      this.workerReady = true
-      this.onReady?.()
-    }
+    if (data.ready) this.onReady?.()
     this.onFrame?.()
-    this.schedulePace()
+    this.scheduleAck()
   }
 
   /**
-   * Ask the worker for its next slice on the next displayed frame. Pacing from
-   * the paint clock keeps the worker at one slice per frame, so it never queues
-   * frames the canvas has no chance to show.
+   * Acknowledge a painted frame once per animation frame. The worker keeps
+   * simulating while an ack is outstanding, so one ack per frame bounds the
+   * position buffers in flight without gating the simulation.
    */
-  private schedulePace(): void {
-    if (this.paceRaf !== 0 || !this.worker || this.workerFailed) return
-    if (!this.workerReady || this.alpha <= ALPHA_FLOOR) return
-    this.paceRaf = requestAnimationFrame(() => {
-      this.paceRaf = 0
-      this.worker?.postMessage({ t: 'pace' })
+  private scheduleAck(): void {
+    if (this.ackRaf !== 0 || !this.worker) return
+    const gen = this.generation
+    this.ackRaf = requestAnimationFrame(() => {
+      this.ackRaf = 0
+      this.worker?.postMessage({ t: 'ack', gen })
     })
   }
 
-  private stopPacing(): void {
-    if (this.paceRaf !== 0) {
-      cancelAnimationFrame(this.paceRaf)
-      this.paceRaf = 0
+  private cancelAck(): void {
+    if (this.ackRaf !== 0) {
+      cancelAnimationFrame(this.ackRaf)
+      this.ackRaf = 0
     }
   }
 
@@ -197,12 +275,27 @@ export class ForceLayoutRunner implements LayoutRunner {
   private abandonWorker(): void {
     if (this.workerFailed) return
     this.workerFailed = true
-    this.stopPacing()
+    this.cancelAck()
     if (this.worker) {
       this.worker.onmessage = null
       this.worker.onerror = null
       this.worker.terminate()
       this.worker = null
+    }
+    // The worker-owned layout never existed on this thread; build it now so
+    // the canvas can keep simulating instead of freezing on stale positions.
+    if (!this.sim && this.spec) {
+      const spec = this.spec
+      const expanded = expandSpec(spec)
+      const sim = new ForceLayout(expanded.nodes, expanded.edges, spec.width, spec.height, previousMap(spec))
+      this.sim = sim
+      this.nodes = sim.nodes
+      this.nodeById.clear()
+      this.indexById.clear()
+      for (let i = 0; i < sim.nodes.length; i += 1) {
+        this.nodeById.set(sim.nodes[i].id, sim.nodes[i])
+        this.indexById.set(sim.nodes[i].id, i)
+      }
     }
     const sim = this.sim
     if (!sim) return
