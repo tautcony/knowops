@@ -449,14 +449,15 @@ const filters = reactive({
   q: '',
   category: null as string | null,
   tags: [] as string[],
-  limit: 240,
+  limit: 1000,
 })
 
 const limitOptions = [
-  { label: '120 节点', value: 120 },
   { label: '240 节点', value: 240 },
   { label: '500 节点', value: 500 },
   { label: '1000 节点', value: 1000 },
+  { label: '3000 节点', value: 3000 },
+  { label: '10000 节点', value: 10000 },
 ]
 
 const nodeMap = computed(() => new Map((payload.value?.nodes ?? []).map((node) => [node.id, node])))

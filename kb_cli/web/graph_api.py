@@ -121,8 +121,8 @@ def api_knowledge_paths(
         conn.close()
 
 
-DEFAULT_LIMIT = 240
-MAX_LIMIT = 1200
+DEFAULT_LIMIT = 1000
+MAX_LIMIT = 10000
 VALID_SCOPES = ("docs", "code", "all")
 
 
@@ -188,6 +188,7 @@ def build_graph(
     repo_id: str | None = None,
     lang: str | None = None,
     limit: int = DEFAULT_LIMIT,
+    compact: bool = False,
 ) -> dict[str, Any]:
     """Assemble the graph visualization payload via core ``build_graph_view``."""
     if scope not in VALID_SCOPES:
@@ -239,6 +240,28 @@ def build_graph(
             limit=limit,
         )
         payload["generation_id"] = generation_id
+        if compact:
+            node_idx = {str(n["id"]): i for i, n in enumerate(payload.get("nodes") or [])}
+            compact_edges: list[list[Any]] = []
+            for e in payload.pop("edges", []):
+                si = node_idx.get(str(e["source"]))
+                ti = node_idx.get(str(e["target"]))
+                if si is None or ti is None:
+                    continue
+                row: list[Any] = [
+                    si,
+                    ti,
+                    e["type"],
+                    e["scope"],
+                    e["origin"],
+                    e["origins"],
+                    e["edge_id"],
+                    e["id"],
+                ]
+                if e.get("note") is not None:
+                    row.append(e["note"])
+                compact_edges.append(row)
+            payload["edges_compact"] = compact_edges
         return payload
     finally:
         conn.close()
@@ -258,6 +281,7 @@ def api_graph(
     repo_id: str | None = None,
     lang: str | None = None,
     limit: int = Query(default=DEFAULT_LIMIT, ge=20, le=MAX_LIMIT),
+    compact: bool = False,
 ) -> dict[str, Any]:
     root = _root(request)
     return build_graph(
@@ -273,4 +297,5 @@ def api_graph(
         repo_id=repo_id,
         lang=lang,
         limit=limit,
+        compact=compact,
     )

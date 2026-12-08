@@ -660,7 +660,8 @@ def _extract_inferred_evidence(
                     if md_text and pat.search(md_text):
                         _record_for(code_did, md_did, "implements", 6.0, f"该文档提及本代码符号 `{sname}`")
 
-    # 4. Shared-entity edges using preloaded DocEntity maps.
+    # 4. Shared-entity edges using preloaded DocEntity maps (skip ubiquitous boilerplate entities).
+    max_entity_df = max(20, int(len(doc_rows) * 0.05))
     for did, info in doc_rows.items():
         ents = doc_entities.get(did)
         if not ents:
@@ -668,7 +669,10 @@ def _extract_inferred_evidence(
         cur_cat = info.get("category")
         grouped: dict[str, list[str]] = {}
         for el, ev in ents:
-            for other_id in entity_docs.get(el, ()):
+            peers = entity_docs.get(el, ())
+            if len(peers) > max_entity_df:
+                continue
+            for other_id in peers:
                 if other_id == did:
                     continue
                 if cur_cat == "code" and doc_rows[other_id].get("category") == "code":
@@ -1908,25 +1912,35 @@ def _query_graph_view_edges(
         return []
     edges: list[dict[str, Any]] = []
     node_list = sorted(node_ids)
-    rows: list[GraphEdge] = []
+    rows = []
     for batch in chunked(node_list):
         rows.extend(
             session.execute(
-                select(GraphEdge)
-                .where(
+                select(
+                    GraphEdge.edge_id,
+                    GraphEdge.source_node_id,
+                    GraphEdge.target_node_id,
+                    GraphEdge.predicate,
+                    GraphEdge.resolution_state,
+                    GraphEdge.effective_state,
+                    GraphEdge.origins_json,
+                    GraphEdge.edge_json,
+                ).where(
                     GraphEdge.effective_state == "active",
                     GraphEdge.source_node_id.in_(batch),
                 )
-                .order_by(GraphEdge.edge_id)
-            ).scalars().all()
+            ).all()
         )
 
-    for row in sorted(rows, key=lambda r: str(r.edge_id)):
-        src = str(row.source_node_id)
-        tgt = str(row.target_node_id)
+    origins_cache: dict[str, tuple[list[str], str]] = {}
+    for eid, src_raw, tgt_raw, pred_raw, res_raw, eff_raw, origins_raw, edge_json_raw in sorted(
+        rows, key=lambda r: str(r[0])
+    ):
+        src = str(src_raw)
+        tgt = str(tgt_raw)
         if tgt not in node_ids:
             continue
-        pred = str(row.predicate)
+        pred = str(pred_raw)
         is_doc_edge = src.startswith("doc:") and tgt.startswith("doc:")
         is_declares = src.startswith("doc:") and tgt.startswith("sym:") and pred == "declares"
         is_code_edge = src.startswith("sym:") and tgt.startswith("sym:")
@@ -1953,28 +1967,37 @@ def _query_graph_view_edges(
         else:
             continue
 
-        edge_data = json.loads(row.edge_json) if row.edge_json else {}
-        origins = canonicalize_origins(_loads_str_list(row.origins_json))
-        primary_origin = (
-            "metadata"
-            if "metadata" in origins
-            else (origins[0] if origins else ("ast" if edge_scope == "code" else "metadata"))
-        )
+        note = None
+        if edge_json_raw and '"note"' in edge_json_raw:
+            note = json.loads(edge_json_raw).get("note")
+        o_key = f"{edge_scope}:{origins_raw or ''}"
+        cached_o = origins_cache.get(o_key)
+        if cached_o is None:
+            origins = canonicalize_origins(_loads_str_list(origins_raw))
+            primary_origin = (
+                "metadata"
+                if "metadata" in origins
+                else (origins[0] if origins else ("ast" if edge_scope == "code" else "metadata"))
+            )
+            cached_o = (origins, primary_origin)
+            origins_cache[o_key] = cached_o
+        else:
+            origins, primary_origin = cached_o
         edges.append(
             {
                 "id": edge_ui_id,
-                "edge_id": str(row.edge_id),
+                "edge_id": str(eid),
                 "source": src,
                 "target": tgt,
                 "type": pred,
                 "scope": edge_scope,
-                "resolution": str(row.resolution_state),
-                "effective_state": str(row.effective_state),
+                "resolution": str(res_raw),
+                "effective_state": str(eff_raw),
                 "origins": origins,
                 "origin": primary_origin,
                 "readonly": primary_origin != "metadata",
                 "weight": 1,
-                "note": edge_data.get("note"),
+                "note": note,
                 "origin_label": primary_origin,
                 "origin_kind": "human" if primary_origin == "metadata" else "machine",
             }
@@ -2053,7 +2076,7 @@ def build_graph_view(
     symbol_kinds: list[str] | None = None,
     repo_id: str | None = None,
     lang: str | None = None,
-    limit: int = 240,
+    limit: int = 1000,
 ) -> dict[str, Any]:
     """Build filtered GraphView payload exclusively from graph_edges and docs_meta."""
     require_graph_projection_ready(session)

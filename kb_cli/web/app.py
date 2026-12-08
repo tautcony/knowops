@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, Request
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from kb_cli.core.envelope import KBError
@@ -111,6 +112,7 @@ def create_app(
                 worker_thread.join(timeout=5.0)
 
     app = FastAPI(title="kb-cli Web", version="0.1.0", docs_url="/api/docs-openapi", redoc_url=None, lifespan=lifespan)
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
     app.state.workspace_root = root
     app.state.static_dir = spa_dir
     app.state.auth_token = token

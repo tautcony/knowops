@@ -190,6 +190,10 @@ function draw(): void {
 
   drawGrid(ctx, k)
 
+  const edgeDensityFade = props.edges.length > 2500 ? 0.24 : props.edges.length > 800 ? 0.42 : 1.0
+  const thinOverview = props.edges.length > 800
+  const skipInactiveDash = props.edges.length > 1500
+
   for (const edge of props.edges) {
     const source = nodeMap.get(edge.source)
     const target = nodeMap.get(edge.target)
@@ -201,10 +205,11 @@ function draw(): void {
     pairSeen.set(key, idx + 1)
 
     const isActive = activeId !== null && (edge.source === activeId || edge.target === activeId)
-    const baseAlpha = edge.type === 'declares' ? 0.24 : 0.4
-    ctx.globalAlpha = activeId ? (isActive ? 0.88 : 0.05) : baseAlpha
+    const baseAlpha = (edge.type === 'declares' ? 0.22 : 0.38) * edgeDensityFade
+    ctx.globalAlpha = activeId ? (isActive ? 0.9 : 0.04) : baseAlpha
     ctx.strokeStyle = colorForEdge(edge.type)
-    ctx.lineWidth = (0.85 + Math.min(2.0, Math.log2(1 + edge.weight) * 0.65)) / Math.max(k, 0.35)
+    const baseWidth = thinOverview && !isActive ? 0.62 : 0.85 + Math.min(2.0, Math.log2(1 + edge.weight) * 0.65)
+    ctx.lineWidth = baseWidth / Math.max(k, 0.35)
 
     let ctrlX = (source.x + target.x) / 2
     let ctrlY = (source.y + target.y) / 2
@@ -223,7 +228,11 @@ function draw(): void {
     }
 
     ctx.beginPath()
-    ctx.setLineDash(edge.origin === 'inferred' ? [4 / Math.max(k, 0.35), 3 / Math.max(k, 0.35)] : [])
+    if (edge.origin === 'inferred' && (isActive || !skipInactiveDash)) {
+      ctx.setLineDash([4 / Math.max(k, 0.35), 3 / Math.max(k, 0.35)])
+    } else {
+      ctx.setLineDash([])
+    }
     ctx.moveTo(source.x, source.y)
     if (curved) {
       ctx.quadraticCurveTo(ctrlX, ctrlY, target.x, target.y)
@@ -400,9 +409,8 @@ function rebuild(keepPositions = true, autoFit = false): void {
       hasFitted = true
       startLoop()
     } else {
-      // Large graphs are settled in time slices, otherwise the synchronous
-      // settle blocks the main thread for hundreds of milliseconds.
-      settleInSlices(sim, 180, () => {
+      const targetTicks = sim.nodes.length > 2500 ? 60 : 90
+      settleInSlices(sim, targetTicks, true, () => {
         fit()
         hasFitted = true
         startLoop()
@@ -440,7 +448,7 @@ function resize(): void {
 
 // Graphs above this size are settled across animation frames instead of in one
 // synchronous burst, keeping the first paint responsive.
-const SETTLE_SYNC_MAX_NODES = 400
+const SETTLE_SYNC_MAX_NODES = 1200
 const SETTLE_FRAME_BUDGET_MS = 8
 let settleRaf = 0
 
@@ -451,9 +459,12 @@ function cancelSliceSettle(): void {
   }
 }
 
-function settleInSlices(sim: ForceLayout, maxTicks: number, done: () => void): void {
+function settleInSlices(sim: ForceLayout, maxTicks: number, autoFit: boolean, done: () => void): void {
   cancelSliceSettle()
   let ticks = 0
+  if (autoFit) {
+    fit()
+  }
   const run = () => {
     settleRaf = 0
     const startedAt = performance.now()
@@ -461,7 +472,11 @@ function settleInSlices(sim: ForceLayout, maxTicks: number, done: () => void): v
       sim.tick()
       ticks += 1
     }
-    draw()
+    if (autoFit) {
+      fit()
+    } else {
+      draw()
+    }
     if (ticks < maxTicks && sim.alpha > 0.03) {
       settleRaf = requestAnimationFrame(run)
     } else {

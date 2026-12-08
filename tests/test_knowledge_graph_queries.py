@@ -328,3 +328,25 @@ def test_edge_results_match_across_cli_and_web(tmp_path: Path) -> None:
     assert {"edges", "truncated", "degraded_sources"} <= set(cli_data)
     assert {"edges", "truncated", "degraded_sources", "warnings", "node_version"} <= set(web)
     assert (cli_data["truncated"], web["truncated"]) == (False, False)
+
+
+def test_inferred_shared_entities_skip_ubiquitous_boilerplate(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    init_workspace(ws)
+    src = tmp_path / "src"
+    src.mkdir()
+    # 25 docs all share YOUR_MODEL (ubiquitous boilerplate > max(20, 5%)), while only 2 share RARE_BENCHMARK_XYZ.
+    for i in range(25):
+        extra = "RARE_BENCHMARK_XYZ" if i < 2 else ""
+        (src / f"bench_{i}.md").write_text(
+            f"# Bench {i}\n\nUse `YOUR_MODEL` with `OPENAI_API_COMPAT_URL`. {extra}\n",
+            encoding="utf-8",
+        )
+    add_source(ws, source_id="docs", source_type="local_dir", path=str(src), category="product_doc", scenario="requirement_spec")
+    run_pipeline(ws, source_id="docs")
+
+    client = TestClient(create_app(ws))
+    # bench_0 and bench_1 share RARE_BENCHMARK_XYZ -> connected; bench_0 and bench_2 only share YOUR_MODEL -> not connected.
+    g = client.get("/api/graph", params={"scope": "docs"}).json()
+    assert len(g["edges"]) == 2  # bidirectional inferred references between bench_0 and bench_1
+

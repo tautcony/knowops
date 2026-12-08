@@ -1791,3 +1791,32 @@ def test_knowledge_edges_add_edit_delete_and_error_contracts(
     assert r_corrupt.status_code == 409
     assert r_corrupt.json()["detail"]["code"] == "EDGE_REVIEWS_CORRUPT"
 
+
+def test_api_graph_compact_edges_and_gzip(tmp_path: Path) -> None:
+    ws = tmp_path / "compact-ws"
+    init_workspace(ws)
+    source = tmp_path / "compact-src"
+    source.mkdir()
+    (source / "a.md").write_text("# A\n\nSee [B](b.md).\n", encoding="utf-8")
+    (source / "b.md").write_text("# B\n\nTarget doc.\n", encoding="utf-8")
+    add_source(ws, source_id="docs", source_type="local_dir", path=str(source), category="product_doc", scenario="requirement_spec")
+    run_pipeline(ws, source_id="docs")
+
+    client = _client(ws, tmp_path)
+    full_resp = client.get("/api/graph", params={"scope": "all"})
+    assert full_resp.status_code == 200
+    full_data = full_resp.json()
+    assert len(full_data["edges"]) >= 1
+
+    compact_resp = client.get("/api/graph", params={"scope": "all", "compact": "1"}, headers={"Accept-Encoding": "gzip"})
+    assert compact_resp.status_code == 200
+    compact_data = compact_resp.json()
+    assert "edges" not in compact_data
+    assert len(compact_data["edges_compact"]) == len(full_data["edges"])
+    nodes = compact_data["nodes"]
+    row0 = compact_data["edges_compact"][0]
+    assert nodes[row0[0]]["id"] == full_data["edges"][0]["source"]
+    assert nodes[row0[1]]["id"] == full_data["edges"][0]["target"]
+    assert row0[2] == full_data["edges"][0]["type"]
+
+
