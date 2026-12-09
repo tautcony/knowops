@@ -151,6 +151,8 @@ export class ForceLayoutRunner implements LayoutRunner {
         previous: spec.previous ?? null,
         preTicks: spec.preTicks,
         initialAlpha: spec.initialAlpha,
+        clusterId: spec.clusterId,
+        clusterCount: spec.clusterCount,
       })
       return
     }
@@ -158,6 +160,7 @@ export class ForceLayoutRunner implements LayoutRunner {
     // No worker: run the layout on this thread instead.
     const sim = this.initLocalSim(spec)
     sim.settle(spec.preTicks)
+    sim.syncNodes()
     this.alpha = sim.alpha
     this.settling = sim.alpha > 0
     this.emitState()
@@ -363,6 +366,7 @@ export class ForceLayoutRunner implements LayoutRunner {
             sim.wakeTick()
             ticks += 1
           }
+          sim.syncNodes()
           this.onFrame?.()
           if (sim.wakeActive && !this.paused) {
             this.localRaf = requestAnimationFrame(run)
@@ -377,13 +381,14 @@ export class ForceLayoutRunner implements LayoutRunner {
         this.onFrame?.()
         return
       }
-      const maxTicks = sim.nodes.length < 500 ? 2 : 6
+      const maxTicks = sim.nodeCount < 500 ? 2 : 6
       const startedAt = performance.now()
       let ticks = 0
       while (sim.alpha > 0 && ticks < maxTicks && performance.now() - startedAt < LOCAL_FRAME_BUDGET_MS) {
         sim.tick()
         ticks += 1
       }
+      sim.syncNodes()
       this.alpha = sim.alpha
       this.settling = sim.alpha > 0
       if (!this.settling) this.paused = false

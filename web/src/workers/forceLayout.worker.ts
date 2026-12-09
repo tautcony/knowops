@@ -30,6 +30,8 @@ interface BuildMessage {
   previous?: Float32Array | null
   preTicks: number
   initialAlpha?: number
+  clusterId?: Int32Array
+  clusterCount?: number
 }
 
 type IncomingMessage =
@@ -100,12 +102,8 @@ function schedule(): void {
 function sendFrame(ready: boolean): void {
   const sim = layout
   if (!sim) return
-  const nodes = sim.nodes
-  const positions = new Float32Array(nodes.length * 2)
-  for (let i = 0; i < nodes.length; i += 1) {
-    positions[i * 2] = nodes[i].x
-    positions[i * 2 + 1] = nodes[i].y
-  }
+  const positions = new Float32Array(sim.nodeCount * 2)
+  sim.writePositionsTo(positions)
   awaitingAck = true
   scope.postMessage({ t: 'frame', gen: generation, alpha: sim.alpha, ready, ticks: totalTicks, pos: positions }, [
     positions.buffer as ArrayBuffer,
@@ -225,7 +223,7 @@ function build(message: BuildMessage): void {
   const sim = ForceLayout.fromCompact(message)
   layout = sim
   indexById = new Map()
-  for (let i = 0; i < sim.nodes.length; i += 1) indexById.set(sim.nodes[i].id, i)
+  for (let i = 0; i < message.ids.length; i += 1) indexById.set(message.ids[i], i)
   paused = false
   generation = message.gen
   // `preTicks` bounds the warm-up: `ready` is posted only once that many ticks

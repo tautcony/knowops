@@ -128,6 +128,7 @@
     <div class="graph-body">
       <div class="graph-stage">
         <GraphCanvas
+          v-if="canvasMounted"
           ref="canvasRef"
           :nodes="graph.nodes"
           :edges="graph.edges"
@@ -137,72 +138,72 @@
           @focus="focusNode"
           @zoom-change="onZoomChange"
           @layout-state="onLayoutState"
-        >
-          <div class="graph-overlay graph-hint">
-            <template v-if="focusId && focusedNode">
-              <span class="focus-badge">聚焦</span>
-              <strong class="focus-name">{{ focusedNode.label }}</strong>
-              <n-radio-group v-model:value="focusDepth" size="small" class="focus-depth">
-                <n-radio-button :value="1">1跳</n-radio-button>
-                <n-radio-button :value="2">2跳</n-radio-button>
-              </n-radio-group>
-              <n-button text size="tiny" type="primary" @click="clearFocus">退出 (Esc)</n-button>
-            </template>
-            <template v-else-if="localMatchIds.length > 0">
-              <span>高亮匹配 <b>{{ localMatchIds.length }}</b> 个节点</span>
-              <n-button text size="tiny" type="primary" @click="jumpToFirstMatch">定位</n-button>
-            </template>
-            <template v-else>滚轮缩放 · 拖拽平移 · 点击查看详情 · 双击聚焦</template>
-          </div>
+        />
 
-          <div class="graph-overlay graph-actions">
-            <div v-if="layoutSettling" class="layout-status">
-              <span class="layout-status__dot" :class="{ 'is-paused': layoutPaused }" />
-              <span class="layout-status__text">{{ layoutPaused ? '布局已暂停' : '布局计算中…' }}</span>
-              <button type="button" class="hud-btn" @click="toggleLayoutPause">
-                {{ layoutPaused ? '继续' : '暂停' }}
-              </button>
-            </div>
-            <div class="zoom-group">
-              <button type="button" class="hud-btn" title="缩小" @click="zoomOut">−</button>
-              <span class="zoom-label">{{ Math.round(zoomLevel * 100) }}%</span>
-              <button type="button" class="hud-btn" title="放大" @click="zoomIn">+</button>
-            </div>
-            <button type="button" class="hud-btn" @click="fitView">适应视图</button>
-            <button type="button" class="hud-btn" @click="relayout">重新布局</button>
-          </div>
+        <div class="graph-overlay graph-hint">
+          <template v-if="focusId && focusedNode">
+            <span class="focus-badge">聚焦</span>
+            <strong class="focus-name">{{ focusedNode.label }}</strong>
+            <n-radio-group v-model:value="focusDepth" size="small" class="focus-depth">
+              <n-radio-button :value="1">1跳</n-radio-button>
+              <n-radio-button :value="2">2跳</n-radio-button>
+            </n-radio-group>
+            <n-button text size="tiny" type="primary" @click="clearFocus">退出 (Esc)</n-button>
+          </template>
+          <template v-else-if="localMatchIds.length > 0">
+            <span>高亮匹配 <b>{{ localMatchIds.length }}</b> 个节点</span>
+            <n-button text size="tiny" type="primary" @click="jumpToFirstMatch">定位</n-button>
+          </template>
+          <template v-else>滚轮缩放 · 拖拽平移 · 点击查看详情 · 双击聚焦</template>
+        </div>
 
-          <div v-if="visibleGroups.length > 0" class="graph-overlay graph-legend">
-            <button
-              v-for="item in visibleGroups"
-              :key="item.key"
-              type="button"
-              class="legend-chip"
-              :class="{ 'is-off': hiddenGroups.includes(item.key) }"
-              :title="`点击${hiddenGroups.includes(item.key) ? '显示' : '隐藏'}「${item.label}」`"
-              @click="toggleGroup(item.key)"
-            >
-              <span
-                :class="item.kind === 'doc' ? 'legend-square' : 'legend-dot'"
-                :style="{ background: item.color }"
-              />
-              <span class="legend-name">{{ item.label }}</span>
-              <span class="legend-count">{{ item.count }}</span>
-            </button>
-            <button
-              v-if="hiddenGroups.length > 0"
-              type="button"
-              class="legend-reset"
-              @click="hiddenGroups = []"
-            >
-              显示全部
+        <div class="graph-overlay graph-actions">
+          <div v-if="layoutSettling" class="layout-status">
+            <span class="layout-status__dot" :class="{ 'is-paused': layoutPaused }" />
+            <span class="layout-status__text">{{ layoutPaused ? '布局已暂停' : '布局计算中…' }}</span>
+            <button type="button" class="hud-btn" @click="toggleLayoutPause">
+              {{ layoutPaused ? '继续' : '暂停' }}
             </button>
           </div>
-
-          <div v-if="loading" class="graph-loading">
-            <n-spin size="large" />
+          <div class="zoom-group">
+            <button type="button" class="hud-btn" title="缩小" @click="zoomOut">−</button>
+            <span class="zoom-label">{{ Math.round(zoomLevel * 100) }}%</span>
+            <button type="button" class="hud-btn" title="放大" @click="zoomIn">+</button>
           </div>
-        </GraphCanvas>
+          <button type="button" class="hud-btn" @click="fitView">适应视图</button>
+          <button type="button" class="hud-btn" @click="relayout">重新布局</button>
+        </div>
+
+        <div v-if="visibleGroups.length > 0" class="graph-overlay graph-legend">
+          <button
+            v-for="item in visibleGroups"
+            :key="item.key"
+            type="button"
+            class="legend-chip"
+            :class="{ 'is-off': hiddenGroups.includes(item.key) }"
+            :title="`点击${hiddenGroups.includes(item.key) ? '显示' : '隐藏'}「${item.label}」`"
+            @click="toggleGroup(item.key)"
+          >
+            <span
+              :class="item.kind === 'doc' ? 'legend-square' : 'legend-dot'"
+              :style="{ background: item.color }"
+            />
+            <span class="legend-name">{{ item.label }}</span>
+            <span class="legend-count">{{ item.count }}</span>
+          </button>
+          <button
+            v-if="hiddenGroups.length > 0"
+            type="button"
+            class="legend-reset"
+            @click="hiddenGroups = []"
+          >
+            显示全部
+          </button>
+        </div>
+
+        <div v-if="loading" class="graph-loading">
+          <n-spin size="large" />
+        </div>
 
         <div v-if="!loading && graph.nodes.length === 0" class="graph-empty">
           <n-empty :description="emptyText" />
@@ -404,7 +405,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, markRaw, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import {
   NAlert,
@@ -441,7 +442,9 @@ const canvasRef = ref<InstanceType<typeof GraphCanvas> | null>(null)
 
 const loading = ref(false)
 const loadError = ref('')
-const payload = ref<GraphPayload | null>(null)
+const canvasMounted = ref(false)
+let mountRaf = 0
+const payload = shallowRef<GraphPayload | null>(null)
 const selectedId = ref<string | null>(null)
 const focusId = ref<string | null>(null)
 const focusDepth = ref<1 | 2>(1)
@@ -470,22 +473,65 @@ const limitOptions = [
   { label: '10000 节点', value: 10000 },
 ]
 
-const nodeMap = computed(() => new Map((payload.value?.nodes ?? []).map((node) => [node.id, node])))
-const allEdges = computed(() => payload.value?.edges ?? [])
+const EMPTY_NODES: GraphNode[] = markRaw([])
+const EMPTY_EDGES: GraphEdge[] = markRaw([])
+const EMPTY_IDS: string[] = markRaw([])
 
-const categoryOptions = computed(() =>
-  (payload.value?.facets.categories ?? []).map((category) => ({
+const nodeMap = computed(() => {
+  const map = new Map<string, GraphNode>()
+  const nodes = payload.value?.nodes
+  if (!nodes) return map
+  for (let i = 0; i < nodes.length; i += 1) {
+    const node = nodes[i]
+    map.set(node.id, node)
+  }
+  return map
+})
+const allEdges = computed(() => payload.value?.edges ?? EMPTY_EDGES)
+
+let prevCategories: string[] | undefined
+let prevCategoryOptions: Array<{ label: string; value: string }> = []
+const categoryOptions = computed(() => {
+  const cats = payload.value?.facets.categories
+  if (!cats || cats.length === 0) {
+    prevCategories = undefined
+    prevCategoryOptions = []
+    return prevCategoryOptions
+  }
+  if (
+    prevCategories &&
+    prevCategories.length === cats.length &&
+    prevCategories.every((v, idx) => v === cats[idx])
+  ) {
+    return prevCategoryOptions
+  }
+  prevCategories = cats
+  prevCategoryOptions = cats.map((category) => ({
     label: groupLabel('doc', category),
     value: category,
-  })),
-)
+  }))
+  return prevCategoryOptions
+})
 
-const tagOptions = computed(() =>
-  (payload.value?.facets.tags ?? []).map((tag) => ({ label: tag, value: tag })),
-)
+let prevTags: string[] | undefined
+let prevTagOptions: Array<{ label: string; value: string }> = []
+const tagOptions = computed(() => {
+  const tags = payload.value?.facets.tags
+  if (!tags || tags.length === 0) {
+    prevTags = undefined
+    prevTagOptions = []
+    return prevTagOptions
+  }
+  if (prevTags && prevTags.length === tags.length && prevTags.every((v, idx) => v === tags[idx])) {
+    return prevTagOptions
+  }
+  prevTags = tags
+  prevTagOptions = tags.map((tag) => ({ label: tag, value: tag }))
+  return prevTagOptions
+})
 
 const graph = computed(() => {
-  let nodes = payload.value?.nodes ?? []
+  let nodes = payload.value?.nodes ?? EMPTY_NODES
   let edges = allEdges.value
 
   if (focusId.value) {
@@ -493,7 +539,8 @@ const graph = computed(() => {
     const keep = new Set<string>([focusId.value])
     for (let hop = 0; hop < focusDepth.value; hop += 1) {
       const next = new Set<string>()
-      for (const edge of edges) {
+      for (let i = 0; i < edges.length; i += 1) {
+        const edge = edges[i]
         if (frontier.has(edge.source) && !keep.has(edge.target)) next.add(edge.target)
         if (frontier.has(edge.target) && !keep.has(edge.source)) next.add(edge.source)
       }
@@ -507,54 +554,36 @@ const graph = computed(() => {
   if (hiddenGroups.value.length > 0) {
     const hidden = new Set(hiddenGroups.value)
     nodes = nodes.filter((node) => !hidden.has(`${node.kind}:${node.group}`))
-    const ids = new Set(nodes.map((node) => node.id))
+    const ids = new Set<string>()
+    for (let i = 0; i < nodes.length; i += 1) ids.add(nodes[i].id)
     edges = edges.filter((edge) => ids.has(edge.source) && ids.has(edge.target))
   }
 
   if (disabledTypes.value.length > 0) {
-    const disabled = new Set(disabledTypes.value)
+    const disabled = disabledTypeSet.value
     edges = edges.filter((edge) => !disabled.has(edge.type))
   }
 
   if (hideIsolated.value) {
     const connected = new Set<string>()
-    for (const edge of edges) {
-      connected.add(edge.source)
-      connected.add(edge.target)
+    for (let i = 0; i < edges.length; i += 1) {
+      connected.add(edges[i].source)
+      connected.add(edges[i].target)
     }
     if (focusId.value) connected.add(focusId.value)
     if (selectedId.value) connected.add(selectedId.value)
     nodes = nodes.filter((node) => connected.has(node.id))
   }
 
-  return { nodes, edges }
+  return markRaw({ nodes: markRaw(nodes), edges: markRaw(edges) })
 })
 
-const visibleDocCount = computed(() => graph.value.nodes.filter((n) => n.kind === 'doc').length)
-const visibleSymbolCount = computed(() => graph.value.nodes.filter((n) => n.kind === 'symbol').length)
-
-const localMatchIds = computed(() => {
-  const q = filters.q.trim().toLowerCase()
-  if (!q) return []
-  return graph.value.nodes
-    .filter((node) => {
-      if (node.label.toLowerCase().includes(q)) return true
-      if (node.meta.doc_id?.toLowerCase().includes(q)) return true
-      if (node.meta.qualified_name?.toLowerCase().includes(q)) return true
-      if (node.meta.file_path?.toLowerCase().includes(q)) return true
-      return false
-    })
-    .map((node) => node.id)
-})
-
-const visibleGroups = computed(() => {
-  const counts = new Map<string, number>()
-  for (const node of graph.value.nodes) {
-    const key = `${node.kind}:${node.group}`
-    counts.set(key, (counts.get(key) ?? 0) + 1)
-  }
-  const groups = new Map<string, { key: string; kind: string; group: string; label: string; color: string; count: number }>()
-  for (const node of payload.value?.nodes ?? []) {
+const payloadGroupMeta = computed(() => {
+  const nodes = payload.value?.nodes
+  if (!nodes) return []
+  const groups = new Map<string, { key: string; kind: string; group: string; label: string; color: string }>()
+  for (let i = 0; i < nodes.length; i += 1) {
+    const node = nodes[i]
     const key = `${node.kind}:${node.group}`
     if (groups.has(key)) continue
     groups.set(key, {
@@ -563,22 +592,83 @@ const visibleGroups = computed(() => {
       group: node.group,
       label: groupLabel(node.kind, node.group),
       color: colorForGroup(node.kind, node.group),
-      count: counts.get(key) ?? 0,
     })
   }
-  return [...groups.values()].sort((a, b) => b.count - a.count)
+  return [...groups.values()]
 })
+
+const graphNodeSummary = computed(() => {
+  const nodes = graph.value.nodes
+  let docCount = 0
+  let symbolCount = 0
+  const groupCounts = new Map<string, number>()
+  for (let i = 0; i < nodes.length; i += 1) {
+    const node = nodes[i]
+    if (node.kind === 'doc') docCount += 1
+    else symbolCount += 1
+    const key = `${node.kind}:${node.group}`
+    groupCounts.set(key, (groupCounts.get(key) ?? 0) + 1)
+  }
+  return { docCount, symbolCount, groupCounts }
+})
+
+const visibleDocCount = computed(() => graphNodeSummary.value.docCount)
+const visibleSymbolCount = computed(() => graphNodeSummary.value.symbolCount)
+
+const localMatchIds = computed(() => {
+  const q = filters.q.trim().toLowerCase()
+  if (!q) return EMPTY_IDS
+  const nodes = graph.value.nodes
+  const matches: string[] = []
+  for (let i = 0; i < nodes.length; i += 1) {
+    const node = nodes[i]
+    if (
+      node.label.toLowerCase().includes(q) ||
+      node.meta.doc_id?.toLowerCase().includes(q) ||
+      node.meta.qualified_name?.toLowerCase().includes(q) ||
+      node.meta.file_path?.toLowerCase().includes(q)
+    ) {
+      matches.push(node.id)
+    }
+  }
+  return matches
+})
+
+const visibleGroups = computed(() => {
+  const meta = payloadGroupMeta.value
+  if (meta.length === 0) return []
+  const counts = graphNodeSummary.value.groupCounts
+  return meta
+    .map((item) => ({
+      key: item.key,
+      kind: item.kind,
+      group: item.group,
+      label: item.label,
+      color: item.color,
+      count: counts.get(item.key) ?? 0,
+    }))
+    .sort((a, b) => b.count - a.count)
+})
+
+const disabledTypeSet = computed(() => new Set(disabledTypes.value))
 
 const typeOptions = computed(() => {
   const counts = new Map<string, number>()
-  for (const edge of allEdges.value) counts.set(edge.type, (counts.get(edge.type) ?? 0) + 1)
+  const edges = allEdges.value
+  for (let i = 0; i < edges.length; i += 1) {
+    const t = edges[i].type
+    counts.set(t, (counts.get(t) ?? 0) + 1)
+  }
   return [...counts.entries()]
     .map(([type, count]) => ({ type, count, color: colorForEdge(type), label: edgeLabel(type) }))
     .sort((a, b) => b.count - a.count)
 })
 
 const enabledTypes = computed<string[]>({
-  get: () => typeOptions.value.filter((option) => !disabledTypes.value.includes(option.type)).map((option) => option.type),
+  get: () => {
+    const disabled = disabledTypeSet.value
+    return typeOptions.value.filter((option) => !disabled.has(option.type)).map((option) => option.type)
+  },
   set: (value) => {
     const selected = new Set(value)
     disabledTypes.value = typeOptions.value.filter((option) => !selected.has(option.type)).map((option) => option.type)
@@ -643,13 +733,17 @@ async function load(): Promise<void> {
   loading.value = true
   loadError.value = ''
   try {
-    payload.value = await fetchGraph({
+    const fetched = await fetchGraph({
       scope: filters.scope,
       q: appliedQuery.value || undefined,
       category: filters.scope === 'code' ? null : filters.category,
       tags: filters.scope === 'code' ? [] : filters.tags,
       limit: filters.limit,
     })
+    markRaw(fetched.nodes)
+    markRaw(fetched.edges)
+    markRaw(fetched)
+    payload.value = fetched
     if (selectedId.value && !nodeMap.value.has(selectedId.value)) selectNode(null)
     if (focusId.value && !nodeMap.value.has(focusId.value)) focusId.value = null
   } catch (error) {
@@ -916,6 +1010,10 @@ watch(focusDepth, () => {
 
 onMounted(async () => {
   window.addEventListener('keydown', onKeyDown)
+  mountRaf = requestAnimationFrame(() => {
+    mountRaf = 0
+    canvasMounted.value = true
+  })
   await load()
   const focus = typeof route.query.focus === 'string' ? route.query.focus : ''
   if (focus && nodeMap.value.has(focus)) {
@@ -927,6 +1025,10 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  if (mountRaf) {
+    cancelAnimationFrame(mountRaf)
+    mountRaf = 0
+  }
   window.removeEventListener('keydown', onKeyDown)
 })
 </script>
@@ -1036,7 +1138,7 @@ onBeforeUnmount(() => {
 }
 
 .graph-stage {
-  background: #ffffff;
+  background: #f7faf8;
   border: 1px solid #e2eae5;
   border-radius: 12px;
   flex: 1;

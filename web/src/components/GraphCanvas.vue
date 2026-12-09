@@ -94,6 +94,11 @@ const MAX_ZOOM = 4
 // Smallest on-screen node radius, so an overview zoom still draws a cloud rather
 // than letting every node fall below a pixel.
 const MIN_NODE_PX = 1
+// Stable logical world reference dimensions for the infinite canvas physics
+// space: opening/closing the detail panel or resizing the browser window must
+// never squeeze or alter the point-cloud layout.
+const WORLD_WIDTH = 1280
+const WORLD_HEIGHT = 720
 // Screen-space radius threshold below which strokes and rounded corners are
 // invisible and skipped in base-layer rendering.
 const LOD_STROKE_PX = 3
@@ -120,7 +125,15 @@ let lastNodesRef: GraphNode[] = []
 let lastEdgesRef: GraphEdge[] = []
 let lastNodeIds: string[] = []
 
-const infoMap = computed(() => new Map(props.nodes.map((node) => [node.id, node])))
+const infoMap = computed(() => {
+  const map = new Map<string, GraphNode>()
+  const nodes = props.nodes
+  for (let i = 0; i < nodes.length; i += 1) {
+    const node = nodes[i]
+    map.set(node.id, node)
+  }
+  return map
+})
 const highlightSet = computed(() => new Set(props.highlightIds))
 
 const hoverTooltip = computed(() => {
@@ -1013,10 +1026,12 @@ function rebuild(keepPositions = true, autoFit = false, initialAlpha = 1, previo
     edgeSrc: framePrep.edgeSrc,
     edgeDst: framePrep.edgeDst,
     edgeWeight: framePrep.edgeWeight,
-    width,
-    height,
+    width: WORLD_WIDTH,
+    height: WORLD_HEIGHT,
     previous,
     initialAlpha,
+    clusterId: framePrep.clusterId,
+    clusterCount: framePrep.clusterCount,
     // Warm-up budget: the first paint only needs the graph to look like it is
     // already moving, and large graphs cost the most per tick, so they get the
     // shortest budget.
@@ -1095,7 +1110,6 @@ function resize(): void {
     overlay.style.width = `${width}px`
     overlay.style.height = `${height}px`
   }
-  runner?.setSize(width, height)
   if (previousWidth !== width || previousHeight !== height) {
     setView({
       ...view,
@@ -1230,7 +1244,7 @@ function pick(px: number, py: number): SimNode | null {
   const wx = (px - view.x) / k
   const wy = (py - view.y) / k
   const minHitRadius = 9 / k
-  const maxHitR = Math.max(21, minHitRadius)
+  const maxHitR = Math.max(60, minHitRadius)
   let best: SimNode | null = null
   let bestDistSq = Infinity
   for (let i = 0; i < nodes.length; i += 1) {

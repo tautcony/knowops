@@ -78,10 +78,33 @@ export interface GraphPrep {
   edgeSrc: Int32Array
   edgeDst: Int32Array
   edgeWeight: Float64Array
+  clusterId: Int32Array
+  clusterCount: number
 }
 
 function truncateLabel(text: string, max = 24): string {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text
+}
+
+function clusterKeyForNode(node: GraphNode): string {
+  if (node.kind === 'doc') {
+    return `doc:${node.group || 'default'}`
+  }
+  const rawPath = node.meta?.file_path
+  const repo = node.meta?.repo_id
+  if (rawPath) {
+    const parts = rawPath.replace(/\\/g, '/').replace(/^\.\//, '').split('/').filter(Boolean)
+    if (parts.length > 1) {
+      parts.pop()
+      const prefix = parts.slice(0, Math.min(3, parts.length)).join('/')
+      return repo ? `sym:${repo}:${prefix}` : `sym:${prefix}`
+    }
+    if (parts.length === 1) {
+      return repo ? `sym:${repo}:${parts[0]}` : `sym:${parts[0]}`
+    }
+  }
+  if (repo) return `sym:${repo}:${node.group || 'symbol'}`
+  return `sym:${node.group || 'symbol'}`
 }
 
 interface NodePrep {
@@ -95,6 +118,8 @@ interface NodePrep {
   labels: string[]
   order: Int32Array
   nodeBuckets: NodeBucket[]
+  clusterId: Int32Array
+  clusterCount: number
 }
 
 function prepareNodes(nodeList: GraphNode[]): NodePrep {
@@ -107,6 +132,8 @@ function prepareNodes(nodeList: GraphNode[]): NodePrep {
   const nodeColor = new Array<string>(nodeCount)
   const nodeDoc = new Uint8Array(nodeCount)
   const labels = new Array<string>(nodeCount)
+  const clusterId = new Int32Array(nodeCount)
+  const clusterMap = new Map<string, number>()
   const bucketMap = new Map<
     string,
     { color: string; isDoc: boolean; minRadius: number; maxRadius: number; indices: number[] }
@@ -125,6 +152,14 @@ function prepareNodes(nodeList: GraphNode[]): NodePrep {
     const isDoc = node.kind === 'doc'
     nodeDoc[i] = isDoc ? 1 : 0
     labels[i] = truncateLabel(node.label)
+
+    const cKey = clusterKeyForNode(node)
+    let cid = clusterMap.get(cKey)
+    if (cid === undefined) {
+      cid = clusterMap.size
+      clusterMap.set(cKey, cid)
+    }
+    clusterId[i] = cid
 
     const bucketKey = `${isDoc ? '1' : '0'}:${color}`
     let bucket = bucketMap.get(bucketKey)
@@ -153,7 +188,20 @@ function prepareNodes(nodeList: GraphNode[]): NodePrep {
     })
   }
 
-  return { indexById, hasInfo, degrees, radius, ids, nodeColor, nodeDoc, labels, order, nodeBuckets }
+  return {
+    indexById,
+    hasInfo,
+    degrees,
+    radius,
+    ids,
+    nodeColor,
+    nodeDoc,
+    labels,
+    order,
+    nodeBuckets,
+    clusterId,
+    clusterCount: clusterMap.size,
+  }
 }
 
 /**
@@ -311,6 +359,8 @@ export function buildPrep(edgeList: GraphEdge[], nodeList: GraphNode[]): GraphPr
     edgeSrc,
     edgeDst,
     edgeWeight,
+    clusterId: nodePrep.clusterId,
+    clusterCount: nodePrep.clusterCount,
   }
 }
 
