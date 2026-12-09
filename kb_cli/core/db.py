@@ -324,6 +324,21 @@ def _migrate_legacy_index_in_tx(session: Session, root: Path) -> None:
         session.execute(text("CREATE INDEX IF NOT EXISTS idx_doc_tags_namespace ON doc_tags(namespace)"))
         session.execute(text("CREATE INDEX IF NOT EXISTS idx_doc_tags_origin ON doc_tags(origin)"))
 
+    for table, index_sql in (
+        (
+            "docs_meta",
+            "CREATE INDEX IF NOT EXISTS idx_docs_graph_degree ON docs_meta(graph_degree DESC, updated_at DESC, doc_id)",
+        ),
+        (
+            "code_symbols",
+            "CREATE INDEX IF NOT EXISTS idx_code_symbols_graph_degree "
+            "ON code_symbols(graph_degree DESC, qualified_name, symbol_id)",
+        ),
+    ):
+        if _table_exists(session, table):
+            _ensure_column_legacy(session, table, "graph_degree", "INTEGER NOT NULL DEFAULT 0")
+            session.execute(text(index_sql))
+
     graph_edge_cols = _table_columns(session, "graph_edges")
     graph_tables_exist = all(_table_exists(session, t) for t in ("graph_nodes", "graph_edges", "graph_evidence"))
     graph_schema_reset = not graph_tables_exist
@@ -471,7 +486,9 @@ def _needs_index_migration(session: Session) -> bool:
         and {"resolution_state", "review_state", "origins_json"} <= graph_edge_cols
     )
     return (
-        not {"llm_processing_state", "base_fingerprint", "source_file_path", "markdown_links_json"} <= docs_cols
+        not {"llm_processing_state", "base_fingerprint", "source_file_path", "markdown_links_json", "graph_degree"}
+        <= docs_cols
+        or "graph_degree" not in _table_columns(session, "code_symbols")
         or not {"namespace", "origin", "confidence"} <= tag_cols
         or not _table_exists(session, "symbol_tags")
         or not _table_exists(session, "doc_reference_deps")

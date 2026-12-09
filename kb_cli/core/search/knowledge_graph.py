@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 from kb_cli.core.db import chunked, upsert_rows
 from kb_cli.core.doc_utils import find_doc_dir, utc_now_iso
 from kb_cli.core.envelope import EXIT_ERROR, KBError
+from kb_cli.core.search.degree import refresh_node_degrees
 from kb_cli.core.io_utils import atomic_write_json
 from kb_cli.core.lock import workspace_lock
 from kb_cli.core.models.index import (
@@ -960,6 +961,13 @@ def project_graph_in_tx(
         ],
         conflict_cols=["key"],
     )
+    refresh_node_degrees(session)
+    upsert_rows(
+        session,
+        IndexMeta,
+        [{"key": GRAPH_FACETS_KEY, "value": _json(compute_graph_facets(session))}],
+        conflict_cols=["key"],
+    )
     return review_warning
 
 
@@ -976,6 +984,7 @@ def get_unresolved_references(session: Session) -> list[dict[str, Any]]:
     return data if isinstance(data, list) else []
 
 
+GRAPH_FACETS_KEY = "graph_facets_json"
 GRAPH_DIRECTIONS = ("out", "in", "both")
 EFFECTIVE_STATES = ("active", "rejected", "needs_review", "any")
 REVIEW_STATES = ("draft", "confirmed", "rejected")
@@ -1758,19 +1767,6 @@ def _select_graph_doc_nodes(
             )
         )
 
-    rel_degree = (
-        select(func.count())
-        .select_from(GraphEdge)
-        .where(
-            GraphEdge.effective_state == "active",
-            or_(
-                GraphEdge.source_node_id == func.concat(literal("doc:"), DocsMeta.doc_id),
-                GraphEdge.target_node_id == func.concat(literal("doc:"), DocsMeta.doc_id),
-            ),
-        )
-        .correlate(DocsMeta)
-        .scalar_subquery()
-    )
     rows = session.execute(
         select(
             DocsMeta.doc_id,
@@ -1779,14 +1775,17 @@ def _select_graph_doc_nodes(
             DocsMeta.scenario,
             DocsMeta.status,
             DocsMeta.updated_at,
-            func.count().over().label("total_count"),
-            rel_degree.label("rel_degree"),
         )
         .where(*conds)
-        .order_by(rel_degree.desc(), DocsMeta.updated_at.desc(), DocsMeta.doc_id)
+        .order_by(DocsMeta.graph_degree.desc(), DocsMeta.updated_at.desc(), DocsMeta.doc_id)
         .limit(limit)
     ).mappings().all()
-    total = int(rows[0]["total_count"]) if rows else 0
+    # A window COUNT() would force a full scan+sort; skip the extra query when the page is not full.
+    total = (
+        int(session.execute(select(func.count()).select_from(DocsMeta).where(*conds)).scalar_one())
+        if len(rows) >= limit
+        else len(rows)
+    )
     nodes = [
         {
             "id": f"doc:{row['doc_id']}",
@@ -1837,18 +1836,6 @@ def _select_graph_symbol_nodes(
             )
         )
 
-    rel_degree = (
-        select(func.count())
-        .select_from(CodeEdge)
-        .where(
-            or_(
-                CodeEdge.source_symbol_id == CodeSymbol.symbol_id,
-                CodeEdge.target_symbol_id == CodeSymbol.symbol_id,
-            )
-        )
-        .correlate(CodeSymbol)
-        .scalar_subquery()
-    )
     rows = session.execute(
         select(
             CodeSymbol.symbol_id,
@@ -1860,15 +1847,24 @@ def _select_graph_symbol_nodes(
             CodeSymbol.qualified_name,
             CodeSymbol.file_path,
             CodeSymbol.start_line,
-            func.count().over().label("total_count"),
-            rel_degree.label("rel_degree"),
         )
         .outerjoin(DocsMeta, DocsMeta.doc_id == CodeSymbol.doc_id)
         .where(*conds)
-        .order_by(rel_degree.desc(), CodeSymbol.qualified_name, CodeSymbol.symbol_id)
+        .order_by(CodeSymbol.graph_degree.desc(), CodeSymbol.qualified_name, CodeSymbol.symbol_id)
         .limit(limit)
     ).mappings().all()
-    total = int(rows[0]["total_count"]) if rows else 0
+    total = (
+        int(
+            session.execute(
+                select(func.count())
+                .select_from(CodeSymbol)
+                .outerjoin(DocsMeta, DocsMeta.doc_id == CodeSymbol.doc_id)
+                .where(*conds)
+            ).scalar_one()
+        )
+        if len(rows) >= limit
+        else len(rows)
+    )
     nodes = [
         {
             "id": f"sym:{row['symbol_id']}",
@@ -2016,6 +2012,21 @@ def _query_graph_view_edges(
 
 
 def _graph_view_facets(session: Session) -> dict[str, Any]:
+    """Return facet lists, preferring the copy cached in ``index_meta`` at projection time."""
+    cached = session.execute(
+        select(IndexMeta.value).where(IndexMeta.key == GRAPH_FACETS_KEY)
+    ).scalar_one_or_none()
+    if cached:
+        try:
+            data = json.loads(cached)
+        except (TypeError, ValueError):
+            data = None
+        if isinstance(data, dict):
+            return data
+    return compute_graph_facets(session)
+
+
+def compute_graph_facets(session: Session) -> dict[str, Any]:
     return {
         "categories": [
             str(v)

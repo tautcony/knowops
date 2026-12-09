@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from sqlalchemy import Float, Index, Integer, String, Text
+from sqlalchemy import Float, Index, Integer, String, Text, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -24,9 +24,12 @@ class DocsMeta(IndexBase):
         Index("idx_docs_status", "status", "update_state"),
         Index("idx_docs_owner", "owner"),
         Index("idx_docs_source", "source_id"),
+        Index("idx_docs_graph_degree", text("graph_degree DESC"), text("updated_at DESC"), "doc_id"),
     )
 
     doc_id: Mapped[str] = mapped_column(String(191), primary_key=True)
+    # Denormalized count of active graph_edges touching this doc; refreshed by project_graph_in_tx.
+    graph_degree: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     path: Mapped[str] = mapped_column(String(512), nullable=False)
     title: Mapped[str] = mapped_column(String(512), nullable=False)
     category: Mapped[str] = mapped_column(String(128), nullable=False)
@@ -149,9 +152,12 @@ class CodeSymbol(IndexBase):
         Index("idx_code_symbols_qname", "qualified_name"),
         Index("idx_code_symbols_doc", "doc_id"),
         Index("idx_code_symbols_file", "repo_id", "file_path"),
+        Index("idx_code_symbols_graph_degree", text("graph_degree DESC"), "qualified_name", "symbol_id"),
     )
 
     symbol_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    # Denormalized count of code_edges touching this symbol; refreshed by project_graph_in_tx.
+    graph_degree: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     doc_id: Mapped[str | None] = mapped_column(String(191), nullable=True)
     repo_id: Mapped[str] = mapped_column(String(128), nullable=False)
     commit_sha: Mapped[str] = mapped_column(String(64), nullable=False)
