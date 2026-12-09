@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kb-cli"
-version = "0.0.3"
+version = "0.0.4"
 description = "File-First Knowledge Base CLI with AST and Scoped Ripgrep Search"
 requires-python = ">=3.10"
 dependencies = [
