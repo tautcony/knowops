@@ -136,6 +136,7 @@
           @select="selectNode"
           @focus="focusNode"
           @zoom-change="onZoomChange"
+          @layout-state="onLayoutState"
         >
           <div class="graph-overlay graph-hint">
             <template v-if="focusId && focusedNode">
@@ -155,6 +156,13 @@
           </div>
 
           <div class="graph-overlay graph-actions">
+            <div v-if="layoutSettling" class="layout-status">
+              <span class="layout-status__dot" :class="{ 'is-paused': layoutPaused }" />
+              <span class="layout-status__text">{{ layoutPaused ? '布局已暂停' : '布局计算中…' }}</span>
+              <button type="button" class="hud-btn" @click="toggleLayoutPause">
+                {{ layoutPaused ? '继续' : '暂停' }}
+              </button>
+            </div>
             <div class="zoom-group">
               <button type="button" class="hud-btn" title="缩小" @click="zoomOut">−</button>
               <span class="zoom-label">{{ Math.round(zoomLevel * 100) }}%</span>
@@ -442,6 +450,8 @@ const hiddenGroups = ref<string[]>([])
 const disabledTypes = ref<string[]>([])
 const appliedQuery = ref('')
 const zoomLevel = ref(1)
+const layoutSettling = ref(false)
+const layoutPaused = ref(false)
 const expandedNeighborGroups = ref<Set<string>>(new Set())
 
 const filters = reactive({
@@ -879,6 +889,16 @@ function onZoomChange(k: number): void {
   zoomLevel.value = k
 }
 
+function onLayoutState(state: { settling: boolean; paused: boolean }): void {
+  layoutSettling.value = state.settling
+  layoutPaused.value = state.paused
+}
+
+function toggleLayoutPause(): void {
+  if (layoutPaused.value) canvasRef.value?.resume()
+  else canvasRef.value?.pause()
+}
+
 function onKeyDown(event: KeyboardEvent): void {
   if (event.key !== 'Escape') return
   if (focusId.value) {
@@ -1084,6 +1104,41 @@ onBeforeUnmount(() => {
   gap: 2px;
   margin-right: 2px;
   padding-right: 4px;
+}
+
+.layout-status {
+  align-items: center;
+  border-right: 1px solid #e6ece8;
+  display: inline-flex;
+  gap: 5px;
+  margin-right: 2px;
+  padding-left: 5px;
+  padding-right: 4px;
+}
+
+.layout-status__dot {
+  animation: layout-pulse 1.4s ease-in-out infinite;
+  background: #258252;
+  border-radius: 50%;
+  flex: 0 0 auto;
+  height: 6px;
+  width: 6px;
+}
+
+.layout-status__dot.is-paused {
+  animation: none;
+  background: #ca8a04;
+}
+
+.layout-status__text {
+  color: #4b564f;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+@keyframes layout-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
 }
 
 .zoom-label {

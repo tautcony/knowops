@@ -28,6 +28,8 @@ export interface CompactLayoutSpec {
   height: number
   /** x,y pairs per node; NaN marks a node without a previous position. */
   previous?: Float32Array | null
+  /** Optional starting alpha (e.g. 0.2 for gentle incremental updates). */
+  initialAlpha?: number
 }
 
 export interface SimNode extends LayoutNodeInput {
@@ -79,6 +81,11 @@ export class ForceLayout {
   width: number
   height: number
   alpha = 1
+  wakeActive = false
+  private pinnedIndex = -1
+  private ticksInPhase = 0
+  private lastAlpha = 1
+  private initialAlpha = 1
 
   // Endpoints and their static rest length / stiffness are resolved once, so a
   // tick walks flat arrays instead of hashing two node ids per edge.
@@ -86,6 +93,14 @@ export class ForceLayout {
   private edgeDst: Int32Array
   private edgeRest: Float64Array
   private edgeStiff: Float64Array
+
+  // CSR adjacency for per-node wake propagation along edges during drag.
+  private adjStart = new Int32Array(0)
+  private adjEdge = new Int32Array(0)
+  private adjOther = new Int32Array(0)
+  // Per-node energy [0..1] when global alpha === 0: sleeping nodes (0) stay
+  // completely still until woken by connected springs or nearby repulsion/collision.
+  private nodeEnergy = new Float32Array(0)
 
   // Barnes-Hut quadtree stored as one flat buffer: a cell is an index, and its
   // fields sit at a fixed stride so a traversal step touches one cache line.
@@ -159,6 +174,7 @@ export class ForceLayout {
     const tables = ForceLayout.buildSpringTable(this.nodes, this.edgeSrc, this.edgeDst, weights)
     this.edgeRest = tables.rest
     this.edgeStiff = tables.stiff
+    this.buildAdjacency()
   }
 
   /**
@@ -203,6 +219,11 @@ export class ForceLayout {
     const tables = ForceLayout.buildSpringTable(sim.nodes, sim.edgeSrc, sim.edgeDst, weights)
     sim.edgeRest = tables.rest
     sim.edgeStiff = tables.stiff
+    sim.buildAdjacency()
+    const initAlpha = spec.initialAlpha !== undefined ? Math.max(0, Math.min(1, spec.initialAlpha)) : 1
+    sim.alpha = initAlpha
+    sim.initialAlpha = initAlpha
+    sim.lastAlpha = initAlpha
     return sim
   }
 
@@ -286,8 +307,370 @@ export class ForceLayout {
     return { rest, stiff }
   }
 
+  private buildAdjacency(): void {
+    const n = this.nodes.length
+    const m = this.edgeSrc.length
+    const counts = new Int32Array(n)
+    for (let e = 0; e < m; e += 1) {
+      counts[this.edgeSrc[e]] += 1
+      counts[this.edgeDst[e]] += 1
+    }
+    const start = new Int32Array(n + 1)
+    for (let i = 0; i < n; i += 1) start[i + 1] = start[i] + counts[i]
+    const adjEdge = new Int32Array(start[n])
+    const adjOther = new Int32Array(start[n])
+    counts.fill(0)
+    for (let e = 0; e < m; e += 1) {
+      const s = this.edgeSrc[e]
+      const t = this.edgeDst[e]
+      const ps = start[s] + counts[s]
+      adjEdge[ps] = e
+      adjOther[ps] = t
+      counts[s] += 1
+      const pt = start[t] + counts[t]
+      adjEdge[pt] = e
+      adjOther[pt] = s
+      counts[t] += 1
+    }
+    this.adjStart = start
+    this.adjEdge = adjEdge
+    this.adjOther = adjOther
+    this.nodeEnergy = new Float32Array(n)
+  }
+
   reheat(value = 0.55): void {
     this.alpha = Math.max(this.alpha, value)
+    this.wakeActive = false
+    this.nodeEnergy.fill(0)
+    this.initialAlpha = Math.max(this.initialAlpha, this.alpha)
+    this.ticksInPhase = 0
+    this.lastAlpha = this.alpha
+  }
+
+  pin(index: number, x: number, y: number): boolean {
+    if (index < 0 || index >= this.nodes.length) return false
+    const nodes = this.nodes
+    const node = nodes[index]
+    const dx = x - node.x
+    const dy = y - node.y
+    const dist = Math.hypot(dx, dy)
+    this.pinnedIndex = index
+    node.x = x
+    node.y = y
+    node.vx = 0
+    node.vy = 0
+    if (dist <= 0.01) return false
+
+    // If global simulation is still running, keep running normally with pinnedIndex fixed.
+    if (this.alpha > 0) return true
+
+    // Global simulation is settled: wake ONLY nodes physically coupled to the
+    // dragged node via (1) incident edges or (2) close spatial proximity
+    // (collision / strong repulsion). An isolated node far from other nodes
+    // wakes nobody.
+    const energy = this.nodeEnergy
+    energy[index] = 0
+    let wokeAny = this.wakeActive
+
+    // Channel 1: connected edges (stronger/more edges -> stronger coupling).
+    const from = this.adjStart[index]
+    const to = this.adjStart[index + 1]
+    const baseEdgeWake = Math.min(0.28, 0.08 + dist * 0.004)
+    for (let k = from; k < to; k += 1) {
+      const e = this.adjEdge[k]
+      const v = this.adjOther[k]
+      const w = Math.min(0.32, baseEdgeWake * (0.75 + this.edgeStiff[e] * 20))
+      if (w > energy[v]) {
+        energy[v] = w
+        wokeAny = true
+      }
+    }
+
+    // Channel 2: spatial proximity (collision / close repulsion).
+    const wakeRadius = Math.max(110, (node.radius + 18) * 3.5)
+    const wakeR2 = wakeRadius * wakeRadius
+    const n = nodes.length
+    for (let j = 0; j < n; j += 1) {
+      if (j === index) continue
+      const b = nodes[j]
+      const rx = b.x - x
+      const ry = b.y - y
+      const d2 = rx * rx + ry * ry
+      if (d2 >= wakeR2) continue
+      const falloff = 1 - Math.sqrt(d2) / wakeRadius
+      const w = Math.min(0.28, (0.09 + dist * 0.003) * falloff)
+      if (w > energy[j]) {
+        energy[j] = w
+        wokeAny = true
+      }
+    }
+
+    this.wakeActive = wokeAny
+    return wokeAny
+  }
+
+  unpin(index?: number): boolean {
+    if (index === undefined || this.pinnedIndex === index) {
+      const released = this.pinnedIndex
+      this.pinnedIndex = -1
+      // If a node with incident edges is released on a settled graph, wake it
+      // (and its direct neighbors) so stretched edges elastically pull it back.
+      // An isolated node (0 edges) stays right where the user placed it.
+      if (this.alpha <= 0 && released >= 0 && released < this.nodes.length) {
+        const from = this.adjStart[released]
+        const to = this.adjStart[released + 1]
+        if (to > from) {
+          const energy = this.nodeEnergy
+          energy[released] = Math.max(energy[released], 0.5)
+          for (let k = from; k < to; k += 1) {
+            const v = this.adjOther[k]
+            energy[v] = Math.max(energy[v], 0.22)
+          }
+          this.wakeActive = true
+          return true
+        }
+      }
+    }
+    return false
+  }
+
+  /**
+   * Single-node physics tick restricted to awake nodes (`nodeEnergy[i] > 0.005`),
+   * using the exact same force equations as `tick()`. Energy propagates only
+   * through stretched edges and actual collisions, then decays smoothly to rest.
+   */
+  wakeTick(): void {
+    if (this.alpha > 0 || !this.wakeActive) {
+      this.wakeActive = false
+      return
+    }
+    const nodes = this.nodes
+    const n = nodes.length
+    const energy = this.nodeEnergy
+    const pinned = this.pinnedIndex
+    const WAKE_FLOOR = 0.005
+
+    const awake: number[] = []
+    for (let i = 0; i < n; i += 1) {
+      if (i === pinned) {
+        energy[i] = 0
+        continue
+      }
+      if (energy[i] > WAKE_FLOOR) awake.push(i)
+    }
+    if (awake.length === 0) {
+      this.wakeActive = false
+      return
+    }
+
+    const cx = this.width / 2
+    const cy = this.height / 2
+    const ideal = Math.max(46, Math.sqrt((this.width * this.height) / n) * 0.85)
+    const repulsion = ideal * ideal * 5.2
+    const ex = this.ellipseRatio()
+    const rxBoost = Math.pow(ex, 0.45)
+    const ryBoost = 1 / Math.pow(ex, 0.25)
+    const minGap = n > 400 ? 18 : 12
+
+    // 1. Exact Barnes-Hut quadtree repulsion on awake nodes (against all n nodes).
+    const qRoot = this.buildQuadtree()
+    const q = this.qCell
+    const child = this.qChild
+    const thetaSq = 0.85 * 0.85
+    const stack = this.qStack
+    for (let idx = 0; idx < awake.length; idx += 1) {
+      const i = awake[idx]
+      const a = nodes[i]
+      const ei = energy[i]
+      let top = 0
+      stack[top] = qRoot
+      top += 1
+      while (top > 0) {
+        top -= 1
+        const cell = stack[top]
+        const base = cell * Q_STRIDE
+        const mass = q[base + Q_MASS]
+        if (mass === 0 || q[base + Q_BODY] === i) continue
+        const dx = q[base + Q_CX] - a.x
+        const dy = q[base + Q_CY] - a.y
+        const d2 = Math.max(dx * dx + dy * dy, 1)
+        const c = cell * 4
+        const size = q[base + Q_SIZE]
+        const nw = child[c]
+        const ne = child[c + 1]
+        const sw = child[c + 2]
+        const se = child[c + 3]
+        const isLeaf = nw < 0 && ne < 0 && sw < 0 && se < 0
+        if (isLeaf || size * size < thetaSq * d2) {
+          const d = Math.sqrt(d2)
+          const force = Math.min(110, (repulsion * mass) / d2)
+          a.vx -= (dx / d) * force * rxBoost * ei
+          a.vy -= (dy / d) * force * ryBoost * ei
+        } else {
+          if (nw >= 0) {
+            stack[top] = nw
+            top += 1
+          }
+          if (ne >= 0) {
+            stack[top] = ne
+            top += 1
+          }
+          if (sw >= 0) {
+            stack[top] = sw
+            top += 1
+          }
+          if (se >= 0) {
+            stack[top] = se
+            top += 1
+          }
+        }
+      }
+    }
+
+    // 2. Exact spatial-hash collisions for awake nodes against all n nodes,
+    // waking sleeping nodes on actual physical collision.
+    if (this.gridNext.length < n) {
+      this.gridNext = new Int32Array(n)
+      this.gridGx = new Int32Array(n)
+      this.gridGy = new Int32Array(n)
+    }
+    let buckets = 1
+    while (buckets < n * 2) buckets <<= 1
+    if (this.gridHead.length !== buckets) this.gridHead = new Int32Array(buckets)
+    const gHead = this.gridHead
+    const gNext = this.gridNext
+    const gxOf = this.gridGx
+    const gyOf = this.gridGy
+    const gMask = buckets - 1
+    gHead.fill(-1)
+    for (let i = 0; i < n; i += 1) {
+      const p = nodes[i]
+      const gx = Math.floor(p.x / GRID_SIZE)
+      const gy = Math.floor(p.y / GRID_SIZE)
+      gxOf[i] = gx
+      gyOf[i] = gy
+      const h = (Math.imul(gx, 73856093) ^ Math.imul(gy, 19349663)) & gMask
+      gNext[i] = gHead[h]
+      gHead[h] = i
+    }
+
+    for (let idx = 0; idx < awake.length; idx += 1) {
+      const i = awake[idx]
+      const a = nodes[i]
+      const ei = energy[i]
+      const gx = gxOf[i]
+      const gy = gyOf[i]
+      for (let ox = -1; ox <= 1; ox += 1) {
+        for (let oy = -1; oy <= 1; oy += 1) {
+          const keyX = gx + ox
+          const keyY = gy + oy
+          const h = (Math.imul(keyX, 73856093) ^ Math.imul(keyY, 19349663)) & gMask
+          for (let j = gHead[h]; j >= 0; j = gNext[j]) {
+            if (j === i || gxOf[j] !== keyX || gyOf[j] !== keyY) continue
+            const ej = energy[j]
+            if (ej > WAKE_FLOOR && j < i) continue
+            const b = nodes[j]
+            let dx = b.x - a.x
+            let dy = b.y - a.y
+            let d2 = dx * dx + dy * dy
+            if (d2 < 0.01) {
+              dx = (i % 7) - 3 + 0.5
+              dy = (j % 11) - 5 + 0.5
+              d2 = dx * dx + dy * dy
+            }
+            const minDist = a.radius + b.radius + minGap
+            if (d2 < minDist * minDist) {
+              const d = Math.sqrt(d2)
+              const basePush = ((minDist - d) / d) * 0.65
+              a.vx -= dx * basePush * ei
+              a.vy -= dy * basePush * ei
+              if (j !== pinned) {
+                const nextEj = Math.max(ej, ei * 0.7)
+                if (nextEj > energy[j]) energy[j] = nextEj
+                b.vx += dx * basePush * nextEj
+                b.vy += dy * basePush * nextEj
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 3. Exact springs on edges incident to awake nodes, propagating energy
+    // along stretched/compressed edges.
+    const rest = this.edgeRest
+    const stiff = this.edgeStiff
+    for (let idx = 0; idx < awake.length; idx += 1) {
+      const i = awake[idx]
+      const a = nodes[i]
+      const ei = energy[i]
+      const from = this.adjStart[i]
+      const to = this.adjStart[i + 1]
+      for (let k = from; k < to; k += 1) {
+        const e = this.adjEdge[k]
+        const j = this.adjOther[k]
+        const b = nodes[j]
+        const dx = b.x - a.x
+        const dy = b.y - a.y
+        const d = Math.max(Math.sqrt(dx * dx + dy * dy), 0.01)
+        const stretch = d - rest[e]
+        const force = stretch * stiff[e] * ei
+        a.vx += (dx / d) * force
+        a.vy += (dy / d) * force
+        if (j !== pinned && Math.abs(stretch) > 16) {
+          const prop = ei * 0.62
+          if (prop > energy[j]) energy[j] = prop
+        }
+      }
+    }
+
+    // 4. Gravity + integration + smooth energy decay on awake nodes.
+    const gxFactor = 1 / (ex * ex)
+    const gyFactor = Math.min(1.4, Math.sqrt(ex))
+    let stillAwake = false
+    for (let idx = 0; idx < awake.length; idx += 1) {
+      const i = awake[idx]
+      const node = nodes[i]
+      const ei = energy[i]
+      const gravity = node.degree <= 1 ? 0.024 : 0.005
+      node.vx += (cx - node.x) * gravity * gxFactor * ei
+      node.vy += (cy - node.y) * gravity * gyFactor * ei
+      node.vx *= 0.84
+      node.vy *= 0.84
+      const speed = Math.sqrt(node.vx * node.vx + node.vy * node.vy)
+      const maxWakeSpeed = 28
+      let step = speed
+      if (speed > maxWakeSpeed) {
+        const scale = maxWakeSpeed / speed
+        node.vx *= scale
+        node.vy *= scale
+        step = maxWakeSpeed
+      }
+      node.x += node.vx
+      node.y += node.vy
+
+      // Keep energy alive while a released node is still flying back along
+      // stretched edges; decay briskly once it slows down near equilibrium.
+      const nextE = step > 3 ? Math.max(0.12, ei * 0.985) : step > 1 ? ei * 0.94 : ei * 0.88
+      if (nextE <= WAKE_FLOOR) {
+        energy[i] = 0
+        node.vx = 0
+        node.vy = 0
+      } else {
+        energy[i] = nextE
+        stillAwake = true
+      }
+    }
+    // Also check if any newly woken node (propagated this tick) is above floor.
+    if (!stillAwake) {
+      for (let i = 0; i < n; i += 1) {
+        if (i !== pinned && energy[i] > WAKE_FLOOR) {
+          stillAwake = true
+          break
+        }
+      }
+    }
+    this.wakeActive = stillAwake
   }
 
   setSize(width: number, height: number): void {
@@ -295,10 +678,11 @@ export class ForceLayout {
     this.height = Math.max(height, 240)
   }
 
-  settle(maxTicks = 180): void {
+  settle(maxTicks?: number): void {
     const n = this.nodes.length
-    const ticks = n > 2500 ? 60 : n > 1000 ? 90 : n > 400 ? 130 : maxTicks
-    for (let i = 0; i < ticks && this.alpha > 0.03; i += 1) {
+    const defaultTicks = n > 2500 ? 800 : n > 1000 ? 500 : n > 400 ? 320 : 260
+    const ticks = maxTicks !== undefined ? maxTicks : defaultTicks
+    for (let i = 0; i < ticks && this.alpha > 0; i += 1) {
       this.tick()
     }
   }
@@ -462,7 +846,9 @@ export class ForceLayout {
     const child = this.qChild
     const thetaSq = 0.85 * 0.85
     const stack = this.qStack
+    const pinned = this.pinnedIndex
     for (let i = 0; i < n; i += 1) {
+      if (i === pinned) continue
       const a = nodes[i]
       let top = 0
       stack[top] = root
@@ -579,9 +965,14 @@ export class ForceLayout {
   tick(): void {
     const nodes = this.nodes
     const n = nodes.length
-    if (n === 0) {
+    if (n === 0 || this.alpha <= 0) {
       this.alpha = 0
+      this.lastAlpha = 0
       return
+    }
+    if (this.alpha > this.lastAlpha) {
+      this.ticksInPhase = 0
+      this.initialAlpha = Math.max(this.alpha, 0.2)
     }
     const cx = this.width / 2
     const cy = this.height / 2
@@ -610,10 +1001,24 @@ export class ForceLayout {
       t.vy -= uy * force
     }
 
+    const densityScale = n <= 160 ? 1 : Math.sqrt(n / 160)
+    const highAlphaRamp = Math.max(0, (alpha - 0.2) / 0.8)
+    const speedBoost = n <= 160 ? 1 : Math.min(3.5, 1 + (densityScale - 1) * 0.45 * highAlphaRamp)
+    const maxSpeed = 14 * speedBoost
+
     const gxFactor = 1 / (ex * ex)
     const gyFactor = Math.min(1.4, Math.sqrt(ex))
+    const pinned = this.pinnedIndex
+    let sumDisp = 0
+    let maxDisp = 0
+    let movedCount = 0
     for (let i = 0; i < n; i += 1) {
       const node = nodes[i]
+      if (i === pinned) {
+        node.vx = 0
+        node.vy = 0
+        continue
+      }
       const gravity = node.degree <= 1 ? 0.024 : 0.005
       node.vx += (cx - node.x) * gravity * gxFactor * alpha
       node.vy += (cy - node.y) * gravity * gyFactor * alpha
@@ -621,16 +1026,33 @@ export class ForceLayout {
       node.vx *= 0.85
       node.vy *= 0.85
       const speed = Math.sqrt(node.vx * node.vx + node.vy * node.vy)
-      if (speed > 14) {
-        node.vx = (node.vx / speed) * 14
-        node.vy = (node.vy / speed) * 14
+      let step = speed
+      if (speed > maxSpeed) {
+        const scale = maxSpeed / speed
+        node.vx *= scale
+        node.vy *= scale
+        step = maxSpeed
       }
       node.x += node.vx
       node.y += node.vy
+      sumDisp += step
+      if (step > maxDisp) maxDisp = step
+      movedCount += 1
     }
 
-    this.alpha *= 0.985
-    if (this.alpha < 0.02) this.alpha = 0
+    const decay = n > 2500 ? 0.993 : n > 1000 ? 0.99 : 0.985
+    this.alpha *= decay
+    this.ticksInPhase += 1
+
+    const avgDisp = movedCount > 0 ? sumDisp / movedCount : 0
+    const isGentle = this.initialAlpha <= 0.3
+    const lowAlpha = isGentle ? this.alpha <= 0.04 && this.ticksInPhase >= 30 : this.alpha <= 0.02
+    const dispSettled = isGentle ? avgDisp <= 0.25 && maxDisp <= 1.5 : avgDisp <= 0.35 && maxDisp <= 2.2
+    const maxBudget = n > 2500 ? Math.min(1200, Math.round(650 + n * 0.045)) : n > 1000 ? 600 : 400
+    if ((lowAlpha && dispSettled) || this.ticksInPhase >= maxBudget || this.alpha < 0.0005) {
+      this.alpha = 0
+    }
+    this.lastAlpha = this.alpha
   }
 
   bounds(): { minX: number; minY: number; maxX: number; maxY: number } {

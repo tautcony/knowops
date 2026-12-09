@@ -27,6 +27,14 @@ function encodeSlotKey(color: string, declares: boolean, dashed: boolean, widthB
   return ((code * 2 + (declares ? 0 : 1)) * 2 + (dashed ? 1 : 0)) * WIDTH_BUCKET_STRIDE + bucket
 }
 
+export interface NodeBucket {
+  color: string
+  isDoc: boolean
+  minRadius: number
+  maxRadius: number
+  indices: Int32Array
+}
+
 export interface EdgeSlot {
   color: string
   dashed: boolean
@@ -57,6 +65,8 @@ export interface GraphPrep {
   incidentEdges: Int32Array
   /** Node indices sorted by degree, desc. */
   order: Int32Array
+  /** Precomputed node buckets by (color, isDoc) for zero-allocation batched drawing. */
+  nodeBuckets: NodeBucket[]
   hasInfo: Uint8Array
   degrees: Int32Array
   radius: Float32Array
@@ -84,6 +94,7 @@ interface NodePrep {
   nodeDoc: Uint8Array
   labels: string[]
   order: Int32Array
+  nodeBuckets: NodeBucket[]
 }
 
 function prepareNodes(nodeList: GraphNode[]): NodePrep {
@@ -96,6 +107,10 @@ function prepareNodes(nodeList: GraphNode[]): NodePrep {
   const nodeColor = new Array<string>(nodeCount)
   const nodeDoc = new Uint8Array(nodeCount)
   const labels = new Array<string>(nodeCount)
+  const bucketMap = new Map<
+    string,
+    { color: string; isDoc: boolean; minRadius: number; maxRadius: number; indices: number[] }
+  >()
 
   for (let i = 0; i < nodeCount; i += 1) {
     const node = nodeList[i]
@@ -103,17 +118,42 @@ function prepareNodes(nodeList: GraphNode[]): NodePrep {
     ids[i] = node.id
     hasInfo[i] = 1
     degrees[i] = node.degree
-    radius[i] = nodeRadius(node.degree)
-    nodeColor[i] = colorForGroup(node.kind, node.group)
-    nodeDoc[i] = node.kind === 'doc' ? 1 : 0
+    const r = nodeRadius(node.degree)
+    radius[i] = r
+    const color = colorForGroup(node.kind, node.group)
+    nodeColor[i] = color
+    const isDoc = node.kind === 'doc'
+    nodeDoc[i] = isDoc ? 1 : 0
     labels[i] = truncateLabel(node.label)
+
+    const bucketKey = `${isDoc ? '1' : '0'}:${color}`
+    let bucket = bucketMap.get(bucketKey)
+    if (!bucket) {
+      bucket = { color, isDoc, minRadius: r, maxRadius: r, indices: [] }
+      bucketMap.set(bucketKey, bucket)
+    } else {
+      if (r < bucket.minRadius) bucket.minRadius = r
+      if (r > bucket.maxRadius) bucket.maxRadius = r
+    }
+    bucket.indices.push(i)
   }
 
   const order = new Int32Array(nodeCount)
   for (let i = 0; i < nodeCount; i += 1) order[i] = i
   order.sort((a, b) => degrees[b] - degrees[a])
 
-  return { indexById, hasInfo, degrees, radius, ids, nodeColor, nodeDoc, labels, order }
+  const nodeBuckets: NodeBucket[] = []
+  for (const entry of bucketMap.values()) {
+    nodeBuckets.push({
+      color: entry.color,
+      isDoc: entry.isDoc,
+      minRadius: entry.minRadius,
+      maxRadius: entry.maxRadius,
+      indices: Int32Array.from(entry.indices),
+    })
+  }
+
+  return { indexById, hasInfo, degrees, radius, ids, nodeColor, nodeDoc, labels, order, nodeBuckets }
 }
 
 /**
@@ -260,6 +300,7 @@ export function buildPrep(edgeList: GraphEdge[], nodeList: GraphNode[]): GraphPr
     incidentStart,
     incidentEdges,
     order: nodePrep.order,
+    nodeBuckets: nodePrep.nodeBuckets,
     hasInfo: nodePrep.hasInfo,
     degrees: nodePrep.degrees,
     radius: nodePrep.radius,
@@ -273,23 +314,48 @@ export function buildPrep(edgeList: GraphEdge[], nodeList: GraphNode[]): GraphPr
   }
 }
 
+export interface PreviousPositionsResult {
+  flat: Float32Array | undefined
+  matched: number
+  total: number
+}
+
+/**
+ * Previous positions as flat x,y pairs in props order, with NaN for nodes that
+ * have no earlier position. Falls back to `saved` memory for nodes temporarily
+ * filtered out of `runnerNodes`.
+ */
+export function collectPreviousPositions(
+  runnerNodes: SimNode[],
+  nodeList: GraphNode[],
+  saved?: Map<string, { x: number; y: number }>,
+): PreviousPositionsResult {
+  const total = nodeList.length
+  if (total === 0 || (runnerNodes.length === 0 && (!saved || saved.size === 0))) {
+    return { flat: undefined, matched: 0, total }
+  }
+  const byId = new Map<string, { x: number; y: number }>()
+  if (saved) {
+    for (const [id, pos] of saved) byId.set(id, pos)
+  }
+  for (const node of runnerNodes) byId.set(node.id, node)
+  const flat = new Float32Array(total * 2).fill(NaN)
+  let matched = 0
+  for (let i = 0; i < total; i += 1) {
+    const previous = byId.get(nodeList[i].id)
+    if (!previous) continue
+    flat[i * 2] = previous.x
+    flat[i * 2 + 1] = previous.y
+    matched += 1
+  }
+  return { flat: matched > 0 ? flat : undefined, matched, total }
+}
+
 /**
  * Previous positions as flat x,y pairs in props order, with NaN for nodes that
  * have no earlier position. Flat so it crosses to the worker without a Map of
  * per-node objects.
  */
 export function flattenPreviousPositions(runnerNodes: SimNode[], nodeList: GraphNode[]): Float32Array | undefined {
-  if (runnerNodes.length === 0 || nodeList.length === 0) return undefined
-  const byId = new Map<string, SimNode>()
-  for (const node of runnerNodes) byId.set(node.id, node)
-  const flat = new Float32Array(nodeList.length * 2).fill(NaN)
-  let found = false
-  for (let i = 0; i < nodeList.length; i += 1) {
-    const previous = byId.get(nodeList[i].id)
-    if (!previous) continue
-    flat[i * 2] = previous.x
-    flat[i * 2 + 1] = previous.y
-    found = true
-  }
-  return found ? flat : undefined
+  return collectPreviousPositions(runnerNodes, nodeList).flat
 }

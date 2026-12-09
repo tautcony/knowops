@@ -5,7 +5,7 @@
  * main thread. The main thread never blocks on ticks, so panning, hovering and
  * painting stay responsive even on graphs with tens of thousands of edges.
  */
-import { ForceLayout, type SimNode } from '../utils/forceLayout'
+import { ForceLayout } from '../utils/forceLayout'
 
 // The web build compiles against lib.dom, so DedicatedWorkerGlobalScope is not
 // available here. Declare the tiny surface this worker actually uses.
@@ -29,6 +29,7 @@ interface BuildMessage {
   /** x,y pairs per node; NaN marks a node without a previous position. */
   previous?: Float32Array | null
   preTicks: number
+  initialAlpha?: number
 }
 
 type IncomingMessage =
@@ -36,6 +37,9 @@ type IncomingMessage =
   | { t: 'size'; width: number; height: number }
   | { t: 'reheat'; value: number }
   | { t: 'pin'; id: string; x: number; y: number }
+  | { t: 'unpin'; id?: string }
+  | { t: 'pause' }
+  | { t: 'resume' }
   | { t: 'ack'; gen: number }
   | { t: 'dispose' }
 
@@ -49,17 +53,17 @@ const SLICE_MAX_TICKS = 3
 // animation collapses into a jump. Large graphs never reach the cap, because
 // their ticks are slower than the credit refills.
 const FRAME_MS = 1000 / 60
-const ALPHA_FLOOR = 0.02
 // A seed is a static snapshot, not a simulation state. Streaming starts only
 // after the first ticks, so the canvas opens on a graph already in motion
 // rather than on its seed.
 const WARMUP_FIRST_TICKS = 6
 
 let layout: ForceLayout | null = null
-let byId = new Map<string, SimNode>()
+let indexById = new Map<string, number>()
 let warmTicks = 0
 let warmTarget = 0
 let readySent = false
+let paused = false
 let generation = 0
 // Ticks run since the current build; reported with each frame so a bench can
 // check the per-paint cap.
@@ -125,8 +129,10 @@ function clearRateTimer(): void {
 
 function runSlice(): void {
   const sim = layout
-  if (!sim) return
-  const throttled = readySent
+  if (!sim || paused) return
+  const runningWake = sim.alpha <= 0 && sim.wakeActive
+  if (sim.alpha <= 0 && !runningWake) return
+  const throttled = readySent || runningWake
   let allowed = SLICE_MAX_TICKS
   if (throttled) {
     const now = performance.now()
@@ -134,7 +140,7 @@ function runSlice(): void {
     creditAt = now
     if (tickCredit < 1) {
       // Out of credit: sleep until one tick is owed instead of spinning.
-      if (rateTimer === null && sim.alpha > ALPHA_FLOOR) {
+      if (rateTimer === null && (sim.alpha > 0 || sim.wakeActive)) {
         rateTimer = setTimeout(() => {
           rateTimer = null
           schedule()
@@ -144,10 +150,23 @@ function runSlice(): void {
     }
     allowed = Math.floor(tickCredit)
   }
+  if (runningWake) {
+    const startedAt = performance.now()
+    let ticks = 0
+    while (sim.alpha <= 0 && sim.wakeActive && ticks < allowed) {
+      sim.wakeTick()
+      ticks += 1
+      if (performance.now() - startedAt >= SLICE_TARGET_MS) break
+    }
+    tickCredit -= ticks
+    postFrame(false)
+    if ((sim.alpha > 0 || sim.wakeActive) && !paused) schedule()
+    return
+  }
   const maxTicks = Math.max(1, Math.min(allowed, Math.round(SLICE_TARGET_MS / tickCost)))
   const startedAt = performance.now()
   let ticks = 0
-  while (sim.alpha > ALPHA_FLOOR && ticks < maxTicks) {
+  while (sim.alpha > 0 && ticks < maxTicks) {
     sim.tick()
     ticks += 1
     totalTicks += 1
@@ -159,7 +178,7 @@ function runSlice(): void {
     tickCost = tickCost * 0.5 + ((performance.now() - startedAt) / ticks) * 0.5
   }
   if (!readySent) {
-    if (warmTicks >= warmTarget || sim.alpha <= ALPHA_FLOOR) {
+    if (warmTicks >= warmTarget || sim.alpha <= 0) {
       // `ready` tells the canvas the warm-up finished, so it frames the graph.
       readySent = true
       tickCredit = SLICE_MAX_TICKS
@@ -174,7 +193,7 @@ function runSlice(): void {
   // Slices run back to back: the worker owns the simulation clock, and the
   // canvas paints whatever positions have arrived. Pacing is handled at the
   // post, not here, so a slow consumer never stretches the settle time.
-  if (sim.alpha > ALPHA_FLOOR) schedule()
+  if ((sim.alpha > 0 || sim.wakeActive) && !paused) schedule()
 }
 
 tickChannel.port1.onmessage = () => {
@@ -188,7 +207,8 @@ tickChannel.port1.onmessage = () => {
  */
 function queueBuild(message: BuildMessage): void {
   layout = null
-  byId = new Map()
+  indexById = new Map()
+  paused = false
   clearRateTimer()
   generation = message.gen
   pendingBuild = message
@@ -204,7 +224,9 @@ function queueBuild(message: BuildMessage): void {
 function build(message: BuildMessage): void {
   const sim = ForceLayout.fromCompact(message)
   layout = sim
-  byId = new Map(sim.nodes.map((node) => [node.id, node]))
+  indexById = new Map()
+  for (let i = 0; i < sim.nodes.length; i += 1) indexById.set(sim.nodes[i].id, i)
+  paused = false
   generation = message.gen
   // `preTicks` bounds the warm-up: `ready` is posted only once that many ticks
   // have run, so the canvas can hold its previous frame until the new layout
@@ -247,30 +269,55 @@ scope.onmessage = (event: MessageEvent) => {
       break
     case 'reheat':
       if (!layout) break
+      paused = false
       layout.reheat(data.value)
+      creditAt = performance.now()
       schedule()
       break
     case 'pin': {
       const sim = layout
       if (!sim) break
-      const node = byId.get(data.id)
-      if (node) {
-        node.x = data.x
-        node.y = data.y
-        node.vx = 0
-        node.vy = 0
-        sim.reheat(0.25)
+      const idx = indexById.get(data.id)
+      if (idx !== undefined) {
+        const woke = sim.pin(idx, data.x, data.y)
+        if (woke && (sim.alpha > 0 || sim.wakeActive) && !paused) {
+          creditAt = performance.now()
+          schedule()
+        }
+      }
+      break
+    }
+    case 'unpin': {
+      const sim = layout
+      if (!sim) break
+      const idx = data.id !== undefined ? indexById.get(data.id) : undefined
+      const woke = sim.unpin(idx)
+      if (woke && sim.alpha <= 0 && sim.wakeActive && !paused) {
+        creditAt = performance.now()
         schedule()
       }
       break
     }
+    case 'pause':
+      paused = true
+      clearRateTimer()
+      break
+    case 'resume':
+      if (!paused) break
+      paused = false
+      if (layout && layout.alpha > 0) {
+        creditAt = performance.now()
+        schedule()
+      }
+      break
     case 'dispose':
       pendingBuild = null
       if (buildTimer !== null) clearTimeout(buildTimer)
       buildTimer = null
       clearRateTimer()
+      paused = false
       layout = null
-      byId = new Map()
+      indexById = new Map()
       break
     default:
       break

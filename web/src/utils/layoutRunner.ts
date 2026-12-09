@@ -21,17 +21,29 @@ export interface LayoutBuildSpec extends CompactLayoutSpec {
   preTicks: number
 }
 
+export interface LayoutState {
+  settling: boolean
+  paused: boolean
+  alpha: number
+}
+
 export interface LayoutRunner {
   readonly nodes: SimNode[]
   readonly nodeById: Map<string, SimNode>
   readonly indexById: Map<string, number>
   readonly alpha: number
+  readonly settling: boolean
+  readonly paused: boolean
   onFrame: (() => void) | null
   onReady: (() => void) | null
+  onStateChange: ((state: LayoutState) => void) | null
   build(spec: LayoutBuildSpec): void
   setSize(width: number, height: number): void
   reheat(value: number): void
   pin(id: string, x: number, y: number): void
+  unpin(id?: string): void
+  pause(): void
+  resume(): void
   dispose(): void
 }
 
@@ -44,7 +56,6 @@ interface WorkerFrameMessage {
 }
 
 const LOCAL_FRAME_BUDGET_MS = 8
-const ALPHA_FLOOR = 0.02
 
 function createLayoutWorker(): Worker | null {
   if (typeof Worker === 'undefined') return null
@@ -60,8 +71,11 @@ export class ForceLayoutRunner implements LayoutRunner {
   nodeById = new Map<string, SimNode>()
   indexById = new Map<string, number>()
   alpha = 0
+  settling = false
+  paused = false
   onFrame: (() => void) | null = null
   onReady: (() => void) | null = null
+  onStateChange: ((state: LayoutState) => void) | null = null
 
   private sim: ForceLayout | null = null
   private spec: LayoutBuildSpec | null = null
@@ -72,6 +86,8 @@ export class ForceLayoutRunner implements LayoutRunner {
    * and is dropped. */
   private generation = 0
   private ackRaf = 0
+  private pinnedId: string | null = null
+  private pinnedIdx = -1
 
   constructor() {
     this.worker = createLayoutWorker()
@@ -111,7 +127,13 @@ export class ForceLayoutRunner implements LayoutRunner {
       }
     }
     this.syncNodeIndices(nodes)
-    this.alpha = 0
+    this.pinnedId = null
+    this.pinnedIdx = -1
+    this.paused = false
+    const initAlpha = count > 0 ? Math.max(0, Math.min(1, spec.initialAlpha ?? 1)) : 0
+    this.alpha = initAlpha
+    this.settling = count > 0 && initAlpha > 0
+    this.emitState()
 
     if (this.worker) {
       this.generation += 1
@@ -128,6 +150,7 @@ export class ForceLayoutRunner implements LayoutRunner {
         height: spec.height,
         previous: spec.previous ?? null,
         preTicks: spec.preTicks,
+        initialAlpha: spec.initialAlpha,
       })
       return
     }
@@ -136,9 +159,11 @@ export class ForceLayoutRunner implements LayoutRunner {
     const sim = this.initLocalSim(spec)
     sim.settle(spec.preTicks)
     this.alpha = sim.alpha
+    this.settling = sim.alpha > 0
+    this.emitState()
     this.onReady?.()
     this.onFrame?.()
-    this.startLocalLoop()
+    if (sim.alpha > 0) this.startLocalLoop()
   }
 
   private syncNodeIndices(nodes: SimNode[]): void {
@@ -165,23 +190,66 @@ export class ForceLayoutRunner implements LayoutRunner {
   }
 
   reheat(value = 0.55): void {
+    this.paused = false
     this.sim?.reheat(value)
     this.alpha = Math.max(this.alpha, value)
+    this.settling = this.nodes.length > 0 && this.alpha > 0
+    this.emitState()
     if (this.worker) this.worker.postMessage({ t: 'reheat', value })
     else this.startLocalLoop()
   }
 
   pin(id: string, x: number, y: number): void {
-    const node = this.nodeById.get(id)
-    if (node) {
-      node.x = x
-      node.y = y
-      node.vx = 0
-      node.vy = 0
+    const idx = this.indexById.get(id) ?? -1
+    this.pinnedId = id
+    this.pinnedIdx = idx
+    if (idx >= 0) {
+      const node = this.nodes[idx]
+      if (node) {
+        node.x = x
+        node.y = y
+        node.vx = 0
+        node.vy = 0
+      }
+      const woke = this.sim?.pin(idx, x, y) ?? false
+      if (!this.worker && woke && this.sim && (this.sim.alpha > 0 || this.sim.wakeActive)) {
+        this.startLocalLoop()
+      }
     }
-    this.sim?.reheat(0.25)
-    if (this.worker) this.worker.postMessage({ t: 'pin', id, x, y })
-    else this.startLocalLoop()
+    this.worker?.postMessage({ t: 'pin', id, x, y })
+  }
+
+  unpin(id?: string): void {
+    if (id !== undefined && this.pinnedId !== id) return
+    const idx = this.pinnedIdx
+    this.pinnedId = null
+    this.pinnedIdx = -1
+    if (idx >= 0) {
+      const woke = this.sim?.unpin(idx) ?? false
+      if (!this.worker && woke && this.sim && this.sim.alpha <= 0 && this.sim.wakeActive) {
+        this.startLocalLoop()
+      }
+    }
+    this.worker?.postMessage({ t: 'unpin', id })
+  }
+
+  pause(): void {
+    if (!this.settling || this.paused) return
+    this.paused = true
+    this.stopLocalLoop()
+    this.worker?.postMessage({ t: 'pause' })
+    this.emitState()
+  }
+
+  resume(): void {
+    if (!this.settling || !this.paused) return
+    this.paused = false
+    if (this.worker) {
+      this.worker.postMessage({ t: 'resume' })
+    } else {
+      this.startLocalLoop()
+    }
+    this.emitState()
   }
 
   dispose(): void {
@@ -198,6 +266,16 @@ export class ForceLayoutRunner implements LayoutRunner {
     this.nodes = []
     this.nodeById.clear()
     this.indexById.clear()
+    this.pinnedId = null
+    this.pinnedIdx = -1
+    this.settling = false
+    this.paused = false
+    this.alpha = 0
+    this.onStateChange = null
+  }
+
+  private emitState(): void {
+    this.onStateChange?.({ settling: this.settling, paused: this.paused, alpha: this.alpha })
   }
 
   private applyFrame(data: WorkerFrameMessage): void {
@@ -206,12 +284,17 @@ export class ForceLayoutRunner implements LayoutRunner {
     const nodes = this.nodes
     const positions = data.pos
     const count = Math.min(nodes.length, positions.length >> 1)
+    const pinnedIdx = this.pinnedIdx
     for (let i = 0; i < count; i += 1) {
+      if (i === pinnedIdx) continue
       const node = nodes[i]
       node.x = positions[i * 2]
       node.y = positions[i * 2 + 1]
     }
     this.alpha = data.alpha
+    this.settling = data.alpha > 0
+    if (!this.settling) this.paused = false
+    this.emitState()
     if (data.ready) this.onReady?.()
     this.onFrame?.()
     this.scheduleAck()
@@ -258,33 +341,57 @@ export class ForceLayoutRunner implements LayoutRunner {
     if (!sim) return
     sim.alpha = Math.max(sim.alpha, 0.9)
     this.alpha = sim.alpha
+    this.settling = sim.alpha > 0
+    this.paused = false
+    this.emitState()
     this.onReady?.()
     this.onFrame?.()
     this.startLocalLoop()
   }
 
   private startLocalLoop(): void {
-    if (this.localRaf !== 0 || !this.sim) return
+    if (this.localRaf !== 0 || !this.sim || this.paused) return
     const run = (): void => {
       this.localRaf = 0
       const sim = this.sim
-      if (!sim) return
-      if (sim.alpha <= ALPHA_FLOOR) {
+      if (!sim || this.paused) return
+      if (sim.alpha <= 0) {
+        if (sim.wakeActive) {
+          const startedAt = performance.now()
+          let ticks = 0
+          while (sim.wakeActive && ticks < 3 && performance.now() - startedAt < LOCAL_FRAME_BUDGET_MS) {
+            sim.wakeTick()
+            ticks += 1
+          }
+          this.onFrame?.()
+          if (sim.wakeActive && !this.paused) {
+            this.localRaf = requestAnimationFrame(run)
+          }
+          return
+        }
         sim.alpha = 0
         this.alpha = 0
+        this.settling = false
+        this.paused = false
+        this.emitState()
         this.onFrame?.()
         return
       }
       const maxTicks = sim.nodes.length < 500 ? 2 : 6
       const startedAt = performance.now()
       let ticks = 0
-      while (sim.alpha > ALPHA_FLOOR && ticks < maxTicks && performance.now() - startedAt < LOCAL_FRAME_BUDGET_MS) {
+      while (sim.alpha > 0 && ticks < maxTicks && performance.now() - startedAt < LOCAL_FRAME_BUDGET_MS) {
         sim.tick()
         ticks += 1
       }
       this.alpha = sim.alpha
+      this.settling = sim.alpha > 0
+      if (!this.settling) this.paused = false
+      this.emitState()
       this.onFrame?.()
-      this.localRaf = requestAnimationFrame(run)
+      if (sim.alpha > 0 && !this.paused) {
+        this.localRaf = requestAnimationFrame(run)
+      }
     }
     this.localRaf = requestAnimationFrame(run)
   }

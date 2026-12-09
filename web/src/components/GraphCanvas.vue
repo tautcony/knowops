@@ -7,14 +7,12 @@
       @pointerdown="onPointerDown"
       @pointermove="onPointerMove"
       @pointerup="onPointerUp"
+      @pointercancel="onPointerUp"
       @pointerleave="onPointerLeave"
       @dblclick="onDoubleClick"
     />
-    <div
-      v-if="hoverTooltip"
-      class="graph-tooltip"
-      :style="{ left: `${hoverTooltip.x}px`, top: `${hoverTooltip.y}px` }"
-    >
+    <canvas ref="overlayCanvasRef" class="graph-canvas__overlay" />
+    <div v-if="hoverTooltip" ref="tooltipRef" class="graph-tooltip">
       <div class="graph-tooltip__head">
         <span class="graph-tooltip__dot" :style="{ background: hoverTooltip.color }" />
         <span class="graph-tooltip__kind">{{ hoverTooltip.kindText }}</span>
@@ -31,7 +29,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { GraphEdge, GraphNode } from '../api/graph'
 import type { SimNode } from '../utils/forceLayout'
-import { buildPrep, flattenPreviousPositions, type EdgeSlot, type GraphPrep } from '../utils/graphPrep'
+import { buildPrep, collectPreviousPositions, type EdgeSlot, type GraphPrep } from '../utils/graphPrep'
 import { ForceLayoutRunner, type LayoutRunner } from '../utils/layoutRunner'
 import { colorForGroup, groupLabel } from '../utils/graphTheme'
 
@@ -49,19 +47,28 @@ const emit = defineEmits<{
   select: [id: string | null]
   focus: [id: string]
   zoomChange: [k: number]
+  layoutState: [state: { settling: boolean; paused: boolean }]
 }>()
 
 const wrapRef = ref<HTMLDivElement | null>(null)
 const canvasRef = ref<HTMLCanvasElement | null>(null)
+const overlayCanvasRef = ref<HTMLCanvasElement | null>(null)
+const tooltipRef = ref<HTMLDivElement | null>(null)
 const hoverId = ref<string | null>(null)
-const hoverPos = ref<{ x: number; y: number }>({ x: 0, y: 0 })
-const view = ref({ x: 0, y: 0, k: 1 })
+const interacting = ref(false)
+const settling = ref(false)
+const paused = ref(false)
+
+const view = { x: 0, y: 0, k: 1 }
 
 let width = 800
 let height = 600
 let dpr = 1
-let raf = 0
+let drawRaf = 0
 let animRaf = 0
+let dirtyBase = false
+let dirtyOverlay = false
+let dirtyPick = false
 let resizeObserver: ResizeObserver | null = null
 
 let dragNode: SimNode | null = null
@@ -71,10 +78,13 @@ let lastY = 0
 let downX = 0
 let downY = 0
 let moved = false
+let lastPointerX = 0
+let lastPointerY = 0
+let pendingPin: { id: string; x: number; y: number } | null = null
 
-// Above these edge counts the canvas degrades detail instead of dropping
-// frames: fainter strokes, no per-edge widths, no dash phase changes.
-const THIN_OVERVIEW_EDGES = 800
+let lastEmittedK = 1
+let lastZoomEmitAt = 0
+
 const LABEL_LIMIT = 90
 const EMPTY_DASH: number[] = []
 // Zoom range; the lower bound lets the largest supported graph fit the viewport
@@ -84,6 +94,9 @@ const MAX_ZOOM = 4
 // Smallest on-screen node radius, so an overview zoom still draws a cloud rather
 // than letting every node fall below a pixel.
 const MIN_NODE_PX = 1
+// Screen-space radius threshold below which strokes and rounded corners are
+// invisible and skipped in base-layer rendering.
+const LOD_STROKE_PX = 3
 
 let runner: LayoutRunner | null = null
 let framePrep: GraphPrep | null = null
@@ -99,12 +112,19 @@ let layoutReady = false
 // previous frame stays on screen instead of clearing to a blank backdrop.
 let painted = false
 let neighborCache: { id: string | null; set: Set<string> } | null = null
+let labelWidthCache: { prep: GraphPrep; widths: Float32Array } | null = null
+let prevVisibleLabels = new Set<number>()
+
+const positionMemory = new Map<string, { x: number; y: number }>()
+let lastNodesRef: GraphNode[] = []
+let lastEdgesRef: GraphEdge[] = []
+let lastNodeIds: string[] = []
 
 const infoMap = computed(() => new Map(props.nodes.map((node) => [node.id, node])))
 const highlightSet = computed(() => new Set(props.highlightIds))
 
 const hoverTooltip = computed(() => {
-  if (!hoverId.value || dragNode || panning) return null
+  if (!hoverId.value || interacting.value) return null
   const node = infoMap.value.get(hoverId.value)
   if (!node) return null
   const sub =
@@ -113,17 +133,8 @@ const hoverTooltip = computed(() => {
       : node.meta.file_path
         ? `${node.meta.file_path}${node.meta.start_line ? `:${node.meta.start_line}` : ''}`
         : node.meta.qualified_name
-  const tipW = 240
-  const tipH = 74
-  const x = clamp(hoverPos.value.x + 14, 12, Math.max(12, width - tipW - 12))
-  const y =
-    hoverPos.value.y + 18 + tipH > height - 12
-      ? Math.max(12, hoverPos.value.y - tipH - 12)
-      : hoverPos.value.y + 16
   return {
     node,
-    x,
-    y,
     color: colorForGroup(node.kind, node.group),
     kindText: `${node.kind === 'doc' ? '文档' : '符号'} · ${groupLabel(node.kind, node.group)}`,
     sub,
@@ -134,17 +145,66 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value))
 }
 
-function setView(next: { x: number; y: number; k: number }): void {
-  view.value = next
-  emit('zoomChange', next.k)
+function updateTooltipPosition(px: number, py: number): void {
+  const el = tooltipRef.value
+  if (!el) return
+  const tipW = 240
+  const tipH = 74
+  const x = clamp(px + 14, 12, Math.max(12, width - tipW - 12))
+  const y = py + 18 + tipH > height - 12 ? Math.max(12, py - tipH - 12) : py + 16
+  el.style.transform = `translate3d(${Math.round(x)}px, ${Math.round(y)}px, 0)`
 }
 
-function drawRoundedRectPath(ctx: CanvasRenderingContext2D, cx: number, cy: number, size: number, radius: number): void {
+watch(
+  hoverTooltip,
+  (val) => {
+    if (val) updateTooltipPosition(lastPointerX, lastPointerY)
+  },
+  { flush: 'post' },
+)
+
+function emitZoomIfChanged(force = false): void {
+  if (view.k === lastEmittedK) return
+  if (followFit && !force) {
+    const now = performance.now()
+    if (now - lastZoomEmitAt < 180) return
+    lastZoomEmitAt = now
+  } else {
+    lastZoomEmitAt = performance.now()
+  }
+  lastEmittedK = view.k
+  emit('zoomChange', view.k)
+}
+
+function setView(next: { x: number; y: number; k: number }, forceZoomEmit = false): void {
+  const kChanged = next.k !== view.k
+  view.x = next.x
+  view.y = next.y
+  view.k = next.k
+  if (kChanged) emitZoomIfChanged(forceZoomEmit)
+}
+
+function endFollowFit(): void {
+  if (!followFit) return
+  followFit = false
+  emitZoomIfChanged(true)
+}
+
+function appendRoundedRectSubpath(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  size: number,
+  radius: number,
+): void {
   const half = size / 2
   const x = cx - half
   const y = cy - half
   const r = Math.min(radius, half)
-  ctx.beginPath()
+  if (typeof ctx.roundRect === 'function') {
+    ctx.roundRect(x, y, size, size, r)
+    return
+  }
   ctx.moveTo(x + r, y)
   ctx.arcTo(x + size, y, x + size, y + size, r)
   ctx.arcTo(x + size, y + size, x, y + size, r)
@@ -153,20 +213,34 @@ function drawRoundedRectPath(ctx: CanvasRenderingContext2D, cx: number, cy: numb
   ctx.closePath()
 }
 
+function drawRoundedRectPath(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  size: number,
+  radius: number,
+): void {
+  ctx.beginPath()
+  appendRoundedRectSubpath(ctx, cx, cy, size, radius)
+}
+
 function drawGrid(ctx: CanvasRenderingContext2D, k: number): void {
   if (k < 0.4) return
   const step = 48
-  const startX = Math.floor(-view.value.x / k / step) * step
-  const endX = Math.ceil((width - view.value.x) / k / step) * step
-  const startY = Math.floor(-view.value.y / k / step) * step
-  const endY = Math.ceil((height - view.value.y) / k / step) * step
+  const startX = Math.floor(-view.x / k / step) * step
+  const endX = Math.ceil((width - view.x) / k / step) * step
+  const startY = Math.floor(-view.y / k / step) * step
+  const endY = Math.ceil((height - view.y) / k / step) * step
   const dotRadius = 1 / Math.max(k, 0.5)
+  const halfDot = dotRadius * 0.5
   ctx.fillStyle = 'rgba(148, 168, 156, 0.28)'
+  ctx.beginPath()
   for (let gx = startX; gx <= endX; gx += step) {
     for (let gy = startY; gy <= endY; gy += step) {
-      ctx.fillRect(gx - dotRadius * 0.5, gy - dotRadius * 0.5, dotRadius, dotRadius)
+      ctx.rect(gx - halfDot, gy - halfDot, dotRadius, dotRadius)
     }
   }
+  ctx.fill()
 }
 
 /** Neighbour ids of the active node, memoised per active id. */
@@ -216,36 +290,75 @@ function appendEdgePath(ctx: CanvasRenderingContext2D, nodes: SimNode[], prep: G
   else ctx.lineTo(p.tx, p.ty)
 }
 
-/** One beginPath() + N sub-paths + one stroke() per colour bucket. */
-function appendSlotPath(ctx: CanvasRenderingContext2D, nodes: SimNode[], prep: GraphPrep, slot: EdgeSlot): void {
+/** One beginPath() + N visible sub-paths per colour bucket, with same-side viewport culling. */
+function appendSlotPath(
+  ctx: CanvasRenderingContext2D,
+  nodes: SimNode[],
+  prep: GraphPrep,
+  slot: EdgeSlot,
+  worldLeft: number,
+  worldTop: number,
+  worldRight: number,
+  worldBottom: number,
+  pad: number,
+): number {
   const indices = slot.indices
   const sourceIdx = prep.sourceIdx
   const targetIdx = prep.targetIdx
+  const minX = worldLeft - pad
+  const maxX = worldRight + pad
+  const minY = worldTop - pad
+  const maxY = worldBottom + pad
+  let appended = 0
+
   if (prep.straightOnly) {
     for (let n = 0; n < indices.length; n += 1) {
       const i = indices[n]
       const s = nodes[sourceIdx[i]]
       const t = nodes[targetIdx[i]]
+      if (!s || !t) continue
+      if (
+        (s.x < minX && t.x < minX) ||
+        (s.x > maxX && t.x > maxX) ||
+        (s.y < minY && t.y < minY) ||
+        (s.y > maxY && t.y > maxY)
+      ) {
+        continue
+      }
       ctx.moveTo(s.x, s.y)
       ctx.lineTo(t.x, t.y)
+      appended += 1
     }
-    return
+    return appended
   }
+
   for (let n = 0; n < indices.length; n += 1) {
     const i = indices[n]
     const s = nodes[sourceIdx[i]]
     const t = nodes[targetIdx[i]]
-    ctx.moveTo(s.x, s.y)
+    if (!s || !t) continue
     const offset = prep.curveOffset[i]
-    if (offset === 0) {
-      ctx.lineTo(t.x, t.y)
+    const curvePad = Math.abs(offset) + pad
+    if (
+      (s.x < worldLeft - curvePad && t.x < worldLeft - curvePad) ||
+      (s.x > worldRight + curvePad && t.x > worldRight + curvePad) ||
+      (s.y < worldTop - curvePad && t.y < worldTop - curvePad) ||
+      (s.y > worldBottom + curvePad && t.y > worldBottom + curvePad)
+    ) {
       continue
     }
-    const dx = t.x - s.x
-    const dy = t.y - s.y
-    const dist = Math.max(Math.hypot(dx, dy), 1)
-    ctx.quadraticCurveTo((s.x + t.x) / 2 + (-dy / dist) * offset, (s.y + t.y) / 2 + (dx / dist) * offset, t.x, t.y)
+    ctx.moveTo(s.x, s.y)
+    if (offset === 0) {
+      ctx.lineTo(t.x, t.y)
+    } else {
+      const dx = t.x - s.x
+      const dy = t.y - s.y
+      const dist = Math.max(Math.hypot(dx, dy), 1)
+      ctx.quadraticCurveTo((s.x + t.x) / 2 + (-dy / dist) * offset, (s.y + t.y) / 2 + (dx / dist) * offset, t.x, t.y)
+    }
+    appended += 1
   }
+  return appended
 }
 
 function appendArrowPath(ctx: CanvasRenderingContext2D, nodes: SimNode[], prep: GraphPrep, i: number, kScale: number): void {
@@ -272,18 +385,48 @@ function drawActiveEdges(
   activeIdx: number,
   dashPattern: number[],
   kScale: number,
+  worldLeft: number,
+  worldTop: number,
+  worldRight: number,
+  worldBottom: number,
+  pad: number,
 ): void {
   const from = prep.incidentStart[activeIdx]
   const to = prep.incidentStart[activeIdx + 1]
   if (to <= from) return
 
+  const minX = worldLeft - pad
+  const maxX = worldRight + pad
+  const minY = worldTop - pad
+  const maxY = worldBottom + pad
+
   const buckets = new Map<number, number[]>()
+  const arrowColors = new Map<string, number[]>()
   for (let k = from; k < to; k += 1) {
     const i = prep.incidentEdges[k]
+    const s = nodes[prep.sourceIdx[i]]
+    const t = nodes[prep.targetIdx[i]]
+    if (!s || !t) continue
+    const curvePad = prep.straightOnly ? 0 : Math.abs(prep.curveOffset[i])
+    if (
+      (s.x < minX - curvePad && t.x < minX - curvePad) ||
+      (s.x > maxX + curvePad && t.x > maxX + curvePad) ||
+      (s.y < minY - curvePad && t.y < minY - curvePad) ||
+      (s.y > maxY + curvePad && t.y > maxY + curvePad)
+    ) {
+      continue
+    }
     const key = prep.edgeSlot[i] * 2 + (prep.edges[i].origin === 'inferred' ? 1 : 0)
     const list = buckets.get(key)
     if (list) list.push(i)
     else buckets.set(key, [i])
+
+    if (t.x >= minX - 24 && t.x <= maxX + 24 && t.y >= minY - 24 && t.y <= maxY + 24) {
+      const color = prep.edgeColor[i]
+      const aList = arrowColors.get(color)
+      if (aList) aList.push(i)
+      else arrowColors.set(color, [i])
+    }
   }
 
   for (const [key, list] of buckets) {
@@ -293,29 +436,27 @@ function drawActiveEdges(
     ctx.lineWidth = slot.width / kScale
     ctx.setLineDash((key & 1) === 1 ? dashPattern : EMPTY_DASH)
     ctx.beginPath()
-    for (const i of list) appendEdgePath(ctx, nodes, prep, i)
+    for (let j = 0; j < list.length; j += 1) appendEdgePath(ctx, nodes, prep, list[j])
     ctx.stroke()
   }
   ctx.setLineDash(EMPTY_DASH)
 
-  const arrowColors = new Map<string, number[]>()
-  for (let k = from; k < to; k += 1) {
-    const i = prep.incidentEdges[k]
-    const color = prep.edgeColor[i]
-    const list = arrowColors.get(color)
-    if (list) list.push(i)
-    else arrowColors.set(color, [i])
-  }
   for (const [color, list] of arrowColors) {
     ctx.fillStyle = color
     ctx.globalAlpha = 0.92
     ctx.beginPath()
-    for (const i of list) appendArrowPath(ctx, nodes, prep, i, kScale)
+    for (let j = 0; j < list.length; j += 1) appendArrowPath(ctx, nodes, prep, list[j], kScale)
     ctx.fill()
   }
+  ctx.globalAlpha = 1
 }
 
-function draw(): void {
+/**
+ * Base canvas: renders background, grid, all edges and all nodes using
+ * precomputed color/shape buckets, viewport culling, and zoom-based LOD.
+ * Never redrawn on pure hover/selection changes.
+ */
+function drawBase(): void {
   const canvas = canvasRef.value
   const sim = runner
   const prep = framePrep
@@ -329,25 +470,25 @@ function draw(): void {
   if (!layoutReady && painted) return
 
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-  ctx.clearRect(0, 0, width, height)
   ctx.fillStyle = '#f7faf8'
   ctx.fillRect(0, 0, width, height)
 
   if (!layoutReady) return
   painted = true
 
-  const k = view.value.k
+  const k = view.k
+  const invK = 1 / k
   const kScale = Math.max(k, 0.35)
-  const activeId = hoverId.value ?? props.selectedId
-  const activeIdx = activeId ? (sim.indexById.get(activeId) ?? -1) : -1
-  const selectedIdx = props.selectedId ? (sim.indexById.get(props.selectedId) ?? -1) : -1
-  const activeNeighbors = neighborsFor(activeId)
-  const highlights = highlightSet.value
+  const worldLeft = -view.x * invK
+  const worldTop = -view.y * invK
+  const worldRight = (width - view.x) * invK
+  const worldBottom = (height - view.y) * invK
+  const edgePad = 3 * invK
   const edgeCount = prep.edgeCount
   const dashPattern = [4 / kScale, 3 / kScale]
 
   ctx.save()
-  ctx.translate(view.value.x, view.value.y)
+  ctx.translate(view.x, view.y)
   ctx.scale(k, k)
 
   drawGrid(ctx, k)
@@ -355,79 +496,293 @@ function draw(): void {
   const edgeDensityFade = edgeCount > 2500 ? 0.24 : edgeCount > 800 ? 0.42 : 1.0
   const thinOverview = edgeCount > 800
 
-  // Edges are painted bucket by bucket: each colour/alpha/dash slot builds one
-  // path from all of its edges, so a dense graph costs a handful of stroke()
-  // calls per frame.
-  if (activeId) {
-    for (const slot of prep.slots) {
-      ctx.globalAlpha = 0.04
-      ctx.strokeStyle = slot.color
-      ctx.lineWidth = slot.widthThin / kScale
-      ctx.setLineDash(slot.dashed ? dashPattern : EMPTY_DASH)
-      ctx.beginPath()
-      appendSlotPath(ctx, nodes, prep, slot)
-      ctx.stroke()
-    }
-    if (activeIdx >= 0) drawActiveEdges(ctx, nodes, prep, activeIdx, dashPattern, kScale)
-  } else {
-    for (const slot of prep.slots) {
-      ctx.globalAlpha = slot.alphaBase * edgeDensityFade
-      ctx.strokeStyle = slot.color
-      ctx.lineWidth = (thinOverview ? slot.widthThin : slot.width) / kScale
-      ctx.setLineDash(slot.dashed ? dashPattern : EMPTY_DASH)
-      ctx.beginPath()
-      appendSlotPath(ctx, nodes, prep, slot)
-      ctx.stroke()
-    }
+  for (let sIdx = 0; sIdx < prep.slots.length; sIdx += 1) {
+    const slot = prep.slots[sIdx]
+    ctx.beginPath()
+    const appended = appendSlotPath(ctx, nodes, prep, slot, worldLeft, worldTop, worldRight, worldBottom, edgePad)
+    if (appended === 0) continue
+    ctx.globalAlpha = slot.alphaBase * edgeDensityFade
+    ctx.strokeStyle = slot.color
+    ctx.lineWidth = (thinOverview ? slot.widthThin : slot.width) / kScale
+    ctx.setLineDash(slot.dashed ? dashPattern : EMPTY_DASH)
+    ctx.stroke()
   }
   ctx.setLineDash(EMPTY_DASH)
   ctx.globalAlpha = 1
 
-  const minRadius = MIN_NODE_PX / k
-  for (let i = 0; i < nodes.length; i += 1) {
-    if (prep.hasInfo[i] === 0) continue
-    const node = nodes[i]
-    const radius = node.radius < minRadius ? minRadius : node.radius
-    const isActive = i === activeIdx
-    const isSelected = i === selectedIdx
-    const isHighlighted = highlights.has(node.id)
-    const dimmed = activeId !== null && !activeNeighbors.has(node.id) && !isHighlighted
-    ctx.globalAlpha = dimmed ? 0.16 : 1
+  const minRadius = MIN_NODE_PX * invK
+  const nodePad = 4 * invK
+  const minWX = worldLeft - nodePad
+  const maxWX = worldRight + nodePad
+  const minWY = worldTop - nodePad
+  const maxWY = worldBottom + nodePad
+  const lodWorldThreshold = LOD_STROKE_PX * invK
+  const strokeWidth = 1.4 / kScale
+  const buckets = prep.nodeBuckets
 
-    if (prep.nodeDoc[i] === 1) {
-      drawRoundedRectPath(ctx, node.x, node.y, radius * 1.82, Math.max(3, radius * 0.42))
-    } else {
+  for (let b = 0; b < buckets.length; b += 1) {
+    const bucket = buckets[b]
+    const indices = bucket.indices
+    const isDoc = bucket.isDoc
+    const bucketMin = Math.max(bucket.minRadius, minRadius)
+    const bucketMax = Math.max(bucket.maxRadius, minRadius)
+    ctx.fillStyle = bucket.color
+
+    // Pass 1: LOD small nodes (< 3 px screen radius) — fast batched fills,
+    // skipping invisible white strokes and rounded corners while preserving
+    // square (doc) vs circle (symbol) shape distinction.
+    if (bucketMin < lodWorldThreshold) {
       ctx.beginPath()
-      ctx.arc(node.x, node.y, radius, 0, Math.PI * 2)
+      let lodCount = 0
+      for (let idxPos = 0; idxPos < indices.length; idxPos += 1) {
+        const i = indices[idxPos]
+        const node = nodes[i]
+        if (!node) continue
+        const r = node.radius < minRadius ? minRadius : node.radius
+        if (r >= lodWorldThreshold) continue
+        const nx = node.x
+        const ny = node.y
+        if (nx + r < minWX || nx - r > maxWX || ny + r < minWY || ny - r > maxWY) continue
+        lodCount += 1
+        if (isDoc) {
+          const size = r * 1.82
+          const half = size * 0.5
+          ctx.rect(nx - half, ny - half, size, size)
+        } else {
+          ctx.moveTo(nx + r, ny)
+          ctx.arc(nx, ny, r, 0, Math.PI * 2)
+        }
+      }
+      if (lodCount > 0) {
+        ctx.fill()
+      }
     }
 
-    ctx.fillStyle = prep.nodeColor[i]
-    ctx.fill()
-    ctx.lineWidth = (isSelected ? 2.4 : 1.4) / kScale
-    ctx.strokeStyle = isSelected ? '#143d27' : 'rgba(255, 255, 255, 0.94)'
-    ctx.stroke()
-
-    if (isHighlighted && !isSelected) {
+    // Pass 2: Full-detail nodes (>= 3 px screen radius) — crisp rounded
+    // corners / circles with batched white strokes.
+    if (bucketMax >= lodWorldThreshold) {
       ctx.beginPath()
-      ctx.arc(node.x, node.y, radius + 4.5 / kScale, 0, Math.PI * 2)
+      let crispCount = 0
+      for (let idxPos = 0; idxPos < indices.length; idxPos += 1) {
+        const i = indices[idxPos]
+        const node = nodes[i]
+        if (!node) continue
+        const r = node.radius < minRadius ? minRadius : node.radius
+        if (r < lodWorldThreshold) continue
+        const nx = node.x
+        const ny = node.y
+        if (nx + r < minWX || nx - r > maxWX || ny + r < minWY || ny - r > maxWY) continue
+        crispCount += 1
+        if (isDoc) {
+          appendRoundedRectSubpath(ctx, nx, ny, r * 1.82, Math.max(3, r * 0.42))
+        } else {
+          ctx.moveTo(nx + r, ny)
+          ctx.arc(nx, ny, r, 0, Math.PI * 2)
+        }
+      }
+      if (crispCount > 0) {
+        ctx.fill()
+        ctx.lineWidth = strokeWidth
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.94)'
+        ctx.stroke()
+      }
+    }
+  }
+
+  ctx.restore()
+}
+
+function drawOverlayNode(
+  ctx: CanvasRenderingContext2D,
+  node: SimNode,
+  prep: GraphPrep,
+  i: number,
+  radius: number,
+  kScale: number,
+  isSelected: boolean,
+  isActive: boolean,
+  isHighlighted: boolean,
+): void {
+  const isDoc = prep.nodeDoc[i] === 1
+  if (isDoc) {
+    drawRoundedRectPath(ctx, node.x, node.y, radius * 1.82, Math.max(3, radius * 0.42))
+  } else {
+    ctx.beginPath()
+    ctx.arc(node.x, node.y, radius, 0, Math.PI * 2)
+  }
+  ctx.fillStyle = prep.nodeColor[i]
+  ctx.fill()
+  ctx.lineWidth = (isSelected ? 2.4 : 1.4) / kScale
+  ctx.strokeStyle = isSelected ? '#143d27' : 'rgba(255, 255, 255, 0.94)'
+  ctx.stroke()
+
+  if (isHighlighted && !isSelected) {
+    ctx.beginPath()
+    ctx.arc(node.x, node.y, radius + 4.5 / kScale, 0, Math.PI * 2)
+    ctx.strokeStyle = '#eab308'
+    ctx.lineWidth = 2 / kScale
+    ctx.stroke()
+  }
+
+  if (isSelected || isActive) {
+    const ringR = radius + 4 / kScale
+    if (isDoc) {
+      drawRoundedRectPath(ctx, node.x, node.y, ringR * 1.88, Math.max(4, ringR * 0.44))
+    } else {
+      ctx.beginPath()
+      ctx.arc(node.x, node.y, ringR, 0, Math.PI * 2)
+    }
+    ctx.strokeStyle = isSelected ? '#258252' : 'rgba(37, 130, 82, 0.55)'
+    ctx.lineWidth = (isSelected ? 1.8 : 1.3) / kScale
+    ctx.stroke()
+  }
+}
+
+function getLabelWidth(ctx: CanvasRenderingContext2D, prep: GraphPrep, idx: number): number {
+  if (!labelWidthCache || labelWidthCache.prep !== prep) {
+    labelWidthCache = { prep, widths: new Float32Array(prep.ids.length).fill(-1) }
+  }
+  const cached = labelWidthCache.widths[idx]
+  if (cached >= 0) return cached
+  const measured = ctx.measureText(prep.labels[idx]).width
+  labelWidthCache.widths[idx] = measured
+  return measured
+}
+
+/**
+ * Overlay canvas: renders active dimming wash, active incident edges/arrows,
+ * active/selected/neighbor nodes, highlight rings, and screen-space labels.
+ */
+function drawOverlay(): void {
+  const overlay = overlayCanvasRef.value
+  const sim = runner
+  const prep = framePrep
+  if (!overlay) return
+  const ctx = overlay.getContext('2d')
+  if (!ctx) return
+
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+  ctx.clearRect(0, 0, width, height)
+
+  if (!layoutReady || !sim || !prep) return
+
+  const nodes = sim.nodes
+  const k = view.k
+  const invK = 1 / k
+  const kScale = Math.max(k, 0.35)
+  const worldLeft = -view.x * invK
+  const worldTop = -view.y * invK
+  const worldRight = (width - view.x) * invK
+  const worldBottom = (height - view.y) * invK
+  const minRadius = MIN_NODE_PX * invK
+  const nodePad = 8 * invK
+  const minWX = worldLeft - nodePad
+  const maxWX = worldRight + nodePad
+  const minWY = worldTop - nodePad
+  const maxWY = worldBottom + nodePad
+
+  const activeId = hoverId.value ?? props.selectedId
+  const activeIdx = activeId ? (sim.indexById.get(activeId) ?? -1) : -1
+  const selectedIdx = props.selectedId ? (sim.indexById.get(props.selectedId) ?? -1) : -1
+  const activeNeighbors = neighborsFor(activeId)
+  const highlights = highlightSet.value
+  const dashPattern = [4 / kScale, 3 / kScale]
+
+  if (activeId !== null) {
+    // Single viewport wash dims non-active base graph without redrawing 10k nodes / 54k edges.
+    ctx.fillStyle = 'rgba(247, 250, 248, 0.84)'
+    ctx.fillRect(0, 0, width, height)
+  }
+
+  ctx.save()
+  ctx.translate(view.x, view.y)
+  ctx.scale(k, k)
+
+  if (activeId !== null) {
+    if (activeIdx >= 0) {
+      drawActiveEdges(ctx, nodes, prep, activeIdx, dashPattern, kScale, worldLeft, worldTop, worldRight, worldBottom, nodePad)
+    }
+
+    const overlayIndices = new Set<number>()
+    if (activeIdx >= 0) {
+      const from = prep.incidentStart[activeIdx]
+      const to = prep.incidentStart[activeIdx + 1]
+      for (let edgeCursor = from; edgeCursor < to; edgeCursor += 1) {
+        const edgeIdx = prep.incidentEdges[edgeCursor]
+        const si = prep.sourceIdx[edgeIdx]
+        const ti = prep.targetIdx[edgeIdx]
+        if (si !== activeIdx && si >= 0) overlayIndices.add(si)
+        if (ti !== activeIdx && ti >= 0) overlayIndices.add(ti)
+      }
+    }
+    for (const id of highlights) {
+      const idx = sim.indexById.get(id)
+      if (idx !== undefined && idx !== activeIdx && idx !== selectedIdx) {
+        overlayIndices.add(idx)
+      }
+    }
+
+    for (const i of overlayIndices) {
+      if (i === activeIdx || i === selectedIdx) continue
+      if (prep.hasInfo[i] === 0) continue
+      const node = nodes[i]
+      if (!node) continue
+      const r = node.radius < minRadius ? minRadius : node.radius
+      if (node.x + r < minWX || node.x - r > maxWX || node.y + r < minWY || node.y - r > maxWY) continue
+      drawOverlayNode(ctx, node, prep, i, r, kScale, false, false, highlights.has(node.id))
+    }
+
+    if (selectedIdx >= 0 && selectedIdx !== activeIdx && prep.hasInfo[selectedIdx] !== 0) {
+      const node = nodes[selectedIdx]
+      if (node) {
+        const r = node.radius < minRadius ? minRadius : node.radius
+        if (node.x + r >= minWX && node.x - r <= maxWX && node.y + r >= minWY && node.y - r <= maxWY) {
+          drawOverlayNode(ctx, node, prep, selectedIdx, r, kScale, true, false, highlights.has(node.id))
+        }
+      }
+    }
+
+    if (activeIdx >= 0 && prep.hasInfo[activeIdx] !== 0) {
+      const node = nodes[activeIdx]
+      if (node) {
+        const r = node.radius < minRadius ? minRadius : node.radius
+        if (node.x + r >= minWX && node.x - r <= maxWX && node.y + r >= minWY && node.y - r <= maxWY) {
+          drawOverlayNode(
+            ctx,
+            node,
+            prep,
+            activeIdx,
+            r,
+            kScale,
+            activeIdx === selectedIdx,
+            true,
+            highlights.has(node.id),
+          )
+        }
+      }
+    }
+  } else if (highlights.size > 0) {
+    ctx.beginPath()
+    let ringCount = 0
+    const ringOffset = 4.5 / kScale
+    for (const id of highlights) {
+      const idx = sim.indexById.get(id)
+      if (idx === undefined || prep.hasInfo[idx] === 0) continue
+      const node = nodes[idx]
+      if (!node) continue
+      const r = (node.radius < minRadius ? minRadius : node.radius) + ringOffset
+      if (node.x + r < minWX || node.x - r > maxWX || node.y + r < minWY || node.y - r > maxWY) continue
+      ctx.moveTo(node.x + r, node.y)
+      ctx.arc(node.x, node.y, r, 0, Math.PI * 2)
+      ringCount += 1
+    }
+    if (ringCount > 0) {
       ctx.strokeStyle = '#eab308'
       ctx.lineWidth = 2 / kScale
       ctx.stroke()
     }
-
-    if (isSelected || isActive) {
-      const ringR = radius + 4 / kScale
-      if (prep.nodeDoc[i] === 1) {
-        drawRoundedRectPath(ctx, node.x, node.y, ringR * 1.88, Math.max(4, ringR * 0.44))
-      } else {
-        ctx.beginPath()
-        ctx.arc(node.x, node.y, ringR, 0, Math.PI * 2)
-      }
-      ctx.strokeStyle = isSelected ? '#258252' : 'rgba(37, 130, 82, 0.55)'
-      ctx.lineWidth = (isSelected ? 1.8 : 1.3) / kScale
-      ctx.stroke()
-    }
   }
+
   ctx.restore()
 
   // Screen-space labels with smart collision avoidance and pill badges for active/selected nodes
@@ -437,25 +792,31 @@ function draw(): void {
 
   const chosen: number[] = []
   const picked = new Set<number>()
-  const pick = (idx: number): void => {
+  const pickLabel = (idx: number): void => {
     if (idx < 0 || chosen.length >= LABEL_LIMIT || picked.has(idx) || prep.hasInfo[idx] === 0) return
     picked.add(idx)
     chosen.push(idx)
   }
-  pick(selectedIdx)
-  pick(activeIdx)
+  pickLabel(selectedIdx)
+  pickLabel(activeIdx)
   for (const id of highlights) {
     if (chosen.length >= LABEL_LIMIT) break
     const idx = sim.indexById.get(id)
-    if (idx !== undefined) pick(idx)
+    if (idx !== undefined) pickLabel(idx)
   }
   const order = prep.order
-  for (let n = 0; n < order.length && chosen.length < LABEL_LIMIT; n += 1) pick(order[n])
+  for (let n = 0; n < order.length && chosen.length < LABEL_LIMIT; n += 1) pickLabel(order[n])
 
   const occupied: Array<{ x1: number; y1: number; x2: number; y2: number }> = []
+  const nextVisibleLabels = new Set<number>()
+  const isSettling = settling.value
+  const enterPad = isSettling ? 10 : 4
+  const keepPad = isSettling ? -2 : 0
 
-  for (const i of chosen) {
+  for (let c = 0; c < chosen.length; c += 1) {
+    const i = chosen[c]
     const node = nodes[i]
+    if (!node) continue
     const isActive = i === activeIdx
     const isSelected = i === selectedIdx
     const isHighlighted = highlights.has(node.id)
@@ -465,23 +826,39 @@ function draw(): void {
       continue
     }
 
-    const sx = node.x * k + view.value.x
-    const sy = node.y * k + view.value.y
+    const sx = node.x * k + view.x
+    const sy = node.y * k + view.y
     if (sx < -120 || sx > width + 120 || sy < -24 || sy > height + 24) continue
 
     const dimmed = activeId !== null && !isActiveNeighbor && !isHighlighted
     const text = prep.labels[i]
-    const tx = sx + node.radius * k + 6
-    const textWidth = ctx.measureText(text).width
-    const box = { x1: tx - 4, y1: sy - 9, x2: tx + textWidth + 6, y2: sy + 9 }
+    // Snap text origin to integer CSS pixels to prevent sub-pixel font shimmer.
+    const tx = Math.round(sx + node.radius * k + 6)
+    const ty = Math.round(sy)
+    const textWidth = getLabelWidth(ctx, prep, i)
+    const box = { x1: tx - 4, y1: ty - 9, x2: tx + textWidth + 6, y2: ty + 9 }
 
     if (!isActive && !isSelected) {
-      const overlaps = occupied.some(
-        (item) => box.x1 < item.x2 && box.x2 > item.x1 && box.y1 < item.y2 && box.y2 > item.y1,
-      )
+      // Hysteresis deadband: a hidden label needs extra clear margin to appear,
+      // while an already-visible label stays until a genuine overlap occurs.
+      const pad = prevVisibleLabels.has(i) ? keepPad : enterPad
+      let overlaps = false
+      for (let o = 0; o < occupied.length; o += 1) {
+        const item = occupied[o]
+        if (
+          box.x1 - pad < item.x2 &&
+          box.x2 + pad > item.x1 &&
+          box.y1 - pad < item.y2 &&
+          box.y2 + pad > item.y1
+        ) {
+          overlaps = true
+          break
+        }
+      }
       if (overlaps) continue
     }
     occupied.push(box)
+    nextVisibleLabels.add(i)
 
     if (isActive || isSelected || isHighlighted) {
       ctx.globalAlpha = 0.96
@@ -489,66 +866,126 @@ function draw(): void {
       ctx.strokeStyle = isSelected ? '#86efac' : isHighlighted ? '#fde047' : '#d5dfd9'
       ctx.lineWidth = 1
       ctx.beginPath()
-      ctx.roundRect(box.x1, box.y1, box.x2 - box.x1, box.y2 - box.y1, 5)
+      if (typeof ctx.roundRect === 'function') {
+        ctx.roundRect(box.x1, box.y1, box.x2 - box.x1, box.y2 - box.y1, 5)
+      } else {
+        ctx.rect(box.x1, box.y1, box.x2 - box.x1, box.y2 - box.y1)
+      }
       ctx.fill()
       ctx.stroke()
       ctx.fillStyle = isSelected ? '#14532d' : '#1f2d26'
-      ctx.fillText(text, tx + 1, sy)
+      ctx.fillText(text, tx + 1, ty)
     } else {
       ctx.globalAlpha = dimmed ? 0.18 : 0.92
       ctx.lineWidth = 3
       ctx.strokeStyle = 'rgba(247, 250, 248, 0.94)'
-      ctx.strokeText(text, tx, sy)
+      ctx.strokeText(text, tx, ty)
       ctx.fillStyle = '#33413a'
-      ctx.fillText(text, tx, sy)
+      ctx.fillText(text, tx, ty)
     }
   }
+  prevVisibleLabels = nextVisibleLabels
   ctx.globalAlpha = 1
 }
 
-/**
- * Frame cache keyed by the props arrays themselves. A relayout re-simulates the
- * same graph, so the derived arrays must not be rebuilt on the thread that has
- * to stay responsive; only a new payload invalidates them.
- */
-let prepCache: { nodes: GraphNode[]; edges: GraphEdge[]; prep: GraphPrep } | null = null
+function flushFrame(): void {
+  drawRaf = 0
 
-function graphPrep(): GraphPrep {
-  const cached = prepCache
-  if (cached && cached.nodes === props.nodes && cached.edges === props.edges) return cached.prep
-  const prep = buildPrep(props.edges, props.nodes)
-  prepCache = { nodes: props.nodes, edges: props.edges, prep }
-  return prep
-}
+  if (pendingPin) {
+    runner?.pin(pendingPin.id, pendingPin.x, pendingPin.y)
+    pendingPin = null
+  }
 
-function rebuild(keepPositions = true, autoFit = false): void {
-  const previous =
-    keepPositions && runner ? flattenPreviousPositions(runner.nodes, props.nodes) : undefined
-
-  if (!runner) {
-    runner = new ForceLayoutRunner()
-    runner.onFrame = () => {
-      // The runner only ever reports simulated positions, so the first frame it
-      // delivers is safe to paint.
-      layoutReady = true
-      if (pendingFit || followFit) {
-        // Re-frame on every delivered frame so the graph stays in view while it
-        // settles; the final frame leaves the camera on the resting layout.
-        fit()
-        if (runner?.alpha === 0) followFit = false
-        return
+  if (dirtyPick) {
+    dirtyPick = false
+    if (!dragNode && !panning) {
+      const hit = pick(lastPointerX, lastPointerY)
+      if (canvasRef.value) canvasRef.value.style.cursor = hit ? 'pointer' : 'grab'
+      const next = hit?.id ?? null
+      if (next !== hoverId.value) {
+        hoverId.value = next
+        dirtyOverlay = true
       }
-      scheduleDraw()
-    }
-    runner.onReady = () => {
-      layoutReady = true
-      if (!pendingFit) return
-      pendingFit = false
-      followFit = true
-      fit()
+      if (tooltipRef.value) {
+        updateTooltipPosition(lastPointerX, lastPointerY)
+      }
     }
   }
 
+  if (dirtyBase) {
+    dirtyBase = false
+    drawBase()
+  }
+  if (dirtyOverlay) {
+    dirtyOverlay = false
+    drawOverlay()
+  }
+}
+
+function scheduleDraw(opts: { base?: boolean; overlay?: boolean; pick?: boolean }): void {
+  if (opts.base) dirtyBase = true
+  if (opts.overlay) dirtyOverlay = true
+  if (opts.pick) dirtyPick = true
+  if (drawRaf !== 0) return
+  drawRaf = requestAnimationFrame(flushFrame)
+}
+
+function snapshotPositions(): void {
+  if (!runner || !layoutReady) return
+  const nodes = runner.nodes
+  for (let i = 0; i < nodes.length; i += 1) {
+    const node = nodes[i]
+    positionMemory.set(node.id, { x: node.x, y: node.y })
+  }
+}
+
+function sameNodeOrderAndIds(prevIds: string[], nextNodes: GraphNode[]): boolean {
+  if (prevIds.length !== nextNodes.length) return false
+  for (let i = 0; i < prevIds.length; i += 1) {
+    if (prevIds[i] !== nextNodes[i].id) return false
+  }
+  return true
+}
+
+function ensureRunner(): LayoutRunner {
+  if (runner) return runner
+  runner = new ForceLayoutRunner()
+  runner.onFrame = () => {
+    // The runner only ever reports simulated positions, so the first frame it
+    // delivers is safe to paint.
+    layoutReady = true
+    if (pendingFit || followFit) {
+      updateFitView()
+      if (runner?.alpha === 0) {
+        endFollowFit()
+      }
+    }
+    scheduleDraw({ base: true, overlay: true })
+  }
+  runner.onReady = () => {
+    layoutReady = true
+    if (!pendingFit) return
+    pendingFit = false
+    followFit = true
+    updateFitView()
+    scheduleDraw({ base: true, overlay: true })
+  }
+  runner.onStateChange = (state) => {
+    settling.value = state.settling
+    paused.value = state.paused
+    emit('layoutState', { settling: state.settling, paused: state.paused })
+  }
+  return runner
+}
+
+function rebuild(keepPositions = true, autoFit = false, initialAlpha = 1, previousOverride?: Float32Array): void {
+  let previous = previousOverride
+  if (previous === undefined && keepPositions && runner && layoutReady) {
+    snapshotPositions()
+    previous = collectPreviousPositions(runner.nodes, props.nodes, positionMemory).flat
+  }
+
+  const activeRunner = ensureRunner()
   pendingFit = autoFit && props.nodes.length > 0
   // A re-layout keeps whatever camera the user has; only the first load follows
   // the simulation from its seed, and only until it rests.
@@ -557,13 +994,19 @@ function rebuild(keepPositions = true, autoFit = false): void {
   // painted at once; a fresh seed is only a snapshot of the cloud and waits for
   // the first warm-up frame from the runner.
   layoutReady = previous !== undefined
-  // Build the frame cache first: the inline fallback can emit a frame while
-  // `build` runs, and it must not index the previous graph's arrays.
-  framePrep = graphPrep()
+
+  framePrep = buildPrep(props.edges, props.nodes)
+  labelWidthCache = null
+  prevVisibleLabels.clear()
   neighborCache = null
   hoverId.value = null
+  pendingPin = null
+  lastNodesRef = props.nodes
+  lastEdgesRef = props.edges
+  lastNodeIds = framePrep.ids
+
   const nodeCount = props.nodes.length
-  runner.build({
+  activeRunner.build({
     ids: framePrep.ids,
     radius: framePrep.radius,
     degree: framePrep.degrees,
@@ -573,6 +1016,7 @@ function rebuild(keepPositions = true, autoFit = false): void {
     width,
     height,
     previous,
+    initialAlpha,
     // Warm-up budget: the first paint only needs the graph to look like it is
     // already moving, and large graphs cost the most per tick, so they get the
     // shortest budget.
@@ -580,13 +1024,53 @@ function rebuild(keepPositions = true, autoFit = false): void {
   })
   // Frame an existing layout right away; a fresh one is framed by `onReady`
   // once the first physics frame lands.
-  if (pendingFit && layoutReady) fit()
-  scheduleDraw()
+  if (pendingFit && layoutReady) {
+    updateFitView()
+  }
+  scheduleDraw({ base: true, overlay: true })
+}
+
+function syncGraphProps(): void {
+  if (props.nodes === lastNodesRef && props.edges === lastEdgesRef) return
+
+  if (runner && lastNodeIds.length > 0 && sameNodeOrderAndIds(lastNodeIds, props.nodes)) {
+    // Only edges changed (e.g. toggling edge relation types): rebuild GraphPrep
+    // and redraw without restarting the physics simulation.
+    framePrep = buildPrep(props.edges, props.nodes)
+    labelWidthCache = null
+    neighborCache = null
+    lastNodesRef = props.nodes
+    lastEdgesRef = props.edges
+    scheduleDraw({ base: true, overlay: true })
+    return
+  }
+
+  // Node set changed (initial load, group toggle, hideIsolated, focus, or payload change).
+  snapshotPositions()
+  const prevNodes = layoutReady && runner ? runner.nodes : []
+  const prevInfo = collectPreviousPositions(prevNodes, props.nodes, positionMemory)
+  if (prevInfo.matched === 0) {
+    // Fresh dataset (e.g. initial load after empty mount, or disjoint scope).
+    rebuild(false, true, 1)
+    return
+  }
+  const coverage = prevInfo.matched / Math.max(1, prevInfo.total)
+  if (coverage >= 0.7) {
+    // View filter (group toggle / hideIsolated / focus): preserve camera and gently relax.
+    const alpha = prevInfo.matched === prevInfo.total ? 0.2 : 0.35
+    rebuild(true, false, alpha, prevInfo.flat)
+    return
+  }
+  // Mostly brand-new nodes (e.g. limit raised 1000 -> 10000): clear old positions
+  // so initial load and explicit relayout start from the exact same deterministic seed.
+  positionMemory.clear()
+  rebuild(false, true, 1)
 }
 
 function resize(): void {
   const wrap = wrapRef.value
   const canvas = canvasRef.value
+  const overlay = overlayCanvasRef.value
   if (!wrap || !canvas) return
   const rect = wrap.getBoundingClientRect()
   const previousWidth = width
@@ -599,42 +1083,37 @@ function resize(): void {
     // skip a still-blank surface.
     painted = false
   }
-  canvas.width = Math.round(width * dpr)
-  canvas.height = Math.round(height * dpr)
+  const backingW = Math.round(width * dpr)
+  const backingH = Math.round(height * dpr)
+  canvas.width = backingW
+  canvas.height = backingH
   canvas.style.width = `${width}px`
   canvas.style.height = `${height}px`
+  if (overlay) {
+    overlay.width = backingW
+    overlay.height = backingH
+    overlay.style.width = `${width}px`
+    overlay.style.height = `${height}px`
+  }
   runner?.setSize(width, height)
   if (previousWidth !== width || previousHeight !== height) {
     setView({
-      ...view.value,
-      x: view.value.x + (width - previousWidth) / 2,
-      y: view.value.y + (height - previousHeight) / 2,
+      ...view,
+      x: view.x + (width - previousWidth) / 2,
+      y: view.y + (height - previousHeight) / 2,
     })
   }
 }
 
-// Frames arrive from the layout runner at its own cadence; coalesce them into a
-// single paint per animation frame.
-function scheduleDraw(): void {
-  if (raf !== 0) return
-  raf = requestAnimationFrame(() => {
-    raf = 0
-    draw()
-  })
-}
-
-/**
- * Frame the whole graph: the default view is an overview, so every node lands
- * inside the viewport and the user zooms in from there.
- */
-function fit(): void {
+function updateFitView(): void {
   const nodes = runner?.nodes
   if (!nodes || nodes.length === 0) return
   let minX = Infinity
   let minY = Infinity
   let maxX = -Infinity
   let maxY = -Infinity
-  for (const node of nodes) {
+  for (let i = 0; i < nodes.length; i += 1) {
+    const node = nodes[i]
     const left = node.x - node.radius
     const right = node.x + node.radius
     const top = node.y - node.radius
@@ -653,7 +1132,15 @@ function fit(): void {
     x: width / 2 - ((minX + maxX) / 2) * k,
     y: height / 2 - ((minY + maxY) / 2) * k,
   })
-  draw()
+}
+
+/**
+ * Frame the whole graph: the default view is an overview, so every node lands
+ * inside the viewport and the user zooms in from there.
+ */
+function fit(): void {
+  updateFitView()
+  scheduleDraw({ base: true, overlay: true })
 }
 
 /**
@@ -662,21 +1149,24 @@ function fit(): void {
  */
 function takeView(): void {
   pendingFit = false
-  followFit = false
+  endFollowFit()
 }
 
 function zoomBy(factor: number): void {
   takeView()
   const cx = width / 2
   const cy = height / 2
-  const nextK = clamp(view.value.k * factor, MIN_ZOOM, MAX_ZOOM)
-  const ratio = nextK / view.value.k
-  setView({
-    k: nextK,
-    x: cx - (cx - view.value.x) * ratio,
-    y: cy - (cy - view.value.y) * ratio,
-  })
-  draw()
+  const nextK = clamp(view.k * factor, MIN_ZOOM, MAX_ZOOM)
+  const ratio = nextK / view.k
+  setView(
+    {
+      k: nextK,
+      x: cx - (cx - view.x) * ratio,
+      y: cy - (cy - view.y) * ratio,
+    },
+    true,
+  )
+  scheduleDraw({ base: true, overlay: true })
 }
 
 function panTo(id: string): void {
@@ -684,22 +1174,32 @@ function panTo(id: string): void {
   const node = runner?.nodeById.get(id)
   if (!node) return
   if (animRaf) cancelAnimationFrame(animRaf)
-  const targetK = Math.max(view.value.k, 1.05)
+  const targetK = Math.max(view.k, 1.05)
   const targetX = width / 2 - node.x * targetK
   const targetY = height / 2 - node.y * targetK
-  const start = { ...view.value }
+  const start = { ...view }
   const startTime = performance.now()
   const duration = 260
 
   const animate = (now: number) => {
     const t = Math.min(1, (now - startTime) / duration)
     const ease = 1 - Math.pow(1 - t, 3)
-    setView({
-      k: start.k + (targetK - start.k) * ease,
-      x: start.x + (targetX - start.x) * ease,
-      y: start.y + (targetY - start.y) * ease,
-    })
-    draw()
+    setView(
+      {
+        k: start.k + (targetK - start.k) * ease,
+        x: start.x + (targetX - start.x) * ease,
+        y: start.y + (targetY - start.y) * ease,
+      },
+      t >= 1,
+    )
+    if (drawRaf !== 0) {
+      cancelAnimationFrame(drawRaf)
+      drawRaf = 0
+    }
+    dirtyBase = false
+    dirtyOverlay = false
+    drawBase()
+    drawOverlay()
     if (t < 1) {
       animRaf = requestAnimationFrame(animate)
     } else {
@@ -718,24 +1218,32 @@ function pointerPosition(event: PointerEvent | WheelEvent): { px: number; py: nu
   return {
     px,
     py,
-    wx: (px - view.value.x) / view.value.k,
-    wy: (py - view.value.y) / view.value.k,
+    wx: (px - view.x) / view.k,
+    wy: (py - view.y) / view.k,
   }
 }
 
 function pick(px: number, py: number): SimNode | null {
   const nodes = runner?.nodes
-  if (!nodes) return null
-  const wx = (px - view.value.x) / view.value.k
-  const wy = (py - view.value.y) / view.value.k
+  if (!nodes || nodes.length === 0) return null
+  const k = view.k
+  const wx = (px - view.x) / k
+  const wy = (py - view.y) / k
+  const minHitRadius = 9 / k
+  const maxHitR = Math.max(21, minHitRadius)
   let best: SimNode | null = null
-  let bestDistance = Infinity
-  for (const node of nodes) {
-    const distance = Math.hypot(node.x - wx, node.y - wy)
-    const hitRadius = Math.max(node.radius + 4, 9 / view.value.k)
-    if (distance < hitRadius && distance < bestDistance) {
+  let bestDistSq = Infinity
+  for (let i = 0; i < nodes.length; i += 1) {
+    const node = nodes[i]
+    const dx = node.x - wx
+    if (dx > maxHitR || dx < -maxHitR) continue
+    const dy = node.y - wy
+    if (dy > maxHitR || dy < -maxHitR) continue
+    const hitRadius = node.radius + 4 > minHitRadius ? node.radius + 4 : minHitRadius
+    const d2 = dx * dx + dy * dy
+    if (d2 < hitRadius * hitRadius && d2 < bestDistSq) {
       best = node
-      bestDistance = distance
+      bestDistSq = d2
     }
   }
   return best
@@ -744,6 +1252,8 @@ function pick(px: number, py: number): SimNode | null {
 function onPointerDown(event: PointerEvent): void {
   if (event.button !== 0) return
   const { px, py } = pointerPosition(event)
+  lastPointerX = px
+  lastPointerY = py
   canvasRef.value?.setPointerCapture(event.pointerId)
   downX = px
   downY = py
@@ -753,20 +1263,25 @@ function onPointerDown(event: PointerEvent): void {
   const hit = pick(px, py)
   if (hit) {
     dragNode = hit
-    hit.vx = 0
-    hit.vy = 0
-    hoverId.value = hit.id
+    interacting.value = true
+    if (hoverId.value !== hit.id) {
+      hoverId.value = hit.id
+      scheduleDraw({ overlay: true })
+    }
   } else {
     panning = true
+    interacting.value = true
     canvasRef.value?.style.setProperty('cursor', 'grabbing')
   }
 }
 
 function onPointerMove(event: PointerEvent): void {
   const { px, py, wx, wy } = pointerPosition(event)
-  hoverPos.value = { x: px, y: py }
+  lastPointerX = px
+  lastPointerY = py
   if (dragNode) {
-    if (!moved && Math.hypot(px - downX, py - downY) > 3) {
+    if (!moved) {
+      if (Math.hypot(px - downX, py - downY) <= 3) return
       moved = true
       takeView()
     }
@@ -774,8 +1289,8 @@ function onPointerMove(event: PointerEvent): void {
     dragNode.y = wy
     dragNode.vx = 0
     dragNode.vy = 0
-    runner?.pin(dragNode.id, wx, wy)
-    scheduleDraw()
+    pendingPin = { id: dragNode.id, x: wx, y: wy }
+    scheduleDraw({ base: true, overlay: true })
     return
   }
   if (panning) {
@@ -783,21 +1298,18 @@ function onPointerMove(event: PointerEvent): void {
       moved = true
       takeView()
     }
-    setView({ ...view.value, x: view.value.x + (px - lastX), y: view.value.y + (py - lastY) })
+    setView({ ...view, x: view.x + (px - lastX), y: view.y + (py - lastY) })
     lastX = px
     lastY = py
-    draw()
+    scheduleDraw({ base: true, overlay: true })
     return
   }
-  const hit = pick(px, py)
-  const next = hit?.id ?? null
-  if (next !== hoverId.value) {
-    hoverId.value = next
-    draw()
-  }
-  if (canvasRef.value) canvasRef.value.style.cursor = hit ? 'pointer' : 'grab'
   lastX = px
   lastY = py
+  if (tooltipRef.value) {
+    updateTooltipPosition(px, py)
+  }
+  scheduleDraw({ pick: true })
 }
 
 function onPointerUp(event: PointerEvent): void {
@@ -805,19 +1317,32 @@ function onPointerUp(event: PointerEvent): void {
     canvasRef.value.releasePointerCapture(event.pointerId)
   }
   if (dragNode) {
-    if (!moved) emit('select', dragNode.id)
+    const releasedId = dragNode.id
+    if (moved) {
+      if (pendingPin) {
+        runner?.pin(pendingPin.id, pendingPin.x, pendingPin.y)
+        pendingPin = null
+      }
+      runner?.unpin(releasedId)
+    } else {
+      pendingPin = null
+      if (event.type === 'pointerup') emit('select', releasedId)
+    }
     dragNode = null
+    scheduleDraw({ overlay: true, pick: true })
   } else if (panning) {
-    if (!moved) emit('select', null)
+    if (!moved && event.type === 'pointerup') emit('select', null)
   }
   panning = false
+  interacting.value = false
   if (canvasRef.value) canvasRef.value.style.cursor = 'grab'
 }
 
 function onPointerLeave(): void {
-  if (hoverId.value !== null) {
+  dirtyPick = false
+  if (hoverId.value !== null && !dragNode) {
     hoverId.value = null
-    draw()
+    scheduleDraw({ overlay: true })
   }
 }
 
@@ -833,31 +1358,43 @@ function onWheel(event: WheelEvent): void {
   takeView()
   const { px, py } = pointerPosition(event)
   const factor = Math.exp(-event.deltaY * 0.0015)
-  const nextK = clamp(view.value.k * factor, MIN_ZOOM, MAX_ZOOM)
-  const ratio = nextK / view.value.k
+  const nextK = clamp(view.k * factor, MIN_ZOOM, MAX_ZOOM)
+  const ratio = nextK / view.k
   setView({
     k: nextK,
-    x: px - (px - view.value.x) * ratio,
-    y: py - (py - view.value.y) * ratio,
+    x: px - (px - view.x) * ratio,
+    y: py - (py - view.y) * ratio,
   })
-  draw()
+  scheduleDraw({ base: true, overlay: true })
 }
 
-const nodeSignature = computed(() => props.nodes.map((node) => node.id).join('|'))
-// Edge type/origin feed the prep caches (colour buckets, dash pattern), so a
-// style change with stable ids must still rebuild.
-const edgeSignature = computed(() =>
-  props.edges.map((edge) => `${edge.id}:${edge.type}:${edge.origin}`).join('|'),
+function relayout(): void {
+  if (animRaf) {
+    cancelAnimationFrame(animRaf)
+    animRaf = 0
+  }
+  dragNode = null
+  pendingPin = null
+  positionMemory.clear()
+  rebuild(false, true, 1)
+}
+
+function pause(): void {
+  runner?.pause()
+}
+
+function resume(): void {
+  runner?.resume()
+}
+
+watch(
+  () => [props.nodes, props.edges] as const,
+  () => syncGraphProps(),
 )
 
-watch([nodeSignature, edgeSignature], ([nodeKey], [previousNodeKey]) => {
-  // A different node set is a different graph: frame it with the same fit the
-  // view action uses.
-  rebuild(true, nodeKey !== previousNodeKey)
-})
 watch(
   () => [props.selectedId, props.highlightIds],
-  () => draw(),
+  () => scheduleDraw({ overlay: true }),
 )
 
 onMounted(() => {
@@ -865,22 +1402,26 @@ onMounted(() => {
   if (wrapRef.value) {
     resizeObserver = new ResizeObserver(() => {
       resize()
-      draw()
+      scheduleDraw({ base: true, overlay: true })
     })
     resizeObserver.observe(wrapRef.value)
   }
-  rebuild(false, true)
+  rebuild(false, true, 1)
 })
 
 onBeforeUnmount(() => {
-  if (raf) cancelAnimationFrame(raf)
-  raf = 0
+  if (drawRaf) cancelAnimationFrame(drawRaf)
+  drawRaf = 0
   if (animRaf) cancelAnimationFrame(animRaf)
+  animRaf = 0
   resizeObserver?.disconnect()
   runner?.dispose()
   runner = null
   framePrep = null
   neighborCache = null
+  labelWidthCache = null
+  prevVisibleLabels.clear()
+  positionMemory.clear()
 })
 
 defineExpose({
@@ -888,7 +1429,11 @@ defineExpose({
   panTo,
   zoomIn: () => zoomBy(1.25),
   zoomOut: () => zoomBy(0.8),
-  relayout: () => rebuild(false, true),
+  relayout,
+  pause,
+  resume,
+  settling,
+  paused,
 })
 </script>
 
@@ -909,16 +1454,28 @@ defineExpose({
   touch-action: none;
 }
 
+.graph-canvas__overlay {
+  display: block;
+  left: 0;
+  pointer-events: none;
+  position: absolute;
+  top: 0;
+  z-index: 1;
+}
+
 .graph-tooltip {
   background: rgba(255, 255, 255, 0.96);
   backdrop-filter: blur(8px);
   border: 1px solid #d5e2da;
   border-radius: 8px;
   box-shadow: 0 6px 20px rgba(23, 37, 30, 0.12);
+  left: 0;
   max-width: 248px;
   padding: 8px 10px;
   pointer-events: none;
   position: absolute;
+  top: 0;
+  will-change: transform;
   z-index: 5;
 }
 
