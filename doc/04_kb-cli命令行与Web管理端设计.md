@@ -17,7 +17,7 @@
 ## 2. 完整子命令规格
 
 ```text
-kb-cli [--root <workspace_path>] [--json] [--version]
+kb-cli [--root <workspace_path>] [--json] [--verbose] [--version]
 ├── install [--agent NAME] [--scope project|global] [--install-cli] [--root PATH] [--json]
 ├── init [--dir <path>] [--skills-dir <rel>] [--no-skills]     # 初始化目录骨架、.gitignore、kb-cli.yaml、Schema、模板与默认配置
 ├── skills update [--skills-dir <rel>]                        # 更新只读查询技能与 AGENTS.md 的 kb-cli 管理区块
@@ -185,6 +185,16 @@ YAML 只保存引用名与相对路径，**不落明文密钥**。运行时通�
 | `XDG_CACHE_HOME` | 远程 Worker 的工作目录根，实际落到 `<XDG_CACHE_HOME>/kb-cli/remote/<server_url 的 sha256>/kb` | `~/.cache` |
 
 `POST /api/config/extraction/verify`（提炼配置校验）会按同一优先级解析 CLI 命令并探测可用模型；`agent_bin` 填写后即覆盖对应环境变量。模型凭据（如各 CLI Agent 自身的 API Key）由 Worker 进程所在环境注入，不写入工作区 YAML、任务快照或索引。
+
+### 2.3 日志与排障（`--verbose`）
+
+长时间运行的命令（`web`、`mcp`）会把日志写入 `<workspace>/.kb-cli/logs/kb-cli.log`（单文件 1 MB 滚动，保留 3 份），无需任何开关：
+
+- 文件固定记录 `INFO` 及以上，含 `Web lifespan starting/stopping`、内置 worker 线程异常堆栈、`Web server stopped`；即使控制台被关闭或重定向丢失，事后仍能取回。
+- `-v/--verbose` 把 root logger 降到 `DEBUG`，同时把控制台 handler 降到 `DEBUG`，并把 uvicorn 的 `log_level` 提到 `debug`；不带该参数时控制台只显示 `WARNING` 及以上，避免污染 `--json` 输出。
+- 启动时会打印一行 `Logs: <path>`，便于远程机器上直接定位文件。
+
+排查「启动即退出」时按顺序看：`Started server process` 之后若紧跟 `Application startup failed.` 则 lifespan 抛错，文件里有 traceback；若先出现 `Web lifespan starting` 再到 `Web lifespan stopping`，说明进程收到了中断信号或控制台被关闭。
 
 ---
 

@@ -41,6 +41,7 @@ from kb_cli.core.db import open_index_db
 from kb_cli.core.install import install_standalone
 from kb_cli.core.pipeline.ingest import ingest_items
 from kb_cli.core.lock import workspace_lock
+from kb_cli.core.logging import setup_logging
 from kb_cli.core.pipeline.merge_review import merge_doc, review_doc
 from kb_cli.core.pipeline.meta import apply_meta_items
 from kb_cli.core.pipeline.normalize import normalize_items
@@ -60,6 +61,7 @@ from kb_cli.core.tags import list_tag_catalog
 class CLIContext:
     root: Path
     json_mode: bool = False
+    verbose: bool = False
 
 
 app = typer.Typer(
@@ -98,11 +100,17 @@ def main_callback(
         "--json",
         help="Output structured JSON envelope.",
     ),
+    verbose: bool = typer.Option(
+        False,
+        "--verbose",
+        "-v",
+        help="Print debug logs. Long-running commands also write them to <workspace>/.kb-cli/logs/kb-cli.log.",
+    ),
     version: bool = typer.Option(
         False, "--version", callback=_show_version, is_eager=True, help="Show the kb-cli version.",
     ),
 ) -> None:
-    ctx.obj = CLIContext(root=root, json_mode=json_mode)
+    ctx.obj = CLIContext(root=root, json_mode=json_mode, verbose=verbose)
 
 
 def _resolve_ctx(ctx: typer.Context, root_opt: Path | None, json_opt: bool) -> tuple[Path, bool]:
@@ -110,6 +118,11 @@ def _resolve_ctx(ctx: typer.Context, root_opt: Path | None, json_opt: bool) -> t
     root = root_opt if root_opt is not None else obj.root
     json_mode = obj.json_mode or json_opt
     return root, json_mode
+
+
+def _verbose(ctx: typer.Context) -> bool:
+    obj: CLIContext | None = ctx.obj
+    return bool(obj.verbose) if obj is not None else False
 
 
 def _run_command(
@@ -1351,6 +1364,7 @@ def cmd_mcp(
     root, _ = _resolve_ctx(ctx, None, False)
     try:
         ws = Path.cwd().resolve() if from_cwd else require_workspace(root)
+        setup_logging(ws, verbose=_verbose(ctx))
         try:
             from kb_cli.mcp_server import serve_mcp
         except ModuleNotFoundError as exc:
@@ -1383,6 +1397,7 @@ def cmd_web(
     root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
 ) -> None:
     """Start the FastAPI Web management UI (loopback 127.0.0.1 by default)."""
+    import logging
     import threading
     import webbrowser
     import uvicorn
@@ -1417,9 +1432,23 @@ def cmd_web(
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
 
     typer.echo(f"Starting kb-cli Web UI at http://{host}:{target_port} (workspace: {ws})")
+    log_path = setup_logging(ws, verbose=_verbose(ctx))
+    if log_path is not None:
+        typer.echo(f"Logs: {log_path}")
     if auth_token:
         typer.echo("Access token is required for /api; remote workers must send the same KB_CLI_WEB_TOKEN.")
-    uvicorn.run(create_app(ws, auth_token=auth_token or None), host=host, port=target_port, log_level="info")
+    log = logging.getLogger("kb_cli.web")
+    log.info("Starting web server host=%s port=%s workspace=%s", host, target_port, ws)
+
+    try:
+        uvicorn.run(
+            create_app(ws, auth_token=auth_token or None),
+            host=host,
+            port=target_port,
+            log_level="debug" if _verbose(ctx) else "info",
+        )
+    finally:
+        log.info("Web server stopped")
 
 
 if __name__ == "__main__":

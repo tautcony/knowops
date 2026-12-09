@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import logging
 import os
 import threading
 from contextlib import asynccontextmanager
@@ -30,6 +31,7 @@ from kb_cli.web.pricing_api import router as pricing_router
 from kb_cli.web.sync_jobs import resume_sync_jobs
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+logger = logging.getLogger("kb_cli.web")
 
 
 def _status_for_kb_error(exc: KBError) -> int:
@@ -93,6 +95,7 @@ def create_app(
                         ready_event=ready_event,
                     )
                 except Exception:
+                    logger.exception("Built-in web worker stopped with an error")
                     ready_event.set()
 
             worker_thread = threading.Thread(
@@ -103,9 +106,11 @@ def create_app(
             worker_thread.start()
             ready_event.wait(timeout=2.0)
         try:
+            logger.info("Web lifespan starting for %s", root)
             resume_sync_jobs(root)
             yield
         finally:
+            logger.info("Web lifespan stopping for %s", root)
             if stop_event is not None:
                 stop_event.set()
             if worker_thread is not None:
