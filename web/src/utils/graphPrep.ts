@@ -18,6 +18,14 @@ for (const color of Object.values(EDGE_COLORS)) {
   if (!EDGE_COLOR_CODES.has(color)) EDGE_COLOR_CODES.set(color, EDGE_COLOR_CODES.size)
 }
 const EDGE_COLOR_COUNT = EDGE_COLOR_CODES.size + 1
+const WIDTH_BUCKET_STRIDE = 32
+const SLOT_TABLE_SIZE = EDGE_COLOR_COUNT * 2 * 2 * WIDTH_BUCKET_STRIDE
+
+function encodeSlotKey(color: string, declares: boolean, dashed: boolean, widthBucket: number): number {
+  const code = EDGE_COLOR_CODES.get(color) ?? EDGE_COLOR_COUNT - 1
+  const bucket = Math.min(WIDTH_BUCKET_STRIDE - 1, Math.max(0, widthBucket))
+  return ((code * 2 + (declares ? 0 : 1)) * 2 + (dashed ? 1 : 0)) * WIDTH_BUCKET_STRIDE + bucket
+}
 
 export interface EdgeSlot {
   color: string
@@ -66,13 +74,19 @@ function truncateLabel(text: string, max = 24): string {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text
 }
 
-/**
- * Everything derived from props.nodes / props.edges, rebuilt once per graph
- * change rather than once per frame. Edge bookkeeping stays in flat typed
- * arrays: at tens of thousands of edges a Map per edge costs more than the
- * whole physics step.
- */
-export function buildPrep(edgeList: GraphEdge[], nodeList: GraphNode[]): GraphPrep {
+interface NodePrep {
+  indexById: Map<string, number>
+  hasInfo: Uint8Array
+  degrees: Int32Array
+  radius: Float32Array
+  ids: string[]
+  nodeColor: string[]
+  nodeDoc: Uint8Array
+  labels: string[]
+  order: Int32Array
+}
+
+function prepareNodes(nodeList: GraphNode[]): NodePrep {
   const nodeCount = nodeList.length
   const indexById = new Map<string, number>()
   const hasInfo = new Uint8Array(nodeCount)
@@ -99,6 +113,62 @@ export function buildPrep(edgeList: GraphEdge[], nodeList: GraphNode[]): GraphPr
   for (let i = 0; i < nodeCount; i += 1) order[i] = i
   order.sort((a, b) => degrees[b] - degrees[a])
 
+  return { indexById, hasInfo, degrees, radius, ids, nodeColor, nodeDoc, labels, order }
+}
+
+/**
+ * Open-addressed hash table over undirected node pairs, used to count and
+ * rank parallel edges without allocating a per-edge Map or sorting.
+ */
+class PairTable {
+  private readonly keys: Float64Array
+  private readonly counts: Int32Array
+  private readonly ranks: Int32Array
+  private readonly mask: number
+
+  constructor(edgeCount: number) {
+    const size = 1 << Math.ceil(Math.log2(Math.max(edgeCount, 1) * 2 + 4))
+    this.keys = new Float64Array(size).fill(-1)
+    this.counts = new Int32Array(size)
+    this.ranks = new Int32Array(size)
+    this.mask = size - 1
+  }
+
+  private slotOf(key: number): number {
+    let h = key & this.mask
+    while (this.keys[h] !== -1 && this.keys[h] !== key) h = (h + 1) & this.mask
+    return h
+  }
+
+  increment(key: number): void {
+    const h = this.slotOf(key)
+    if (this.keys[h] === -1) {
+      this.keys[h] = key
+      this.counts[h] = 1
+    } else {
+      this.counts[h] += 1
+    }
+  }
+
+  nextCurveOffset(key: number, dirSign: number): number {
+    const h = this.slotOf(key)
+    const total = this.counts[h]
+    if (total <= 1) return 0
+    const rank = this.ranks[h]
+    this.ranks[h] = rank + 1
+    return (rank - (total - 1) / 2) * 18 * dirSign
+  }
+}
+
+/**
+ * Everything derived from props.nodes / props.edges, rebuilt once per graph
+ * change rather than once per frame. Edge bookkeeping stays in flat typed
+ * arrays: at tens of thousands of edges a Map per edge costs more than the
+ * whole physics step.
+ */
+export function buildPrep(edgeList: GraphEdge[], nodeList: GraphNode[]): GraphPrep {
+  const nodePrep = prepareNodes(nodeList)
+  const nodeCount = nodeList.length
   const edgeCount = edgeList.length
   const sourceIdx = new Int32Array(edgeCount).fill(-1)
   const targetIdx = new Int32Array(edgeCount).fill(-1)
@@ -107,39 +177,21 @@ export function buildPrep(edgeList: GraphEdge[], nodeList: GraphNode[]): GraphPr
   const curveOffset = new Float32Array(edgeCount)
   const edgePairKey = new Float64Array(edgeCount)
   const span = Math.max(nodeCount, 1)
-
-  // Undirected pair table with open addressing over a power-of-two table, so
-  // parallel-edge counts need neither a per-edge Map nor a sort.
-  const tableSize = 1 << Math.ceil(Math.log2(Math.max(edgeCount, 1) * 2 + 4))
-  const tableKey = new Float64Array(tableSize).fill(-1)
-  const tableCount = new Int32Array(tableSize)
-  const tableRank = new Int32Array(tableSize)
-  const tableMask = tableSize - 1
-  const slotOf = (key: number): number => {
-    let h = key % tableSize
-    while (tableKey[h] !== -1 && tableKey[h] !== key) h = (h + 1) & tableMask
-    return h
-  }
+  const pairTable = new PairTable(edgeCount)
 
   // Self loops and edges pointing at filtered-out nodes never get painted.
   const incidentCount = new Int32Array(nodeCount)
   let paintedCount = 0
   for (let i = 0; i < edgeCount; i += 1) {
     const edge = edgeList[i]
-    const si = indexById.get(edge.source)
-    const ti = indexById.get(edge.target)
+    const si = nodePrep.indexById.get(edge.source)
+    const ti = nodePrep.indexById.get(edge.target)
     if (si === undefined || ti === undefined || si === ti) continue
     sourceIdx[i] = si
     targetIdx[i] = ti
     const pairKey = si < ti ? si * span + ti : ti * span + si
     edgePairKey[i] = pairKey
-    const h = slotOf(pairKey)
-    if (tableKey[h] === -1) {
-      tableKey[h] = pairKey
-      tableCount[h] = 1
-    } else {
-      tableCount[h] += 1
-    }
+    pairTable.increment(pairKey)
     incidentCount[si] += 1
     incidentCount[ti] += 1
     paintedCount += 1
@@ -153,9 +205,7 @@ export function buildPrep(edgeList: GraphEdge[], nodeList: GraphNode[]): GraphPr
   incidentCount.fill(0)
 
   const skipInactiveDash = edgeCount > SKIP_INACTIVE_DASH_EDGES
-  // Slot identity packs colour, alpha class, dash flag and width bucket into one
-  // integer, which a direct-indexed table can look up without string keys.
-  const slotCodes = new Int16Array(EDGE_COLOR_COUNT * 2 * 2 * 16).fill(-1)
+  const slotCodes = new Int16Array(SLOT_TABLE_SIZE).fill(-1)
   const slots: EdgeSlot[] = []
   const edgeSrc = new Int32Array(paintedCount)
   const edgeDst = new Int32Array(paintedCount)
@@ -168,13 +218,12 @@ export function buildPrep(edgeList: GraphEdge[], nodeList: GraphNode[]): GraphPr
     const ti = targetIdx[i]
     const edge = edgeList[i]
     const color = colorForEdge(edge.type)
-    const code = EDGE_COLOR_CODES.get(color) ?? EDGE_COLOR_COUNT - 1
     const declares = edge.type === 'declares'
     const alphaBase = declares ? 0.22 : 0.38
     const width = 0.85 + Math.min(2.0, Math.log2(1 + edge.weight) * 0.65)
     const widthBucket = Math.round(width * 4)
     const dashed = edge.origin === 'inferred' && !skipInactiveDash
-    const slotKey = ((code * 2 + (declares ? 0 : 1)) * 2 + (dashed ? 1 : 0)) * 16 + widthBucket
+    const slotKey = encodeSlotKey(color, declares, dashed, widthBucket)
     let slot = slotCodes[slotKey]
     if (slot < 0) {
       slot = slots.length
@@ -185,15 +234,7 @@ export function buildPrep(edgeList: GraphEdge[], nodeList: GraphNode[]): GraphPr
     edgeSlot[i] = slot
     edgeColor[i] = color
 
-    const pairKey = edgePairKey[i]
-    const h = slotOf(pairKey)
-    const total = tableCount[h]
-    if (total > 1) {
-      const rank = tableRank[h]
-      tableRank[h] = rank + 1
-      const dirSign = edge.source < edge.target ? 1 : -1
-      curveOffset[i] = (rank - (total - 1) / 2) * 18 * dirSign
-    }
+    curveOffset[i] = pairTable.nextCurveOffset(edgePairKey[i], edge.source < edge.target ? 1 : -1)
 
     incidentEdges[incidentStart[si] + incidentCount[si]] = i
     incidentCount[si] += 1
@@ -218,14 +259,14 @@ export function buildPrep(edgeList: GraphEdge[], nodeList: GraphNode[]): GraphPr
     curveOffset,
     incidentStart,
     incidentEdges,
-    order,
-    hasInfo,
-    degrees,
-    radius,
-    ids,
-    nodeColor,
-    nodeDoc,
-    labels,
+    order: nodePrep.order,
+    hasInfo: nodePrep.hasInfo,
+    degrees: nodePrep.degrees,
+    radius: nodePrep.radius,
+    ids: nodePrep.ids,
+    nodeColor: nodePrep.nodeColor,
+    nodeDoc: nodePrep.nodeDoc,
+    labels: nodePrep.labels,
     edgeSrc,
     edgeDst,
     edgeWeight,

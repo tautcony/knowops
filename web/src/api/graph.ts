@@ -96,57 +96,63 @@ export interface GraphQuery {
   limit?: number
 }
 
-type CompactEdgeTuple = [
-  number,
-  number,
-  string,
-  'doc' | 'code',
-  GraphEdge['origin'],
-  string[],
-  string,
-  string,
-  (string | null)?,
-]
+type PackedEdgeTuple = [number, number, number, 0 | 1, number]
+
+interface RawGraphPayload extends Omit<GraphPayload, 'edges'> {
+  edge_types: string[]
+  edge_origins: Array<GraphEdge['origin']>
+  edges: PackedEdgeTuple[]
+}
 
 export async function fetchGraph(query: GraphQuery): Promise<GraphPayload> {
   const params = new URLSearchParams()
   params.set('scope', query.scope)
   params.set('limit', String(query.limit ?? 1000))
-  params.set('compact', '1')
   if (query.q) params.set('q', query.q)
   if (query.category) params.set('category', query.category)
   if (query.tags?.length) params.set('tags', query.tags.join(','))
   if (query.relationTypes?.length) params.set('relation_types', query.relationTypes.join(','))
   if (query.edgeTypes?.length) params.set('edge_types', query.edgeTypes.join(','))
   if (query.symbolKinds?.length) params.set('symbol_kinds', query.symbolKinds.join(','))
-  const raw = await apiFetch<GraphPayload & { edges_compact?: CompactEdgeTuple[] }>(`/api/graph?${params.toString()}`)
-  if (raw.edges_compact && !raw.edges) {
-    const nodes = raw.nodes || []
-    raw.edges = raw.edges_compact
-      .map((row): GraphEdge | null => {
-        const s = nodes[row[0]]
-        const t = nodes[row[1]]
-        if (!s || !t) return null
-        const origin = row[4]
-        return {
-          id: row[7],
-          edge_id: row[6],
-          source: s.id,
-          target: t.id,
-          type: row[2],
-          scope: row[3],
-          effective_state: 'active',
-          origin,
-          origins: row[5],
-          readonly: origin !== 'metadata',
-          weight: 1,
-          note: row[8] ?? null,
-        }
-      })
-      .filter((e): e is GraphEdge => e !== null)
-    delete raw.edges_compact
+  const raw = await apiFetch<RawGraphPayload>(`/api/graph?${params.toString()}`)
+  const nodes = raw.nodes || []
+  const edgeTypes = raw.edge_types || []
+  const edgeOrigins = raw.edge_origins || []
+  const edges: GraphEdge[] = []
+  for (let i = 0; i < (raw.edges || []).length; i += 1) {
+    const row = raw.edges[i]
+    const s = nodes[row[0]]
+    const t = nodes[row[1]]
+    if (!s || !t) continue
+    const type = edgeTypes[row[2]] ?? ''
+    const scope = row[3] === 0 ? 'doc' : 'code'
+    const origin = edgeOrigins[row[4]] ?? (scope === 'code' ? 'ast' : 'metadata')
+    edges.push({
+      id: `e${i}`,
+      source: s.id,
+      target: t.id,
+      type,
+      scope,
+      effective_state: 'active',
+      origin,
+      origins: [origin],
+      readonly: origin !== 'metadata',
+      weight: 1,
+    })
   }
-  return raw
+  return {
+    index_ready: raw.index_ready,
+    ast_ready: raw.ast_ready,
+    scope: raw.scope,
+    limit: raw.limit,
+    truncated: raw.truncated,
+    generation_id: raw.generation_id,
+    stats: raw.stats,
+    facets: raw.facets,
+    nodes,
+    edges,
+    warnings: raw.warnings,
+  }
 }
 
 export interface KnowledgeEvidence {
@@ -184,6 +190,7 @@ export interface KnowledgeEdgesPayload {
     content_revision: string | null
     node_type: string
   } | null
+  node_detail?: GraphNodeMeta | null
 }
 
 export function fetchKnowledgeEdges(nodeId: string, effectiveState = 'active'): Promise<KnowledgeEdgesPayload> {

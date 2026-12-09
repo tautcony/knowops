@@ -237,6 +237,51 @@ def find_gitignored_paths(base_dir: Path, rel_paths: list[str]) -> set[str]:
     return {rp for rp in rel_paths if matches_any_glob(rp, globs)}
 
 
+def resolve_git_source_location(
+    root: Path, meta: dict[str, Any], *, allow_archive: bool = True
+) -> tuple[list[Path], str, str] | None:
+    """Resolve candidate local git repos, commit SHA, and repo-relative file path for a doc.
+
+    Enforces the archive boundary when ``allow_archive`` is False.
+    """
+    src = meta.get("source") or {}
+    if src.get("source_type") != "git":
+        return None
+    git_info = src.get("git") or {}
+    commit_sha = str(git_info.get("commit_sha") or "").strip()
+    file_path = str(git_info.get("file_path") or "").strip().lstrip("/")
+    if not commit_sha or not file_path:
+        return None
+
+    repo_url = str(git_info.get("repo_url") or "").strip()
+    source_id = str(src.get("source_id") or "").strip()
+    raw_path_str = str(src.get("raw_path") or "").strip()
+    archive_dir = (root / "kb" / "sources" / "archive").resolve() if not allow_archive else None
+
+    candidate_repos: list[Path] = []
+    if repo_url:
+        rp = Path(repo_url)
+        if rp.is_dir():
+            candidate_repos.append(rp)
+    if source_id:
+        cloned = root / "kb" / "sources" / "git" / source_id
+        if cloned.is_dir():
+            candidate_repos.append(cloned)
+    if raw_path_str:
+        p = Path(raw_path_str)
+        if p.parent.is_dir():
+            candidate_repos.append(p.parent)
+
+    allowed: list[Path] = []
+    for repo_cand in candidate_repos:
+        if archive_dir is not None and repo_cand.resolve().is_relative_to(archive_dir):
+            continue
+        allowed.append(repo_cand)
+    if not allowed:
+        return None
+    return allowed, commit_sha, file_path
+
+
 def read_source_code_for_meta(
     root: Path, meta: dict[str, Any], *, allow_archive: bool = True
 ) -> tuple[str | None, str]:
@@ -248,30 +293,13 @@ def read_source_code_for_meta(
     git_info = src.get("git") or {}
     raw_path_str = str(src.get("raw_path") or "").strip()
     commit_sha = str(git_info.get("commit_sha") or "").strip()
-    file_path = str(git_info.get("file_path") or "").strip().lstrip("/")
-    repo_url = str(git_info.get("repo_url") or "").strip()
-    source_id = str(src.get("source_id") or "").strip()
     archive_dir = (root / "kb" / "sources" / "archive").resolve() if not allow_archive else None
 
-    if src.get("source_type") == "git" and commit_sha and file_path and shutil.which("git"):
-        candidate_repos: list[Path] = []
-        if repo_url:
-            rp = Path(repo_url)
-            if rp.is_dir():
-                candidate_repos.append(rp)
-        if source_id:
-            cloned = root / "kb" / "sources" / "git" / source_id
-            if cloned.is_dir():
-                candidate_repos.append(cloned)
-        if raw_path_str:
-            p = Path(raw_path_str)
-            if p.parent.is_dir():
-                candidate_repos.append(p.parent)
-
+    git_loc = resolve_git_source_location(root, meta, allow_archive=allow_archive) if shutil.which("git") else None
+    if git_loc is not None:
+        candidate_repos, sha, file_path = git_loc
         for repo_cand in candidate_repos:
-            if archive_dir is not None and repo_cand.resolve().is_relative_to(archive_dir):
-                continue
-            for git_spec in (f"{commit_sha}:./{file_path}", f"{commit_sha}:{file_path}"):
+            for git_spec in (f"{sha}:./{file_path}", f"{sha}:{file_path}"):
                 proc = subprocess.run(
                     ["git", "show", git_spec],
                     cwd=str(repo_cand),
@@ -279,7 +307,7 @@ def read_source_code_for_meta(
                     check=False,
                 )
                 if proc.returncode == 0:
-                    return proc.stdout.decode("utf-8", errors="replace"), f"git:{commit_sha[:10]}:{file_path}"
+                    return proc.stdout.decode("utf-8", errors="replace"), f"git:{sha[:10]}:{file_path}"
 
     if raw_path_str:
         raw_p = Path(raw_path_str)

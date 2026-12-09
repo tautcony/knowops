@@ -105,22 +105,25 @@ def _compute_llm_processing_state(
     return compute_llm_processing_state(meta, md_text, doc_dir=doc_dir, index_conn=index_conn)
 
 
+@dataclass(frozen=True, slots=True)
+class _PreparedDocPayload:
+    ddir: Path
+    meta: dict[str, Any]
+    md_text: str | None
+    meta_row: dict[str, Any]
+    ref_rows: list[dict[str, Any]]
+    tag_rows: list[dict[str, Any]]
+    entity_rows: list[dict[str, Any]]
+    link_locs: list[dict[str, int | str]]
+
+
 def _prepare_doc_payload(
     ddir: Path,
     *,
     meta: dict[str, Any] | None,
     taxonomy: dict[str, Any] | None,
     ast_tags: list[str] | None,
-) -> tuple[
-    Path,
-    dict[str, Any],
-    str | None,
-    dict[str, Any],
-    list[dict[str, Any]],
-    list[dict[str, Any]],
-    list[dict[str, Any]],
-    list[dict[str, int | str]],
-]:
+) -> _PreparedDocPayload:
     resolved_meta: dict[str, Any] = (
         json.loads((ddir / "doc.meta.json").read_text(encoding="utf-8")) if meta is None else meta
     )
@@ -207,7 +210,16 @@ def _prepare_doc_payload(
         }
         for ent in entities
     ]
-    return ddir, resolved_meta, md_text, meta_row, ref_rows, tag_rows, entity_rows, link_locs
+    return _PreparedDocPayload(
+        ddir=ddir,
+        meta=resolved_meta,
+        md_text=md_text,
+        meta_row=meta_row,
+        ref_rows=ref_rows,
+        tag_rows=tag_rows,
+        entity_rows=entity_rows,
+        link_locs=link_locs,
+    )
 
 
 def _upsert_docs_batch_in_tx(
@@ -247,20 +259,20 @@ def _upsert_docs_batch_in_tx(
     precomputed_md_links: dict[str, list[dict[str, int | str]]] = {}
     precomputed_bodies: dict[str, str] = {}
 
-    for idx, (ddir, meta, md_text, meta_row, ref_rows, tag_rows, entity_rows, link_locs) in enumerate(prepared, start=1):
-        did = meta_row["doc_id"]
-        meta_row["llm_processing_state"] = _compute_llm_processing_state(
-            meta, md_text, doc_dir=ddir, index_conn=session
+    for idx, item in enumerate(prepared, start=1):
+        did = item.meta_row["doc_id"]
+        item.meta_row["llm_processing_state"] = _compute_llm_processing_state(
+            item.meta, item.md_text, doc_dir=item.ddir, index_conn=session
         )
         all_doc_ids.append(did)
-        all_meta_rows.append(meta_row)
-        all_ref_rows.extend(ref_rows)
-        all_tag_rows.extend(tag_rows)
-        all_entity_rows.extend(entity_rows)
-        if meta_row["status"] != "deprecated":
-            precomputed_md_links[did] = link_locs
-            if md_text is not None:
-                precomputed_bodies[did] = md_text
+        all_meta_rows.append(item.meta_row)
+        all_ref_rows.extend(item.ref_rows)
+        all_tag_rows.extend(item.tag_rows)
+        all_entity_rows.extend(item.entity_rows)
+        if item.meta_row["status"] != "deprecated":
+            precomputed_md_links[did] = item.link_locs
+            if item.md_text is not None:
+                precomputed_bodies[did] = item.md_text
         if on_progress is not None and (idx % 100 == 0 or idx == total):
             on_progress(f"Indexing documents: {idx}/{total} doc(s)")
 
@@ -545,6 +557,18 @@ def _resolve_edge_target_uncached(
     candidates = by_name.get(short_name) or by_name.get(short_name.upper()) or []
     if candidates:
         return candidates[0], "resolved"
+
+    if edge_type == "imports" and (tname.startswith(".") or "/" in tname):
+        for ext in (".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", ".vue", "/index.ts", "/index.js"):
+            ext_upper = f"{upper_norm}{ext.upper()}"
+            if ext_upper in by_qname:
+                return by_qname[ext_upper], "resolved"
+            if ext_upper in lookup.by_slash_suffix:
+                return lookup.by_slash_suffix[ext_upper], "resolved"
+            ext_short = f"{short_name}{ext}".upper()
+            ext_cands = by_name.get(ext_short) or []
+            if ext_cands:
+                return ext_cands[0], "resolved"
 
     return None, "unresolved"
 

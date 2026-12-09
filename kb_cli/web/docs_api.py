@@ -787,12 +787,14 @@ def api_get_doc(request: Request, doc_id: str, include_rejected: bool = False) -
                     for r in conn.execute(in_stmt).mappings().all()
                 ]
                 if meta.get("category") == "code":
+                    outgoing = [r for r in outgoing if r.get("origins") != ["ast"]]
                     seen_out = {(r["target_doc_id"], r["relation_type"]) for r in outgoing}
                     for relation in ast_relations("out"):
                         key = (relation["target_doc_id"], relation["relation_type"])
                         if key not in seen_out:
                             seen_out.add(key)
                             outgoing.append(relation)
+                    incoming = [r for r in incoming if r.get("origins") != ["ast"]]
                     seen_in = {(r["source_doc_id"], r["relation_type"]) for r in incoming}
                     for relation in ast_relations("in"):
                         key = (relation["source_doc_id"], relation["relation_type"])

@@ -17,6 +17,19 @@ export interface LayoutEdgeInput {
   weight: number
 }
 
+export interface CompactLayoutSpec {
+  ids: string[]
+  radius: Float32Array
+  degree: Int32Array
+  edgeSrc: Int32Array
+  edgeDst: Int32Array
+  edgeWeight: Float64Array
+  width: number
+  height: number
+  /** x,y pairs per node; NaN marks a node without a previous position. */
+  previous?: Float32Array | null
+}
+
 export interface SimNode extends LayoutNodeInput {
   degree: number
   x: number
@@ -62,17 +75,17 @@ const Q_MASS = 5
 const Q_BODY = 6
 
 export class ForceLayout {
-  readonly nodes: SimNode[]
+  nodes: SimNode[]
   width: number
   height: number
   alpha = 1
 
   // Endpoints and their static rest length / stiffness are resolved once, so a
   // tick walks flat arrays instead of hashing two node ids per edge.
-  private readonly edgeSrc: Int32Array
-  private readonly edgeDst: Int32Array
-  private readonly edgeRest: Float64Array
-  private readonly edgeStiff: Float64Array
+  private edgeSrc: Int32Array
+  private edgeDst: Int32Array
+  private edgeRest: Float64Array
+  private edgeStiff: Float64Array
 
   // Barnes-Hut quadtree stored as one flat buffer: a cell is an index, and its
   // fields sit at a fixed stride so a traversal step touches one cache line.
@@ -108,45 +121,29 @@ export class ForceLayout {
   ) {
     this.width = Math.max(width, 320)
     this.height = Math.max(height, 240)
-
-    const cx = this.width / 2
-    const cy = this.height / 2
-    const densityScale = nodes.length <= 160 ? 1 : Math.sqrt(nodes.length / 160)
-    const base = Math.min(this.width, this.height) * 0.36 * densityScale
-    const sorted = [...nodes].sort((a, b) => (b.degree ?? 0) - (a.degree ?? 0))
-    const orderMap = new Map(sorted.map((n, idx) => [n.id, idx]))
-    const aspect = Math.max(1.25, Math.min(2.4, this.width / Math.max(this.height, 1)))
-    const scaleT = nodes.length <= 120 ? 0 : Math.min(1, (nodes.length - 120) / 880)
-    const ex = 1 + (aspect - 1) * scaleT * 0.9
-    const ey = 1 / Math.sqrt(ex)
+    if (nodes.length === 0) {
+      this.nodes = []
+      this.edgeSrc = new Int32Array(0)
+      this.edgeDst = new Int32Array(0)
+      this.edgeRest = new Float64Array(0)
+      this.edgeStiff = new Float64Array(0)
+      return
+    }
 
     const indexById = new Map<string, number>()
-    this.nodes = nodes.map((node, i) => {
-      const prev = previous?.get(node.id)
-      const rank = orderMap.get(node.id) ?? i
-      // Degree rank drives the radius so hubs start near the centre; the angle
-      // comes from the node id, so the seed is a scattered cloud rather than a
-      // regular spiral.
-      const angle = hashUnit(node.id) * Math.PI * 2
-      const total = Math.max(nodes.length, 1)
-      const radialJitter = (hashUnit(`${node.id}#r`) - 0.5) * 0.8
-      const u = Math.min(1, Math.max(0.5 / total, (rank + 0.5 + radialJitter) / total))
-      // A log-normal radial wobble gives the seed clumps and voids, so the
-      // first painted frame reads as a simulation in motion instead of a
-      // uniform disc with a hard rim.
-      const wobble = Math.exp((hashUnit(`${node.id}#w`) - 0.5) * 0.7)
-      const spread = base * Math.sqrt(u) * wobble
-      const x = prev?.x ?? cx + Math.cos(angle) * spread * ex
-      const y = prev?.y ?? cy + Math.sin(angle) * spread * ey
-      const sim: SimNode = { ...node, degree: node.degree ?? 0, x, y, vx: 0, vy: 0 }
-      indexById.set(node.id, i)
-      return sim
-    })
+    for (let i = 0; i < nodes.length; i += 1) indexById.set(nodes[i].id, i)
+    this.nodes = this.seedNodes(
+      nodes.length,
+      (i) => nodes[i].id,
+      (i) => nodes[i].radius,
+      (i) => nodes[i].degree ?? 0,
+      (i) => previous?.get(nodes[i].id),
+    )
 
     const pairs = edges.filter((edge) => edge.source !== edge.target)
     const src = new Int32Array(pairs.length)
     const dst = new Int32Array(pairs.length)
-    const weights = new Float32Array(pairs.length)
+    const weights = new Float64Array(pairs.length)
     let count = 0
     for (const edge of pairs) {
       const si = indexById.get(edge.source)
@@ -157,25 +154,136 @@ export class ForceLayout {
       weights[count] = edge.weight
       count += 1
     }
-    this.edgeSrc = src.slice(0, count)
-    this.edgeDst = dst.slice(0, count)
+    this.edgeSrc = src.subarray(0, count)
+    this.edgeDst = dst.subarray(0, count)
+    const tables = ForceLayout.buildSpringTable(this.nodes, this.edgeSrc, this.edgeDst, weights)
+    this.edgeRest = tables.rest
+    this.edgeStiff = tables.stiff
+  }
 
+  /**
+   * Construct a layout directly from compact typed-array buffers without
+   * allocating intermediate per-node/per-edge objects.
+   */
+  static fromCompact(spec: CompactLayoutSpec): ForceLayout {
+    const sim = new ForceLayout([], [], spec.width, spec.height)
+    const count = spec.ids.length
+    if (count === 0) return sim
+
+    const previous = spec.previous
+    sim.nodes = sim.seedNodes(
+      count,
+      (i) => spec.ids[i],
+      (i) => spec.radius[i],
+      (i) => spec.degree[i],
+      previous
+        ? (i) => {
+            const x = previous[i * 2]
+            return Number.isNaN(x) ? undefined : { x, y: previous[i * 2 + 1] }
+          }
+        : () => undefined,
+    )
+
+    const edgeCount = spec.edgeSrc.length
+    const src = new Int32Array(edgeCount)
+    const dst = new Int32Array(edgeCount)
+    const weights = new Float64Array(edgeCount)
+    let kept = 0
+    for (let e = 0; e < edgeCount; e += 1) {
+      const si = spec.edgeSrc[e]
+      const ti = spec.edgeDst[e]
+      if (si < 0 || ti < 0 || si >= count || ti >= count || si === ti) continue
+      src[kept] = si
+      dst[kept] = ti
+      weights[kept] = spec.edgeWeight[e]
+      kept += 1
+    }
+    sim.edgeSrc = src.subarray(0, kept)
+    sim.edgeDst = dst.subarray(0, kept)
+    const tables = ForceLayout.buildSpringTable(sim.nodes, sim.edgeSrc, sim.edgeDst, weights)
+    sim.edgeRest = tables.rest
+    sim.edgeStiff = tables.stiff
+    return sim
+  }
+
+  private seedNodes(
+    count: number,
+    idAt: (i: number) => string,
+    radiusAt: (i: number) => number,
+    degreeAt: (i: number) => number,
+    prevAt: (i: number) => { x: number; y: number } | undefined,
+  ): SimNode[] {
+    const cx = this.width / 2
+    const cy = this.height / 2
+    const densityScale = count <= 160 ? 1 : Math.sqrt(count / 160)
+    const base = Math.min(this.width, this.height) * 0.36 * densityScale
+
+    const order = new Int32Array(count)
+    for (let i = 0; i < count; i += 1) order[i] = i
+    order.sort((a, b) => degreeAt(b) - degreeAt(a))
+    const rankOf = new Int32Array(count)
+    for (let rank = 0; rank < count; rank += 1) rankOf[order[rank]] = rank
+
+    const aspect = Math.max(1.25, Math.min(2.4, this.width / Math.max(this.height, 1)))
+    const scaleT = count <= 120 ? 0 : Math.min(1, (count - 120) / 880)
+    const ex = 1 + (aspect - 1) * scaleT * 0.9
+    const ey = 1 / Math.sqrt(ex)
+    const total = Math.max(count, 1)
+
+    const result: SimNode[] = new Array(count)
+    for (let i = 0; i < count; i += 1) {
+      const id = idAt(i)
+      const degree = degreeAt(i)
+      const prev = prevAt(i)
+      const rank = rankOf[i]
+      // Degree rank drives the radius so hubs start near the centre; the angle
+      // comes from the node id, so the seed is a scattered cloud rather than a
+      // regular spiral.
+      const angle = hashUnit(id) * Math.PI * 2
+      const radialJitter = (hashUnit(`${id}#r`) - 0.5) * 0.8
+      const u = Math.min(1, Math.max(0.5 / total, (rank + 0.5 + radialJitter) / total))
+      // A log-normal radial wobble gives the seed clumps and voids, so the
+      // first painted frame reads as a simulation in motion instead of a
+      // uniform disc with a hard rim.
+      const wobble = Math.exp((hashUnit(`${id}#w`) - 0.5) * 0.7)
+      const spread = base * Math.sqrt(u) * wobble
+      result[i] = {
+        id,
+        radius: radiusAt(i),
+        degree,
+        x: prev?.x ?? cx + Math.cos(angle) * spread * ex,
+        y: prev?.y ?? cy + Math.sin(angle) * spread * ey,
+        vx: 0,
+        vy: 0,
+      }
+    }
+    return result
+  }
+
+  private static buildSpringTable(
+    nodes: SimNode[],
+    edgeSrc: Int32Array,
+    edgeDst: Int32Array,
+    weights: Float64Array,
+  ): { rest: Float64Array; stiff: Float64Array } {
     // Spring length and stiffness depend only on the two endpoints, so they are
     // resolved once here instead of per tick per edge.
+    const count = edgeSrc.length
     const restBase = nodes.length > 400 ? 84 : 56
-    this.edgeRest = new Float64Array(count)
-    this.edgeStiff = new Float64Array(count)
+    const rest = new Float64Array(count)
+    const stiff = new Float64Array(count)
     for (let e = 0; e < count; e += 1) {
-      const s = this.nodes[this.edgeSrc[e]]
-      const t = this.nodes[this.edgeDst[e]]
+      const s = nodes[edgeSrc[e]]
+      const t = nodes[edgeDst[e]]
       const minDeg = Math.min(s.degree, t.degree)
       const isPeripheral = minDeg <= 2
-      this.edgeRest[e] =
+      rest[e] =
         (isPeripheral ? 42 : restBase) +
         12 * Math.log2(1 + Math.min(weights[e], 12)) +
         (s.radius + t.radius) * 1.25
-      this.edgeStiff[e] = isPeripheral ? 0.028 : 0.015 * Math.max(0.35, 1 / Math.sqrt(Math.max(1, minDeg * 0.3)))
+      stiff[e] = isPeripheral ? 0.028 : 0.015 * Math.max(0.35, 1 / Math.sqrt(Math.max(1, minDeg * 0.3)))
     }
+    return { rest, stiff }
   }
 
   reheat(value = 0.55): void {

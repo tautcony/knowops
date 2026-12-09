@@ -13,7 +13,7 @@ from sqlalchemy import exists, func, literal, or_, select
 from sqlalchemy.orm import Session, aliased
 
 from kb_cli.core.config import load_config, load_taxonomy, resolve_index_db_url
-from kb_cli.core.doc_utils import find_doc_dir, read_source_code_for_meta
+from kb_cli.core.doc_utils import find_doc_dir, read_source_code_for_meta, resolve_git_source_location
 from kb_cli.core.envelope import EXIT_ERROR, KBError
 from kb_cli.core.models.index import (
     CodeSymbol,
@@ -436,6 +436,65 @@ def _find_section_for_line(sections: list[dict[str, Any]], line_no: int) -> dict
     return {"heading": "Document", "anchor": "#document", "start_line": 1, "end_line": max(1, line_no)}
 
 
+def _prefilter_code_rows_with_git_grep(
+    root: Path,
+    rows: list[dict[str, Any]],
+    code_metas: dict[str, dict[str, Any]],
+    terms: list[str],
+) -> list[dict[str, Any]]:
+    """Use ``git grep -l`` per (repo, commit) to skip code files that cannot match all literal terms."""
+    if not rows or not shutil.which("git"):
+        return rows
+
+    git_groups: dict[tuple[Path, str], list[tuple[dict[str, Any], str]]] = {}
+    non_git_rows: list[dict[str, Any]] = []
+    for row in rows:
+        meta = code_metas.get(row["doc_id"])
+        if not meta:
+            continue
+        loc = resolve_git_source_location(root, meta, allow_archive=False)
+        if loc is not None:
+            candidate_repos, commit_sha, file_path = loc
+            git_groups.setdefault((candidate_repos[0], commit_sha), []).append((row, file_path))
+        else:
+            non_git_rows.append(row)
+
+    filtered: list[dict[str, Any]] = list(non_git_rows)
+    for (repo_cand, commit_sha), group_items in git_groups.items():
+        matched_paths: set[str] | None = None
+        grep_ok = True
+        for term in terms:
+            proc = subprocess.run(
+                ["git", "grep", "-l", "-I", "-F", "-e", term, commit_sha],
+                cwd=str(repo_cand),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            if proc.returncode not in (0, 1):
+                grep_ok = False
+                break
+            prefix = f"{commit_sha}:"
+            term_paths: set[str] = set()
+            for line in proc.stdout.splitlines():
+                p = line[len(prefix) :] if line.startswith(prefix) else line
+                if p.startswith("./"):
+                    p = p[2:]
+                term_paths.add(p)
+            matched_paths = term_paths if matched_paths is None else (matched_paths & term_paths)
+            if not matched_paths:
+                break
+        if not grep_ok:
+            filtered.extend(row for row, _ in group_items)
+        elif matched_paths:
+            for row, fp in group_items:
+                if fp.lstrip("./") in matched_paths:
+                    filtered.append(row)
+    return filtered
+
+
 def search_docs(
     root: Path,
     *,
@@ -617,69 +676,8 @@ def search_docs(
             except (OSError, ValueError):
                 continue
 
-    if not regex and shutil.which("git") and remaining_code_rows:
-        archive_dir = (root / "kb" / "sources" / "archive").resolve()
-        git_groups: dict[tuple[Path, str], list[tuple[dict[str, Any], str]]] = {}
-        non_git_rows: list[dict[str, Any]] = []
-        for r in remaining_code_rows:
-            meta = code_metas.get(r["doc_id"])
-            if not meta:
-                continue
-            src = meta.get("source") or {}
-            git_info = src.get("git") or {}
-            commit_sha = str(git_info.get("commit_sha") or "").strip()
-            file_path = str(git_info.get("file_path") or "").strip().lstrip("/")
-            repo_url = str(git_info.get("repo_url") or "").strip()
-            source_id = str(src.get("source_id") or "").strip()
-            repo_cand: Path | None = None
-            if src.get("source_type") == "git" and commit_sha and file_path:
-                for cand in (
-                    Path(repo_url) if repo_url else None,
-                    (root / "kb" / "sources" / "git" / source_id) if source_id else None,
-                ):
-                    if cand is not None and cand.is_dir():
-                        if not cand.resolve().is_relative_to(archive_dir):
-                            repo_cand = cand
-                            break
-            if repo_cand is not None:
-                git_groups.setdefault((repo_cand, commit_sha), []).append((r, file_path))
-            else:
-                non_git_rows.append(r)
-
-        filtered_code_rows: list[dict[str, Any]] = list(non_git_rows)
-        for (repo_cand, commit_sha), group_items in git_groups.items():
-            matched_paths: set[str] | None = None
-            grep_ok = True
-            for term in terms:
-                proc = subprocess.run(
-                    ["git", "grep", "-l", "-I", "-F", "-e", term, commit_sha],
-                    cwd=str(repo_cand),
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    check=False,
-                )
-                if proc.returncode not in (0, 1):
-                    grep_ok = False
-                    break
-                prefix = f"{commit_sha}:"
-                term_paths: set[str] = set()
-                for line in proc.stdout.splitlines():
-                    p = line[len(prefix) :] if line.startswith(prefix) else line
-                    if p.startswith("./"):
-                        p = p[2:]
-                    term_paths.add(p)
-                matched_paths = term_paths if matched_paths is None else (matched_paths & term_paths)
-                if not matched_paths:
-                    break
-            if not grep_ok:
-                filtered_code_rows.extend(r for r, _ in group_items)
-            elif matched_paths:
-                for r, fp in group_items:
-                    if fp.lstrip("./") in matched_paths:
-                        filtered_code_rows.append(r)
-        remaining_code_rows = filtered_code_rows
+    if not regex:
+        remaining_code_rows = _prefilter_code_rows_with_git_grep(root, remaining_code_rows, code_metas, terms)
 
     for r in remaining_code_rows:
         meta = code_metas.get(r["doc_id"])

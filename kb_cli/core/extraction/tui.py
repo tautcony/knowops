@@ -72,21 +72,33 @@ class WorkerPoolSupervisor:
         self._workers: dict[str, ManagedWorker] = {}
         self._logs: deque[str] = deque(maxlen=log_maxlen)
         self._worker_logs: dict[str, deque[str]] = {}
+        self._http_lock = threading.Lock()
         self._http_client: Any = None
         self.group_id = group_id or self._allocate_initial_group_id()
+
+    def _close_http_client(self) -> None:
+        with self._http_lock:
+            client = self._http_client
+            self._http_client = None
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
 
     def _fetch_workers_payload(self) -> dict[str, Any] | None:
         try:
             if self.server_url:
-                if self._http_client is None:
-                    import httpx
+                with self._http_lock:
+                    if self._http_client is None:
+                        import httpx
 
-                    self._http_client = httpx.Client(
-                        base_url=self.server_url,
-                        timeout=5.0,
-                        headers={"X-KB-Token": self.auth_token} if self.auth_token else None,
-                    )
-                resp = self._http_client.get("/api/extraction/workers")
+                        self._http_client = httpx.Client(
+                            base_url=self.server_url,
+                            timeout=5.0,
+                            headers={"X-KB-Token": self.auth_token} if self.auth_token else None,
+                        )
+                    resp = self._http_client.get("/api/extraction/workers")
                 resp.raise_for_status()
                 return resp.json()
             if self.root is not None:
@@ -96,6 +108,7 @@ class WorkerPoolSupervisor:
                 finally:
                     conn.close()
         except Exception:
+            self._close_http_client()
             return None
         return None
 
@@ -227,12 +240,6 @@ class WorkerPoolSupervisor:
         """Adjust running worker count to `target` (never kills active workers)."""
         clamped = max(0, min(self.max_workers, int(target)))
         self.reap_exited()
-        if self._http_client is not None:
-            try:
-                self._http_client.close()
-            except Exception:
-                pass
-            self._http_client = None
         with self._lock:
             active_list = [mw for mw in self._workers.values() if not mw.stopping]
             delta = clamped - len(active_list)
@@ -285,12 +292,6 @@ class WorkerPoolSupervisor:
     def drain_all(self) -> int:
         """Ask all supervised workers to finish current jobs without claiming new ones."""
         self.reap_exited()
-        if self._http_client is not None:
-            try:
-                self._http_client.close()
-            except Exception:
-                pass
-            self._http_client = None
         with self._lock:
             self.target_count = 0
             workers = list(self._workers.values())
@@ -331,22 +332,11 @@ class WorkerPoolSupervisor:
                         except Exception:
                             pass
         self.reap_exited()
-        if self._http_client is not None:
-            try:
-                self._http_client.close()
-            except Exception:
-                pass
-            self._http_client = None
+        self._close_http_client()
 
     def snapshot(self) -> dict[str, Any]:
         """Collect current worker states, queue summary, active jobs, and recent logs."""
         self.reap_exited()
-        if self._http_client is not None:
-            try:
-                self._http_client.close()
-            except Exception:
-                pass
-            self._http_client = None
         now = time.monotonic()
         with self._lock:
             managed_objs = sorted(self._workers.values(), key=lambda w: w.started_at)

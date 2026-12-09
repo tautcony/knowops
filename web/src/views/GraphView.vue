@@ -237,14 +237,14 @@
           <span v-if="selectedNode.kind === 'symbol' && selectedNode.meta.lang">语言 <b>{{ selectedNode.meta.lang }}</b></span>
         </div>
 
-        <div v-if="selectedNode.meta.tags?.length" class="panel-tags">
-          <n-tag v-for="tag in selectedNode.meta.tags.slice(0, 8)" :key="tag" size="tiny" :bordered="false">
+        <div v-if="selectedMeta?.tags?.length" class="panel-tags">
+          <n-tag v-for="tag in selectedMeta.tags.slice(0, 8)" :key="tag" size="tiny" :bordered="false">
             {{ tag }}
           </n-tag>
-          <span v-if="selectedNode.meta.tags.length > 8" class="muted small">+{{ selectedNode.meta.tags.length - 8 }}</span>
+          <span v-if="selectedMeta.tags.length > 8" class="muted small">+{{ selectedMeta.tags.length - 8 }}</span>
         </div>
 
-        <p v-if="selectedNode.meta.summary" class="panel-summary">{{ selectedNode.meta.summary }}</p>
+        <p v-if="selectedMeta?.summary" class="panel-summary">{{ selectedMeta.summary }}</p>
 
         <div v-if="selectedNode.kind === 'symbol'" class="panel-meta">
           <div class="panel-meta__row">
@@ -418,7 +418,7 @@ import {
 } from 'naive-ui'
 import GraphCanvas from '../components/GraphCanvas.vue'
 import { ApiError, apiFetch } from '../api/client'
-import { fetchGraph, fetchKnowledgeEdges, type GraphEdge, type GraphNode, type GraphPayload, type KnowledgeEdge, type KnowledgeEdgesPayload } from '../api/graph'
+import { fetchGraph, fetchKnowledgeEdges, type GraphEdge, type GraphNode, type GraphNodeMeta, type GraphPayload, type KnowledgeEdge, type KnowledgeEdgesPayload } from '../api/graph'
 import { colorForEdge, colorForGroup, edgeLabel, groupLabel } from '../utils/graphTheme'
 
 interface NeighborEntry {
@@ -576,6 +576,10 @@ const enabledTypes = computed<string[]>({
 })
 
 const selectedNode = computed(() => (selectedId.value ? nodeMap.value.get(selectedId.value) ?? null : null))
+const selectedNodeDetail = ref<GraphNodeMeta | null>(null)
+const selectedMeta = computed<GraphNodeMeta | null>(() =>
+  selectedNode.value ? { ...selectedNode.value.meta, ...selectedNodeDetail.value } : null,
+)
 const knowledgeEdges = ref<KnowledgeEdge[]>([])
 const knowledgeNodeVersion = ref<KnowledgeEdgesPayload['node_version']>(null)
 const knowledgeEdgesReady = ref(false)
@@ -677,6 +681,7 @@ function selectNode(id: string | null): void {
   showAllEvidence.value = false
   knowledgeEdges.value = []
   knowledgeNodeVersion.value = null
+  selectedNodeDetail.value = null
   knowledgeEdgesReady.value = false
   knowledgeEdgesStatus.value = 'idle'
   knowledgeEdgesError.value = ''
@@ -731,6 +736,7 @@ async function loadKnowledgeEdges(nodeId: string): Promise<void> {
     knowledgeEdges.value = result.edges
     knowledgeEdgesReady.value = true
     knowledgeNodeVersion.value = result.node_version
+    selectedNodeDetail.value = result.node_detail ?? null
     knowledgeEdgesStatus.value = 'ready'
   } catch (error) {
     if (generation !== knowledgeEdgesRequestGeneration || selectedId.value !== nodeId) return
@@ -747,6 +753,7 @@ async function refreshSelectedNodeAfterMutation(): Promise<void> {
   knowledgeEdgesRequestGeneration += 1
   knowledgeEdges.value = []
   knowledgeNodeVersion.value = null
+  selectedNodeDetail.value = null
   knowledgeEdgesReady.value = false
   knowledgeEdgesStatus.value = 'idle'
   knowledgeEdgesError.value = ''

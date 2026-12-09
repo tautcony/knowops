@@ -878,3 +878,54 @@ def test_python_ast_parser_suppresses_syntax_warning() -> None:
     assert any(s.kind == "function" and s.name == "f" for s in units[0].symbols)
 
 
+def test_java_long_entity_and_symbol_edge_redaction_pass_validation(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    assert runner.invoke(app, ["init", "--dir", str(ws)]).exit_code == 0
+    src = tmp_path / "java-src"
+    pkg_dir = src / "org" / "example" / "very" / "deep" / "autoconfigure" / "observation" / "vectorstore"
+    pkg_dir.mkdir(parents=True)
+    java_file = pkg_dir / "VeryLongVectorStoreObservationAutoConfiguration.java"
+    java_file.write_text(
+        "package org.example.very.deep.autoconfigure.observation.vectorstore;\n"
+        "public class VeryLongVectorStoreObservationAutoConfiguration {\n"
+        "    public static class NestedObservationConventionConfigurationProperties {\n"
+        "        public String connect() {\n"
+        '            String url = "jdbc:postgresql://localhost:5432/db?password=supersecret";\n'
+        '            String auth = "Bearer custom-token-value";\n'
+        "            return url + auth;\n"
+        "        }\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    add_source = runner.invoke(
+        app,
+        [
+            "--root",
+            str(ws),
+            "source",
+            "add",
+            "--id",
+            "java",
+            "--type",
+            "local_dir",
+            "--path",
+            str(src),
+            "--category",
+            "code",
+            "--scenario",
+            "java",
+        ],
+    )
+    assert add_source.exit_code == 0, add_source.output
+
+    res = runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--source", "java"])
+    assert res.exit_code == 0, res.output
+    meta_file = next((ws / "kb" / "docs" / "code" / "java").glob("*/doc.meta.json"))
+    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    assert any(len(e) > 128 for e in meta["entities"])
+    doc_md = (meta_file.parent / "doc.md").read_text(encoding="utf-8")
+    assert "supersecret" not in doc_md
+    assert "custom-token-value" not in doc_md
+
+

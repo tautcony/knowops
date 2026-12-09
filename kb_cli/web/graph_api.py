@@ -79,6 +79,7 @@ def api_knowledge_edges(
             if node_row
             else None
         )
+        data["node_detail"] = _load_doc_node_detail(conn, node_id) if node_id else None
         if include_unresolved:
             data["unresolved_references"] = get_unresolved_references(conn)
         source_revisions = _source_document_revisions(root, conn, data["edges"])
@@ -119,6 +120,42 @@ def api_knowledge_paths(
         return data
     finally:
         conn.close()
+
+
+def _load_doc_node_detail(session: Session, node_id: str) -> dict[str, Any] | None:
+    if not node_id.startswith("doc:"):
+        return None
+    doc_id = node_id[4:]
+    row = (
+        session.execute(
+            select(
+                DocsMeta.summary,
+                DocsMeta.tags_json,
+                DocsMeta.status,
+                DocsMeta.owner,
+                DocsMeta.path,
+                DocsMeta.updated_at,
+                DocsMeta.revision,
+            ).where(DocsMeta.doc_id == doc_id)
+        )
+        .mappings()
+        .first()
+    )
+    if not row:
+        return None
+    try:
+        tags = json.loads(row["tags_json"] or "[]")
+    except ValueError:
+        tags = []
+    return {
+        "summary": row["summary"],
+        "tags": [str(t) for t in tags] if isinstance(tags, list) else [],
+        "status": row["status"],
+        "owner": row["owner"],
+        "path": row["path"],
+        "updated_at": row["updated_at"],
+        "revision": int(row["revision"] or 1),
+    }
 
 
 DEFAULT_LIMIT = 1000
@@ -188,7 +225,6 @@ def build_graph(
     repo_id: str | None = None,
     lang: str | None = None,
     limit: int = DEFAULT_LIMIT,
-    compact: bool = False,
 ) -> dict[str, Any]:
     """Assemble the graph visualization payload via core ``build_graph_view``."""
     if scope not in VALID_SCOPES:
@@ -220,6 +256,8 @@ def build_graph(
             },
             "facets": {},
             "nodes": [],
+            "edge_types": [],
+            "edge_origins": [],
             "edges": [],
         }
 
@@ -240,28 +278,6 @@ def build_graph(
             limit=limit,
         )
         payload["generation_id"] = generation_id
-        if compact:
-            node_idx = {str(n["id"]): i for i, n in enumerate(payload.get("nodes") or [])}
-            compact_edges: list[list[Any]] = []
-            for e in payload.pop("edges", []):
-                si = node_idx.get(str(e["source"]))
-                ti = node_idx.get(str(e["target"]))
-                if si is None or ti is None:
-                    continue
-                row: list[Any] = [
-                    si,
-                    ti,
-                    e["type"],
-                    e["scope"],
-                    e["origin"],
-                    e["origins"],
-                    e["edge_id"],
-                    e["id"],
-                ]
-                if e.get("note") is not None:
-                    row.append(e["note"])
-                compact_edges.append(row)
-            payload["edges_compact"] = compact_edges
         return payload
     finally:
         conn.close()
@@ -281,7 +297,6 @@ def api_graph(
     repo_id: str | None = None,
     lang: str | None = None,
     limit: int = Query(default=DEFAULT_LIMIT, ge=20, le=MAX_LIMIT),
-    compact: bool = False,
 ) -> dict[str, Any]:
     root = _root(request)
     return build_graph(
@@ -297,5 +312,4 @@ def api_graph(
         repo_id=repo_id,
         lang=lang,
         limit=limit,
-        compact=compact,
     )

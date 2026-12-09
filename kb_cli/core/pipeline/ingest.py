@@ -66,12 +66,43 @@ def _redact_unit(unit: ParsedUnit) -> ParsedUnit:
             redacted_assets.append((asset_name, red_asset.encode("utf-8")))
         else:
             redacted_assets.append((asset_name, asset_bytes))
-    total = c_count + t_count + s_count + asset_count
+    redacted_symbols = []
+    symbol_count = 0
+    for sym in unit.symbols:
+        if sym.signature:
+            red_sig, sig_count = redact_text(sym.signature)
+            symbol_count += sig_count
+            redacted_symbols.append(replace(sym, signature=red_sig))
+        else:
+            redacted_symbols.append(sym)
+    redacted_edges = []
+    edge_count = 0
+    for edge in unit.edges:
+        red_target, e_count = redact_text(edge.target_name)
+        edge_count += e_count
+        redacted_edges.append(replace(edge, target_name=red_target) if e_count else edge)
+    redacted_entities: list[str] = []
+    entity_count = 0
+    for ent in unit.entities:
+        red_ent, ent_count = redact_text(ent)
+        entity_count += ent_count
+        redacted_entities.append(red_ent)
+    redacted_tags: list[str] = []
+    tag_count = 0
+    for tag in unit.tags:
+        red_tag, tg_count = redact_text(tag)
+        tag_count += tg_count
+        redacted_tags.append(red_tag)
+    total = c_count + t_count + s_count + asset_count + symbol_count + edge_count + entity_count + tag_count
     return replace(
         unit,
         content=redacted_content,
         title=redacted_title,
         summary=redacted_summary,
+        entities=redacted_entities,
+        tags=redacted_tags,
+        symbols=redacted_symbols,
+        edges=redacted_edges,
         assets=redacted_assets,
         redacted_count=total,
     )

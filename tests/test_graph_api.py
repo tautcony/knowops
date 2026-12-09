@@ -63,6 +63,23 @@ def _doc_revision(client: TestClient, doc_id: str) -> int:
     return client.get(f"/api/docs/{doc_id}").json()["meta"]["governance"]["revision"]
 
 
+def _unpack_edges(payload: dict) -> list[dict]:
+    nodes = payload["nodes"]
+    edge_types = payload["edge_types"]
+    edge_origins = payload["edge_origins"]
+    return [
+        {
+            "source": nodes[row[0]]["id"],
+            "target": nodes[row[1]]["id"],
+            "type": edge_types[row[2]],
+            "scope": "doc" if row[3] == 0 else "code",
+            "origin": edge_origins[row[4]],
+            "readonly": edge_origins[row[4]] != "metadata",
+        }
+        for row in payload["edges"]
+    ]
+
+
 def test_markdown_link_destinations_are_resolved_individually() -> None:
     body = (
         "[Inline](../guides/install.md#section)\n\n"
@@ -136,10 +153,11 @@ def test_markdown_document_links_appear_in_details_graph_and_expand(
     assert outgoing[0]["effective_state"] == incoming[0]["effective_state"] == "active"
 
     graph = client.get("/api/graph", params={"scope": "docs"}).json()
-    assert len(graph["edges"]) == 1
-    edge = graph["edges"][0]
+    edges = _unpack_edges(graph)
+    assert len(edges) == 1
+    edge = edges[0]
     assert (edge["source"], edge["target"], edge["type"]) == (f"doc:{origin_id}", f"doc:{target_id}", "references")
-    assert (edge["effective_state"], edge["origin"], edge["readonly"]) == ("active", "markdown", True)
+    assert (edge["origin"], edge["readonly"]) == ("markdown", True)
     result = CliRunner().invoke(app, ["--root", str(ws), "expand", target_id, "--direction", "in", "--json"])
     assert result.exit_code == 0, result.output
     expanded = json.loads(result.output)["data"]["explicit_relations"]
@@ -487,7 +505,9 @@ def test_code_symbol_edge_can_be_reviewed_by_canonical_edge_id(tmp_path: Path) -
     graph = client.get("/api/graph", params={"scope": "all"}).json()
     assert f"doc:{code_doc}" in {node["id"] for node in graph["nodes"]}
     assert edge["target_node_id"] in {node["id"] for node in graph["nodes"]}
-    assert edge["edge_id"] not in {item.get("edge_id") for item in graph["edges"]}
+    assert (edge["source_node_id"], edge["target_node_id"], edge["predicate"]) not in {
+        (item["source"], item["target"], item["type"]) for item in _unpack_edges(graph)
+    }
 
 
 def test_doc_detail_filters_rejected_ast_import_supports(tmp_path: Path) -> None:
@@ -582,8 +602,9 @@ def test_graph_api_aggregates_doc_relations_and_stats(tmp_path: Path) -> None:
 
     assert payload["index_ready"] is True
     assert {node["id"] for node in payload["nodes"]} == {f"doc:{source_id}", f"doc:{target_id}"}
-    assert len(payload["edges"]) == 1
-    edge = payload["edges"][0]
+    edges = _unpack_edges(payload)
+    assert len(edges) == 1
+    edge = edges[0]
     assert edge["source"] == f"doc:{source_id}"
     assert edge["target"] == f"doc:{target_id}"
     assert edge["type"] == "references"
@@ -640,9 +661,9 @@ def test_auto_materializes_shared_entity_draft_relations_and_respects_delete(tmp
     run_index(ws, rebuild=True)
     client = _client(ws, tmp_path)
     payload = client.get("/api/graph", params={"scope": "docs"}).json()
-    assert len(payload["edges"]) >= 1
-    assert all(edge["effective_state"] == "active" for edge in payload["edges"])
-    assert all(edge["origin"] == "inferred" and edge["readonly"] for edge in payload["edges"])
+    edges = _unpack_edges(payload)
+    assert len(edges) >= 1
+    assert all(edge["origin"] == "inferred" and edge["readonly"] for edge in edges)
 
     # Delete B -> A and verify it stays excluded (not resurrected by single-doc index or rebuild)
     del_resp = client.post(
@@ -657,12 +678,14 @@ def test_auto_materializes_shared_entity_draft_relations_and_respects_delete(tmp
     )
     assert del_resp.status_code == 200
     after = client.get("/api/graph", params={"scope": "docs"}).json()
-    assert len(after["edges"]) == 1
-    assert after["edges"][0]["source"] == f"doc:{doc_a}"
+    after_edges = _unpack_edges(after)
+    assert len(after_edges) == 1
+    assert after_edges[0]["source"] == f"doc:{doc_a}"
     run_index(ws, rebuild=True)
     after_rebuild = client.get("/api/graph", params={"scope": "docs"}).json()
-    assert len(after_rebuild["edges"]) == 1
-    assert after_rebuild["edges"][0]["source"] == f"doc:{doc_a}"
+    after_rebuild_edges = _unpack_edges(after_rebuild)
+    assert len(after_rebuild_edges) == 1
+    assert after_rebuild_edges[0]["source"] == f"doc:{doc_a}"
 
 
 def test_extraction_suggested_relations_validate_and_apply_as_draft(tmp_path: Path) -> None:
@@ -698,9 +721,9 @@ def test_extraction_suggested_relations_validate_and_apply_as_draft(tmp_path: Pa
 
     client = _client(ws, tmp_path)
     payload = client.get("/api/graph", params={"scope": "docs"}).json()
-    assert len(payload["edges"]) == 1
-    assert payload["edges"][0]["type"] == "depends_on"
-    assert payload["edges"][0]["effective_state"] == "active"
+    edges = _unpack_edges(payload)
+    assert len(edges) == 1
+    assert edges[0]["type"] == "depends_on"
 
 
 def _linked_workspace(tmp_path: Path, files: dict[str, str]) -> tuple[Path, TestClient, dict[str, str]]:
@@ -1398,7 +1421,7 @@ def test_link_target_state_is_reported_the_same_by_every_interface(tmp_path: Pat
         return {
             "doc detail": [(r["relation_type"], r["target_doc_id"]) for r in client.get(f"/api/docs/{origin}").json()["relations"]["outgoing"]],
             "expand": [(r["relation_type"], r["target_doc_id"]) for r in _cli_json(ws, "expand", origin, "--direction", "out")["data"]["explicit_relations"]],
-            "/api/graph": [(e["type"], e["target"][4:]) for e in client.get("/api/graph", params={"scope": "docs"}).json()["edges"] if e["source"] == f"doc:{origin}"],
+            "/api/graph": [(e["type"], e["target"][4:]) for e in _unpack_edges(client.get("/api/graph", params={"scope": "docs"}).json()) if e["source"] == f"doc:{origin}"],
             "knowledge edges": [(e["predicate"], e["target_node_id"][4:]) for e in client.get("/api/knowledge/edges", params={"node_id": f"doc:{origin}", "direction": "out"}).json()["edges"]],
             "kb-cli graph": [(e["predicate"], e["target_node_id"][4:]) for e in _cli_json(ws, "graph", f"doc:{origin}", "--direction", "out")["data"]["edges"]],
         }
@@ -1518,8 +1541,8 @@ def test_relationship_origin_is_reported_and_filtered_as_metadata(tmp_path: Path
         legacy_paths = client.get("/api/knowledge/paths", params={"start_node_id": f"doc:{a}", "origin": origin}).json()["paths"]
         assert legacy_paths[0]["edges"][0]["origins"] == ["metadata"]
     assert client.get(f"/api/docs/{a}").json()["relations"]["outgoing"][0]["origins"] == ["metadata"]
-    graph_edge = next(edge for edge in client.get("/api/graph", params={"scope": "docs"}).json()["edges"] if edge["type"] == "depends_on")
-    assert graph_edge["origins"] == ["metadata"]
+    graph_edge = next(edge for edge in _unpack_edges(client.get("/api/graph", params={"scope": "docs"}).json()) if edge["type"] == "depends_on")
+    assert graph_edge["origin"] == "metadata"
 
 
 def test_rejected_relationship_visibility_is_consistent_across_read_surfaces(tmp_path: Path) -> None:
@@ -1555,12 +1578,14 @@ def test_rejected_relationship_visibility_is_consistent_across_read_surfaces(tmp
 
     expanded = cli("expand", source_id, "--direction", "out")["explicit_relations"]
     detail = client.get(f"/api/docs/{source_id}").json()["relations"]["outgoing"]
-    canvas = client.get("/api/graph", params={"scope": "docs"}).json()["edges"]
+    canvas = _unpack_edges(client.get("/api/graph", params={"scope": "docs"}).json())
     graph = cli("graph", f"doc:{source_id}")["edges"]
     active_edge_ids = {added_edge_id}
     assert {row["edge_id"] for row in expanded} == active_edge_ids
     assert {row["edge_id"] for row in detail} == active_edge_ids
-    assert {row["edge_id"] for row in canvas} == active_edge_ids
+    assert {(row["source"], row["type"], row["target"]) for row in canvas} == {
+        (f"doc:{source_id}", "tests", f"doc:{added_target_id}")
+    }
     assert {row["edge_id"] for row in graph} == active_edge_ids
 
     expanded_all = cli("expand", source_id, "--direction", "out", "--include-rejected")["explicit_relations"]
@@ -1572,7 +1597,10 @@ def test_rejected_relationship_visibility_is_consistent_across_read_surfaces(tmp
 
     rejected_graph = cli("graph", f"doc:{source_id}", "--effective-state", "rejected")["edges"]
     assert {row["edge_id"] for row in rejected_graph} == {body_edge_id}
-    assert {row["edge_id"] for row in client.get("/api/graph", params={"scope": "docs"}).json()["edges"]} == active_edge_ids
+    assert {
+        (row["source"], row["type"], row["target"])
+        for row in _unpack_edges(client.get("/api/graph", params={"scope": "docs"}).json())
+    } == {(f"doc:{source_id}", "tests", f"doc:{added_target_id}")}
     untyped = cli("search", "Beta", "--related-to", source_id)["hits"]
     rejected_typed = cli("search", "Beta", "--related-to", source_id, "--related-type", "references")["hits"]
     active_typed = cli("search", "Gamma", "--related-to", source_id, "--related-type", "tests")["hits"]
@@ -1792,7 +1820,7 @@ def test_knowledge_edges_add_edit_delete_and_error_contracts(
     assert r_corrupt.json()["detail"]["code"] == "EDGE_REVIEWS_CORRUPT"
 
 
-def test_api_graph_compact_edges_and_gzip(tmp_path: Path) -> None:
+def test_api_graph_unified_format_and_on_demand_detail(tmp_path: Path) -> None:
     ws = tmp_path / "compact-ws"
     init_workspace(ws)
     source = tmp_path / "compact-src"
@@ -1803,20 +1831,94 @@ def test_api_graph_compact_edges_and_gzip(tmp_path: Path) -> None:
     run_pipeline(ws, source_id="docs")
 
     client = _client(ws, tmp_path)
-    full_resp = client.get("/api/graph", params={"scope": "all"})
-    assert full_resp.status_code == 200
-    full_data = full_resp.json()
-    assert len(full_data["edges"]) >= 1
+    resp = client.get("/api/graph", params={"scope": "all"}, headers={"Accept-Encoding": "gzip"})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert "edges_compact" not in data
+    assert len(data["edges"]) == 1
+    row0 = data["edges"][0]
+    assert len(row0) == 5
+    nodes = data["nodes"]
+    assert "summary" not in nodes[0]["meta"]
+    assert "tags" not in nodes[0]["meta"]
+    assert data["edge_types"][row0[2]] == "references"
 
-    compact_resp = client.get("/api/graph", params={"scope": "all", "compact": "1"}, headers={"Accept-Encoding": "gzip"})
-    assert compact_resp.status_code == 200
-    compact_data = compact_resp.json()
-    assert "edges" not in compact_data
-    assert len(compact_data["edges_compact"]) == len(full_data["edges"])
-    nodes = compact_data["nodes"]
-    row0 = compact_data["edges_compact"][0]
-    assert nodes[row0[0]]["id"] == full_data["edges"][0]["source"]
-    assert nodes[row0[1]]["id"] == full_data["edges"][0]["target"]
-    assert row0[2] == full_data["edges"][0]["type"]
+    detail = client.get("/api/knowledge/edges", params={"node_id": nodes[0]["id"]}).json()
+    assert detail["node_detail"] is not None
+    assert "summary" in detail["node_detail"]
+    assert isinstance(detail["node_detail"]["tags"], list)
+
+
+def test_code_files_project_imports_extends_calls_doc_edges(tmp_path: Path) -> None:
+    ws = tmp_path / "code-doc-edges-ws"
+    init_workspace(ws)
+    src = tmp_path / "polyglot-src"
+    (src / "pypkg").mkdir(parents=True)
+    (src / "pypkg" / "base.py").write_text(
+        "class PyBase:\n    pass\n\ndef py_helper():\n    return 1\n",
+        encoding="utf-8",
+    )
+    (src / "pypkg" / "child.py").write_text(
+        "from pypkg.base import PyBase, py_helper\n\n"
+        "class PyChild(PyBase):\n"
+        "    def run(self):\n"
+        "        return py_helper()\n",
+        encoding="utf-8",
+    )
+    (src / "javapkg").mkdir(parents=True)
+    (src / "javapkg" / "BaseService.java").write_text(
+        "package javapkg;\n"
+        "public class BaseService {\n"
+        "    public static void ping() {}\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (src / "javapkg" / "ChildService.java").write_text(
+        "package javapkg;\n"
+        "import javapkg.BaseService;\n"
+        "public class ChildService extends BaseService {\n"
+        "    public void run() {\n"
+        "        BaseService.ping();\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (src / "jspkg").mkdir(parents=True)
+    (src / "jspkg" / "base.ts").write_text(
+        "export class TsBase {}\nexport function tsHelper() { return 1; }\n",
+        encoding="utf-8",
+    )
+    (src / "jspkg" / "child.ts").write_text(
+        "import { TsBase, tsHelper } from './base';\n"
+        "export class TsChild extends TsBase {\n"
+        "  run() {\n"
+        "    return tsHelper();\n"
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    add_source(ws, source_id="py", source_type="local_dir", path=str(src), category="code", scenario="python", glob="pypkg/*.py")
+    add_source(ws, source_id="java", source_type="local_dir", path=str(src), category="code", scenario="java", glob="javapkg/*.java")
+    add_source(ws, source_id="ts", source_type="local_dir", path=str(src), category="code", scenario="js_ts", glob="jspkg/*.ts")
+    run_pipeline(ws, source_id="py")
+    run_pipeline(ws, source_id="java")
+    run_pipeline(ws, source_id="ts")
+
+    py_base = f"doc:{make_doc_id(normalize_source_key('py', 'pypkg/base.py', 'local_dir'))}"
+    py_child = f"doc:{make_doc_id(normalize_source_key('py', 'pypkg/child.py', 'local_dir'))}"
+    java_base = f"doc:{make_doc_id(normalize_source_key('java', 'javapkg/BaseService.java', 'local_dir'))}"
+    java_child = f"doc:{make_doc_id(normalize_source_key('java', 'javapkg/ChildService.java', 'local_dir'))}"
+    ts_base = f"doc:{make_doc_id(normalize_source_key('ts', 'jspkg/base.ts', 'local_dir'))}"
+    ts_child = f"doc:{make_doc_id(normalize_source_key('ts', 'jspkg/child.ts', 'local_dir'))}"
+
+    client = _client(ws, tmp_path)
+    payload = client.get("/api/graph", params={"scope": "docs"}).json()
+    edges = {(e["source"], e["type"], e["target"], e["origin"]) for e in _unpack_edges(payload)}
+
+    for src_doc, dst_doc in ((py_child, py_base), (java_child, java_base), (ts_child, ts_base)):
+        assert (src_doc, "imports", dst_doc, "ast") in edges
+        assert (src_doc, "extends", dst_doc, "ast") in edges
+        assert (src_doc, "calls", dst_doc, "ast") in edges
 
 

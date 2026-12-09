@@ -74,7 +74,7 @@
     "entities": {
       "type": "array",
       "default": [],
-      "items": { "type": "string", "minLength": 1, "maxLength": 128 },
+      "items": { "type": "string", "minLength": 1, "maxLength": 512 },
       "uniqueItems": true,
       "description": "核心业务/技术实体（类名、表名、接口码、错误码、配置项等）"
     },

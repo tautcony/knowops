@@ -47,7 +47,9 @@ VALID_RELATION_TYPES: frozenset[str] = frozenset(
         "supersedes",
     }
 )
-GRAPH_EDGE_PREDICATES: frozenset[str] = VALID_RELATION_TYPES | frozenset({"declares", "calls", "mentions"})
+GRAPH_EDGE_PREDICATES: frozenset[str] = VALID_RELATION_TYPES | frozenset(
+    {"declares", "calls", "imports", "extends", "mentions"}
+)
 
 
 def _stable_id(prefix: str, *parts: str) -> str:
@@ -349,7 +351,8 @@ def _extract_ast_evidence(
     add_evidence: Any,
     unresolved: list[dict[str, Any]],
 ) -> None:
-    """Extract AST symbol declarations, call edges, and table read/write edges."""
+    """Extract AST symbol declarations, call/import/extend edges, and file-level doc edges."""
+    symbol_doc: dict[str, str] = {}
     for row in session.execute(
         select(
             CodeSymbol.symbol_id,
@@ -386,6 +389,7 @@ def _extract_ast_evidence(
             },
         )
         if row["doc_id"] and f"doc:{row['doc_id']}" in nodes:
+            symbol_doc[str(row["symbol_id"])] = str(row["doc_id"])
             add_evidence(
                 f"doc:{row['doc_id']}",
                 "declares",
@@ -401,6 +405,7 @@ def _extract_ast_evidence(
                 },
             )
 
+    seen_doc_edges: set[tuple[str, str, str]] = set()
     for row in session.execute(
         select(
             CodeEdge.source_symbol_id,
@@ -413,19 +418,22 @@ def _extract_ast_evidence(
             CodeEdge.line_no,
             CodeEdge.col_no,
             CodeSymbol.repo_id,
-        ).join(CodeSymbol, CodeSymbol.symbol_id == CodeEdge.source_symbol_id)
+        )
+        .join(CodeSymbol, CodeSymbol.symbol_id == CodeEdge.source_symbol_id)
+        .order_by(CodeEdge.source_symbol_id, CodeEdge.edge_type, CodeEdge.line_no, CodeEdge.col_no)
     ).mappings().all():
         source_node = f"sym:{row['source_symbol_id']}"
+        edge_type = str(row["edge_type"])
         if row["target_symbol_id"]:
             target_node = f"sym:{row['target_symbol_id']}"
-        elif row["edge_type"] in ("reads_table", "writes_table"):
+        elif edge_type in ("reads_table", "writes_table"):
             target_node = f"table:{row['repo_id']}:{row['target_name']}"
             add_node(target_node, "table", str(row["commit_sha"]), {"namespace": row["repo_id"], "name": row["target_name"]})
         else:
             unresolved.append(
                 {
                     "source_node_id": source_node,
-                    "predicate": row["edge_type"],
+                    "predicate": edge_type,
                     "target": row["target_name"],
                     "resolution": row["resolution_status"],
                 }
@@ -433,13 +441,13 @@ def _extract_ast_evidence(
             continue
         add_evidence(
             source_node,
-            str(row["edge_type"]),
+            edge_type,
             target_node,
             evidence_id=_stable_id(
                 "ev",
                 "ast",
                 str(row["source_symbol_id"]),
-                str(row["edge_type"]),
+                edge_type,
                 str(row["target_name"]),
                 str(row["commit_sha"]),
                 str(row["file_path"]),
@@ -460,6 +468,31 @@ def _extract_ast_evidence(
                 "review_state": "draft",
             },
         )
+        if row["target_symbol_id"] and edge_type in ("imports", "extends", "calls"):
+            src_doc = symbol_doc.get(str(row["source_symbol_id"]))
+            dst_doc = symbol_doc.get(str(row["target_symbol_id"]))
+            if src_doc and dst_doc and src_doc != dst_doc:
+                doc_edge_key = (src_doc, edge_type, dst_doc)
+                if doc_edge_key not in seen_doc_edges:
+                    seen_doc_edges.add(doc_edge_key)
+                    add_evidence(
+                        f"doc:{src_doc}",
+                        edge_type,
+                        f"doc:{dst_doc}",
+                        evidence_id=_stable_id("ev", "ast_doc", src_doc, edge_type, dst_doc),
+                        detail={
+                            "origin": "ast",
+                            "producer": "symbol-edge-parser",
+                            "source_revision": str(row["commit_sha"]),
+                            "locator": {
+                                "file_path": row["file_path"],
+                                "line": row["line_no"],
+                                "target_name": row["target_name"],
+                            },
+                            "resolution": "resolved",
+                            "review_state": "draft",
+                        },
+                    )
 
 
 def _extract_extraction_evidence(
@@ -1745,13 +1778,7 @@ def _select_graph_doc_nodes(
             DocsMeta.category,
             DocsMeta.scenario,
             DocsMeta.status,
-            DocsMeta.update_state,
-            DocsMeta.tags_json,
-            DocsMeta.summary,
-            DocsMeta.path,
-            DocsMeta.owner,
             DocsMeta.updated_at,
-            DocsMeta.revision,
             func.count().over().label("total_count"),
             rel_degree.label("rel_degree"),
         )
@@ -1769,17 +1796,9 @@ def _select_graph_doc_nodes(
             "degree": 0,
             "meta": {
                 "doc_id": row["doc_id"],
-                "title": row["title"],
                 "category": row["category"],
                 "scenario": row["scenario"],
                 "status": row["status"],
-                "update_state": row["update_state"],
-                "revision": int(row["revision"] or 1),
-                "tags": _loads_str_list(row["tags_json"]),
-                "summary": row["summary"],
-                "path": row["path"],
-                "owner": row["owner"],
-                "updated_at": row["updated_at"],
             },
         }
         for row in rows
@@ -1841,7 +1860,6 @@ def _select_graph_symbol_nodes(
             CodeSymbol.qualified_name,
             CodeSymbol.file_path,
             CodeSymbol.start_line,
-            CodeSymbol.end_line,
             func.count().over().label("total_count"),
             rel_degree.label("rel_degree"),
         )
@@ -1859,15 +1877,12 @@ def _select_graph_symbol_nodes(
             "group": row["kind"],
             "degree": 0,
             "meta": {
-                "symbol_id": row["symbol_id"],
                 "doc_id": row["doc_id"],
                 "repo_id": row["repo_id"],
                 "lang": row["lang"],
-                "kind": row["kind"],
                 "qualified_name": row["qualified_name"],
                 "file_path": row["file_path"],
                 "start_line": row["start_line"],
-                "end_line": row["end_line"],
             },
         }
         for row in rows
@@ -1902,16 +1917,15 @@ def _apply_graph_quota(
 def _query_graph_view_edges(
     session: Session,
     *,
-    node_ids: set[str],
+    node_index: dict[str, int],
     scope: str,
     relation_types: set[str],
     edge_types: set[str],
-) -> list[dict[str, Any]]:
-    """Query active graph_edges in SQL filtered by the loaded node_ids set."""
-    if not node_ids:
-        return []
-    edges: list[dict[str, Any]] = []
-    node_list = sorted(node_ids)
+) -> tuple[list[str], list[str], list[list[int]], int, int]:
+    """Query active graph_edges and pack into dictionary-encoded tuples."""
+    if not node_index:
+        return [], [], [], 0, 0
+    node_list = sorted(node_index)
     rows = []
     for batch in chunked(node_list):
         rows.extend(
@@ -1921,10 +1935,7 @@ def _query_graph_view_edges(
                     GraphEdge.source_node_id,
                     GraphEdge.target_node_id,
                     GraphEdge.predicate,
-                    GraphEdge.resolution_state,
-                    GraphEdge.effective_state,
                     GraphEdge.origins_json,
-                    GraphEdge.edge_json,
                 ).where(
                     GraphEdge.effective_state == "active",
                     GraphEdge.source_node_id.in_(batch),
@@ -1932,14 +1943,22 @@ def _query_graph_view_edges(
             ).all()
         )
 
-    origins_cache: dict[str, tuple[list[str], str]] = {}
-    for eid, src_raw, tgt_raw, pred_raw, res_raw, eff_raw, origins_raw, edge_json_raw in sorted(
-        rows, key=lambda r: str(r[0])
-    ):
+    edge_type_list: list[str] = []
+    edge_type_idx: dict[str, int] = {}
+    origin_list: list[str] = []
+    origin_idx: dict[str, int] = {}
+    origins_cache: dict[str, str] = {}
+    packed_edges: list[list[int]] = []
+    doc_edges = 0
+    code_edges = 0
+
+    for _eid, src_raw, tgt_raw, pred_raw, origins_raw in sorted(rows, key=lambda r: str(r[0])):
         src = str(src_raw)
         tgt = str(tgt_raw)
-        if tgt not in node_ids:
+        ti = node_index.get(tgt)
+        if ti is None:
             continue
+        si = node_index[src]
         pred = str(pred_raw)
         is_doc_edge = src.startswith("doc:") and tgt.startswith("doc:")
         is_declares = src.startswith("doc:") and tgt.startswith("sym:") and pred == "declares"
@@ -1950,59 +1969,50 @@ def _query_graph_view_edges(
                 continue
             if relation_types and pred not in relation_types:
                 continue
-            edge_scope = "doc"
-            edge_ui_id = f"rel:{src[4:]}:{pred}:{tgt[4:]}"
+            scope_bit = 0
+            doc_edges += 1
         elif is_declares:
             if scope != "all":
                 continue
-            edge_scope = "code"
-            edge_ui_id = f"declares:{src[4:]}:{tgt[4:]}"
+            scope_bit = 1
+            code_edges += 1
         elif is_code_edge:
             if scope in ("docs", "doc"):
                 continue
             if edge_types and pred not in edge_types:
                 continue
-            edge_scope = "code"
-            edge_ui_id = f"code:{src[4:]}:{pred}:{tgt[4:]}"
+            scope_bit = 1
+            code_edges += 1
         else:
             continue
 
-        note = None
-        if edge_json_raw and '"note"' in edge_json_raw:
-            note = json.loads(edge_json_raw).get("note")
+        edge_scope = "doc" if scope_bit == 0 else "code"
         o_key = f"{edge_scope}:{origins_raw or ''}"
-        cached_o = origins_cache.get(o_key)
-        if cached_o is None:
+        primary_origin = origins_cache.get(o_key)
+        if primary_origin is None:
             origins = canonicalize_origins(_loads_str_list(origins_raw))
             primary_origin = (
                 "metadata"
                 if "metadata" in origins
                 else (origins[0] if origins else ("ast" if edge_scope == "code" else "metadata"))
             )
-            cached_o = (origins, primary_origin)
-            origins_cache[o_key] = cached_o
-        else:
-            origins, primary_origin = cached_o
-        edges.append(
-            {
-                "id": edge_ui_id,
-                "edge_id": str(eid),
-                "source": src,
-                "target": tgt,
-                "type": pred,
-                "scope": edge_scope,
-                "resolution": str(res_raw),
-                "effective_state": str(eff_raw),
-                "origins": origins,
-                "origin": primary_origin,
-                "readonly": primary_origin != "metadata",
-                "weight": 1,
-                "note": note,
-                "origin_label": primary_origin,
-                "origin_kind": "human" if primary_origin == "metadata" else "machine",
-            }
-        )
-    return edges
+            origins_cache[o_key] = primary_origin
+
+        t_code = edge_type_idx.get(pred)
+        if t_code is None:
+            t_code = len(edge_type_list)
+            edge_type_idx[pred] = t_code
+            edge_type_list.append(pred)
+
+        o_code = origin_idx.get(primary_origin)
+        if o_code is None:
+            o_code = len(origin_list)
+            origin_idx[primary_origin] = o_code
+            origin_list.append(primary_origin)
+
+        packed_edges.append([si, ti, t_code, scope_bit, o_code])
+
+    return edge_type_list, origin_list, packed_edges, doc_edges, code_edges
 
 
 def _graph_view_facets(session: Session) -> dict[str, Any]:
@@ -2106,21 +2116,21 @@ def build_graph_view(
 
     doc_nodes, symbol_nodes, truncated = _apply_graph_quota(doc_nodes, symbol_nodes, limit, scope)
     nodes = doc_nodes + symbol_nodes
-    node_ids = {n["id"] for n in nodes}
-    edges = _query_graph_view_edges(
+    node_index = {n["id"]: i for i, n in enumerate(nodes)}
+    edge_type_list, edge_origin_list, edges, doc_edges, code_edges = _query_graph_view_edges(
         session,
-        node_ids=node_ids,
+        node_index=node_index,
         scope=scope,
         relation_types=set(relation_types or []),
         edge_types=set(edge_types or []),
     )
 
-    degrees: dict[str, int] = {}
-    for edge in edges:
-        degrees[edge["source"]] = degrees.get(edge["source"], 0) + 1
-        degrees[edge["target"]] = degrees.get(edge["target"], 0) + 1
-    for node in nodes:
-        node["degree"] = degrees.get(node["id"], 0)
+    degrees = [0] * len(nodes)
+    for row in edges:
+        degrees[row[0]] += 1
+        degrees[row[1]] += 1
+    for i, node in enumerate(nodes):
+        node["degree"] = degrees[i]
 
     warning = edge_reviews_warning(session)
     ast_ready = bool(session.execute(select(CodeSymbol.symbol_id).limit(1)).first())
@@ -2131,15 +2141,17 @@ def build_graph_view(
         "limit": limit,
         "truncated": truncated,
         "nodes": nodes,
+        "edge_types": edge_type_list,
+        "edge_origins": edge_origin_list,
         "edges": edges,
         "stats": {
             "node_count": len(nodes),
             "edge_count": len(edges),
             "doc_nodes": len(doc_nodes),
             "symbol_nodes": len(symbol_nodes),
-            "doc_edges": sum(1 for edge in edges if edge["scope"] == "doc"),
-            "code_edges": sum(1 for edge in edges if edge["scope"] == "code"),
-            "isolated_nodes": sum(1 for node in nodes if node["degree"] == 0),
+            "doc_edges": doc_edges,
+            "code_edges": code_edges,
+            "isolated_nodes": sum(1 for d in degrees if d == 0),
             "total_doc_candidates": doc_total,
             "total_symbol_candidates": sym_total,
             "total_nodes": doc_total + sym_total,

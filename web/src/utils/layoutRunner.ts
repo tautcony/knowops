@@ -7,54 +7,18 @@
  * of positions is available. Both transports feed the same mirror array, so the
  * drawing and hit-testing code has a single code path.
  */
-import { ForceLayout, type LayoutEdgeInput, type LayoutNodeInput, type SimNode } from './forceLayout'
+import { ForceLayout, type CompactLayoutSpec, type SimNode } from './forceLayout'
 
 /**
  * Compact build request: node ids plus typed arrays for the numeric fields.
  * At 10000 nodes / 54000 edges a per-object payload costs more to clone across
  * the worker boundary than the whole first physics slice, so the graph travels
- * as indices and is expanded inside the worker.
+ * as indices and is consumed directly by `ForceLayout.fromCompact`.
  */
-export interface LayoutBuildSpec {
-  ids: string[]
-  radius: Float32Array
-  degree: Int32Array
-  edgeSrc: Int32Array
-  edgeDst: Int32Array
-  edgeWeight: Float64Array
-  width: number
-  height: number
+export interface LayoutBuildSpec extends CompactLayoutSpec {
   /** x,y pairs per node; NaN marks a node without a previous position. */
   previous?: Float32Array
   preTicks: number
-}
-
-/** Expand a compact spec into the object shape ForceLayout consumes. */
-function expandSpec(spec: LayoutBuildSpec): { nodes: LayoutNodeInput[]; edges: LayoutEdgeInput[] } {
-  const ids = spec.ids
-  const nodes: LayoutNodeInput[] = new Array(ids.length)
-  for (let i = 0; i < ids.length; i += 1) {
-    nodes[i] = { id: ids[i], radius: spec.radius[i], degree: spec.degree[i] }
-  }
-  const count = spec.edgeSrc.length
-  const edges: LayoutEdgeInput[] = new Array(count)
-  for (let e = 0; e < count; e += 1) {
-    edges[e] = { source: ids[spec.edgeSrc[e]], target: ids[spec.edgeDst[e]], weight: spec.edgeWeight[e] }
-  }
-  return { nodes, edges }
-}
-
-/** Restore previous positions from the flat payload into the Map form. */
-function previousMap(spec: LayoutBuildSpec): Map<string, { x: number; y: number }> | undefined {
-  const flat = spec.previous
-  if (!flat) return undefined
-  const map = new Map<string, { x: number; y: number }>()
-  for (let i = 0; i < spec.ids.length; i += 1) {
-    const x = flat[i * 2]
-    if (Number.isNaN(x)) continue
-    map.set(spec.ids[i], { x, y: flat[i * 2 + 1] })
-  }
-  return map
 }
 
 export interface LayoutRunner {
@@ -134,11 +98,9 @@ export class ForceLayoutRunner implements LayoutRunner {
     const previous = spec.previous
     const halfWidth = spec.width / 2
     const halfHeight = spec.height / 2
-    this.nodeById.clear()
-    this.indexById.clear()
     for (let i = 0; i < count; i += 1) {
       const x = previous ? previous[i * 2] : NaN
-      const node: SimNode = {
+      nodes[i] = {
         id: ids[i],
         radius: spec.radius[i],
         degree: spec.degree[i],
@@ -147,11 +109,8 @@ export class ForceLayoutRunner implements LayoutRunner {
         vx: 0,
         vy: 0,
       }
-      nodes[i] = node
-      this.nodeById.set(node.id, node)
-      this.indexById.set(node.id, i)
     }
-    this.nodes = nodes
+    this.syncNodeIndices(nodes)
     this.alpha = 0
 
     if (this.worker) {
@@ -174,22 +133,30 @@ export class ForceLayoutRunner implements LayoutRunner {
     }
 
     // No worker: run the layout on this thread instead.
-    const expanded = expandSpec(spec)
-    const sim = new ForceLayout(expanded.nodes, expanded.edges, spec.width, spec.height, previousMap(spec))
-    this.sim = sim
-    this.nodes = sim.nodes
-    this.nodeById.clear()
-    this.indexById.clear()
-    for (let i = 0; i < sim.nodes.length; i += 1) {
-      const node = sim.nodes[i]
-      this.nodeById.set(node.id, node)
-      this.indexById.set(node.id, i)
-    }
+    const sim = this.initLocalSim(spec)
     sim.settle(spec.preTicks)
     this.alpha = sim.alpha
     this.onReady?.()
     this.onFrame?.()
     this.startLocalLoop()
+  }
+
+  private syncNodeIndices(nodes: SimNode[]): void {
+    this.nodes = nodes
+    this.nodeById.clear()
+    this.indexById.clear()
+    for (let i = 0; i < nodes.length; i += 1) {
+      const node = nodes[i]
+      this.nodeById.set(node.id, node)
+      this.indexById.set(node.id, i)
+    }
+  }
+
+  private initLocalSim(spec: LayoutBuildSpec): ForceLayout {
+    const sim = ForceLayout.fromCompact(spec)
+    this.sim = sim
+    this.syncNodeIndices(sim.nodes)
+    return sim
   }
 
   setSize(width: number, height: number): void {
@@ -285,17 +252,7 @@ export class ForceLayoutRunner implements LayoutRunner {
     // The worker-owned layout never existed on this thread; build it now so
     // the canvas can keep simulating instead of freezing on stale positions.
     if (!this.sim && this.spec) {
-      const spec = this.spec
-      const expanded = expandSpec(spec)
-      const sim = new ForceLayout(expanded.nodes, expanded.edges, spec.width, spec.height, previousMap(spec))
-      this.sim = sim
-      this.nodes = sim.nodes
-      this.nodeById.clear()
-      this.indexById.clear()
-      for (let i = 0; i < sim.nodes.length; i += 1) {
-        this.nodeById.set(sim.nodes[i].id, sim.nodes[i])
-        this.indexById.set(sim.nodes[i].id, i)
-      }
+      this.initLocalSim(this.spec)
     }
     const sim = this.sim
     if (!sim) return

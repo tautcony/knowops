@@ -5,7 +5,7 @@
  * main thread. The main thread never blocks on ticks, so panning, hovering and
  * painting stay responsive even on graphs with tens of thousands of edges.
  */
-import { ForceLayout, type LayoutEdgeInput, type LayoutNodeInput, type SimNode } from '../utils/forceLayout'
+import { ForceLayout, type SimNode } from '../utils/forceLayout'
 
 // The web build compiles against lib.dom, so DedicatedWorkerGlobalScope is not
 // available here. Declare the tiny surface this worker actually uses.
@@ -183,43 +183,6 @@ tickChannel.port1.onmessage = () => {
 }
 
 /**
- * Expand the compact payload into the object shape the layout consumes. The
- * main thread sends indices and typed arrays, so this per-node allocation
- * happens here instead of on the thread that has to stay responsive.
- */
-function expandNodes(message: BuildMessage): LayoutNodeInput[] {
-  const ids = message.ids
-  const nodes: LayoutNodeInput[] = new Array(ids.length)
-  for (let i = 0; i < ids.length; i += 1) {
-    nodes[i] = { id: ids[i], radius: message.radius[i], degree: message.degree[i] }
-  }
-  return nodes
-}
-
-function expandEdges(message: BuildMessage): LayoutEdgeInput[] {
-  const ids = message.ids
-  const src = message.edgeSrc
-  const edges: LayoutEdgeInput[] = new Array(src.length)
-  for (let e = 0; e < src.length; e += 1) {
-    edges[e] = { source: ids[src[e]], target: ids[message.edgeDst[e]], weight: message.edgeWeight[e] }
-  }
-  return edges
-}
-
-function expandPrevious(message: BuildMessage): Map<string, { x: number; y: number }> | undefined {
-  const flat = message.previous
-  if (!flat) return undefined
-  const ids = message.ids
-  const positions = new Map<string, { x: number; y: number }>()
-  for (let i = 0; i < ids.length; i += 1) {
-    const x = flat[i * 2]
-    if (Number.isNaN(x)) continue
-    positions.set(ids[i], { x, y: flat[i * 2 + 1] })
-  }
-  return positions
-}
-
-/**
  * Drop the running layout at once and construct the newest queued build on the
  * next task. Rapid relayouts then cost one construction, not one per click.
  */
@@ -239,13 +202,7 @@ function queueBuild(message: BuildMessage): void {
 }
 
 function build(message: BuildMessage): void {
-  const sim = new ForceLayout(
-    expandNodes(message),
-    expandEdges(message),
-    message.width,
-    message.height,
-    expandPrevious(message),
-  )
+  const sim = ForceLayout.fromCompact(message)
   layout = sim
   byId = new Map(sim.nodes.map((node) => [node.id, node]))
   generation = message.gen

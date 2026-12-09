@@ -84,8 +84,8 @@ class DocEntity(IndexBase):
     __table_args__ = (Index("idx_doc_entities_lower", "entity_lower"),)
 
     doc_id: Mapped[str] = mapped_column(String(191), primary_key=True)
-    entity: Mapped[str] = mapped_column(String(191), primary_key=True)
-    entity_lower: Mapped[str] = mapped_column(String(191), nullable=False)
+    entity: Mapped[str] = mapped_column(String(512), primary_key=True)
+    entity_lower: Mapped[str] = mapped_column(String(512), nullable=False)
     entity_kind: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
