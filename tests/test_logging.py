@@ -36,3 +36,10 @@ def test_setup_logging_is_idempotent(tmp_path: Path) -> None:
 
 def test_setup_logging_without_workspace_only_uses_stderr() -> None:
     assert setup_logging(None, verbose=True) is None
+
+
+def test_uvicorn_records_reach_the_workspace_file(tmp_path: Path) -> None:
+    """uvicorn's own loggers must not keep startup/shutdown out of the file."""
+    path = setup_logging(tmp_path)
+    logging.getLogger("uvicorn.error").info("Started server process [4242]")
+    assert "Started server process" in path.read_text(encoding="utf-8")

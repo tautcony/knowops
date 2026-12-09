@@ -120,9 +120,10 @@ def _resolve_ctx(ctx: typer.Context, root_opt: Path | None, json_opt: bool) -> t
     return root, json_mode
 
 
-def _verbose(ctx: typer.Context) -> bool:
+def _verbose(ctx: typer.Context, local: bool = False) -> bool:
+    """Report whether debug logging was requested, globally or on the subcommand."""
     obj: CLIContext | None = ctx.obj
-    return bool(obj.verbose) if obj is not None else False
+    return local or (bool(obj.verbose) if obj is not None else False)
 
 
 def _run_command(
@@ -1359,12 +1360,13 @@ def cmd_graph(
 def cmd_mcp(
     ctx: typer.Context,
     from_cwd: bool = typer.Option(False, "--from-cwd", help="Bind to the Agent's working directory at startup."),
+    verbose: bool = typer.Option(False, "--verbose", "-v", help="Write debug logs to stderr and the workspace log file."),
 ) -> None:
     """Serve read-only workspace queries over MCP stdio."""
     root, _ = _resolve_ctx(ctx, None, False)
     try:
         ws = Path.cwd().resolve() if from_cwd else require_workspace(root)
-        setup_logging(ws, verbose=_verbose(ctx))
+        setup_logging(ws, verbose=_verbose(ctx, verbose))
         try:
             from kb_cli.mcp_server import serve_mcp
         except ModuleNotFoundError as exc:
@@ -1395,6 +1397,7 @@ def cmd_web(
     ),
     open_browser: bool = typer.Option(False, "--open", help="Open the local Web UI in the default browser."),
     root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
+    verbose: bool = typer.Option(False, "--verbose", "-v", help="Write debug logs to stderr and the workspace log file."),
 ) -> None:
     """Start the FastAPI Web management UI (loopback 127.0.0.1 by default)."""
     import logging
@@ -1432,7 +1435,8 @@ def cmd_web(
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
 
     typer.echo(f"Starting kb-cli Web UI at http://{host}:{target_port} (workspace: {ws})")
-    log_path = setup_logging(ws, verbose=_verbose(ctx))
+    debug = _verbose(ctx, verbose)
+    log_path = setup_logging(ws, verbose=debug)
     if log_path is not None:
         typer.echo(f"Logs: {log_path}")
     if auth_token:
@@ -1445,7 +1449,10 @@ def cmd_web(
             create_app(ws, auth_token=auth_token or None),
             host=host,
             port=target_port,
-            log_level="debug" if _verbose(ctx) else "info",
+            log_level="debug" if debug else "info",
+            # Keep uvicorn's records on the handlers installed above, so startup and
+            # shutdown lines (and any traceback) also reach the workspace log file.
+            log_config=None,
         )
     finally:
         log.info("Web server stopped")

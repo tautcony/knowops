@@ -34,7 +34,7 @@ def setup_logging(workspace: Path | None, *, verbose: bool = False) -> Path | No
 
     formatter = logging.Formatter(FORMAT)
     console = logging.StreamHandler()
-    console.setLevel(logging.DEBUG if verbose else logging.WARNING)
+    console.setLevel(logging.DEBUG if verbose else logging.INFO)
     console.setFormatter(formatter)
     console._kb_cli = True  # type: ignore[attr-defined]
     root.addHandler(console)
