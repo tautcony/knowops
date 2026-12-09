@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from kb_cli.core.extraction.agent_adapter import AgentExecutionError, run_subprocess_with_heartbeat
+from kb_cli.core.extraction.queue import _is_local_pid_alive
 from kb_cli.core.lock import workspace_lock
 
 
@@ -68,3 +69,9 @@ child.wait()
     assert (tmp_path / "child-ready").exists()
     probe = "from pathlib import Path; from kb_cli.core.lock import workspace_lock\nwith workspace_lock(Path.cwd()): pass"
     subprocess.run([sys.executable, "-c", probe], cwd=tmp_path, check=True, timeout=8)
+
+
+def test_local_pid_probe_does_not_signal_the_process() -> None:
+    """Probing a live PID must not deliver Ctrl+C, which is what signal 0 means on Windows."""
+    assert _is_local_pid_alive(os.getpid()) is True
+    assert _is_local_pid_alive(999_999) is False

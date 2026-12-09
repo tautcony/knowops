@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import socket
+import sys
 import threading
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -1054,13 +1055,8 @@ def has_online_local_workers(root: Path, *, stale_after_sec: int = 45) -> bool:
         if str(meta.get("ip") or "127.0.0.1") != "127.0.0.1":
             continue
         pid = meta.get("pid")
-        if isinstance(pid, int) and pid > 0:
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                continue
-            except OSError:
-                pass
+        if isinstance(pid, int) and pid > 0 and not _is_pid_alive(pid):
+            continue
         return True
     return False
 
@@ -1171,18 +1167,44 @@ def _parse_iso_utc(raw: str | None) -> datetime | None:
         return None
 
 
-def _is_local_pid_alive(pid: Any) -> bool:
-    if not isinstance(pid, int) or pid <= 0:
-        return True
+def _is_pid_alive(pid: int) -> bool:
+    """Report whether a PID is running without sending it a signal.
+
+    On Windows ``signal.CTRL_C_EVENT`` is 0, so ``os.kill(pid, 0)`` delivers Ctrl+C to the
+    target's console group instead of probing it. That killed the Web UI: its built-in
+    worker shares the process, so a health check interrupted the server itself.
+    """
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        process_query_limited_information = 0x1000
+        still_active = 259
+        error_access_denied = 5
+        kernel32 = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
+        handle = kernel32.OpenProcess(process_query_limited_information, False, pid)
+        if not handle:
+            return ctypes.get_last_error() == error_access_denied
+        try:
+            code = wintypes.DWORD()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return True
+            return code.value == still_active
+        finally:
+            kernel32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
         return True
     except ProcessLookupError:
         return False
-    except PermissionError:
-        return True
     except OSError:
         return True
+
+
+def _is_local_pid_alive(pid: Any) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return True
+    return _is_pid_alive(pid)
 
 
 def get_worker_summary(session: Session, stale_after_sec: int = 45) -> dict[str, Any]:
