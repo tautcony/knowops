@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -61,6 +62,14 @@ def _cli_args(command: TyperCommand, arguments: dict[str, Any], tool: types.Tool
     return [*options, "--", *positionals] if positionals else options
 
 
+async def _run_cli(args: list[str]) -> bytes:
+    """Run the CLI with stdio detached from the MCP pipes."""
+    result = await anyio.run_process(
+        args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+    )
+    return result.stdout or b""
+
+
 def serve_mcp(root: Path, app: typer.Typer) -> None:
     """Run an MCP server that delegates calls to the installed CLI."""
     cli = get_command(app)
@@ -85,8 +94,7 @@ def serve_mcp(root: Path, app: typer.Typer) -> None:
         args = [*cli_command(), "--root", str(root), "--json", *path]
         args.extend(_cli_args(command, arguments, tool))
         try:
-            result = await anyio.run_process(args, check=False)
-            envelope = json.loads(result.stdout)
+            envelope = json.loads(await _run_cli(args))
         except (OSError, ValueError):
             error = KBError("QUERY_EXECUTION_ERROR", "The CLI did not return a JSON query result.")
             envelope = make_envelope(ok=False, command=" ".join(path), errors=[error.to_dict()])
