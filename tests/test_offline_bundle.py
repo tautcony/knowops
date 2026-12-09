@@ -104,10 +104,16 @@ def test_single_executable_offline_bundle(tmp_path: Path) -> None:
         server = StdioServerParameters(
             command=connection["command"], args=connection["args"], cwd=workspace, env=env,
         )
-        with anyio.fail_after(60):
+        # Windows one-file executables pay an extra unpack plus AV-scan cost per launch,
+        # so give that platform more headroom before failing the bundle check.
+        budget = 180 if windows else 60
+        started = time.monotonic()
+        with anyio.fail_after(budget):
             async with stdio_client(server) as streams, ClientSession(*streams) as client:
                 await client.initialize()
+                print(f"mcp initialize: {time.monotonic() - started:.1f}s")
                 result = await client.call_tool("kb_search", {"query": "限流"})
+                print(f"mcp tool call: {time.monotonic() - started:.1f}s")
                 assert not result.isError, result
                 assert result.structuredContent["data"]["hits"]
 
