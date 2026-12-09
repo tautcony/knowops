@@ -384,7 +384,6 @@ function appendArrowPath(ctx: CanvasRenderingContext2D, nodes: SimNode[], prep: 
   ctx.moveTo(tipX, tipY)
   ctx.lineTo(tipX - Math.cos(angle - 0.38) * size, tipY - Math.sin(angle - 0.38) * size)
   ctx.lineTo(tipX - Math.cos(angle + 0.38) * size, tipY - Math.sin(angle + 0.38) * size)
-  ctx.closePath()
 }
 
 /**
@@ -414,7 +413,8 @@ function drawActiveEdges(
   const maxY = worldBottom + pad
 
   const buckets = new Map<number, number[]>()
-  const arrowColors = new Map<string, number[]>()
+  const drawArrows = to - from <= 250
+  const arrowColors = drawArrows ? new Map<string, number[]>() : null
   for (let k = from; k < to; k += 1) {
     const i = prep.incidentEdges[k]
     const s = nodes[prep.sourceIdx[i]]
@@ -434,7 +434,7 @@ function drawActiveEdges(
     if (list) list.push(i)
     else buckets.set(key, [i])
 
-    if (t.x >= minX - 24 && t.x <= maxX + 24 && t.y >= minY - 24 && t.y <= maxY + 24) {
+    if (arrowColors && t.x >= minX - 24 && t.x <= maxX + 24 && t.y >= minY - 24 && t.y <= maxY + 24) {
       const color = prep.edgeColor[i]
       const aList = arrowColors.get(color)
       if (aList) aList.push(i)
@@ -454,12 +454,14 @@ function drawActiveEdges(
   }
   ctx.setLineDash(EMPTY_DASH)
 
-  for (const [color, list] of arrowColors) {
-    ctx.fillStyle = color
-    ctx.globalAlpha = 0.92
-    ctx.beginPath()
-    for (let j = 0; j < list.length; j += 1) appendArrowPath(ctx, nodes, prep, list[j], kScale)
-    ctx.fill()
+  if (arrowColors) {
+    for (const [color, list] of arrowColors) {
+      ctx.fillStyle = color
+      ctx.globalAlpha = 0.92
+      ctx.beginPath()
+      for (let j = 0; j < list.length; j += 1) appendArrowPath(ctx, nodes, prep, list[j], kScale)
+      ctx.fill()
+    }
   }
   ctx.globalAlpha = 1
 }
@@ -506,22 +508,27 @@ function drawBase(): void {
 
   drawGrid(ctx, k)
 
-  const edgeDensityFade = edgeCount > 2500 ? 0.24 : edgeCount > 800 ? 0.42 : 1.0
-  const thinOverview = edgeCount > 800
+  // During active settling of very dense graphs at overview zoom, skip faint
+  // background edges to keep main-thread + GPU rasterization inside the 120 Hz
+  // budget; full edges render immediately when settling finishes or user zooms in.
+  if (!(settling.value && edgeCount > 35000 && k < 0.45)) {
+    const edgeDensityFade = edgeCount > 2500 ? 0.24 : edgeCount > 800 ? 0.42 : 1.0
+    const thinOverview = edgeCount > 800
 
-  for (let sIdx = 0; sIdx < prep.slots.length; sIdx += 1) {
-    const slot = prep.slots[sIdx]
-    ctx.beginPath()
-    const appended = appendSlotPath(ctx, nodes, prep, slot, worldLeft, worldTop, worldRight, worldBottom, edgePad)
-    if (appended === 0) continue
-    ctx.globalAlpha = slot.alphaBase * edgeDensityFade
-    ctx.strokeStyle = slot.color
-    ctx.lineWidth = (thinOverview ? slot.widthThin : slot.width) / kScale
-    ctx.setLineDash(slot.dashed ? dashPattern : EMPTY_DASH)
-    ctx.stroke()
+    for (let sIdx = 0; sIdx < prep.slots.length; sIdx += 1) {
+      const slot = prep.slots[sIdx]
+      ctx.beginPath()
+      const appended = appendSlotPath(ctx, nodes, prep, slot, worldLeft, worldTop, worldRight, worldBottom, edgePad)
+      if (appended === 0) continue
+      ctx.globalAlpha = slot.alphaBase * edgeDensityFade
+      ctx.strokeStyle = slot.color
+      ctx.lineWidth = (thinOverview ? slot.widthThin : slot.width) / kScale
+      ctx.setLineDash(slot.dashed ? dashPattern : EMPTY_DASH)
+      ctx.stroke()
+    }
+    ctx.setLineDash(EMPTY_DASH)
+    ctx.globalAlpha = 1
   }
-  ctx.setLineDash(EMPTY_DASH)
-  ctx.globalAlpha = 1
 
   const minRadius = MIN_NODE_PX * invK
   const nodePad = 4 * invK
@@ -984,9 +991,13 @@ function ensureRunner(): LayoutRunner {
     scheduleDraw({ base: true, overlay: true })
   }
   runner.onStateChange = (state) => {
+    const wasSettling = settling.value
     settling.value = state.settling
     paused.value = state.paused
     emit('layoutState', { settling: state.settling, paused: state.paused })
+    if (wasSettling && !state.settling) {
+      scheduleDraw({ base: true, overlay: true })
+    }
   }
   return runner
 }

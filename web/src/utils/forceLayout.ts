@@ -73,7 +73,7 @@ export function nodeRadius(degree: number): number {
 }
 
 // Quadtree cell layout: origin, size, centre of mass, mass and single body at a
-// fixed stride, so one cell occupies exactly one 64-byte cache line.
+// fixed stride (8 Float32s = 32 bytes, two cells per 64-byte cache line).
 const Q_STRIDE = 8
 const Q_X = 0
 const Q_Y = 1
@@ -82,6 +82,9 @@ const Q_CX = 3
 const Q_CY = 4
 const Q_MASS = 5
 const Q_BODY = 6
+// Nodes larger than this radius are split out of the fine spatial hash so a few
+// mega-hubs (up to r=56) do not inflate cellSize for tens of thousands of small nodes.
+const LARGE_RADIUS_THRESHOLD = 18
 
 export class ForceLayout {
   width: number
@@ -101,6 +104,9 @@ export class ForceLayout {
   private _nodes: SimNode[] = []
   private nodesDirty = false
   private maxRadius = 17
+  private smallMaxRadius = 17
+  private largeNodes: Int32Array = new Int32Array(0)
+  private isLarge: Uint8Array = new Uint8Array(0)
   private pinnedIndex = -1
   private ticksInPhase = 0
   private lastAlpha = 1
@@ -127,12 +133,14 @@ export class ForceLayout {
   // completely still until woken by connected springs or nearby repulsion/collision.
   private nodeEnergy = new Float32Array(0)
   private wakeTicksSinceInput = 0
+  private wakeQuadAge = 99
 
-  // Barnes-Hut quadtree stored as one flat buffer: a cell is an index, and its
-  // fields sit at a fixed stride so a traversal step touches one cache line.
+  // Barnes-Hut quadtree stored as one flat Float32 buffer: a cell is an index,
+  // and its fields sit at a fixed 32-byte stride for tight L2/L3 cache locality.
+  // Q_BODY holds integer node indices (exact up to 16,777,216 in Float32).
   // Children live in `qChild` (4 slots per cell). Rebuilding the tree every
   // tick therefore allocates nothing.
-  private qCell = new Float64Array(0)
+  private qCell = new Float32Array(0)
   private qChild = new Int32Array(0)
   private qCount = 0
   private readonly qStack = new Int32Array(256)
@@ -374,6 +382,9 @@ export class ForceLayout {
     const total = Math.max(count, 1)
 
     let maxR = 4.5
+    let smallMaxR = 4.5
+    const largeList: number[] = []
+    const isLarge = new Uint8Array(count)
     for (let i = 0; i < count; i += 1) {
       const id = ids[i]
       const degree = degreeAt(i)
@@ -398,6 +409,12 @@ export class ForceLayout {
       xs[i] = prev?.x ?? cx + Math.cos(angle) * spread * ex
       ys[i] = prev?.y ?? cy + Math.sin(angle) * spread * ey
       if (r > maxR) maxR = r
+      if (r > LARGE_RADIUS_THRESHOLD) {
+        isLarge[i] = 1
+        largeList.push(i)
+      } else if (r > smallMaxR) {
+        smallMaxR = r
+      }
     }
 
     this.xs = xs
@@ -408,6 +425,9 @@ export class ForceLayout {
     this.degrees = degrees
     this.masses = masses
     this.maxRadius = maxR
+    this.smallMaxRadius = smallMaxR
+    this.largeNodes = Int32Array.from(largeList)
+    this.isLarge = isLarge
   }
 
   private static buildSpringTable(
@@ -657,11 +677,19 @@ export class ForceLayout {
     const ryBoost = 1 / Math.pow(ex, 0.25)
     const minGap = n > 400 ? 18 : 12
 
-    // 1. Exact Barnes-Hut quadtree repulsion on awake nodes (against all n nodes).
-    const qRoot = this.buildQuadtree()
+    // 1. Barnes-Hut quadtree repulsion on awake nodes (against all n nodes).
+    // Reuse the quadtree across up to 3 wake ticks since most nodes are asleep.
+    let qRoot = 0
+    if (this.qCount === 0 || this.wakeQuadAge >= 3) {
+      qRoot = this.buildQuadtree()
+      this.wakeQuadAge = 0
+    } else {
+      this.wakeQuadAge += 1
+    }
     const q = this.qCell
     const child = this.qChild
-    const thetaSq = 0.85 * 0.85
+    const theta = n > 15000 ? 1.2 : n > 5000 ? 1.05 : 0.85
+    const thetaSq = theta * theta
     const stack = this.qStack
     for (let idx = 0; idx < awake.length; idx += 1) {
       const i = awake[idx]
@@ -719,7 +747,9 @@ export class ForceLayout {
     }
 
     // 2. Exact spatial-hash collisions for awake nodes against all n nodes,
-    // waking sleeping nodes on actual physical collision.
+    // waking sleeping nodes on actual physical collision. Small nodes use a fine
+    // spatial hash while large hubs (r > LARGE_RADIUS_THRESHOLD) are checked via
+    // bounding-box cell scans and direct large-node pairs.
     if (this.gridNext.length < n) {
       this.gridNext = new Int32Array(n)
       this.gridGx = new Int32Array(n)
@@ -733,10 +763,15 @@ export class ForceLayout {
     const gxOf = this.gridGx
     const gyOf = this.gridGy
     const gMask = buckets - 1
-    const cellSize = Math.max(32, this.maxRadius * 2 + minGap)
+    const isLarge = this.isLarge
+    const large = this.largeNodes
+    const largeLen = large.length
+    const smallMaxR = this.smallMaxRadius
+    const cellSize = Math.max(32, smallMaxR * 2 + minGap)
     const invCell = 1 / cellSize
     gHead.fill(-1)
     for (let i = 0; i < n; i += 1) {
+      if (isLarge[i] !== 0) continue
       const gx = Math.floor(xs[i] * invCell)
       const gy = Math.floor(ys[i] * invCell)
       gxOf[i] = gx
@@ -752,12 +787,26 @@ export class ForceLayout {
       const ay = ys[i]
       const ar = radii[i] + minGap
       const ei = energy[i]
-      const gx = gxOf[i]
-      const gy = gyOf[i]
-      for (let ox = -1; ox <= 1; ox += 1) {
-        for (let oy = -1; oy <= 1; oy += 1) {
-          const keyX = gx + ox
-          const keyY = gy + oy
+      let minGx: number
+      let maxGx: number
+      let minGy: number
+      let maxGy: number
+      if (isLarge[i] !== 0) {
+        const reach = ar + smallMaxR
+        minGx = Math.floor((ax - reach) * invCell)
+        maxGx = Math.floor((ax + reach) * invCell)
+        minGy = Math.floor((ay - reach) * invCell)
+        maxGy = Math.floor((ay + reach) * invCell)
+      } else {
+        const gx = gxOf[i]
+        const gy = gyOf[i]
+        minGx = gx - 1
+        maxGx = gx + 1
+        minGy = gy - 1
+        maxGy = gy + 1
+      }
+      for (let keyX = minGx; keyX <= maxGx; keyX += 1) {
+        for (let keyY = minGy; keyY <= maxGy; keyY += 1) {
           const h = (Math.imul(keyX, 73856093) ^ Math.imul(keyY, 19349663)) & gMask
           for (let j = gHead[h]; j >= 0; j = gNext[j]) {
             if (j === i || gxOf[j] !== keyX || gyOf[j] !== keyY) continue
@@ -784,6 +833,34 @@ export class ForceLayout {
                 vys[j] += dy * basePush * nextEj
               }
             }
+          }
+        }
+      }
+      // Also check awake node i against all large hubs.
+      for (let b = 0; b < largeLen; b += 1) {
+        const j = large[b]
+        if (j === i) continue
+        const ej = energy[j]
+        if (ej > WAKE_FLOOR && j < i) continue
+        let dx = xs[j] - ax
+        let dy = ys[j] - ay
+        let d2 = dx * dx + dy * dy
+        if (d2 < 0.01) {
+          dx = (i % 7) - 3 + 0.5
+          dy = (j % 11) - 5 + 0.5
+          d2 = dx * dx + dy * dy
+        }
+        const minDist = ar + radii[j]
+        if (d2 < minDist * minDist) {
+          const d = Math.sqrt(d2)
+          const basePush = ((minDist - d) / d) * 0.65
+          vxs[i] -= dx * basePush * ei
+          vys[i] -= dy * basePush * ei
+          if (j !== pinned) {
+            const nextEj = Math.max(ej, ei * 0.7)
+            if (nextEj > energy[j]) energy[j] = nextEj
+            vxs[j] += dx * basePush * nextEj
+            vys[j] += dy * basePush * nextEj
           }
         }
       }
@@ -959,7 +1036,7 @@ export class ForceLayout {
     if (this.qCell.length < need * Q_STRIDE) {
       let capacity = Math.max(1024, this.qCell.length / Q_STRIDE)
       while (capacity < need) capacity *= 2
-      this.qCell = new Float64Array(capacity * Q_STRIDE)
+      this.qCell = new Float32Array(capacity * Q_STRIDE)
       this.qChild = new Int32Array(capacity * 4)
     }
     this.qCount = 0
@@ -1061,7 +1138,8 @@ export class ForceLayout {
     const vys = this.vys
     const q = this.qCell
     const child = this.qChild
-    const thetaSq = 0.85 * 0.85
+    const theta = n > 15000 ? 1.2 : n > 5000 ? 1.05 : 0.85
+    const thetaSq = theta * theta
     const stack = this.qStack
     const pinned = this.pinnedIndex
     const rxAlpha = rxBoost * alpha
@@ -1143,17 +1221,20 @@ export class ForceLayout {
     const gxOf = this.gridGx
     const gyOf = this.gridGy
     const mask = buckets - 1
-    const cellSize = Math.max(32, this.maxRadius * 2 + minGap)
+    const isLarge = this.isLarge
+    const large = this.largeNodes
+    const largeLen = large.length
+    const smallMaxR = this.smallMaxRadius
+    const cellSize = Math.max(32, smallMaxR * 2 + minGap)
     const invCell = 1 / cellSize
-    // Direct position-based collision projection (D3 forceCollide style):
-    // stronger during early layout formation so the cloud decompresses upfront
-    // instead of creeping outward at the end, while staying firm enough at low
-    // alpha to maintain near-zero overlap.
-    const posStrength = Math.max(0.55, Math.min(0.82, 0.55 + alpha * 0.27))
+    // Critically-damped position-based collision projection: kept <= 0.38 so
+    // nodes surrounded by 4-6 neighbors never over-relax or wobble in place.
+    const posStrength = Math.max(0.24, Math.min(0.38, 0.24 + alpha * 0.18))
     const pinned = this.pinnedIndex
 
     head.fill(-1)
     for (let i = 0; i < n; i += 1) {
+      if (isLarge[i] !== 0) continue
       const gx = Math.floor(xs[i] * invCell)
       const gy = Math.floor(ys[i] * invCell)
       gxOf[i] = gx
@@ -1163,7 +1244,93 @@ export class ForceLayout {
       head[h] = i
     }
 
+    // 1. Large-vs-large and large-vs-small collisions first so small nodes
+    // pushed outward by mega-hubs are immediately resolved in the small-vs-small pass.
+    for (let a = 0; a < largeLen; a += 1) {
+      const i = large[a]
+      let ax = xs[i]
+      let ay = ys[i]
+      const ri = radii[i]
+      const ar = ri + minGap
+
+      // Large-vs-large pairs (O(L^2), negligible for a few dozen hubs).
+      for (let b = a + 1; b < largeLen; b += 1) {
+        const j = large[b]
+        let dx = xs[j] - ax
+        let dy = ys[j] - ay
+        let d2 = dx * dx + dy * dy
+        if (d2 < 0.01) {
+          dx = (i % 7) - 3 + 0.5
+          dy = (j % 11) - 5 + 0.5
+          d2 = dx * dx + dy * dy
+        }
+        const rj = radii[j]
+        const minDist = ar + rj
+        if (d2 < minDist * minDist) {
+          const d = Math.sqrt(d2)
+          const corr = ((minDist - d) / d) * posStrength
+          const rSum = ri + rj
+          const wi = i === pinned ? 0 : j === pinned ? 1 : rj / rSum
+          const wj = j === pinned ? 0 : i === pinned ? 1 : ri / rSum
+          const cx = dx * corr
+          const cy = dy * corr
+          ax -= cx * wi
+          ay -= cy * wi
+          xs[j] += cx * wj
+          ys[j] += cy * wj
+          vxs[j] *= 0.9
+          vys[j] *= 0.9
+        }
+      }
+
+      // Large-vs-small: scan only the fine spatial-hash cells overlapped by
+      // this hub's bounding box [ax - reach, ax + reach] x [ay - reach, ay + reach].
+      const reach = ar + smallMaxR
+      const minGx = Math.floor((ax - reach) * invCell)
+      const maxGx = Math.floor((ax + reach) * invCell)
+      const minGy = Math.floor((ay - reach) * invCell)
+      const maxGy = Math.floor((ay + reach) * invCell)
+      for (let keyX = minGx; keyX <= maxGx; keyX += 1) {
+        for (let keyY = minGy; keyY <= maxGy; keyY += 1) {
+          const h = (Math.imul(keyX, 73856093) ^ Math.imul(keyY, 19349663)) & mask
+          for (let j = head[h]; j >= 0; j = next[j]) {
+            if (gxOf[j] !== keyX || gyOf[j] !== keyY) continue
+            let dx = xs[j] - ax
+            let dy = ys[j] - ay
+            let d2 = dx * dx + dy * dy
+            if (d2 < 0.01) {
+              dx = (i % 7) - 3 + 0.5
+              dy = (j % 11) - 5 + 0.5
+              d2 = dx * dx + dy * dy
+            }
+            const rj = radii[j]
+            const minDist = ar + rj
+            if (d2 < minDist * minDist) {
+              const d = Math.sqrt(d2)
+              const corr = ((minDist - d) / d) * posStrength
+              const rSum = ri + rj
+              const wi = i === pinned ? 0 : j === pinned ? 1 : rj / rSum
+              const wj = j === pinned ? 0 : i === pinned ? 1 : ri / rSum
+              const cx = dx * corr
+              const cy = dy * corr
+              ax -= cx * wi
+              ay -= cy * wi
+              xs[j] += cx * wj
+              ys[j] += cy * wj
+              vxs[j] *= 0.9
+              vys[j] *= 0.9
+            }
+          }
+        }
+      }
+
+      xs[i] = ax
+      ys[i] = ay
+    }
+
+    // 2. Small-vs-small collisions in the fine spatial hash.
     for (let i = 0; i < n; i += 1) {
+      if (isLarge[i] !== 0) continue
       let ax = xs[i]
       let ay = ys[i]
       const ri = radii[i]
@@ -1300,8 +1467,9 @@ export class ForceLayout {
     const gxFactor = 1 / (ex * ex)
     const gyFactor = Math.min(1.4, Math.sqrt(ex))
     const pinned = this.pinnedIndex
+    const damping = alpha < 0.08 ? 0.78 : 0.85
     let sumDisp = 0
-    let maxDisp = 0
+    let movingCount = 0
     let movedCount = 0
     for (let i = 0; i < n; i += 1) {
       if (i === pinned) {
@@ -1325,8 +1493,8 @@ export class ForceLayout {
         }
       }
 
-      vx *= 0.85
-      vy *= 0.85
+      vx *= damping
+      vy *= damping
       const speed = Math.sqrt(vx * vx + vy * vy)
       let step = speed
       if (speed > maxSpeed) {
@@ -1340,33 +1508,40 @@ export class ForceLayout {
       xs[i] = x + vx
       ys[i] = y + vy
       sumDisp += step
-      if (step > maxDisp) maxDisp = step
+      if (step > 1.0) movingCount += 1
       movedCount += 1
     }
 
     // Post-integration position-based collision projection: run a second pass
-    // during early formation (alpha >= 0.35) so decompression finishes upfront
-    // instead of inflating slowly at the end.
+    // during early formation (alpha >= 0.35) for graphs <= 15k nodes so
+    // decompression finishes upfront; for > 15k nodes a single fine-grid pass
+    // per tick avoids doubling collision cost while preserving ~0% visual overlap.
     if (n > 180) {
       const minGap = n > 400 ? 22 : 14
       this.applyCollisions(minGap, alpha)
-      if (alpha >= 0.35) {
+      if (alpha >= 0.35 && n <= 15000) {
         this.applyCollisions(minGap, alpha)
       }
     }
 
     this.nodesDirty = true
 
-    const decay = n > 2500 ? 0.993 : n > 1000 ? 0.99 : 0.985
+    const decay = n > 2500 ? 0.99 : n > 400 ? 0.986 : 0.978
     this.alpha *= decay
     this.ticksInPhase += 1
 
     const avgDisp = movedCount > 0 ? sumDisp / movedCount : 0
+    const movingRatio = movedCount > 0 ? movingCount / movedCount : 0
     const isGentle = this.initialAlpha <= 0.3
-    const lowAlpha = isGentle ? this.alpha <= 0.04 && this.ticksInPhase >= 30 : this.alpha <= 0.02
-    const dispSettled = isGentle ? avgDisp <= 0.25 && maxDisp <= 1.5 : avgDisp <= 0.35 && maxDisp <= 2.2
-    const maxBudget = n > 2500 ? Math.min(1200, Math.round(650 + n * 0.045)) : n > 1000 ? 600 : 400
-    if ((lowAlpha && dispSettled) || this.ticksInPhase >= maxBudget || this.alpha < 0.0005) {
+    const lowAlpha = isGentle ? this.alpha <= 0.05 && this.ticksInPhase >= 24 : this.alpha <= 0.035
+    // Stop once the bulk of the graph is visually still (sub-pixel avg motion
+    // and < 2% of nodes moving > 1 px/tick) instead of letting 1-2 pinched
+    // outliers keep the whole simulation trembling until maxBudget.
+    const dispSettled = isGentle
+      ? avgDisp <= 0.3 && movingRatio <= 0.03
+      : avgDisp <= 0.4 && movingRatio <= 0.025
+    const maxBudget = n > 2500 ? Math.min(600, Math.round(380 + n * 0.008)) : n > 400 ? 340 : 210
+    if ((lowAlpha && dispSettled) || this.ticksInPhase >= maxBudget || this.alpha < 0.008) {
       this.alpha = 0
       vxs.fill(0)
       vys.fill(0)

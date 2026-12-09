@@ -224,7 +224,7 @@ def build_graph(
     symbol_kinds: list[str] | None = None,
     repo_id: str | None = None,
     lang: str | None = None,
-    limit: int = DEFAULT_LIMIT,
+    limit: int | None = DEFAULT_LIMIT,
 ) -> dict[str, Any]:
     """Assemble the graph visualization payload via core ``build_graph_view``."""
     if scope not in VALID_SCOPES:
@@ -232,14 +232,15 @@ def build_graph(
             code="INVALID_SCOPE",
             message=f"Invalid scope '{scope}'. Must be one of {VALID_SCOPES}.",
         )
-    limit = max(20, min(int(limit), MAX_LIMIT))
+    effective_limit: int | None = None if (limit is None or int(limit) == 0) else max(20, min(int(limit), MAX_LIMIT))
+    reported_limit = 0 if effective_limit is None else effective_limit
 
     if not index_db_file(root).is_file():
         return {
             "index_ready": False,
             "ast_ready": False,
             "scope": scope,
-            "limit": limit,
+            "limit": reported_limit,
             "truncated": False,
             "generation_id": None,
             "stats": {
@@ -275,7 +276,7 @@ def build_graph(
             symbol_kinds=symbol_kinds,
             repo_id=repo_id,
             lang=lang,
-            limit=limit,
+            limit=effective_limit,
         )
         payload["generation_id"] = generation_id
         return payload
@@ -296,7 +297,7 @@ def api_graph(
     symbol_kinds: str | None = None,
     repo_id: str | None = None,
     lang: str | None = None,
-    limit: int = Query(default=DEFAULT_LIMIT, ge=20, le=MAX_LIMIT),
+    limit: int = Query(default=DEFAULT_LIMIT, ge=0, le=MAX_LIMIT),
 ) -> dict[str, Any]:
     root = _root(request)
     return build_graph(

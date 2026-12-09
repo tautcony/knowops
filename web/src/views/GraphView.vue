@@ -471,6 +471,7 @@ const limitOptions = [
   { label: '1000 节点', value: 1000 },
   { label: '3000 节点', value: 3000 },
   { label: '10000 节点', value: 10000 },
+  { label: '全部节点', value: 0 },
 ]
 
 const EMPTY_NODES: GraphNode[] = markRaw([])

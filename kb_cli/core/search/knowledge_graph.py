@@ -1740,7 +1740,7 @@ def _select_graph_doc_nodes(
     scenario: str | None,
     tags: list[str],
     query: str | None,
-    limit: int,
+    limit: int | None,
 ) -> tuple[list[dict[str, Any]], int]:
     conds: list[Any] = [DocsMeta.status != "deprecated"]
     if category:
@@ -1767,7 +1767,7 @@ def _select_graph_doc_nodes(
             )
         )
 
-    rows = session.execute(
+    stmt = (
         select(
             DocsMeta.doc_id,
             DocsMeta.title,
@@ -1778,12 +1778,14 @@ def _select_graph_doc_nodes(
         )
         .where(*conds)
         .order_by(DocsMeta.graph_degree.desc(), DocsMeta.updated_at.desc(), DocsMeta.doc_id)
-        .limit(limit)
-    ).mappings().all()
+    )
+    if limit is not None:
+        stmt = stmt.limit(limit)
+    rows = session.execute(stmt).mappings().all()
     # A window COUNT() would force a full scan+sort; skip the extra query when the page is not full.
     total = (
         int(session.execute(select(func.count()).select_from(DocsMeta).where(*conds)).scalar_one())
-        if len(rows) >= limit
+        if limit is not None and len(rows) >= limit
         else len(rows)
     )
     nodes = [
@@ -1812,7 +1814,7 @@ def _select_graph_symbol_nodes(
     lang: str | None,
     kinds: list[str],
     query: str | None,
-    limit: int,
+    limit: int | None,
 ) -> tuple[list[dict[str, Any]], int]:
     conds: list[Any] = [
         or_(
@@ -1836,7 +1838,7 @@ def _select_graph_symbol_nodes(
             )
         )
 
-    rows = session.execute(
+    stmt = (
         select(
             CodeSymbol.symbol_id,
             CodeSymbol.doc_id,
@@ -1851,8 +1853,10 @@ def _select_graph_symbol_nodes(
         .outerjoin(DocsMeta, DocsMeta.doc_id == CodeSymbol.doc_id)
         .where(*conds)
         .order_by(CodeSymbol.graph_degree.desc(), CodeSymbol.qualified_name, CodeSymbol.symbol_id)
-        .limit(limit)
-    ).mappings().all()
+    )
+    if limit is not None:
+        stmt = stmt.limit(limit)
+    rows = session.execute(stmt).mappings().all()
     total = (
         int(
             session.execute(
@@ -1862,7 +1866,7 @@ def _select_graph_symbol_nodes(
                 .where(*conds)
             ).scalar_one()
         )
-        if len(rows) >= limit
+        if limit is not None and len(rows) >= limit
         else len(rows)
     )
     nodes = [
@@ -1889,9 +1893,15 @@ def _select_graph_symbol_nodes(
 def _apply_graph_quota(
     doc_nodes: list[dict[str, Any]],
     symbol_nodes: list[dict[str, Any]],
-    limit: int,
+    limit: int | None,
     scope: str,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+    if limit is None:
+        if scope in ("docs", "doc"):
+            return doc_nodes, [], False
+        if scope == "code":
+            return [], symbol_nodes, False
+        return doc_nodes, symbol_nodes, False
     if scope in ("docs", "doc"):
         return doc_nodes[:limit], [], len(doc_nodes) > limit
     if scope == "code":
@@ -2097,7 +2107,7 @@ def build_graph_view(
     symbol_kinds: list[str] | None = None,
     repo_id: str | None = None,
     lang: str | None = None,
-    limit: int = 1000,
+    limit: int | None = 1000,
 ) -> dict[str, Any]:
     """Build filtered GraphView payload exclusively from graph_edges and docs_meta."""
     require_graph_projection_ready(session)
@@ -2105,6 +2115,7 @@ def build_graph_view(
     symbol_nodes: list[dict[str, Any]] = []
     doc_total = 0
     sym_total = 0
+    fetch_limit = None if limit is None else limit + 1
 
     if scope in ("all", "docs", "doc"):
         doc_nodes, doc_total = _select_graph_doc_nodes(
@@ -2113,7 +2124,7 @@ def build_graph_view(
             scenario=scenario,
             tags=tags or [],
             query=query,
-            limit=limit + 1,
+            limit=fetch_limit,
         )
     if scope in ("all", "code"):
         symbol_nodes, sym_total = _select_graph_symbol_nodes(
@@ -2122,7 +2133,7 @@ def build_graph_view(
             lang=lang,
             kinds=symbol_kinds or [],
             query=query,
-            limit=limit + 1,
+            limit=fetch_limit,
         )
 
     doc_nodes, symbol_nodes, truncated = _apply_graph_quota(doc_nodes, symbol_nodes, limit, scope)
@@ -2145,11 +2156,12 @@ def build_graph_view(
 
     warning = edge_reviews_warning(session)
     ast_ready = bool(session.execute(select(CodeSymbol.symbol_id).limit(1)).first())
+    reported_limit = 0 if limit is None else limit
     return {
         "index_ready": True,
         "ast_ready": ast_ready,
         "scope": scope,
-        "limit": limit,
+        "limit": reported_limit,
         "truncated": truncated,
         "nodes": nodes,
         "edge_types": edge_type_list,
@@ -2169,7 +2181,7 @@ def build_graph_view(
             "loaded_nodes": len(nodes),
             "edges": len(edges),
             "truncated": truncated,
-            "limit": limit,
+            "limit": reported_limit,
         },
         "facets": _graph_view_facets(session),
         "warnings": [warning] if warning else [],

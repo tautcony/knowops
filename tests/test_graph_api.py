@@ -1922,3 +1922,28 @@ def test_code_files_project_imports_extends_calls_doc_edges(tmp_path: Path) -> N
         assert (src_doc, "calls", dst_doc, "ast") in edges
 
 
+def test_graph_api_limit_zero_returns_all_nodes(tmp_path: Path) -> None:
+    ws = tmp_path / "ws_all_nodes"
+    init_workspace(ws)
+    src = tmp_path / "docs_src"
+    src.mkdir()
+    for i in range(25):
+        (src / f"doc_{i:02d}.md").write_text(f"# Doc {i}\n\nBody {i}\n", encoding="utf-8")
+
+    add_source(ws, source_id="docs", source_type="local_dir", path=str(src), category="product_doc", scenario="requirement_spec", glob="*.md")
+    run_pipeline(ws, source_id="docs")
+
+    client = _client(ws, tmp_path)
+    capped = client.get("/api/graph", params={"scope": "docs", "limit": 20}).json()
+    assert capped["limit"] == 20
+    assert capped["truncated"] is True
+    assert len(capped["nodes"]) == 20
+
+    unlimited = client.get("/api/graph", params={"scope": "docs", "limit": 0}).json()
+    assert unlimited["limit"] == 0
+    assert unlimited["truncated"] is False
+    assert len(unlimited["nodes"]) == 25
+    assert unlimited["stats"]["total_nodes"] == 25
+
+
+
