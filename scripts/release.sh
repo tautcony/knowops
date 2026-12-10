@@ -3,7 +3,7 @@
 # release.sh - 一键发版
 #
 #   bump 版本号 -> 本地校验(ruff/pytest/前端 build/当前架构离线打包与测试) -> 提交并打 tag -> 推送
-#   -> 等待 GitHub Actions -> 校验/补建 GitHub Release
+#   -> 等待本次 tag 推送触发的 GitHub Actions -> 校验/补建 GitHub Release
 #   失败时可摘掉远端/本地 tag 与 release，修复后 --retag 重新发布同一版本。
 #
 # 用法:
@@ -11,10 +11,12 @@
 #   scripts/release.sh minor                  # 0.0.4 -> 0.1.0
 #   scripts/release.sh 1.0.0                  # 指定版本
 #   scripts/release.sh --retag                # 不 bump、不提交，用当前版本号重打 tag
+#   scripts/release.sh --resume-release       # 复用已有 tag 与成功流水线，继续 Release
 #   scripts/release.sh --drop-tag             # 只摘掉当前版本的 tag / release
 #
 # 选项:
 #   --retag             跳过 bump/提交，直接给 HEAD 打上工作区版本号并推送（仍会跑本地校验）
+#   --resume-release    用当前版本的已有 tag 与成功流水线继续发布，不重新构建或推送
 #   --drop-tag          只清理当前版本的远端 tag、本地 tag 与 GitHub Release，然后退出
 #   --skip-checks       跳过 ruff/pytest/前端 build/离线包验证（仅 --retag 时可用，急用）
 #   --skip-bundle       跳过本地当前架构离线单文件包构建与 test_offline_bundle.py
@@ -42,10 +44,12 @@ NO_RELEASE=0
 AUTO_DROP_TAG=0
 DRY_RUN=0
 RETAG=0
+RESUME_RELEASE=0
 DROP_TAG_ONLY=0
 SKIP_CHECKS=0
 SKIP_BUNDLE=0
 BUNDLE_STAGE=""
+RELEASE_STAGE=""
 BUMP=""
 
 cleanup_bundle_stage() {
@@ -53,7 +57,12 @@ cleanup_bundle_stage() {
     rm -rf "$BUNDLE_STAGE"
   fi
 }
-trap cleanup_bundle_stage EXIT
+cleanup_release_stage() {
+  if [[ -n "${RELEASE_STAGE:-}" && -d "$RELEASE_STAGE" ]]; then
+    rm -rf "$RELEASE_STAGE"
+  fi
+}
+trap 'cleanup_bundle_stage; cleanup_release_stage' EXIT
 
 if [[ -t 1 ]]; then
   C_RED=$'\033[31m'; C_GREEN=$'\033[32m'; C_YELLOW=$'\033[33m'
@@ -86,6 +95,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help) usage; exit 0 ;;
     --retag) RETAG=1 ;;
+    --resume-release) RESUME_RELEASE=1 ;;
     --drop-tag) DROP_TAG_ONLY=1 ;;
     --skip-checks) SKIP_CHECKS=1 ;;
     --skip-bundle) SKIP_BUNDLE=1 ;;
@@ -106,6 +116,10 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ $TIMEOUT_MIN =~ ^[0-9]+$ ]] || die "--timeout 必须是整数分钟"
+if [[ $RESUME_RELEASE -eq 1 ]]; then
+  [[ $RETAG -eq 0 && $DROP_TAG_ONLY -eq 0 && -z "$BUMP" && $NO_WAIT -eq 0 && $NO_RELEASE -eq 0 && $AUTO_DROP_TAG -eq 0 ]] \
+    || die "--resume-release 不能与版本参数、--retag、--drop-tag、--no-wait、--no-release 或 --auto-drop-tag 同时使用"
+fi
 
 # ---------------------------------------------------------------- version helpers
 
@@ -185,7 +199,7 @@ preflight() {
   local light="${1:-0}"
   command -v git >/dev/null || die "缺少 git"
   command -v gh  >/dev/null || die "缺少 GitHub CLI (gh)"
-  command -v uv  >/dev/null || die "缺少 uv"
+  [[ "$light" == "1" ]] || command -v uv >/dev/null || die "缺少 uv"
   gh auth status >/dev/null 2>&1 || die "gh 未登录，先执行 gh auth login"
 
   git rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "$REPO_ROOT 不是 git 仓库"
@@ -299,28 +313,28 @@ run_checks() {
 
 # ---------------------------------------------------------------- pipeline
 
+latest_tag_run() {
+  gh run list --workflow="$WORKFLOW" --branch "$1" --event push --limit 1 \
+    --json databaseId,headSha,headBranch,event \
+    --jq '.[] | [.databaseId, .headSha, .headBranch, .event] | @tsv'
+}
+
 pick_run_id() {
-  local sha="$1" tag="$2" id=""
-  # tag 推送产生的 run，headBranch 就是 tag 名；分支推送的 run 也算同 headSha，
-  # 所以优先按 tag 匹配，避免误等分支构建（那条不会产出 Release）。
-  id="$(gh run list --workflow="$WORKFLOW" --limit 30 \
-        --json databaseId,headBranch \
-        --jq "[.[] | select(.headBranch == \"$tag\")] | sort_by(.databaseId) | last | .databaseId // empty" \
-        2>/dev/null || true)"
-  if [[ -z "$id" ]]; then
-    id="$(gh run list --workflow="$WORKFLOW" --commit "$sha" --limit 30 \
-          --json databaseId,headSha \
-          --jq "[.[] | select(.headSha == \"$sha\")] | sort_by(.databaseId) | last | .databaseId // empty" \
-          2>/dev/null || true)"
+  local sha="$1" tag="$2" baseline="$3" payload id run_sha branch event
+  payload="$(latest_tag_run "$tag")" || return 1
+  [[ -n "$payload" ]] || return 0
+  IFS=$'\t' read -r id run_sha branch event <<<"$payload"
+  [[ "$id" =~ ^[0-9]+$ ]] || { warn "流水线 run ID 无效: $id"; return 1; }
+  if [[ "$id" -gt "$baseline" && "$run_sha" == "$sha" && "$branch" == "$tag" && "$event" == "push" ]]; then
+    printf '%s' "$id"
   fi
-  printf '%s' "$id"
 }
 
 wait_for_run_id() {
-  local sha="$1" tag="$2" deadline id=""
+  local sha="$1" tag="$2" baseline="$3" deadline id=""
   deadline=$(( $(date +%s) + 180 ))
   while [[ $(date +%s) -lt "$deadline" ]]; do
-    id="$(pick_run_id "$sha" "$tag")"
+    id="$(pick_run_id "$sha" "$tag" "$baseline")" || return 1
     if [[ -n "$id" ]]; then
       printf '%s' "$id"
       return 0
@@ -382,12 +396,32 @@ poll_run() {
 }
 
 ensure_release() {
-  local tag="$1" meta url draft
+  local tag="$1" run_id="$2" version="${1#v}" meta url draft target path
   meta="$(gh release view "$tag" --json url,isDraft --jq '[.url, (.isDraft | tostring)] | @tsv' 2>/dev/null || true)"
 
   if [[ -z "$meta" ]]; then
-    warn "流水线没有生成 Release，脚本补建（不含构建产物）"
-    gh release create "$tag" --verify-tag --generate-notes >/dev/null
+    info "流水线没有生成 Release，从 run $run_id 下载构建产物"
+    RELEASE_STAGE="$(mktemp -d)"
+    gh run download "$run_id" --name dist-packages --dir "$RELEASE_STAGE/dist"
+    local assets=(
+      "$RELEASE_STAGE/dist/kb_cli-${version}-py3-none-any.whl"
+      "$RELEASE_STAGE/dist/kb_cli-${version}.tar.gz"
+    )
+    for target in linux-x64 linux-arm64 macos-arm64 windows-x64; do
+      gh run download "$run_id" --name "bundle-$target" --dir "$RELEASE_STAGE/$target"
+      path="$RELEASE_STAGE/$target/kb-cli-${version}-${target}"
+      if [[ "$target" == windows-x64 ]]; then
+        assets+=("$path.zip")
+      else
+        assets+=("$path.tar.gz")
+      fi
+    done
+    for path in "${assets[@]}"; do
+      [[ -f "$path" ]] || die "流水线产物缺失: $path"
+    done
+    gh release create "$tag" --verify-tag --generate-notes "${assets[@]}" >/dev/null
+    cleanup_release_stage
+    RELEASE_STAGE=""
     meta="$(gh release view "$tag" --json url,isDraft --jq '[.url, (.isDraft | tostring)] | @tsv' 2>/dev/null)"
   fi
 
@@ -436,6 +470,31 @@ handle_failure() {
 }
 
 # ---------------------------------------------------------------- main
+
+if [[ $RESUME_RELEASE -eq 1 ]]; then
+  preflight 1
+  CURRENT="$(current_version)"
+  is_semver "$CURRENT" || die "当前版本号格式不合法: $CURRENT"
+  TAG="v$CURRENT"
+  tag_exists_local "$TAG" || die "本地没有 tag $TAG"
+  REMOTE_TAG="$(git ls-remote --tags --refs origin "refs/tags/$TAG")" || die "无法读取远端 tag $TAG"
+  [[ -n "$REMOTE_TAG" ]] || die "远端没有 tag $TAG"
+  [[ "${REMOTE_TAG%%$'\t'*}" == "$(git rev-parse "refs/tags/$TAG")" ]] || die "本地和远端 tag $TAG 不一致"
+  SHA="$(git rev-parse "refs/tags/$TAG^{commit}")"
+  RUN_ID="$(pick_run_id "$SHA" "$TAG" 0)" || die "无法读取 tag $TAG 的流水线"
+  [[ -n "$RUN_ID" ]] || die "没有找到 tag $TAG 对应提交的推送流水线"
+  info "恢复发布 ${TAG}，流水线 run $RUN_ID"
+  if [[ $DRY_RUN -eq 1 ]]; then
+    info "[dry-run] 到此为止，未修改 Release"
+    exit 0
+  fi
+  if ! poll_run "$RUN_ID"; then
+    die "流水线尚未成功，保留 tag ${TAG}；请检查 gh run view $RUN_ID"
+  fi
+  confirm "继续发布 $TAG 的 GitHub Release？" || die "已取消"
+  ensure_release "$TAG" "$RUN_ID"
+  exit 0
+fi
 
 if [[ $DROP_TAG_ONLY -eq 1 ]]; then
   preflight 1
@@ -550,6 +609,16 @@ info "推送 $BRANCH 与 $TAG"
 if ! git push --quiet origin "$BRANCH" >/dev/null; then
   die "推送分支失败。本地已有提交与 tag ${TAG}；解决冲突后执行: git push origin $BRANCH && git push origin refs/tags/$TAG"
 fi
+BASELINE_RUN_ID=0
+if [[ $NO_WAIT -eq 0 ]]; then
+  if ! BASELINE_RUN="$(latest_tag_run "$TAG")"; then
+    die "无法读取 tag $TAG 的历史流水线，未推送 tag；请检查 gh，删除本地 tag 后重新运行脚本"
+  fi
+  if [[ -n "$BASELINE_RUN" ]]; then
+    BASELINE_RUN_ID="${BASELINE_RUN%%$'\t'*}"
+    [[ "$BASELINE_RUN_ID" =~ ^[0-9]+$ ]] || die "历史流水线 run ID 无效: $BASELINE_RUN_ID"
+  fi
+fi
 if ! git push --quiet origin "refs/tags/$TAG" >/dev/null; then
   die "推送 tag 失败。分支已推送；修复后执行: git push origin refs/tags/$TAG"
 fi
@@ -561,8 +630,8 @@ if [[ $NO_WAIT -eq 1 ]]; then
 fi
 
 SHA="$(git rev-parse HEAD)"
-if ! RUN_ID="$(wait_for_run_id "$SHA" "$TAG")"; then
-  warn "3 分钟内没找到 tag $TAG 对应的流水线，跳过等待"
+if ! RUN_ID="$(wait_for_run_id "$SHA" "$TAG" "$BASELINE_RUN_ID")"; then
+  warn "未找到本次 tag $TAG 推送对应的流水线，或读取流水线失败，跳过等待"
   printf '手动查看: gh run list --workflow=%s --limit 5\n' "$WORKFLOW"
   exit 1
 fi
@@ -581,7 +650,7 @@ ok "流水线全部通过"
 print_jobs "$RUN_ID"
 
 if [[ $NO_RELEASE -eq 0 ]]; then
-  ensure_release "$TAG"
+  ensure_release "$TAG" "$RUN_ID"
 fi
 
 RELEASE_URL="$(gh release view "$TAG" --json url --jq .url 2>/dev/null || true)"
