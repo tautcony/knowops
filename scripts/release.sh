@@ -2,7 +2,7 @@
 #
 # release.sh - 一键发版
 #
-#   bump 版本号 -> 本地校验(ruff/pytest/前端 build) -> 提交并打 tag -> 推送
+#   bump 版本号 -> 本地校验(ruff/pytest/前端 build/当前架构离线打包与测试) -> 提交并打 tag -> 推送
 #   -> 等待 GitHub Actions -> 校验/补建 GitHub Release
 #   失败时可摘掉远端/本地 tag 与 release，修复后 --retag 重新发布同一版本。
 #
@@ -16,7 +16,8 @@
 # 选项:
 #   --retag             跳过 bump/提交，直接给 HEAD 打上工作区版本号并推送（仍会跑本地校验）
 #   --drop-tag          只清理当前版本的远端 tag、本地 tag 与 GitHub Release，然后退出
-#   --skip-checks       跳过 ruff/pytest/前端 build（仅 --retag 时可用，急用）
+#   --skip-checks       跳过 ruff/pytest/前端 build/离线包验证（仅 --retag 时可用，急用）
+#   --skip-bundle       跳过本地当前架构离线单文件包构建与 test_offline_bundle.py
 #   -y, --yes           跳过交互确认（流水线失败时默认保留 tag，需 --auto-drop-tag 才自动摘）
 #   --auto-drop-tag     流水线失败时自动摘 tag（不再询问）
 #   --no-web            跳过前端 build（默认仅当 web/node_modules 存在时才跑）
@@ -43,7 +44,16 @@ DRY_RUN=0
 RETAG=0
 DROP_TAG_ONLY=0
 SKIP_CHECKS=0
+SKIP_BUNDLE=0
+BUNDLE_STAGE=""
 BUMP=""
+
+cleanup_bundle_stage() {
+  if [[ -n "${BUNDLE_STAGE:-}" && -d "$BUNDLE_STAGE" ]]; then
+    rm -rf "$BUNDLE_STAGE"
+  fi
+}
+trap cleanup_bundle_stage EXIT
 
 if [[ -t 1 ]]; then
   C_RED=$'\033[31m'; C_GREEN=$'\033[32m'; C_YELLOW=$'\033[33m'
@@ -78,6 +88,7 @@ while [[ $# -gt 0 ]]; do
     --retag) RETAG=1 ;;
     --drop-tag) DROP_TAG_ONLY=1 ;;
     --skip-checks) SKIP_CHECKS=1 ;;
+    --skip-bundle) SKIP_BUNDLE=1 ;;
     -y|--yes) ASSUME_YES=1 ;;
     --auto-drop-tag) AUTO_DROP_TAG=1 ;;
     --no-web) SKIP_WEB=1 ;;
@@ -192,6 +203,10 @@ preflight() {
     return 0
   fi
 
+  if [[ $SKIP_CHECKS -eq 0 && $SKIP_BUNDLE -eq 0 ]]; then
+    command -v npm >/dev/null || die "缺少 npm（本地构建 wheel 与离线单文件包需要 Node.js/npm）"
+  fi
+
   if [[ "$BRANCH" != "master" && "$BRANCH" != "main" ]]; then
     warn "当前分支是 ${BRANCH}（CI 只在 master/main 上跑分支构建）"
   fi
@@ -226,7 +241,35 @@ preflight() {
   ok "仓库 ${REMOTE_SLUG}，分支 ${BRANCH}，HEAD ${local_sha:0:7}"
 }
 
+run_bundle_check() {
+  local version="$1"
+  local wheel_path archive_path
+  BUNDLE_STAGE="$(mktemp -d)"
+
+  info "构建当前架构 wheel（${version}）"
+  uv build --wheel --out-dir "$BUNDLE_STAGE/dist"
+  wheel_path="$BUNDLE_STAGE/dist/kb_cli-${version}-py3-none-any.whl"
+  [[ -f "$wheel_path" ]] || die "未找到构建的 wheel: $wheel_path"
+
+  info "构建当前架构离线单文件包"
+  uv run --locked --no-sync python scripts/build_bundle.py \
+    --wheel "$wheel_path" \
+    --out-dir "$BUNDLE_STAGE/bundles"
+
+  archive_path="$(find "$BUNDLE_STAGE/bundles" -maxdepth 1 -type f | head -n1)"
+  [[ -n "$archive_path" && -f "$archive_path" ]] || die "未找到构建的离线单文件包"
+
+  info "验证离线单文件包（test_offline_bundle.py）"
+  KB_CLI_TEST_BUNDLE="$archive_path" uv run --locked --extra dev --extra mcp \
+    pytest -q tests/test_offline_bundle.py
+
+  cleanup_bundle_stage
+  BUNDLE_STAGE=""
+  ok "当前架构离线单文件包打包与测试通过"
+}
+
 run_checks() {
+  local version="$1"
   info "ruff check"
   uv run ruff check kb_cli/ tests/ scripts/
 
@@ -245,6 +288,12 @@ run_checks() {
     ok "前端校验通过"
   else
     warn "跳过前端 build：$WEB_DIR/node_modules 不存在（CI 会跑）"
+  fi
+
+  if [[ $SKIP_BUNDLE -eq 1 ]]; then
+    warn "已跳过当前架构离线打包与测试（--skip-bundle）"
+  else
+    run_bundle_check "$version"
   fi
 }
 
@@ -440,8 +489,13 @@ CHECKS_DESC="ruff + pytest + kb-cli --help"
 if [[ $SKIP_CHECKS -eq 1 ]]; then
   [[ $RETAG -eq 1 ]] || die "--skip-checks 只能与 --retag 一起使用"
   CHECKS_DESC="跳过（--skip-checks）"
-elif [[ $SKIP_WEB -eq 0 && -d "$WEB_DIR/node_modules" ]]; then
-  CHECKS_DESC="$CHECKS_DESC + npm build"
+else
+  if [[ $SKIP_WEB -eq 0 && -d "$WEB_DIR/node_modules" ]]; then
+    CHECKS_DESC="$CHECKS_DESC + npm build"
+  fi
+  if [[ $SKIP_BUNDLE -eq 0 ]]; then
+    CHECKS_DESC="$CHECKS_DESC + bundle + test_offline_bundle"
+  fi
 fi
 
 printf '\n%s发布计划%s\n' "$C_CYAN" "$C_OFF"
@@ -476,7 +530,7 @@ fi
 if [[ $SKIP_CHECKS -eq 1 ]]; then
   warn "已跳过本地校验（--skip-checks）"
 else
-  run_checks
+  run_checks "$NEW"
 fi
 
 confirm "开始提交并推送 $TAG ？" || { [[ $RETAG -eq 0 ]] && warn "版本号已改动，如需撤销: git checkout -- pyproject.toml kb_cli/__init__.py uv.lock"; exit 1; }

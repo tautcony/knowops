@@ -7,6 +7,7 @@ import socket
 import subprocess
 import sys
 import time
+from http.client import HTTPException
 from pathlib import Path
 from urllib.error import URLError
 from urllib.request import urlopen
@@ -84,6 +85,7 @@ def test_single_executable_offline_bundle(tmp_path: Path) -> None:
     assert active and Path(active).samefile(launcher)
     extracted = executable
     executable = launcher
+    run("init")
     run("install", "--agent", "codex")
     connection = tomlkit.parse((workspace / ".codex" / "config.toml").read_text(encoding="utf-8"))
     connection = connection["mcp_servers"]["kb-cli"]
@@ -115,6 +117,7 @@ def test_single_executable_offline_bundle(tmp_path: Path) -> None:
                 result = await client.call_tool("kb_search", {"query": "限流"})
                 print(f"mcp tool call: {time.monotonic() - started:.1f}s")
                 assert not result.isError, result
+                assert result.structuredContent is not None
                 assert result.structuredContent["data"]["hits"]
 
     anyio.run(check_mcp)
@@ -127,13 +130,14 @@ def test_single_executable_offline_bundle(tmp_path: Path) -> None:
         cwd=workspace, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     ) as server:
         try:
-            for _ in range(100):
+            deadline = time.monotonic() + (60 if windows else 30)
+            while time.monotonic() < deadline:
                 assert server.poll() is None, f"Web server exited with code {server.returncode}"
                 try:
-                    with urlopen(f"http://127.0.0.1:{port}/", timeout=1) as response:
+                    with urlopen(f"http://127.0.0.1:{port}/", timeout=5) as response:
                         assert b"/assets/index-" in response.read()
                     break
-                except URLError:
+                except (URLError, TimeoutError, HTTPException):
                     time.sleep(0.1)
             else:
                 pytest.fail("Web server failed to start")
