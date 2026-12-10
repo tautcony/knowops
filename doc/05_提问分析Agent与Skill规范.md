@@ -10,7 +10,7 @@
 |---|---|---|
 | **`gov-sync`** | 确认同步范围（单仓/全量/指定 Tag），识别变更与未完成重试项并汇总清单 | `kb-cli source list/status --json`、`kb-cli source add ... --json`、`kb-cli sync [--repo\|--source\|--all] [--ref] [--full] --json` |
 | **`gov-ingest`** | 根据知识类型的路由按格式分发解析、执行前置脱敏并按配置抽取 CodeGraph；未支持格式记入 `unsupported` | `kb-cli ingest --changed --json` |
-| **`gov-normalize`** | 依据 `rules/templates/` 以确定性规则规整标准 `doc.md`，遵循人工锁 | `kb-cli normalize --changed --json` |
+| **`gov-normalize`** | 以确定性规则做 Markdown 结构归一（唯一 H1、标题不跳级、围栏标注语言），不改人工修订区；不套用模板 | `kb-cli normalize --changed --json` |
 | **`gov-meta`** | 提取行号、哈希、Git 坐标与 CodeGraph 实体，保留 `curated` | `kb-cli meta --changed --json` |
 | **`gov-validate`** | 执行质量门禁（Schema、taxonomy 组合、断链、脱敏漏检），对报错项给出修复建议 | `kb-cli validate --strict --json` |
 | **`gov-index`** | 校验通过后在 SQLite 单事务内刷新索引与 CodeGraph 并导出 `catalog.json` | `kb-cli index --json` |
@@ -33,7 +33,7 @@
 用户提问（例："批量跑批失败报 ORA-01555，涉及哪些 PKG、Java 调用链、批量接口、配置和历史生产问题？"）
   │
   ├─ Step 1: kb-browse     ──▶ kb-cli browse --category code,product_doc,log,test,other --tags <t1,t2> --json
-  │                            充分利用分类分层、tag_type 与标签先锁定候选大类与 doc_id
+  │                            充分利用分类分层与标签先锁定候选大类与 doc_id
   ├─ Step 2a: kb-search    ──▶ kb-cli search "ORA-01555" --category product_doc,log,test,other --top-k 10 --json
   │                            先按分类/标签/实体/关联缩圈，再对候选 doc.md 直接 rg 命中精确行号与章节
   ├─ Step 2b: kb-ast       ──▶ kb-cli ast "PKG_BATCH_SETTLE" --mode callers --depth 2 --json
@@ -74,7 +74,7 @@
    - 标准格式：`[<doc_id>@rev<N>#<章节>](kb/docs/<category>/<scenario>/<doc_id>/doc.md#L<start>-L<end>)`
    - 若来源于 Git 仓或 CodeGraph，补充标注 `repo + file_path + symbol/行号 + commit_sha`。
 4. **待审核状态与人工修订透明处理**：
-   - 默认检索 `status=published`（排除 `deprecated`），是否包含 `update_state=needs_review`（待审核）遵循 `kb-cli.yaml` 的 `search.include_needs_review` 配置（默认 `true`）；
+   - 检索默认 `status=published`（排除 `deprecated`）；`update_state=needs_review` 的文档默认参与检索（已无全局排除开关），结果自带该字段；
    - 若引用的文档处于 `update_state=needs_review`，必须在引用处显式标注 **`[待审核]`**；
    - 当 `doc.meta.json` 包含 `curated.notes` 时，将其作为高优先级补充依据；`expand` 返回的 `shared_entity_candidates` 仅作为进一步核验线索，不得直接当作因果结论。
 5. **冲突、放宽召回与缺口分类披露**：

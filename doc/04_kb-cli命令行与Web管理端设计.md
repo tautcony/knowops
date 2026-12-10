@@ -64,17 +64,15 @@ kb-cli [--root <workspace_path>] [--json] [--verbose] [--version]   # 未传 --r
 │                   [--note "..."] [--owner <name>] [--lock | --unlock]
 │
 ├── browse [--category <c1,c2>] [--scenario <s1,s2>]          # 目录路由（查 index.sqlite 元数据/标签）
-│          [--tag-type <tt>] [--tags <t1,t2>] [--tag-mode all|any]
+│          [--tags <t1,t2>] [--tag-mode all|any]
 │          [--exclude-tags <t1,t2>] [--preset req|dev|test|ops]
 │          [--include-symbols] [--owner <o>] [--status published]
-│          [--include-needs-review | --exclude-needs-review]  # 默认读取 kb-cli.yaml 配置（默认 true）
 ├── search <query> [--category <c1,c2>] [--scenario <s1,s2>]  # 先按分类/标签/实体/关联缩圈，再对候选 doc.md 定向 rg(ripgrep)
-│          [--tag-type <tt>] [--tags <t1,t2>] [--tag-mode all|any]
+│          [--tags <t1,t2>] [--tag-mode all|any]
 │          [--exclude-tags <t1,t2>] [--preset req|dev|test|ops] [--include-symbols]
 │          [--entity <e>] [--related-to <doc_id>]             # 默认只使用未驳回关系缩小邻域
 │          [--related-type <type>] [--related-origin <source>] [--relation-direction in|out|both]
 │          [--status published] [--top-k 10]
-│          [--include-needs-review | --exclude-needs-review]
 │          [--regex]                                          # 将 <query> 作为正则表达式传给 rg
 ├── tags
 │   ├── list                                                  # 标签命名空间、受控值、别名与视角预设
@@ -84,16 +82,14 @@ kb-cli [--root <workspace_path>] [--json] [--verbose] [--version]   # 未传 --r
 ├── ast <symbol_or_query>                                     # 代码类结构化检索（AST 符号定义、调用链、表读写、配置引用）
 │             [--mode symbol|callers|callees|refs|tables|config]
 │             [--repo <id>] [--lang java|sql|shell|plsql|js_ts|python] [--depth 2]
-│             [--include-needs-review | --exclude-needs-review]
 ├── fetch <doc_id> [--file doc.md|extraction.md|raw]          # 精确按章节或行号拉取最新原文片段（持共享读锁）
 │         [--section <anchor> | --lines A-B] [--revision <N>] # 传入 --revision 时校验版本一致，防止并发更新读错行
-│         [--with-meta] [--include-needs-review | --exclude-needs-review]
+│         [--with-meta]
 ├── expand <doc_id> [--depth 1] [--direction both|out|in]     # 沿未驳回显式 relations 扩展
 │          [--include-entity-candidates]
 │          [--include-rejected]                               # 显式查看已驳回关系
-│          [--include-needs-review | --exclude-needs-review]
 ├── graph <node_id> [--direction both|out|in] [--type <types>] [--origin <sources>]
-│          [--review-state draft|confirmed|rejected] [--effective-state active|rejected|needs_review|any]
+│          [--effective-state active|rejected|needs_review|any]
 │          [--actor <id>] [--since <iso8601>] [--until <iso8601>] [--include-unresolved]
 │          [--depth 0..6] [--budget 500]                   # 查询有向边与证据；--depth > 0 时改为有界路径遍历
 │
@@ -124,10 +120,7 @@ pipeline:
   chunk_size: 50                      # 每个分块的文件数；待处理文件超过它或存在在线 Worker 时走分块并行
   chunk_timeout_sec: 1800             # 分块等待的「无进展」超时，超时返回 SYNC_CHUNK_TIMEOUT
 search:
-  include_needs_review: true          # 默认可检索待审核知识；设为 false 则检索默认排除 needs_review
   default_tag_mode: all               # --tags 多标签默认组合方式：all|any
-graph:
-  allow_draft_unlock: true             # 是否允许把关系标记为已审阅，不影响草稿关系的查询与遍历
 extraction:
   max_concurrent_jobs: 1              # 工作区提炼并发上限
   profiles:
@@ -226,12 +219,12 @@ YAML 只保存引用名与相对路径，**不落明文密钥**。运行时通�
 
 | 命令 | `data` 核心字段 | 错误语义（`errors[].code`） |
 |---|---|---|
-| **`browse`** | `{ "total": int, "include_needs_review": bool, "tag_mode": "all\|any", "applied_tags": [str], "excluded_tags": [str], "docs": [{ "doc_id", "title", "source_path", "category", "scenario", "summary", "tag_type", "tags", "status", "update_state", "revision", "owner", "updated_at" }] }`，可选 `preset`、`symbols` | `INDEX_NOT_READY`、`INDEX_REBUILDING` |
-| **`search`** | `{ "query": str, "mode": "scoped_rg\|regex", "candidate_docs": int, "include_needs_review": bool, "tag_mode": "all\|any", "applied_tags": [str], "excluded_tags": [str], "hits": [{ "doc_id", "title", "source_path", "category", "scenario", "tags", "revision", "content_hash", "status", "update_state", "match_type": "rg\|regex\|git_source\|raw_source", "file", "heading", "anchor", "start_line", "end_line", "matched_lines": [int], "snippet", "score", "relationship_paths"?: [{ "node_ids", "edges" }] }] }`，可选 `preset`、`symbols`；传入关系筛选时每个 hit 可带 `relationship_paths`。CLI 的 `degraded_sources` 在 JSON 外层信封，Web 搜索响应在顶层返回 | `INDEX_NOT_READY`、`INVALID_REGEX`、`INVALID_TAG_MODE`、`UNKNOWN_TAG_PRESET`、`RG_NOT_FOUND`、`RG_EXECUTION_ERROR` |
+| **`browse`** | `{ "total": int, "tag_mode": "all\|any", "applied_tags": [str], "excluded_tags": [str], "docs": [{ "doc_id", "title", "source_path", "category", "scenario", "summary", "tags", "status", "update_state", "revision", "owner", "updated_at" }] }`，可选 `preset`、`symbols` | `INDEX_NOT_READY`、`INDEX_REBUILDING` |
+| **`search`** | `{ "query": str, "mode": "scoped_rg\|regex", "candidate_docs": int, "tag_mode": "all\|any", "applied_tags": [str], "excluded_tags": [str], "hits": [{ "doc_id", "title", "source_path", "category", "scenario", "tags", "revision", "content_hash", "status", "update_state", "match_type": "rg\|regex\|git_source\|raw_source", "file", "heading", "anchor", "start_line", "end_line", "matched_lines": [int], "snippet", "score", "relationship_paths"?: [{ "node_ids", "edges" }] }] }`，可选 `preset`、`symbols`；传入关系筛选时每个 hit 可带 `relationship_paths`。CLI 的 `degraded_sources` 在 JSON 外层信封，Web 搜索响应在顶层返回 | `INDEX_NOT_READY`、`INVALID_REGEX`、`INVALID_TAG_MODE`、`UNKNOWN_TAG_PRESET`、`RG_NOT_FOUND`、`RG_EXECUTION_ERROR` |
 | **`ast`** | `{ "query": str, "mode": str, "symbols": [{ "symbol_id", "doc_id", "repo_id", "commit_sha", "file_path", "lang", "kind", "qualified_name", "signature", "start_line", "end_line" }], "edges": [{ "source_symbol_id", "edge_type", "target_symbol_id", "target_name", "resolution_status": "resolved\|unresolved", "commit_sha", "file_path", "line_no", "col_no" }] }` | `INDEX_NOT_READY`、`AST_NOT_READY`、`INVALID_MODE` |
 | **`fetch`** | `{ "doc_id", "file", "origin", "raw_path", "git", "path", "revision", "content_hash", "status", "update_state", "section", "start_line", "end_line", "content", "meta"?: {...} }` | `DOC_NOT_FOUND`、`REVISION_MISMATCH`（附最新 `current_revision`）、`SECTION_NOT_FOUND` |
 | **`expand`** | `{ "doc_id", "explicit_relations": [{ "direction", "relation_type", "relation_status", "relation_origin", "target_doc_id", "title", "category", "status", "update_state", "note", "edge_id", "review_state", "effective_state", "reason?" }], "shared_entity_candidates": [{ "entity", "target_doc_id", "title", "category" }] }`；默认排除已驳回关系，`--include-rejected` 可显式包含 | `DOC_NOT_FOUND`、`INDEX_NOT_READY` |
-| **`graph`** | 边模式（`--depth 0`）：`{ "edges": [{ "edge_id", "source_node_id", "predicate", "target_node_id", "resolution_state", "review_state", "effective_state", "origins", "updated_at", "note", "actor", "reason", "evidence": [...] }], "truncated": bool }`（最多 5000 条边）；路径模式（`--depth` ≥ 1）：`{ "paths": [{ "node_ids": [str], "edges": [...] }], "truncated": bool }`（最多 `--budget` 条路径）；两种模式都可选 `unresolved_references`（`--include-unresolved`） | `INDEX_NOT_READY`、`INDEX_REBUILDING`、`GRAPH_PROJECTION_PENDING`、`INVALID_RELATION_DIRECTION`、`INVALID_EFFECTIVE_STATE`、`INVALID_REVIEW_STATE`、`INVALID_TIMESTAMP` |
+| **`graph`** | 边模式（`--depth 0`）：`{ "edges": [{ "edge_id", "source_node_id", "predicate", "target_node_id", "resolution_state", "review_state", "effective_state", "origins", "updated_at", "note", "actor", "reason", "evidence": [...] }], "truncated": bool }`（最多 5000 条边）；路径模式（`--depth` ≥ 1）：`{ "paths": [{ "node_ids": [str], "edges": [...] }], "truncated": bool }`（最多 `--budget` 条路径）；两种模式都可选 `unresolved_references`（`--include-unresolved`） | `INDEX_NOT_READY`、`INDEX_REBUILDING`、`GRAPH_PROJECTION_PENDING`、`INVALID_RELATION_DIRECTION`、`INVALID_EFFECTIVE_STATE`、`INVALID_TIMESTAMP` |
 
 `graph` 的筛选参数只接受下列取值，CLI、`GET /api/knowledge/edges`、`GET /api/knowledge/paths` 与 MCP 的 `kb_graph` 共用同一套校验：
 
@@ -239,23 +232,22 @@ YAML 只保存引用名与相对路径，**不落明文密钥**。运行时通�
 |---|---|---|
 | `--direction` / `direction` | `out`、`in`、`both`（默认 `both`；路径接口默认 `out`） | `INVALID_RELATION_DIRECTION`（与 `search --relation-direction` 同码） |
 | `--effective-state` / `effective_state` | `active`、`rejected`、`needs_review`、`any`（默认 `active`） | `INVALID_EFFECTIVE_STATE` |
-| `--review-state` / `review_state` | `draft`、`confirmed`、`rejected` | `INVALID_REVIEW_STATE` |
 | `--since`、`--until` / `since`、`until` | ISO 8601 时间，如 `2026-01-31`、`2026-01-31T00:00:00Z`、`2026-01-31T08:00:00+08:00`；不带时区的值按 UTC 读取 | `INVALID_TIMESTAMP` |
 
 非法取值返回 exit 1 / HTTP 400，不会以"0 条结果"结束。时间过滤比较的是边的 `updated_at`；`--since` / `--until` 在路径模式下不参与过滤，但非法值同样报错。CodeGraph 证据本身不带时间：仅由 CodeGraph 支持且没有带时间审阅决定的边，其 `updated_at` 为 `null`，因此不会匹配时间范围；其他带时间的证据或审阅决定可为同一条边提供 `updated_at`。
 
-旧版索引迁移后若图投影尚未构建，CLI `graph`、MCP `kb_graph` 和 `GET /api/knowledge/edges` / `paths` 返回 `GRAPH_PROJECTION_PENDING`（Web HTTP 503），提示运行 `kb-cli index`。文档详情和 `GET /api/graph` 在此窗口内从已保存的 `doc_relations` 及审阅决定回退显示关系；`kb-cli expand` 继续读取已保存关系。关系写操作在独占锁内先完成投影再应用修改。已由新版索引生成并标记为 `ready` 的空关系图是有效结果，不会报待构建。
+旧版索引迁移后若图投影尚未构建（旧库仍有 `doc_relations` 且没有 `graph_edges`），CLI `graph`、MCP `kb_graph`、`GET /api/knowledge/edges` / `paths` 与 `kb-cli expand` 均返回 `GRAPH_PROJECTION_PENDING`（Web HTTP 503），提示运行 `kb-cli index`；此窗口内文档详情返回 `relations_status: "projection_pending"`，只展示 AST 推导的关联。关系写操作在独占锁内先完成投影再应用修改。已由新版索引生成并标记为 `ready` 的空关系图是有效结果，不会报待构建。
 
 **有界查询与截断**
 
 - `--budget`（1–5000，默认 500）是**返回的路径数上限**。路径按由短到长列出；返回数达到 budget 时 `truncated=true`——此时无法判断是否还有更多路径，调用方加大 budget 确认。`--depth` 是调用方声明的深度上界，单独触达深度不算截断。
 - 边模式最多返回 **5000** 条边（与路径 budget 的最大值一致），超出时 `truncated=true`，调用方用 `node_id`、`--direction`、`--type`、`--origin` 缩小范围。目前没有分页参数。
 - 查询代价随起点邻域（起点、深度、关系类型、方向）增长，不随全图规模增长：路径查询按层只加载可达的边，证据只为返回的路径和边加载。边数再多也不会报错。
-- 三个入口（CLI、`GET /api/knowledge/paths` / `GET /api/knowledge/edges`、MCP `kb_graph`）返回同样的 `paths` / `edges` 与 `truncated`；Web 响应另有 `degraded_sources`、`warnings`（edges 还有 `node_version`、`allow_draft_unlock`、每条边的 `source_revision`）。
+- 三个入口（CLI、`GET /api/knowledge/paths` / `GET /api/knowledge/edges`、MCP `kb_graph`）返回同样的 `paths` / `edges` 与 `truncated`；Web 响应另有 `degraded_sources`、`warnings`（edges 还有 `node_version`、每条边的 `source_revision`）。
 
 `search` 的 `match_type` 有四种：对 `doc.md` 的普通 `rg` 关键词命中、`--regex` 模式的 `regex`，以及回退到原始来源文件检索时的 `git_source`（Git 仓库文件）/ `raw_source`（本地原始件），后者同时给出 `file` 与 `anchor: "#source"`。`browse --include-symbols` 与 `search --include-symbols` 返回的 `symbols[]` 元素为 `{ "symbol_id", "doc_id", "repo_id", "file_path", "lang", "kind", "name", "qualified_name", "start_line", "end_line", "tags": [str] }`（上限 500 条）。`tags list` / `tags facets` 的返回结构、标签命名空间与视角预设契约见[标签体系](./03_数据治理与更新机制设计.md#5-命名空间标签体系)。
 
-> **可见性口径统一**：`browse`、`search`、`fetch`、`expand`、`ast` 统一遵循 `kb-cli.yaml` 中的 `search.include_needs_review` 配置（默认 `true`，设为 `false` 时所有只读接口一致过滤待审核文档，除非显式传入 `--include-needs-review`）。知识边新建时审核状态为 `draft`，解析有效的草稿边仍参与默认查询、路径遍历和关系限定搜索。`graph.allow_draft_unlock`（默认 `true`）只控制是否允许把边标记为已审阅；关闭后关系仍可见可用。
+> **可见性口径统一**：`browse`、`search`、`fetch`、`expand`、`ast` 不再提供“排除待审核”的全局开关，`update_state=needs_review` 的文档默认参与检索并在结果中返回该字段，由调用方决定是否采用；旧配置键 `search.include_needs_review` 与 `search.default_status` 已废弃，工作区里残留会在启动时给出诊断提示。机器推导的关系边初始 `review_state` 为 `draft`，仍参与默认查询、路径遍历和关系限定搜索；人工审阅/驳回决定保存在 `kb/edge-reviews.json`。
 
 `browse` 和 `search` 默认查找草稿、已审核和已发布文档。需要限定状态时显式指定 `--status`，例如 `--status published`。旧配置中的 `search.default_status` 不参与筛选。文档的审核状态和本次更新是否待复核分别通过 `status` 和 `update_state` 返回。
 
@@ -266,7 +258,7 @@ YAML 只保存引用名与相对路径，**不落明文密钥**。运行时通�
 | `0` | 成功 | 正常完成 |
 | `1` | 参数错误或运行时异常 | 缺配置、Git 认证失败、文件不存在 |
 | `2` | 质量门禁未通过（`kb-cli validate`） | 接入 Git CI 阻塞不合规 PR 合入；亦用于拒绝无令牌绑定非回环地址（`AUTH_TOKEN_REQUIRED`） |
-| `3` | 存在人工锁冲突（`pending_merge`） | 提醒人工执行 `kb-cli merge` 或在 `kb-cli web` 处理 Diff |
+| `3` | 存在待合并候选（`pending_merge`，正文已偏离机器基线） | 提醒人工执行 `kb-cli merge` 或在 `kb-cli web` 处理 Diff |
 
 ### 3.3 错误码清单
 
@@ -276,9 +268,9 @@ YAML 只保存引用名与相对路径，**不落明文密钥**。运行时通�
 |---|---|
 | 工作区、配置与鉴权 | `WORKSPACE_NOT_INITIALIZED`、`INVALID_CONFIG`、`CONFIG_NOT_FOUND`、`CONFIG_VALIDATION_FAILED`、`CONFIG_REVISION_CONFLICT`、`AUTH_TOKEN_REQUIRED`、`UNAUTHORIZED`、`NOT_FOUND`、`INVALID_ARGUMENTS`、`MISSING_ARGUMENT`、`RUNTIME_ERROR`、`MCP_NOT_INSTALLED`、`QUERY_EXECUTION_ERROR` |
 | 数据源与同步 | `INVALID_REGISTRY`、`INVALID_SOURCE_TYPE`、`INVALID_GIT_REPO`、`GIT_NOT_FOUND`、`GIT_COMMAND_FAILED`、`LOCAL_DIR_NOT_FOUND`、`PLAINTEXT_SECRET_FORBIDDEN`、`SOURCE_NOT_FOUND`、`SOURCE_ALREADY_EXISTS`、`SOURCE_KEY_CONFLICT`、`SYNC_CHUNK_FAILED`、`SYNC_CHUNK_TIMEOUT`、`SYNC_CHUNK_WORKERS_GONE`、`SYNC_JOB_NOT_FOUND` |
-| 解析、入库与人工锁 | `UNSUPPORTED_FORMAT`、`INVALID_TAXONOMY_TYPE`、`INVALID_PARSED_UNITS`、`PARSER_NOT_FOUND`、`FILE_NOT_FOUND`、`INGEST_FAILED`、`HUMAN_LOCK_CONFLICT`、`NO_PROPOSED_CHANGES`、`INVALID_STATUS`、`INVALID_TAG` |
+| 解析、入库与候选稿 | `UNSUPPORTED_FORMAT`、`INVALID_TAXONOMY_TYPE`、`INVALID_PARSED_UNITS`、`PARSER_NOT_FOUND`、`FILE_NOT_FOUND`、`INGEST_FAILED`、`HUMAN_LOCK_CONFLICT`（历史错误码，现用于正文偏离基线时的候选稿冲突）、`NO_PROPOSED_CHANGES`、`INVALID_STATUS`、`INVALID_TAG` |
 | 校验、脱敏与上传 | `VALIDATION_FAILED`、`UNREDACTED_SECRET`、`REDACTION_LEAK`、`PATH_TRAVERSAL`、`INVALID_FILENAME`、`FILE_TOO_LARGE`、`ASSET_NOT_FOUND` |
-| 索引、检索与 AST | `INDEX_NOT_READY`、`INDEX_REBUILDING`、`INDEX_REFRESH_PENDING`、`INVALID_REGEX`、`RG_NOT_FOUND`、`RG_EXECUTION_ERROR`、`INVALID_LINES`、`INVALID_FILE`、`SECTION_NOT_FOUND`、`DOC_NOT_FOUND`、`TARGET_DOC_NOT_FOUND`、`REVISION_MISMATCH`、`REVISION_CONFLICT`、`REVISION_REQUIRED`、`EDGE_REVIEWS_CORRUPT`、`INVALID_MODE`、`AST_NOT_READY`、`INVALID_SCOPE`、`INVALID_RELATION`、`INVALID_RELATION_TYPE`、`INVALID_RELATION_DIRECTION`、`INVALID_EFFECTIVE_STATE`、`INVALID_REVIEW_STATE`、`INVALID_TIMESTAMP`、`INVALID_TAG_MODE`、`UNKNOWN_TAG_PRESET` |
+| 索引、检索与 AST | `INDEX_NOT_READY`、`INDEX_REBUILDING`、`INDEX_REFRESH_PENDING`、`INVALID_REGEX`、`RG_NOT_FOUND`、`RG_EXECUTION_ERROR`、`INVALID_LINES`、`INVALID_FILE`、`SECTION_NOT_FOUND`、`DOC_NOT_FOUND`、`TARGET_DOC_NOT_FOUND`、`REVISION_MISMATCH`、`REVISION_CONFLICT`、`REVISION_REQUIRED`、`EDGE_REVIEWS_CORRUPT`、`INVALID_MODE`、`AST_NOT_READY`、`INVALID_SCOPE`、`INVALID_RELATION`、`INVALID_RELATION_TYPE`、`INVALID_RELATION_DIRECTION`、`INVALID_EFFECTIVE_STATE`、`INVALID_TIMESTAMP`、`INVALID_TAG_MODE`、`UNKNOWN_TAG_PRESET` |
 | 提炼配置、Skill 与定价 | `PROFILE_NOT_FOUND`、`SKILL_NOT_FOUND`、`INVALID_SKILL_ID`、`SKILL_READONLY`、`SKILL_IN_USE`、`INVALID_MODEL_PRICING`、`MODELS_DEV_FETCH_FAILED`、`MODELS_DEV_SYNC_FAILED` |
 | 任务队列与 Worker | `JOB_NOT_FOUND`、`JOB_ALREADY_ACTIVE`、`JOB_ALREADY_TERMINAL`、`JOB_NOT_PENDING_MERGE`、`JOB_NOT_RETRYABLE`、`JOB_PUBLISH_CONFLICT`、`JOB_DOC_MISMATCH`、`INVALID_JOB_STATE`、`IDEMPOTENCY_CONFLICT`、`CLAIM_PREPARE_ERROR`、`LEASE_EXPIRED`、`LEASE_LOST`、`WORKER_ERROR`、`INVALID_SERVER_URL`、`SNAPSHOT_NOT_FOUND`、`SNAPSHOT_TOO_LARGE` |
 | 候选校验与发布 | `CANDIDATE_NOT_FOUND`、`EXTRACTMENT_VALIDATION_FAILED`、`UPSTREAM_PROPOSED_PENDING`、`REFERENCE_VERSION_CONFLICT`、`REF_DOC_NOT_FOUND`、`VERSION_CONFLICT` |
@@ -323,7 +315,7 @@ npm --prefix web run dev -- --open
 - **UI 组件库**：`Naive UI`（`NConfigProvider`、`NLayout`、`NLayoutSider`、`NMenu`、`NTree`、`NDataTable`、`NForm`、`NTabs`、`NSplit`、`NDrawer`、`NModal`、`NTag`、`NMessage`）。
 - **代码/文本与 Diff 编辑器**：`Monaco Editor`（通过 `monaco-editor` 按需加载，Worker 装配在 `web/src/monaco.ts`）：
   - **Markdown / YAML 源码编辑**：使用 `MonacoEditor`（`markdown` / `yaml` 语法高亮、行号、搜索替换）。
-  - **冲突合并与变更预览**：使用 `MonacoDiffEditor`（左右双栏只读/可编辑 Diff，用于 `.proposed` 人工锁合并、Agent `job_id` 候选合并，以及配置中心保存前的 YAML 变更预览）。
+  - **冲突合并与变更预览**：使用 `MonacoDiffEditor`（左右双栏只读/可编辑 Diff，用于 `.proposed` 候选稿合并、Agent `job_id` 候选合并，以及配置中心保存前的 YAML 变更预览）。
 - **Markdown 渲染与图表**：`markdown-it` + `highlight.js`（代码高亮）+ `DOMPurify`（HTML XSS 清洗）+ `mermaid`（`securityLevel: 'strict'`）。
 
 ### 4.2 页面导航、路由与核心交互设计
@@ -334,7 +326,7 @@ npm --prefix web run dev -- --open
 |---|---|---|---|
 | `/sources` | **数据源与同步面板** | `NTabs`（来源列表 / 来源配置）+ `NDataTable` + `NDrawer`（上传结果/变更清单） | 展示 `kb/sources/registry.yaml` 数据源、`commit_sha`、上次同步时间与 `degraded_sources`；点击“拉取并增量治理”调用 `POST /api/sources/{id}/sync/jobs`（异步受理）并跳转 `/jobs?tab=sync&source_id=...`；支持按数据源上传文件（`POST /api/sources/{id}/upload`）并在抽屉展示已入库/待合并/不支持数量；来源配置直接编辑 `registry.yaml`，或跳转 `/config?tab=taxonomy` 绑定类型。 |
 | `/catalog` | **知识目录与检索工作台** | `NSplit`（左 `NTree` 动态分类树 + 右 `NDataTable`）+ 顶部筛选栏 | 按 `taxonomy.yaml` 渲染动态分类树；顶部支持预设视角（`preset`）、标签组合模式（`tag_mode`）、`category`/`scenario`、`owner`、`status`、`llm_processing_state`、`tags`/`exclude_tags`、`source_id` 组合筛选与 `rg` 即时搜索（`/api/search` 命中行号高亮）；支持多选文档后弹窗选择“按类型默认绑定”或“显式指定 Profile”批量提交 `POST /api/extraction/jobs`，逐篇返回 `queued`/`already_active`/`already_current`/冲突提示。 |
-| `/docs/:docId` | **双栏预览与在线维护** | `NSplit`（左预览/Monaco + 右 `NTabs` 元数据/标签/知识提炼/关联） | **左栏**：默认展示 `DOMPurify` 清洗后的 `doc.md` + Mermaid + `./assets/` 图片，可切换“提炼全文”（`extraction.md`）与原始来源；点击“编辑源码”切换为 `MonacoEditor`，保存携带 `expected_revision`（`409` 时弹窗提供刷新对照或另存草稿）。<br>**右栏 Tab 1（元数据与版本）**：`NForm` 编辑标题、分类、`owner`、`status`、`lock_human_edits`、`curated.notes`；“上传新版本”通过 `NUpload` 调 `POST /api/docs/{doc_id}/upload`。<br>**右栏 Tab 2（标签）**：展示规则标签、AST 符号标签、LLM 标签、生效标签与符号级标签，可维护 `curated.extra_tags` / `curated.excluded_tags`。<br>**右栏 Tab 3（知识提炼）**：展示 `llm_processing_state`、`last_applied` 与最近任务进展，支持选择 Profile 发起/重跑或一键跳转 Diff 合并。<br>**右栏 Tab 4（跨类关联 & CodeGraph）**：展示默认不含已驳回关系的 Outgoing/Incoming 关联，可通过“显示已驳回”开关查看决定及原因；支持维护显式关联；代码类文档内嵌 `GET /api/docs/{doc_id}/ast` 调用链/表读写/配置引用列表；可一键跳转全局图谱并聚焦当前文档。 |
+| `/docs/:docId` | **双栏预览与在线维护** | `NSplit`（左预览/Monaco + 右 `NTabs` 元数据/标签/知识提炼/关联） | **左栏**：默认展示 `DOMPurify` 清洗后的 `doc.md` + Mermaid + `./assets/` 图片，可切换“提炼全文”（`extraction.md`）与原始来源；点击“编辑源码”切换为 `MonacoEditor`，保存携带 `expected_revision`（`409` 时弹窗提供刷新对照或另存草稿）。<br>**右栏 Tab 1（元数据与版本）**：`NForm` 编辑标题、分类、`owner`、`status`、`curated.notes`（`lock_human_edits` 为遗留字段，Web 不再提供开关）；“上传新版本”通过 `NUpload` 调 `POST /api/docs/{doc_id}/upload`。<br>**右栏 Tab 2（标签）**：展示规则标签、AST 符号标签、LLM 标签、生效标签与符号级标签，可维护 `curated.extra_tags` / `curated.excluded_tags`。<br>**右栏 Tab 3（知识提炼）**：展示 `llm_processing_state`、`last_applied` 与最近任务进展，支持选择 Profile 发起/重跑或一键跳转 Diff 合并。<br>**右栏 Tab 4（跨类关联 & CodeGraph）**：展示默认不含已驳回关系的 Outgoing/Incoming 关联，可通过“显示已驳回”开关查看决定及原因；支持维护显式关联；代码类文档内嵌 `GET /api/docs/{doc_id}/ast` 调用链/表读写/配置引用列表；可一键跳转全局图谱并聚焦当前文档。 |
 | `/graph` | **关联与图谱** | Canvas 力导向图 + 图例/关系类型过滤 + 右侧详情面板 | 默认不绘制已驳回关系，右侧关联证据面板也隐藏已驳回边并保留待审证据。右侧详情展示当前节点的关系、证据定位和已知审阅状态/操作者/时间/原因；不提供历史发布对照。支持“全部 / 文档关联 / 代码图谱”三种范围、标题/符号/路径搜索、分类/场景/标签/符号类型/仓库/语言过滤、节点数上限与关系类型开关。 |
 | `/quality` | **质量与更新待办看板** | `NTabs`（待合并 / 待复核 / 校验报错 / 已废弃）+ `NModal`（`MonacoDiffEditor`） | 集中展示 `GET /api/reports/validation` 与待处理条目；支持单篇重跑治理（`POST /api/governance/run`）。点击 `pending_merge` 弹出全屏 `NModal` 嵌入 `MonacoDiffEditor`：左栏为当前线上 `doc.md`（若同时存在上游 `.proposed` 与 Agent `job_id` 候选，优先引导先合并上游 `.proposed`），右栏为候选稿，支持“采纳候选 / 保留人工 / 手工编辑合并结果”提交 `POST /api/docs/{doc_id}/merge`（校验 `expected_revision`）。 |
 | `/jobs` | **同步与提炼任务队列** | `NTabs`（同步 / 知识提炼 / Worker 集群）+ `NDataTable` + `NDrawer`（任务详情与阶段事件流） | 同步页轮询 `GET /api/sources/sync/jobs`，提炼页按 `doc_id` 与 `status` 筛选并轮询 `GET /api/extraction/jobs`，Worker 页展示心跳、分组与并发；点击任务打开 `NDrawer` 通过 `after_event` 游标增量拉取阶段事件与失败堆栈，支持“重试”（`retry`）、“取消”（`cancel`）与跳转 `/docs/:docId`。 |
@@ -353,11 +345,11 @@ npm --prefix web run dev -- --open
 | `POST /api/sources/{id}/upload` | 向数据源上传一批文件并触发治理 | `kb_cli.core.update` + 同步 |
 | `GET /api/catalog` | 获取筛选后的目录清单及工作区分类树，支持 `preset`、`llm_processing_state`、分页 | 索引与类型配置 |
 | `GET /api/search` | 分类/标签/实体缩圈 + 定向 `rg` 正文检索 | `kb_cli.core.search` |
-| `GET /api/knowledge/edges` | 按端点、方向、类型、证据来源、审核/生效状态、操作者或时间过滤关系；返回证据定位。参数：`node_id`、`direction`（`out`、`in`、`both`）、`predicate`、`origin`、`actor_id`、`since` / `until`（ISO 8601）、`review_state`（`draft`、`confirmed`、`rejected`）、`effective_state`（`active`、`rejected`、`needs_review`、`any`）、`include_unresolved`；非法取值返回 `400`；待建投影返回 `503 GRAPH_PROJECTION_PENDING` 并提示运行 `kb-cli index`。每条边带 `source_revision`（源文档当前的 `governance.revision`；源节点不是文档时为 `null`），供只加载了目标节点的客户端提交 `POST /api/knowledge/edges` | `knowledge_graph.query_edges` |
+| `GET /api/knowledge/edges` | 按端点、方向、类型、证据来源、生效状态、操作者或时间过滤关系；返回证据定位。参数：`node_id`、`direction`（`out`、`in`、`both`）、`predicate`、`origin`、`actor_id`、`since` / `until`（ISO 8601）、`effective_state`（`active`、`rejected`、`needs_review`、`any`）、`include_unresolved`；非法取值返回 `400`；待建投影返回 `503 GRAPH_PROJECTION_PENDING` 并提示运行 `kb-cli index`。每条边带 `source_revision`（源文档当前的 `governance.revision`；源节点不是文档时为 `null`），供只加载了目标节点的客户端提交 `POST /api/knowledge/edges` | `knowledge_graph.query_edges` |
 | `GET /api/knowledge/paths` | 从 `start_node_id` 出发做有界路径遍历，返回路径、证据与截断状态。参数：`predicate`、`origin`、`direction`（`out`、`in`、`both`）、`max_depth`、`budget`；非法 `direction` 返回 `400`；待建投影返回 `503 GRAPH_PROJECTION_PENDING` 并提示运行 `kb-cli index` | `knowledge_graph.query_paths` |
-| `POST /api/knowledge/edges` | 按 `expected_revision` 新增草稿关系，或把任意来源的边标记为已审阅、驳回或撤回人工贡献；当前决定写入 `kb/edge-reviews.json`，包含操作者、时间和可选原因，不保留审计事件历史。**源节点是文档的边**（含文档到实体）必须带 `expected_revision`：在独占锁内与**源文档**的 `governance.revision` 比对，缺少返回 `422 REVISION_REQUIRED`，不一致返回 `409 REVISION_MISMATCH`（带 `current_revision`）且不写入任何内容。**源节点不是文档的边**（如符号到符号的 `calls`）没有文档版本可比，不传、不校验。成功返回 `{ ok, edge_id, revision }`，`revision` 为写入后源文档的版本（元数据未变时是当前值，非文档源为 `null`）。`add` / `confirm` / `reject` 在评审决定文件不可读时返回 `409 EDGE_REVIEWS_CORRUPT`，同样不写入任何内容；索引库不存在时返回 `400 INDEX_NOT_READY` | 关系查询投影与当前决定文件 |
+| `POST /api/knowledge/edges` | 人工维护关系，`action` 取 `add`（新增）、`edit`（改备注）、`delete`（排除）。`add` / `edit` 把 `{type, target_doc_id, note}` 写入**源文档** `doc.meta.json` 的 `relations[]` 并递增 `governance.revision`；`delete` 不删除正文关系，而是把 `kb/edge-reviews.json` 中该边的决定记为 `rejected`（含操作者、时间与可选原因，不保留审计事件历史）。**源节点是文档的边**（含文档到实体）必须带 `expected_revision`：在独占锁内与源文档 `governance.revision` 比对，缺少返回 `422 REVISION_REQUIRED`，不一致返回 `409 REVISION_MISMATCH`（带 `current_revision`）且不写入任何内容。**源节点不是文档的边**（如符号到符号的 `calls`）没有文档版本可比，不传、不校验。成功返回 `{ ok, edge_id, revision }`。决定文件不可读时返回 `409 EDGE_REVIEWS_CORRUPT`，同样不写入任何内容；索引库不存在时返回 `400 INDEX_NOT_READY` | 关系查询投影与当前决定文件 |
 
-该写接口在独占工作区锁内按顺序写入，不是跨文件事务：需要改变关系时先原子写源文档 `doc.meta.json` 并递增 `governance.revision`，然后为 `confirm` / `reject` 保存当前审阅决定，或在 `add` 时清除旧决定，最后调用 `run_index` 刷新派生 SQLite 投影。操作失败时，已完成的文件写入不会自动回滚。若响应报错，先读取文档当前 revision 和关系审阅状态，再运行 `kb-cli index` 重建投影；只有确认决定文件未保存时，才按最新 revision 重试审阅操作，避免重复提交旧 revision。
+该写接口在独占工作区锁内按顺序写入，不是跨文件事务：`add` / `edit` 先原子写源文档 `doc.meta.json` 并递增 `governance.revision`，`add` 还会清除该边旧的驳回决定；`delete` 只写决定文件；最后调用 `run_index` 刷新派生投影。操作失败时，已完成的文件写入不会自动回滚。若响应报错，先读取文档当前 `revision`，再运行 `kb-cli index` 重建投影；只有确认决定文件未保存时，才按最新 `revision` 重试，避免重复提交旧版本。
 | `GET /api/tags/facets` | 按命名空间统计文档/符号标签分面 | `kb_cli.core.tags` |
 | `GET /api/docs/{doc_id}` | 获取 `doc.md`、`extraction.md`、元数据、上游候选稿、双向关联、`llm_processing_state` 与最近提炼任务摘要；`include_rejected=true` 时包含已驳回关联及 `reason` | 文档存储与任务查询 |
 | `PUT /api/docs/{doc_id}` | 保存正文/元数据编辑（校验 `expected_revision` 防覆盖）并自动事务刷新索引 | 文档存储 + 索引 |
@@ -370,7 +362,7 @@ npm --prefix web run dev -- --open
 | `DELETE /api/docs/{doc_id}/relations` | 删除显式关联边；必须传 `target_doc_id` 与 `expected_revision`，可选 `relation_type` | 文档元数据 + 索引 |
 | `GET /api/docs/{doc_id}/ast` | 获取单篇代码文档的符号、出边与入边 | `kb_cli.core.search.code_ast` |
 | `GET /api/ast` | 查询代码符号定义、调用链与表/配置引用图 | `kb_cli.core.search.code_ast` |
-| `GET /api/graph` | 聚合文档关联与代码符号关系，返回节点/边元组字典压缩载荷、统计与筛选项（`scope`、`q`、`category`、`scenario`、`tags`、`relation_types`、`edge_types`、`symbol_kinds`、`repo_id`、`lang`、`limit`，其中 `limit` 默认 1,000、正值上限 10,000、`0` 表示不限制）；默认省略已驳回关系。图谱和文档详情的关联均包含 `origin` 与 `readonly`，供界面显示来源和决定可用操作；投影待构建时从 `doc_relations` 与审阅决定回退显示关联。详见[关联图渲染实现](./关联图渲染实现.md)。 | `doc_relations` + `code_symbols`/`code_edges` |
+| `GET /api/graph` | 聚合文档关联与代码符号关系，返回节点/边元组字典压缩载荷、统计与筛选项（`scope`、`q`、`category`、`scenario`、`tags`、`relation_types`、`edge_types`、`symbol_kinds`、`repo_id`、`lang`、`limit`，其中 `limit` 默认 1,000、正值上限 10,000、`0` 表示不限制）；默认省略已驳回关系。图谱和文档详情的关联均包含 `origin` 与 `readonly`，供界面显示来源和决定可用操作；投影待构建时文档详情只返回 AST 关联并标记 `projection_pending`。详见[关联图渲染实现](./关联图渲染实现.md)。 | `graph_nodes` / `graph_edges` / `graph_evidence` + `code_symbols` / `code_edges` |
 | `GET /api/reports/validation` | 获取最新质量校验与更新待办清单 | `kb_cli.core.pipeline.validate` |
 | `POST /api/governance/run` | 对单篇文档、数据源或目录重跑指定治理阶段（`all\|validate\|index`） | `kb_cli.core.pipeline` |
 | `GET /api/config/{config_id}` | 从磁盘读取实际配置及 `config_revision`，返回表单所需的关联选项；`config_id` ∈ `workspace\|sources\|taxonomy` | 工作区配置加载器 |
@@ -465,7 +457,7 @@ npm --prefix web run dev -- --open
 | `kb/sources/registry.yaml` | 数据源（`/sources?tab=registry`） | 新建、编辑、删除 Git、本地目录与上传数据源。编辑仓库地址、分支、凭据引用、稀疏目录、本地路径和路径映射。通过类型选择器绑定分类，支持输入示例路径预览匹配结果。 |
 | `rules/taxonomy.yaml` | 分类与解析 | 在分类树中管理类别、类型和显示名称。按文件格式编辑解析器路由，选择模板和 `extraction_profile`，配置 CodeGraph、脱敏及来源类型。可编辑文件名版本归一规则和冲突策略。 |
 | `kb-cli.yaml` | 提炼配置 | 使用 `Monaco Editor` 编辑启动提示词，增删与排序工作区 Skill，选择 Agent（acp / pi / icode）、模型、超时、重试与并发参数。可查看引用该配置的所有知识类型。 |
-| `kb-cli.yaml` | 检索与 Web | 表单编辑 Web 默认端口、`search.include_needs_review`、`graph.allow_draft_unlock`、`pipeline.chunk_size`；关闭草稿解锁只禁用“审阅”操作，不改变关系可见性。 |
+| `kb-cli.yaml` | 检索与 Web | 表单编辑 Web 默认端口、`search.default_tag_mode`、`pipeline.chunk_size` 等运行设置；已废弃键不提供表单入口。 |
 | `skills/extraction/<skill_id>/SKILL.md` | 提炼 Skills | 新建、编辑、删除工作区提炼 Skill；与内置 Skill 同名时覆盖内置版本。 |
 | `.kb-cli/model_pricing.json` | 模型定价 | 同步 models.dev 目录、导入或手工维护模型单价，用于任务成本估算；属本地运行状态，不入 Git。 |
 
