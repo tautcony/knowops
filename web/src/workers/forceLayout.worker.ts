@@ -6,6 +6,7 @@
  * painting stay responsive even on graphs with tens of thousands of edges.
  */
 import { ForceLayout } from '../utils/forceLayout'
+import { createLayout } from '../utils/multilevel'
 
 // The web build compiles against lib.dom, so DedicatedWorkerGlobalScope is not
 // available here. Declare the tiny surface this worker actually uses.
@@ -220,7 +221,7 @@ function queueBuild(message: BuildMessage): void {
 }
 
 function build(message: BuildMessage): void {
-  const sim = ForceLayout.fromCompact(message)
+  const sim = createLayout(message)
   layout = sim
   indexById = new Map()
   for (let i = 0; i < message.ids.length; i += 1) indexById.set(message.ids[i], i)

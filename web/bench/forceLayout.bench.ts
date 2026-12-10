@@ -82,6 +82,8 @@ interface Row {
 function measure(n: number, m: number): Row {
   const { nodes, edges } = makeGraph(n, m)
   const sim = new ForceLayout(nodes, edges, WIDTH, HEIGHT)
+  // BENCH_EXACT=1 disables adaptive repulsion for A/B comparison.
+  if (process.env.BENCH_EXACT === '1') sim.adaptiveRepulsion = null
 
   // Warm up so JIT and typed-array buffers are in steady state before timing.
   for (let i = 0; i < 6; i += 1) sim.tick()

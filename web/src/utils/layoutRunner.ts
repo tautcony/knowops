@@ -8,6 +8,7 @@
  * drawing and hit-testing code has a single code path.
  */
 import { ForceLayout, type CompactLayoutSpec, type SimNode } from './forceLayout'
+import { createLayout } from './multilevel'
 
 /**
  * Compact build request: node ids plus typed arrays for the numeric fields.
@@ -181,7 +182,7 @@ export class ForceLayoutRunner implements LayoutRunner {
   }
 
   private initLocalSim(spec: LayoutBuildSpec): ForceLayout {
-    const sim = ForceLayout.fromCompact(spec)
+    const sim = createLayout(spec)
     this.sim = sim
     this.syncNodeIndices(sim.nodes)
     return sim

@@ -33,6 +33,12 @@ export interface CompactLayoutSpec {
   /** Optional per-node dense cluster indices in [0, clusterCount). */
   clusterId?: Int32Array
   clusterCount?: number
+  /**
+   * Optional hard cap on ticks in this phase (overrides the size-based budget).
+   * Used when positions already come from a coarser level and only need a short
+   * refinement.
+   */
+  maxTicks?: number
 }
 
 export interface SimNode extends LayoutNodeInput {
@@ -86,7 +92,34 @@ const Q_BODY = 6
 // mega-hubs (up to r=56) do not inflate cellSize for tens of thousands of small nodes.
 const LARGE_RADIUS_THRESHOLD = 18
 
+/**
+ * Temporal-coherence tuning for Barnes-Hut repulsion. Late in a simulation most
+ * nodes barely move, so their repulsion force is nearly unchanged between ticks.
+ * Once `alpha` drops below `startAlpha`, a node reuses its cached force for up
+ * to `period - 1` ticks unless it moved more than `maxDrift` px since the force
+ * was computed. Recomputes are staggered by node index to avoid periodic spikes.
+ */
+export interface AdaptiveRepulsionOptions {
+  /** Graphs below this node count always use exact repulsion. */
+  minNodes: number
+  /** Exact repulsion while alpha is at or above this value. */
+  startAlpha: number
+  /** Below this alpha the reuse period grows from 2 to 3 ticks. */
+  deepAlpha: number
+  /** Force a recompute once a node drifted farther than this (px). */
+  maxDrift: number
+}
+
+export const DEFAULT_ADAPTIVE_REPULSION: AdaptiveRepulsionOptions = {
+  minNodes: 2000,
+  startAlpha: 0.5,
+  deepAlpha: 0.25,
+  maxDrift: 2,
+}
+
 export class ForceLayout {
+  /** Set to `null` to force exact repulsion on every tick (used for A/B benches). */
+  adaptiveRepulsion: AdaptiveRepulsionOptions | null = DEFAULT_ADAPTIVE_REPULSION
   width: number
   height: number
   alpha = 1
@@ -111,6 +144,7 @@ export class ForceLayout {
   private ticksInPhase = 0
   private lastAlpha = 1
   private initialAlpha = 1
+  private tickBudget: number | null = null
 
   private clusterId: Int32Array | null = null
   private clusterCount = 0
@@ -144,6 +178,16 @@ export class ForceLayout {
   private qChild = new Int32Array(0)
   private qCount = 0
   private readonly qStack = new Int32Array(256)
+
+  // Cached raw (unscaled by alpha) repulsion per node plus the position it was
+  // computed at and its age in ticks; see AdaptiveRepulsionOptions.
+  private repFx = new Float64Array(0)
+  private repFy = new Float64Array(0)
+  private repRefX = new Float64Array(0)
+  private repRefY = new Float64Array(0)
+  private repAge = new Int32Array(0)
+  private repCacheValid = false
+  private repCacheRepulsion = 0
 
   // Collision buckets as a hash grid: `gridHead` is the bucket table, `gridNext`
   // chains the nodes of a bucket, and the cell coordinates are kept so a hash
@@ -275,6 +319,7 @@ export class ForceLayout {
     sim.alpha = initAlpha
     sim.initialAlpha = initAlpha
     sim.lastAlpha = initAlpha
+    if (spec.maxTicks !== undefined && spec.maxTicks > 0) sim.tickBudget = spec.maxTicks
     return sim
   }
 
@@ -1145,10 +1190,31 @@ export class ForceLayout {
     const rxAlpha = rxBoost * alpha
     const ryAlpha = ryBoost * alpha
 
+    const period = this.adaptivePeriod(n, alpha, pinned, repulsion)
+    const adaptive = period > 1
+    const maxDriftSq = (this.adaptiveRepulsion?.maxDrift ?? 0) ** 2
+    const fresh = !this.repCacheValid
+    const cacheFx = this.repFx
+    const cacheFy = this.repFy
+    const refX = this.repRefX
+    const refY = this.repRefY
+    const age = this.repAge
+
     for (let i = 0; i < n; i += 1) {
       if (i === pinned) continue
       const ax = xs[i]
       const ay = ys[i]
+      if (adaptive && !fresh) {
+        const a = age[i] + 1
+        const ddx = ax - refX[i]
+        const ddy = ay - refY[i]
+        if (a < period && ddx * ddx + ddy * ddy <= maxDriftSq) {
+          age[i] = a
+          vxs[i] -= cacheFx[i] * rxAlpha
+          vys[i] -= cacheFy[i] * ryAlpha
+          continue
+        }
+      }
       let fx = 0
       let fy = 0
       let top = 0
@@ -1197,7 +1263,43 @@ export class ForceLayout {
       }
       vxs[i] -= fx * rxAlpha
       vys[i] -= fy * ryAlpha
+      if (adaptive) {
+        cacheFx[i] = fx
+        cacheFy[i] = fy
+        refX[i] = ax
+        refY[i] = ay
+        // First adaptive tick computes everyone; stagger ages so later
+        // recomputes spread across the period instead of spiking together.
+        age[i] = fresh ? i % period : 0
+      }
     }
+    if (adaptive) this.repCacheValid = true
+  }
+
+  /**
+   * Reuse period (in ticks) for cached repulsion: 1 means exact. Also owns the
+   * cache lifecycle (allocation and invalidation).
+   */
+  private adaptivePeriod(n: number, alpha: number, pinned: number, repulsion: number): number {
+    const opts = this.adaptiveRepulsion
+    if (!opts || n < opts.minNodes || pinned >= 0 || alpha >= opts.startAlpha) {
+      this.repCacheValid = false
+      return 1
+    }
+    if (this.repFx.length < n) {
+      this.repFx = new Float64Array(n)
+      this.repFy = new Float64Array(n)
+      this.repRefX = new Float64Array(n)
+      this.repRefY = new Float64Array(n)
+      this.repAge = new Int32Array(n)
+      this.repCacheValid = false
+    }
+    // The cached force embeds `repulsion` (size-dependent); a resize invalidates it.
+    if (this.repCacheRepulsion !== repulsion) {
+      this.repCacheRepulsion = repulsion
+      this.repCacheValid = false
+    }
+    return alpha < opts.deepAlpha ? 3 : 2
   }
 
   private applyCollisions(minGap: number, alpha: number): void {
@@ -1418,6 +1520,7 @@ export class ForceLayout {
     if (this.alpha > this.lastAlpha) {
       this.ticksInPhase = 0
       this.initialAlpha = Math.max(this.alpha, 0.2)
+      this.repCacheValid = false
     }
     const cx = this.width / 2
     const cy = this.height / 2
@@ -1540,7 +1643,8 @@ export class ForceLayout {
     const dispSettled = isGentle
       ? avgDisp <= 0.3 && movingRatio <= 0.03
       : avgDisp <= 0.4 && movingRatio <= 0.025
-    const maxBudget = n > 2500 ? Math.min(600, Math.round(380 + n * 0.008)) : n > 400 ? 340 : 210
+    const maxBudget =
+      this.tickBudget ?? (n > 2500 ? Math.min(600, Math.round(380 + n * 0.008)) : n > 400 ? 340 : 210)
     if ((lowAlpha && dispSettled) || this.ticksInPhase >= maxBudget || this.alpha < 0.008) {
       this.alpha = 0
       vxs.fill(0)
