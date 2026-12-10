@@ -25,8 +25,8 @@ def _create_sample_git_repo(repo_dir: Path) -> None:
     _git(repo_dir, "config", "user.email", "dev@example.com")
     _git(repo_dir, "config", "user.name", "Dev")
 
-    (repo_dir / "src" / "main" / "java" / "com" / "kb").mkdir(parents=True)
-    (repo_dir / "src" / "main" / "java" / "com" / "kb" / "AuthService.java").write_text(
+    (repo_dir / "src" / "main" / "java" / "com" ).mkdir(parents=True)
+    (repo_dir / "src" / "main" / "java" / "com" / "AuthService.java").write_text(
         """package com.kb;
 
 public class AuthService {
@@ -94,7 +94,7 @@ run_settle
 def test_ast_not_ready_before_git_sync(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     runner.invoke(app, ["init", "--dir", str(ws)])
-    docs_dir = ws / "kb" / "sources" / "files" / "docs"
+    docs_dir = ws / "sources" / "files" / "docs"
     docs_dir.mkdir(parents=True, exist_ok=True)
     (docs_dir / "intro.md").write_text("# 介绍\n\n## 1. 概述\n\n纯文档工作区。\n", encoding="utf-8")
     reg = {
@@ -103,12 +103,12 @@ def test_ast_not_ready_before_git_sync(tmp_path: Path) -> None:
             {
                 "source_id": "local-docs",
                 "source_type": "local_dir",
-                "path": "kb/sources/files/docs",
+                "path": "sources/files/docs",
                 "path_mappings": [{"glob": "**/*", "category": "product_doc", "scenario": "tech_design"}],
             }
         ],
     }
-    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
+    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
     assert runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all"]).exit_code == 0
 
     # browse works, ast returns AST_NOT_READY
@@ -128,7 +128,7 @@ def test_m0_end_to_end_vertical_slice(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     runner.invoke(app, ["init", "--dir", str(ws)])
 
-    local_docs = ws / "kb" / "sources" / "files" / "product_doc"
+    local_docs = ws / "sources" / "files" / "product_doc"
     local_docs.mkdir(parents=True, exist_ok=True)
     (local_docs / "auth_design.md").write_text(
         "# 统一鉴权技术方案\n\n## 1. 鉴权流程\n\n核心鉴权服务负责校验 Token，异常返回 KP_AUTH_001。\n",
@@ -155,14 +155,14 @@ def test_m0_end_to_end_vertical_slice(tmp_path: Path) -> None:
             {
                 "source_id": "local-product-docs",
                 "source_type": "local_dir",
-                "path": "kb/sources/files/product_doc",
+                "path": "sources/files/product_doc",
                 "path_mappings": [
                     {"glob": "**/*", "category": "product_doc", "scenario": "tech_design", "owner": "arch-owner"}
                 ],
             },
         ],
     }
-    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
+    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
 
     # 1. Run full pipeline
     p1 = runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all", "--json"])
@@ -172,7 +172,7 @@ def test_m0_end_to_end_vertical_slice(tmp_path: Path) -> None:
     assert p1_data["index"]["code_symbols"] > 0
 
     # Verify redaction on application.properties
-    cfg_docs = list((ws / "kb" / "docs" / "other" / "config_files").glob("*/doc.md"))
+    cfg_docs = list((ws / "docs" / "other" / "config_files").glob("*/doc.md"))
     assert len(cfg_docs) == 1
     cfg_text = cfg_docs[0].read_text(encoding="utf-8")
     assert "super_secret_pw_999" not in cfg_text
@@ -240,7 +240,7 @@ def test_m0_end_to_end_vertical_slice(tmp_path: Path) -> None:
     assert runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all"]).exit_code == 0
 
     # Edit kb/docs doc.md directly to create human body divergence, then update source -> exit code 3
-    md_doc_file = next((ws / "kb" / "docs").glob(f"*/*/{md_doc_id}/doc.md"))
+    md_doc_file = next((ws / "docs").glob(f"*/*/{md_doc_id}/doc.md"))
     md_doc_file.write_text(md_doc_file.read_text(encoding="utf-8") + "\n<!-- human edit -->\n", encoding="utf-8")
     (local_docs / "auth_design.md").write_text(
         "# 统一鉴权技术方案\n\n## 1. 鉴权流程\n\n再次更新，触发人工锁冲突，异常返回 KP_AUTH_001。\n",
@@ -255,7 +255,7 @@ def test_m0_end_to_end_vertical_slice(tmp_path: Path) -> None:
     assert runner.invoke(app, ["--root", str(ws), "index"]).exit_code == 0
 
     # Link java_doc_id -> md_doc_id and test expand
-    java_meta_path = ws / "kb" / "docs" / "code" / "java" / java_doc_id / "doc.meta.json"
+    java_meta_path = ws / "docs" / "code" / "java" / java_doc_id / "doc.meta.json"
     jmeta = json.loads(java_meta_path.read_text(encoding="utf-8"))
     jmeta["relations"] = [{"type": "implements", "target_doc_id": md_doc_id, "note": "Auth design"}]
     java_meta_path.write_text(json.dumps(jmeta, ensure_ascii=False, indent=2), encoding="utf-8")

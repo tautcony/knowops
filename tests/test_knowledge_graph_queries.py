@@ -289,7 +289,7 @@ def _workspace(tmp_path: Path) -> tuple[Path, TestClient]:
 
 
 def _doc_id(ws: Path, title: str) -> str:
-    metas = [json.loads(path.read_text(encoding="utf-8")) for path in (ws / "kb" / "docs").glob("*/*/*/doc.meta.json")]
+    metas = [json.loads(path.read_text(encoding="utf-8")) for path in (ws / "docs").glob("*/*/*/doc.meta.json")]
     return next(meta["doc_id"] for meta in metas if meta["title"] == title)
 
 

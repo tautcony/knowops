@@ -346,7 +346,9 @@ def migrate_inline_extractions(root: Path, *, dry_run: bool = False) -> dict[str
     """Strip legacy <!-- kb-cli:extraction:start/end --> inline blocks from pre-v1.1 doc.md files."""
     start_marker = "<!-- kb-cli:extraction:start -->"
     end_marker = "<!-- kb-cli:extraction:end -->"
-    docs_root = root / "kb" / "docs"
+    from kb_cli.core.paths import docs_dir
+
+    docs_root = docs_dir(root)
     if not docs_root.is_dir():
         return {"dry_run": dry_run, "scanned_docs": 0, "modified_docs": 0, "doc_ids": []}
 

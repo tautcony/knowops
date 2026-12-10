@@ -185,14 +185,14 @@ def test_remote_worker_reuses_workspace_for_separate_snapshots(tmp_path: Path, m
             }
         ],
     }
-    (ws / "kb" / "sources" / "registry.yaml").write_text(
+    (ws / "sources" / "registry.yaml").write_text(
         yaml.safe_dump(registry, allow_unicode=True), encoding="utf-8"
     )
     rep = run_pipeline(ws, source_id="docs-src")
     assert rep["ingest"]["processed"] == 2
 
     meta_paths: dict[str, Path] = {}
-    for path in (ws / "kb" / "docs").glob("*/*/*/doc.meta.json"):
+    for path in (ws / "docs").glob("*/*/*/doc.meta.json"):
         meta = json.loads(path.read_text(encoding="utf-8"))
         meta_paths[Path(meta["source"]["raw_path"]).name] = path
     primary_meta = meta_paths["alpha.md"]
@@ -351,7 +351,7 @@ def test_chunked_parallel_sync_with_workers_and_config_chunk_size(tmp_path: Path
             }
         ],
     }
-    (ws / "kb" / "sources" / "registry.yaml").write_text(
+    (ws / "sources" / "registry.yaml").write_text(
         yaml.safe_dump(registry, allow_unicode=True), encoding="utf-8"
     )
 
@@ -419,7 +419,7 @@ def test_chunk_dispatch_times_out_when_no_progress(tmp_path: Path, monkeypatch) 
             }
         ],
     }
-    (ws / "kb" / "sources" / "registry.yaml").write_text(
+    (ws / "sources" / "registry.yaml").write_text(
         yaml.safe_dump(registry, allow_unicode=True), encoding="utf-8"
     )
 
@@ -461,7 +461,7 @@ def test_web_sync_job_dispatches_to_workers_without_lock_deadlock(tmp_path: Path
             }
         ],
     }
-    (ws / "kb" / "sources" / "registry.yaml").write_text(
+    (ws / "sources" / "registry.yaml").write_text(
         yaml.safe_dump(registry, allow_unicode=True), encoding="utf-8"
     )
 

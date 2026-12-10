@@ -61,7 +61,7 @@ extraction:
     run_pipeline(ws, source_id="local-prod")
 
     # Find generated doc_id
-    meta_files = list((ws / "kb" / "docs").glob("*/*/*/doc.meta.json"))
+    meta_files = list((ws / "docs").glob("*/*/*/doc.meta.json"))
     assert len(meta_files) == 1
     meta = json.loads(meta_files[0].read_text(encoding="utf-8"))
     return ws, meta["doc_id"]
@@ -439,7 +439,7 @@ for line in sys.stdin:
         print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1}}), flush=True)
     elif req.get("method") == "session/new":
         assert Path(req["params"]["cwd"]) == Path.cwd()
-        assert Path.cwd().name == "kb"
+        assert (Path.cwd() / "kb-cli.yaml").is_file()
         if not initialized:
             print(json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": -32600, "message": "not initialized"}}), flush=True)
             break

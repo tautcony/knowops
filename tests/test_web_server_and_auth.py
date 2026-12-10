@@ -64,7 +64,7 @@ extraction:
     run_pipeline(ws, source_id="local-prod")
 
     # Find generated doc_id
-    meta_files = list((ws / "kb" / "docs").glob("*/*/*/doc.meta.json"))
+    meta_files = list((ws / "docs").glob("*/*/*/doc.meta.json"))
     assert len(meta_files) == 1
     meta = json.loads(meta_files[0].read_text(encoding="utf-8"))
     return ws, meta["doc_id"]

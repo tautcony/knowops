@@ -79,7 +79,7 @@ def _add_doc(ws: Path, base: Path, doc_id: str, text: str) -> str:
 
 
 def _doc_dir(ws: Path, doc_id: str) -> Path:
-    matches = list((ws / "kb" / "docs").glob(f"*/*/{doc_id}"))
+    matches = list((ws / "docs").glob(f"*/*/{doc_id}"))
     assert matches, f"doc dir for {doc_id} not found"
     return matches[0]
 
@@ -554,12 +554,12 @@ def test_end_to_end_code_job_auto_reference_and_reference_staleness(tmp_path: Pa
             }
         ],
     }
-    (ws / "kb" / "sources" / "registry.yaml").write_text(
+    (ws / "sources" / "registry.yaml").write_text(
         yaml.safe_dump(registry, allow_unicode=True), encoding="utf-8"
     )
     _invoke_json(ws, ["pipeline", "run", "--all"])
 
-    code_metas = list((ws / "kb" / "docs" / "code").glob("*/*/doc.meta.json"))
+    code_metas = list((ws / "docs" / "code").glob("*/*/doc.meta.json"))
     assert len(code_metas) == 1
     code_id = json.loads(code_metas[0].read_text(encoding="utf-8"))["doc_id"]
 
@@ -683,8 +683,8 @@ def test_unreferenced_relations_and_missing_canonical_keys_staleness(tmp_path: P
 
     ws = tmp_path / "ws"
     init_workspace(ws)
-    a_dir = ws / "kb" / "docs" / "product_doc" / "tech_design" / "doc-a"
-    b_dir = ws / "kb" / "docs" / "product_doc" / "tech_design" / "doc-b"
+    a_dir = ws / "docs" / "product_doc" / "tech_design" / "doc-a"
+    b_dir = ws / "docs" / "product_doc" / "tech_design" / "doc-b"
     a_dir.mkdir(parents=True)
     b_dir.mkdir(parents=True)
 
@@ -845,6 +845,6 @@ def test_four_tier_selection_mentions_exclusion_and_degradation(tmp_path: Path) 
         conn.commit()
     finally:
         conn.close()
-    (ws / "kb" / "edge-reviews.json").write_text("{corrupt", encoding="utf-8")
+    (ws / "edge-reviews.json").write_text("{corrupt", encoding="utf-8")
     corrupt_out = select_reference_docs(ws, doc_id="doc-primary")
     assert corrupt_out.status == "index_unavailable"

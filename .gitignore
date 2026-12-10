@@ -49,5 +49,4 @@ kb/docs/**/doc.meta.proposed.json
 .env*
 
 # kb-cli configuration and workspace
-kb/
-kb-cli.yaml
+kb-workspace/

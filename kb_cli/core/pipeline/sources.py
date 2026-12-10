@@ -73,12 +73,14 @@ def _normalize_path_mappings(src: dict[str, Any]) -> None:
 
 
 def load_registry(root: Path) -> dict[str, Any]:
-    reg_path = root / "kb" / "sources" / "registry.yaml"
+    from kb_cli.core.paths import registry_path, registry_rel_path
+
+    reg_path = registry_path(root)
     if not reg_path.is_file():
         return {"version": "1.1", "sources": []}
     data = yaml.safe_load(reg_path.read_text(encoding="utf-8")) or {}
     if not isinstance(data, dict):
-        raise KBError(code="INVALID_REGISTRY", message="kb/sources/registry.yaml must be a YAML mapping.")
+        raise KBError(code="INVALID_REGISTRY", message=f"{registry_rel_path(root)} must be a YAML mapping.")
     sources = data.get("sources") or []
     for src in sources:
         if isinstance(src, dict):
@@ -89,7 +91,9 @@ def load_registry(root: Path) -> dict[str, Any]:
 
 
 def save_registry(root: Path, data: dict[str, Any]) -> None:
-    reg_path = root / "kb" / "sources" / "registry.yaml"
+    from kb_cli.core.paths import registry_path
+
+    reg_path = registry_path(root)
     atomic_write_text(reg_path, yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
 
 
@@ -315,7 +319,9 @@ class SyncStateStore:
 
     @classmethod
     def load(cls, root: Path) -> SyncStateStore:
-        state_path = root / "kb" / "sources" / "sync-state.json"
+        from kb_cli.core.paths import sync_state_path
+
+        state_path = sync_state_path(root)
         if not state_path.is_file():
             return cls(root, {"version": "1.1", "sources": {}})
         raw = json.loads(state_path.read_text(encoding="utf-8"))
@@ -330,7 +336,9 @@ class SyncStateStore:
         return cls(root, raw)
 
     def save(self) -> None:
-        state_path = self.root / "kb" / "sources" / "sync-state.json"
+        from kb_cli.core.paths import sync_state_path
+
+        state_path = sync_state_path(self.root)
         atomic_write_json(state_path, self.data)
 
     def ensure_source(self, source_id: str, source_type: str) -> dict[str, Any]:
@@ -370,7 +378,9 @@ def load_sync_state(root: Path) -> dict[str, Any]:
 
 
 def save_sync_state(root: Path, state: dict[str, Any]) -> None:
-    state_path = root / "kb" / "sources" / "sync-state.json"
+    from kb_cli.core.paths import sync_state_path
+
+    state_path = sync_state_path(root)
     atomic_write_json(state_path, state)
 
 
@@ -529,7 +539,9 @@ def add_source(
         if sparse_paths:
             entry["sparse_paths"] = sparse_paths
     elif source_type == "upload":
-        upload_path = path or f"kb/sources/files/{source_id}"
+        from kb_cli.core.paths import default_upload_rel_path
+
+        upload_path = path or default_upload_rel_path(root, source_id)
         entry["path"] = upload_path
         resolved = Path(upload_path)
         if not resolved.is_absolute():

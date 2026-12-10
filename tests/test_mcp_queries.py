@@ -30,7 +30,7 @@ def _cli(root: Path, *args: str, exit_code: int = 0) -> dict[str, Any]:
 def workspace(tmp_path: Path) -> Path:
     root = tmp_path / "workspace #1"
     _cli(root, "init", "--dir", str(root))
-    sources = root / "kb" / "sources"
+    sources = root / "sources"
     files = sources / "files" / "fixtures"
     files.mkdir(parents=True)
     (files / "guide.md").write_text("# Guide\n\nA literal -trace-marker.\n", encoding="utf-8")
@@ -40,7 +40,7 @@ def workspace(tmp_path: Path) -> Path:
         "sources": [{
             "source_id": "fixtures",
             "source_type": "local_dir",
-            "path": "kb/sources/files/fixtures",
+            "path": "sources/files/fixtures",
             "path_mappings": [
                 {"glob": "**/*.md", "category": "product_doc", "scenario": "tech_design"},
                 {"glob": "**/*.py", "category": "code", "scenario": "python"},
@@ -56,12 +56,12 @@ def test_query_inputs_and_archive_boundary(workspace: Path) -> None:
     assert any("-trace-marker" in hit["snippet"] for hit in hits)
     assert _cli(workspace, "fetch", "*", exit_code=1)["errors"][0]["code"] == "DOC_NOT_FOUND"
 
-    meta_path = next((workspace / "kb" / "docs" / "code").glob("*/*/doc.meta.json"))
+    meta_path = next((workspace / "docs" / "code").glob("*/*/doc.meta.json"))
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     doc_id = meta_path.parent.name
     assert "return 42" in _cli(workspace, "fetch", doc_id, "--file", "raw")["data"]["content"]
 
-    archived = workspace / "kb" / "sources" / "archive" / "probe.py"
+    archived = workspace / "sources" / "archive" / "probe.py"
     archived.parent.mkdir(exist_ok=True)
     archived.write_text("ARCHIVE_ONLY_MARKER\n", encoding="utf-8")
     meta["source"]["raw_path"] = str(archived)
@@ -73,7 +73,7 @@ def test_query_inputs_and_archive_boundary(workspace: Path) -> None:
 
 
 def test_query_does_not_migrate_index(workspace: Path) -> None:
-    index = workspace / "kb" / "index" / "index.sqlite"
+    index = workspace / "index" / "index.sqlite"
     with sqlite3.connect(index) as conn:
         conn.execute("DROP TABLE doc_reference_deps")
     assert _cli(workspace, "browse", exit_code=1)["errors"][0]["code"] == "INDEX_NOT_READY"
@@ -90,7 +90,7 @@ def test_mcp_tools_match_cli_over_stdio(workspace: Path) -> None:
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
-    state_path = workspace / "kb" / "sources" / "sync-state.json"
+    state_path = workspace / "sources" / "sync-state.json"
     state = json.loads(state_path.read_text(encoding="utf-8"))
     state["sources"]["fixtures"]["last_error"] = "Fixture sync issue"
     state_path.write_text(json.dumps(state), encoding="utf-8")
@@ -182,7 +182,7 @@ def test_mcp_graph_reports_pending_legacy_projection(workspace: Path) -> None:
     from mcp.client.stdio import stdio_client
 
     doc_id = _cli(workspace, "browse")["data"]["docs"][0]["doc_id"]
-    index_path = workspace / "kb" / "index" / "index.sqlite"
+    index_path = workspace / "index" / "index.sqlite"
     with sqlite3.connect(index_path) as conn:
         conn.execute("DROP TABLE graph_evidence")
         conn.execute("DROP TABLE graph_edges")

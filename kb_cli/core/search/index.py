@@ -63,7 +63,9 @@ def index_db_path(root: Path) -> Path:
 
 
 def catalog_json_path(root: Path) -> Path:
-    return root / "kb" / "index" / "catalog.json"
+    from kb_cli.core.paths import catalog_path
+
+    return catalog_path(root)
 
 
 def get_generation_id(root: Path) -> int | None:
@@ -127,8 +129,11 @@ def _prepare_doc_payload(
     resolved_meta: dict[str, Any] = (
         json.loads((ddir / "doc.meta.json").read_text(encoding="utf-8")) if meta is None else meta
     )
+    from kb_cli.core.paths import workspace_root_for_doc_dir
+
     did = resolved_meta["doc_id"]
-    rel_doc_path = ddir.relative_to(ddir.parents[4]).as_posix()
+    ws_root = workspace_root_for_doc_dir(ddir)
+    rel_doc_path = ddir.relative_to(ws_root).as_posix() if ws_root is not None else ddir.as_posix()
 
     effective = effective_tags(resolved_meta, taxonomy, ast_tags=ast_tags)
     merged_tags = [item["tag"] for item in effective]
@@ -295,9 +300,12 @@ def _upsert_doc_in_tx(
     taxonomy: dict[str, Any] | None = None,
     ast_tags: list[str] | None = None,
 ) -> None:
+    from kb_cli.core.paths import workspace_root_for_doc_dir
+
     meta = json.loads((ddir / "doc.meta.json").read_text(encoding="utf-8"))
     did = meta["doc_id"]
-    rel_doc_path = ddir.relative_to(ddir.parents[4]).as_posix()  # kb/docs/<cat>/<scn>/<doc_id>
+    ws_root = workspace_root_for_doc_dir(ddir)
+    rel_doc_path = ddir.relative_to(ws_root).as_posix() if ws_root is not None else ddir.as_posix()
 
     effective = effective_tags(meta, taxonomy, ast_tags=ast_tags)
     merged_tags = [item["tag"] for item in effective]
@@ -876,9 +884,11 @@ def run_index(
 
     index_workers = _resolve_index_workers(root, workers)
 
+    from kb_cli.core.paths import docs_dir
+
     db_path = index_db_path(root)
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    docs_root = root / "kb" / "docs"
+    docs_root = docs_dir(root)
 
     # Callers own the exclusive workspace lock. Migrate before opening the
     # projection transaction so its reader sees only the selected canonical map.

@@ -37,11 +37,10 @@ def compute_extraction_output_hash(md_text: str) -> str | None:
 
 
 def _workspace_root_for_doc_dir(doc_dir: Any) -> Any:
-    """Derive the workspace root from <root>/kb/docs/<cat>/<scn>/<doc_id>."""
-    parents = getattr(doc_dir, "parents", None)
-    if parents is None or len(parents) < 5:
-        return None
-    return parents[4]
+    """Derive the workspace root from <root>/docs/<cat>/<scn>/<doc_id> or legacy <root>/kb/docs/..."""
+    from kb_cli.core.paths import workspace_root_for_doc_dir
+
+    return workspace_root_for_doc_dir(doc_dir)
 
 
 def _resolve_ref_dir(

@@ -50,7 +50,7 @@ def _setup_workspace(tmp_path: Path) -> tuple[Path, list[str]]:
         scenario="requirement_spec",
     )
     run_pipeline(ws, source_id="local-docs")
-    meta_files = sorted((ws / "kb" / "docs").glob("*/*/*/doc.meta.json"))
+    meta_files = sorted((ws / "docs").glob("*/*/*/doc.meta.json"))
     assert len(meta_files) == 2
     return ws, [json.loads(path.read_text(encoding="utf-8"))["doc_id"] for path in meta_files]
 
@@ -254,7 +254,7 @@ def test_markdown_edges_follow_target_and_body_changes_without_overwriting_metad
     assert outgoing() == []
 
     # Remove the exclusion and verify markdown link tracking when target is deleted/restored/edited.
-    (ws / "kb" / "edge-reviews.json").unlink()
+    (ws / "edge-reviews.json").unlink()
     run_index(ws, rebuild=True)
     assert_body_edge()
 
@@ -299,7 +299,7 @@ def test_graph_document_identity_survives_git_rename_and_split_paths_are_distinc
     subprocess.run(["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.test", "-c", "commit.gpgsign=false", "commit", "-qm", "Rename and split target"], check=True)
     run_pipeline(ws, source_id="docs")
 
-    metadata = [json.loads(path.read_text(encoding="utf-8")) for path in (ws / "kb" / "docs").glob("*/*/*/doc.meta.json")]
+    metadata = [json.loads(path.read_text(encoding="utf-8")) for path in (ws / "docs").glob("*/*/*/doc.meta.json")]
     renamed = next(item for item in metadata if item["source"]["source_key"] == "docs:renamed-target.md")
     split = next(item for item in metadata if item["source"]["source_key"] == "docs:split-target.md")
     assert renamed["doc_id"] == target_id
@@ -378,7 +378,7 @@ def test_unified_graph_preserves_occurrences_editorial_evidence_and_rebuild(tmp_
     third = client.get("/api/knowledge/edges", params={"node_id": f"doc:{origin_id}", "direction": "out"}).json()
     assert third["edges"] == []
 
-    (ws / "kb" / "index" / "index.sqlite").unlink()
+    (ws / "index" / "index.sqlite").unlink()
     run_index(ws, rebuild=True)
     rebuilt = client.get("/api/knowledge/edges", params={"node_id": f"doc:{origin_id}", "direction": "out", "effective_state": "rejected"}).json()
     assert rebuilt["edges"][0]["edge_id"] == edge["edge_id"]
@@ -444,7 +444,7 @@ def test_legacy_doc_relations_endpoint_and_review_actions_retired(tmp_path: Path
 def test_graph_publishes_scoped_entities_and_adopted_extraction_evidence(tmp_path: Path) -> None:
     ws, doc_ids = _setup_workspace(tmp_path)
     source_id, target_id = doc_ids
-    source_dir = next((ws / "kb" / "docs").glob(f"*/*/{source_id}"))
+    source_dir = next((ws / "docs").glob(f"*/*/{source_id}"))
     meta_path = source_dir / "doc.meta.json"
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     meta["entities"] = ["T_PAYMENTS.ACCOUNT", "AUTH_CLOCK_SKEW_SEC"]
@@ -488,7 +488,7 @@ def test_code_symbol_edge_can_be_reviewed_by_canonical_edge_id(tmp_path: Path) -
     )
     add_source(ws, source_id="code", source_type="local_dir", path=str(source), category="code", scenario="java")
     run_pipeline(ws, source_id="code")
-    code_doc = json.loads(next((ws / "kb" / "docs").glob("*/*/*/doc.meta.json")).read_text(encoding="utf-8"))["doc_id"]
+    code_doc = json.loads(next((ws / "docs").glob("*/*/*/doc.meta.json")).read_text(encoding="utf-8"))["doc_id"]
     client = _client(ws, tmp_path)
     declarations = client.get("/api/knowledge/edges", params={
         "node_id": f"doc:{code_doc}", "direction": "out", "predicate": "declares",
@@ -525,7 +525,7 @@ def test_doc_detail_filters_rejected_ast_import_supports(tmp_path: Path) -> None
     target_id = make_doc_id(normalize_source_key("java", "Target.java", "local_dir"))
     client = _client(ws, tmp_path)
 
-    with sqlite3.connect(ws / "kb" / "index" / "index.sqlite") as conn:
+    with sqlite3.connect(ws / "index" / "index.sqlite") as conn:
         support_ids = [
             row[0]
             for row in conn.execute(
@@ -565,7 +565,7 @@ def test_doc_detail_filters_rejected_ast_import_supports(tmp_path: Path) -> None
 
 def test_legacy_doc_relations_table_triggers_index_rebuild_required(tmp_path: Path) -> None:
     ws, _ = _setup_workspace(tmp_path)
-    with sqlite3.connect(ws / "kb" / "index" / "index.sqlite") as conn:
+    with sqlite3.connect(ws / "index" / "index.sqlite") as conn:
         conn.execute("CREATE TABLE doc_relations (source_doc_id TEXT)")
     client = _client(ws, tmp_path)
     resp = client.get("/api/graph", params={"scope": "docs"})
@@ -653,7 +653,7 @@ def test_auto_materializes_shared_entity_draft_relations_and_respects_delete(tmp
     ws, doc_ids = _setup_workspace(tmp_path)
     doc_a, doc_b = doc_ids[0], doc_ids[1]
     for did in (doc_a, doc_b):
-        ddir = next((ws / "kb" / "docs").glob(f"*/*/{did}"))
+        ddir = next((ws / "docs").glob(f"*/*/{did}"))
         meta = json.loads((ddir / "doc.meta.json").read_text(encoding="utf-8"))
         meta["entities"] = ["OrderSettlementEngine"]
         (ddir / "doc.meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -711,7 +711,7 @@ def test_extraction_suggested_relations_validate_and_apply_as_draft(tmp_path: Pa
     errors = validate_candidate(candidate, {"primary": ["Alpha"]})
     assert errors == []
 
-    ddir = next((ws / "kb" / "docs").glob(f"*/*/{doc_ids[0]}"))
+    ddir = next((ws / "docs").glob(f"*/*/{doc_ids[0]}"))
     meta_path = ddir / "doc.meta.json"
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     added = _apply_suggested_relations(ws, doc_ids[0], meta, candidate)
@@ -748,7 +748,7 @@ def test_graph_projection_pending_contract_and_recovery(tmp_path: Path) -> None:
     })
     a, b = ids["a.md"], ids["b.md"]
 
-    db_path = ws / "kb" / "index" / "index.sqlite"
+    db_path = ws / "index" / "index.sqlite"
     with sqlite3.connect(db_path) as conn:
         conn.execute("UPDATE index_meta SET value='pending' WHERE key='graph_projection_state'")
 
@@ -793,7 +793,7 @@ def test_graph_projection_pending_contract_and_recovery(tmp_path: Path) -> None:
 
 def test_genuinely_projected_empty_graph_is_ready(tmp_path: Path) -> None:
     ws, client, ids = _linked_workspace(tmp_path, {"a.md": "# A\n\nNo relationships.\n"})
-    with sqlite3.connect(ws / "kb" / "index" / "index.sqlite") as conn:
+    with sqlite3.connect(ws / "index" / "index.sqlite") as conn:
         assert conn.execute("SELECT value FROM index_meta WHERE key='graph_projection_state'").fetchone() == ("ready",)
     response = client.get("/api/knowledge/edges", params={"node_id": f"doc:{ids['a.md']}"})
     assert response.status_code == 200
@@ -802,7 +802,7 @@ def test_genuinely_projected_empty_graph_is_ready(tmp_path: Path) -> None:
 
 def _markdown_edges(ws: Path) -> dict[tuple[str, str], int]:
     """Map every Markdown link edge to its rowid, so a delete-and-reinsert is visible."""
-    conn = sqlite3.connect(ws / "kb" / "index" / "index.sqlite")
+    conn = sqlite3.connect(ws / "index" / "index.sqlite")
     try:
         return {
             (source[4:], target[4:]): rowid
@@ -822,7 +822,7 @@ def _markdown_edges(ws: Path) -> dict[tuple[str, str], int]:
 
 
 def _indexed_doc(ws: Path, doc_id: str) -> tuple[int, str]:
-    conn = sqlite3.connect(ws / "kb" / "index" / "index.sqlite")
+    conn = sqlite3.connect(ws / "index" / "index.sqlite")
     try:
         row = conn.execute("SELECT revision, content_hash FROM docs_meta WHERE doc_id = ?", (doc_id,)).fetchone()
         return row[0], row[1]
@@ -985,7 +985,7 @@ def test_knowledge_edges_report_source_document_revision_for_incoming_edges(tmp_
 def test_knowledge_edge_mutation_without_index_reports_not_ready(tmp_path: Path) -> None:
     ws, doc_ids = _setup_workspace(tmp_path)
     source_id, target_id = doc_ids
-    index_path = ws / "kb" / "index" / "index.sqlite"
+    index_path = ws / "index" / "index.sqlite"
     index_path.unlink()
     client = _client(ws, tmp_path)
     body = {"source_doc_id": source_id, "target_doc_id": target_id, "predicate": "depends_on", "action": "add", "expected_revision": 1}
@@ -1007,7 +1007,7 @@ def test_edge_review_loader_distinguishes_missing_and_damaged_files(tmp_path: Pa
     init_workspace(tmp_path)
     reviews = tmp_path / ".kb-cli" / "edge-reviews.json"
     assert load_edge_reviews(tmp_path) == {}
-    reviews.parent.mkdir(parents=True)
+    reviews.parent.mkdir(parents=True, exist_ok=True)
 
     # Empty, truncated, and well-formed JSON of the wrong shape are all unusable.
     for damaged in (b"", b'{"edge_', b"[1, 2]", b'{"edge_a": "confirmed"}'):
@@ -1024,7 +1024,7 @@ def test_edge_review_loader_distinguishes_missing_and_damaged_files(tmp_path: Pa
 
 def test_edge_review_selection_is_read_only_and_canonical_first(tmp_path: Path) -> None:
     init_workspace(tmp_path)
-    canonical = tmp_path / "kb" / "edge-reviews.json"
+    canonical = tmp_path / "edge-reviews.json"
     legacy = tmp_path / ".kb-cli" / "edge-reviews.json"
     legacy.parent.mkdir(parents=True, exist_ok=True)
     legacy.write_text(json.dumps({"edge_legacy": {"review_state": "rejected"}}), encoding="utf-8")
@@ -1048,7 +1048,7 @@ def test_index_migrates_legacy_reviews_and_rebuild_preserves_decisions(tmp_path:
     ws, doc_ids = _setup_workspace(tmp_path)
     edge_id = stable_edge_id(doc_ids[0], "depends_on", doc_ids[1])
     legacy = ws / ".kb-cli" / "edge-reviews.json"
-    canonical = ws / "kb" / "edge-reviews.json"
+    canonical = ws / "edge-reviews.json"
     client = _client(ws, tmp_path)
     added = client.post("/api/knowledge/edges", json={
         "source_doc_id": doc_ids[0], "target_doc_id": doc_ids[1], "predicate": "depends_on",
@@ -1078,7 +1078,7 @@ def test_index_migrates_legacy_reviews_and_rebuild_preserves_decisions(tmp_path:
 def test_review_write_migrates_legacy_map_before_adding_decision(tmp_path: Path) -> None:
     init_workspace(tmp_path)
     legacy = tmp_path / ".kb-cli" / "edge-reviews.json"
-    canonical = tmp_path / "kb" / "edge-reviews.json"
+    canonical = tmp_path / "edge-reviews.json"
     legacy.parent.mkdir(parents=True, exist_ok=True)
     original = {"edge_old": {"review_state": "confirmed", "reason": "kept"}}
     legacy.write_text(json.dumps(original), encoding="utf-8")
@@ -1118,7 +1118,6 @@ def test_shared_review_decision_survives_clone_pull_and_rebuild(tmp_path: Path) 
     subprocess.run(["git", "-C", str(ws_a), "push", "-u", "origin", "main"], check=True, capture_output=True, text=True)
     subprocess.run(["git", "--git-dir", str(origin), "symbolic-ref", "HEAD", "refs/heads/main"], check=True)
     subprocess.run(["git", "clone", "-q", str(origin), str(ws_b)], check=True)
-    init_workspace(ws_b)
     client_b = _client(ws_b, tmp_path)
     indexed_b = CliRunner().invoke(app, ["--root", str(ws_b), "index", "--json"])
     assert indexed_b.exit_code == 0, indexed_b.output
@@ -1131,9 +1130,9 @@ def test_shared_review_decision_survives_clone_pull_and_rebuild(tmp_path: Path) 
         "expected_revision": _doc_revision(client_a, source_id),
     })
     assert rejected.status_code == 200, rejected.text
-    decision = json.loads((ws_a / "kb" / "edge-reviews.json").read_text(encoding="utf-8"))[edge_id]
+    decision = json.loads((ws_a / "edge-reviews.json").read_text(encoding="utf-8"))[edge_id]
     assert decision["reason"] == "shared clone decision"
-    subprocess.run(["git", "-C", str(ws_a), "add", "kb/edge-reviews.json"], check=True)
+    subprocess.run(["git", "-C", str(ws_a), "add", "edge-reviews.json"], check=True)
     subprocess.run([
         "git", "-C", str(ws_a), "-c", "user.name=Test", "-c", "user.email=test@example.test",
         "-c", "commit.gpgsign=false", "commit", "-qm", "Reject shared relationship",
@@ -1188,7 +1187,7 @@ def test_saved_edge_review_actor_and_time_survive_index_rebuild(tmp_path: Path) 
             actor=actor,
             reason="verified before rebuild",
         )
-    decisions_before = json.loads((ws / "kb" / "edge-reviews.json").read_text(encoding="utf-8"))
+    decisions_before = json.loads((ws / "edge-reviews.json").read_text(encoding="utf-8"))
     assert decisions_before[edge_id] == saved
     assert saved["actor"] == actor
     assert isinstance(saved["updated_at"], str) and saved["updated_at"]
@@ -1206,13 +1205,13 @@ def test_saved_edge_review_actor_and_time_survive_index_rebuild(tmp_path: Path) 
     assert edge["actor"] == saved["actor"]
     assert edge["updated_at"] == saved["updated_at"]
     assert edge["reason"] == saved["reason"]
-    assert json.loads((ws / "kb" / "edge-reviews.json").read_text(encoding="utf-8")) == decisions_before
+    assert json.loads((ws / "edge-reviews.json").read_text(encoding="utf-8")) == decisions_before
 
 
 def test_corrupt_legacy_reviews_are_never_migrated_or_overwritten(tmp_path: Path) -> None:
     init_workspace(tmp_path)
     legacy = tmp_path / ".kb-cli" / "edge-reviews.json"
-    canonical = tmp_path / "kb" / "edge-reviews.json"
+    canonical = tmp_path / "edge-reviews.json"
     legacy.parent.mkdir(parents=True, exist_ok=True)
     legacy.write_bytes(b'{"edge_')
 
@@ -1245,7 +1244,7 @@ def test_canonical_review_file_is_not_ignored_by_init(tmp_path: Path) -> None:
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
 
     result = subprocess.run(
-        ["git", "-C", str(tmp_path), "check-ignore", "kb/edge-reviews.json"],
+        ["git", "-C", str(tmp_path), "check-ignore", "edge-reviews.json"],
         capture_output=True,
         text=True,
         check=False,
@@ -1261,7 +1260,7 @@ def test_corrupt_edge_reviews_are_never_overwritten(tmp_path: Path) -> None:
     edge = {"source_doc_id": source_id, "target_doc_id": target_id, "predicate": "depends_on"}
     added = client.post("/api/knowledge/edges", json={**edge, "action": "add", "expected_revision": _doc_revision(client, source_id)})
     assert added.status_code == 200, added.text
-    reviews = ws / "kb" / "edge-reviews.json"
+    reviews = ws / "edge-reviews.json"
     legacy = ws / ".kb-cli" / "edge-reviews.json"
     legacy.parent.mkdir(parents=True, exist_ok=True)
     legacy.write_text(json.dumps({"edge_legacy": {"review_state": "confirmed"}}), encoding="utf-8")
@@ -1286,7 +1285,7 @@ def test_corrupt_edge_reviews_are_never_overwritten(tmp_path: Path) -> None:
 
 def test_corrupt_canonical_review_backup_creates_local_directory(tmp_path: Path) -> None:
     init_workspace(tmp_path)
-    reviews = tmp_path / "kb" / "edge-reviews.json"
+    reviews = tmp_path / "edge-reviews.json"
     reviews.write_bytes(b"invalid")
 
     with pytest.raises(KBError) as excinfo:
@@ -1305,7 +1304,7 @@ def test_index_reports_corrupt_edge_reviews_instead_of_failing(tmp_path: Path) -
     edge = {"source_doc_id": source_id, "target_doc_id": target_id, "predicate": "references"}
     response = client.post("/api/knowledge/edges", json={**edge, "action": "delete", "expected_revision": _doc_revision(client, source_id)})
     assert response.status_code == 200, response.text
-    reviews = ws / "kb" / "edge-reviews.json"
+    reviews = ws / "edge-reviews.json"
     healthy = reviews.read_bytes()
     reviews.write_bytes(b'{"edge_')
     outgoing = {"node_id": f"doc:{source_id}"}
@@ -1317,7 +1316,7 @@ def test_index_reports_corrupt_edge_reviews_instead_of_failing(tmp_path: Path) -
     envelope = json.loads(result.output)
     assert len(envelope["warnings"]) == 1
     warning = envelope["warnings"][0]
-    assert warning.startswith("kb/edge-reviews.json could not be read (")
+    assert warning.startswith("edge-reviews.json could not be read (")
     assert warning.endswith("); stored review decisions were ignored")
     assert "warnings" not in envelope["data"]
     assert json.loads(graph.output)["warnings"] == [warning]
@@ -1514,7 +1513,7 @@ def test_relationship_origin_is_reported_and_filtered_as_metadata(tmp_path: Path
 
     # Older projections used `editorial` in both indexed columns and JSON blobs.
     # Queries must keep matching them while every response uses `metadata`.
-    db_path = ws / "kb" / "index" / "index.sqlite"
+    db_path = ws / "index" / "index.sqlite"
     with sqlite3.connect(db_path) as conn:
         row = conn.execute(
             "SELECT edge_id, edge_json FROM graph_edges WHERE source_node_id=? AND predicate='depends_on'",
@@ -1615,7 +1614,7 @@ def test_include_deprecated_diagnostic_override(tmp_path: Path) -> None:
         "b.md": "# B\n\nBeta content.\n",
     })
     a, b = ids["a.md"], ids["b.md"]
-    with sqlite3.connect(ws / "kb" / "index" / "index.sqlite") as conn:
+    with sqlite3.connect(ws / "index" / "index.sqlite") as conn:
         conn.execute("UPDATE docs_meta SET status = 'deprecated' WHERE doc_id = ?", (b,))
 
     # Default read surfaces exclude edges touching deprecated documents.
@@ -1642,7 +1641,7 @@ def test_knowledge_edges_add_edit_delete_and_error_contracts(
     runner = CliRunner()
     ws = tmp_path / "ws-edges"
     assert runner.invoke(cli_app, ["init", "--dir", str(ws)]).exit_code == 0
-    docs_dir = ws / "kb" / "sources" / "files" / "docs"
+    docs_dir = ws / "sources" / "files" / "docs"
     docs_dir.mkdir(parents=True)
     (docs_dir / "a.md").write_text("# Doc A\n\n## 1. Overview\n\nMentions ERR_SHARED_01.\n", encoding="utf-8")
     (docs_dir / "b.md").write_text("# Doc B\n\n## 1. Overview\n\nAlso mentions ERR_SHARED_01.\n", encoding="utf-8")
@@ -1655,12 +1654,12 @@ def test_knowledge_edges_add_edit_delete_and_error_contracts(
             {
                 "source_id": "docs",
                 "source_type": "local_dir",
-                "path": "kb/sources/files/docs",
+                "path": "sources/files/docs",
                 "path_mappings": [{"glob": "**/*.md", "category": "product_doc", "scenario": "tech_design"}],
             }
         ],
     }
-    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
+    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
     assert runner.invoke(cli_app, ["--root", str(ws), "pipeline", "run", "--all"]).exit_code == 0
 
     client = TestClient(create_app(ws))
@@ -1718,7 +1717,7 @@ def test_knowledge_edges_add_edit_delete_and_error_contracts(
     })
     assert r_del_human.status_code == 200
     assert r_del_human.json()["revision"] == 4
-    reviews_path = ws / "kb" / "edge-reviews.json"
+    reviews_path = ws / "edge-reviews.json"
     assert not reviews_path.exists() or ac_edge_id not in json.loads(reviews_path.read_text(encoding="utf-8"))
     assert runner.invoke(cli_app, ["--root", str(ws), "index", "--rebuild"]).exit_code == 0
     assert not any(

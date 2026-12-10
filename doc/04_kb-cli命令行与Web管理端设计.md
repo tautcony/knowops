@@ -17,9 +17,11 @@
 ## 2. 完整子命令规格
 
 ```text
-kb-cli [--root <workspace_path>] [--json] [--verbose] [--version]
-├── install [--agent NAME] [--scope project|global] [--install-cli] [--root PATH] [--json]
-├── init [--dir <path>] [--skills-dir <rel>] [--no-skills]     # 初始化目录骨架、.gitignore、kb-cli.yaml、Schema、模板与默认配置
+kb-cli [--root <workspace_path>] [--json] [--verbose] [--version]   # 未传 --root 时可读取环境变量 KB_CLI_ROOT
+├── install [--agent NAME] [--scope project|global] [--install-cli] [--kb PATH] [--root PATH] [--json]
+│                                                             # --kb 显式绑定独立 KB 仓库路径（与宿主工程目录解耦）
+├── init [<dir>] [--dir <path>] [--git/--no-git] [--skills/--no-skills] [--skills-dir <rel>]
+│                                                             # 在新/空目录初始化独立扁平 KB Git 仓库（docs/、sources/、index/、.kb-cli/）
 ├── skills update [--skills-dir <rel>]                        # 更新只读查询技能与 AGENTS.md 的 kb-cli 管理区块
 ├── source
 │   ├── list                                                  # 列出 registry.yaml 中所有数据源及双水位同步状态

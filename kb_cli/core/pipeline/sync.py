@@ -265,7 +265,9 @@ def _materialize_git_snapshot_file(
 
 
 def _find_doc_id_by_source_key(root: Path, source_key: str) -> str | None:
-    docs_root = root / "kb" / "docs"
+    from kb_cli.core.paths import docs_dir
+
+    docs_root = docs_dir(root)
     if not docs_root.is_dir():
         return None
     for meta_path in docs_root.glob("*/*/*/doc.meta.json"):
@@ -377,8 +379,10 @@ class GitSourceSyncer:
                     message=f"Git source '{source_id}' requires 'url' or 'path'.",
                     exit_code=EXIT_ERROR,
                 )
+            from kb_cli.core.paths import git_sources_dir
+
             branch = branch or "main"
-            repo_dir = root / "kb" / "sources" / "git" / source_id
+            repo_dir = git_sources_dir(root) / source_id
             if not (repo_dir / ".git").is_dir():
                 repo_dir.parent.mkdir(parents=True, exist_ok=True)
                 if sparse_paths:
@@ -505,8 +509,10 @@ class GitSourceSyncer:
         deprecated = 0
         renamed_count = 0
         unsupported_list: list[dict[str, Any]] = []
+        from kb_cli.core.paths import staging_dir as kb_staging_dir
+
         snapshot_root = (
-            (root / "kb" / "sources" / "staging" / "_snapshots" / source_id / head_sha)
+            (kb_staging_dir(root) / "_snapshots" / source_id / head_sha)
             if (ref or (local_repo_path and branch))
             else None
         )
@@ -712,9 +718,12 @@ class LocalDirSourceSyncer:
                 continue
             candidate_files.append((file_path, rel_path))
 
+        from kb_cli.core.paths import sources_dir as kb_sources_dir
+
+        inside_kb_sources = base_dir.resolve().is_relative_to(kb_sources_dir(root).resolve())
         ignored_rels = (
             find_gitignored_paths(base_dir, [rel for _, rel in candidate_files])
-            if (respect_gitignore and candidate_files)
+            if (respect_gitignore and candidate_files and not inside_kb_sources)
             else set()
         )
 
@@ -850,7 +859,9 @@ def sync_sources(
                 )
             else:
                 if stype == "upload":
-                    upload_dir = Path(src_cfg.get("path") or f"kb/sources/files/{sid}")
+                    from kb_cli.core.paths import default_upload_rel_path
+
+                    upload_dir = Path(src_cfg.get("path") or default_upload_rel_path(root, sid))
                     resolved_upload_dir = upload_dir if upload_dir.is_absolute() else (root / upload_dir)
                     resolved_upload_dir.mkdir(parents=True, exist_ok=True)
                     if not src_cfg.get("path"):

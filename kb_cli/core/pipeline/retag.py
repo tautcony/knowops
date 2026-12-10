@@ -15,9 +15,11 @@ from kb_cli.core.tags import derive_rule_tags, excluded_tag_set, normalize_tags,
 
 
 def retag_docs(root: Path, *, doc_id: str | None = None, force: bool = False) -> dict[str, Any]:
-    """Re-evaluate deterministic rule tags directly on kb/docs/ (no staging required)."""
+    """Re-evaluate deterministic rule tags directly on docs/ (no staging required)."""
+    from kb_cli.core.paths import docs_dir
+
     taxonomy = load_taxonomy(root)
-    docs_root = root / "kb" / "docs"
+    docs_root = docs_dir(root)
     if doc_id:
         ddir = find_doc_dir(root, doc_id)
         if not ddir:

@@ -21,7 +21,7 @@ def test_db_url_resolution_from_config_and_env(tmp_path: Path, monkeypatch) -> N
 
     # Defaults point to local SQLite files
     assert resolve_index_db_url(ws).startswith("sqlite:///")
-    assert resolve_index_db_url(ws).endswith("/kb/index/index.sqlite")
+    assert resolve_index_db_url(ws).endswith("/index/index.sqlite")
     assert resolve_jobs_db_url(ws).startswith("sqlite:///")
     assert resolve_jobs_db_url(ws).endswith("/.kb-cli/jobs.sqlite")
 

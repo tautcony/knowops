@@ -65,7 +65,7 @@ extraction:
     run_pipeline(ws, source_id="local-prod")
 
     # Find generated doc_id
-    meta_files = list((ws / "kb" / "docs").glob("*/*/*/doc.meta.json"))
+    meta_files = list((ws / "docs").glob("*/*/*/doc.meta.json"))
     assert len(meta_files) == 1
     meta = json.loads(meta_files[0].read_text(encoding="utf-8"))
     return ws, meta["doc_id"]
@@ -169,8 +169,8 @@ def test_upload_source_type_sync_and_file_upload(tmp_path: Path) -> None:
     ws, _ = _setup_workspace(tmp_path)
     added = add_source(ws, source_id="manual-uploads", source_type="upload")
     assert added["source_type"] == "upload"
-    assert added["path"] == "kb/sources/files/manual-uploads"
-    assert (ws / "kb/sources/files/manual-uploads").is_dir()
+    assert added["path"] == "sources/files/manual-uploads"
+    assert (ws / "sources/files/manual-uploads").is_dir()
 
     # Syncing an empty upload source succeeds
     empty_sync = sync_sources(ws, source_id="manual-uploads")
@@ -195,12 +195,12 @@ def test_upload_source_type_sync_and_file_upload(tmp_path: Path) -> None:
     payload = good_upload.json()
     assert payload["ok"] is True
     assert payload["filename"] == "uploaded_guide.md"
-    assert (ws / "kb/sources/files/manual-uploads/uploaded_guide.md").is_file()
+    assert (ws / "sources/files/manual-uploads/uploaded_guide.md").is_file()
 
     listed = list_sources(ws)
     upload_entry = next(s for s in listed if s["source_id"] == "manual-uploads")
     assert upload_entry["source_type"] == "upload"
-    assert upload_entry["path"] == "kb/sources/files/manual-uploads"
+    assert upload_entry["path"] == "sources/files/manual-uploads"
 
 
 
@@ -237,7 +237,7 @@ def test_local_git_repo_source_sync_and_config_validation(tmp_path: Path) -> Non
     rep = sync_sources(ws, source_id="local-code-repo")
     assert rep["total_queued"] == 1
     assert rep["sources"][0]["fetched_commit_sha"] == head_sha
-    assert not (ws / "kb" / "sources" / "git" / "local-code-repo").exists()
+    assert not (ws / "sources" / "git" / "local-code-repo").exists()
 
     listed = list_sources(ws)
     entry = next(s for s in listed if s["source_id"] == "local-code-repo")
@@ -258,7 +258,7 @@ def test_local_git_repo_source_sync_and_config_validation(tmp_path: Path) -> Non
                     {
                         "source_id": "uploads",
                         "source_type": "upload",
-                        "path": "kb/sources/files/uploads",
+                        "path": "sources/files/uploads",
                         "path_mappings": [],
                     },
                 ]
@@ -348,7 +348,7 @@ def test_legacy_sync_jobs_json_migration_to_sqlite(tmp_path: Path) -> None:
     from kb_cli.core.pipeline.sync_queue import get_sync_job, import_legacy_sync_jobs, list_sync_jobs
 
     ws, _ = _setup_workspace(tmp_path)
-    legacy_path = ws / "kb" / "sources" / "sync-jobs.json"
+    legacy_path = ws / "sources" / "sync-jobs.json"
     lock_dir = ws / ".kb-cli" / "sync-jobs"
     lock_dir.mkdir(parents=True, exist_ok=True)
     (lock_dir / "dummy.lock").write_text("x", encoding="utf-8")

@@ -29,10 +29,11 @@ def list_packaged_agent_skills() -> list[Path]:
     ]
 
 
-def render_agents_block(skills_dir: str = DEFAULT_SKILLS_DIR) -> str:
+def render_agents_block(skills_dir: str = DEFAULT_SKILLS_DIR, *, kb_root: Path | None = None) -> str:
     """Render the managed AGENTS.md section for user Agents querying the knowledge base."""
     norm_dir = skills_dir.rstrip("/")
     query_commands = ", ".join(f"`{command}`" for command in READ_ONLY_QUERY_COMMANDS)
+    kb_hint = f" (bound to `{kb_root.resolve()}`)" if kb_root is not None else ""
     return (
         f"{AGENTS_START}\n"
         "## Knowledge Base Query Instructions (`kb-cli`)\n\n"
@@ -40,9 +41,9 @@ def render_agents_block(skills_dir: str = DEFAULT_SKILLS_DIR) -> str:
         f"- **Use read-only `kb-cli` Agent skills** installed under `{norm_dir}/`:\n"
         "  - `kb-analyze` (orchestrated progressive retrieval & 4-part evidence-backed answers)\n"
         "  - `kb-browse`, `kb-search`, `kb-ast`, `kb-fetch`, `kb-expand`\n"
-        "- **MCP**: When the `kb-cli` MCP server is connected to this workspace, its tools can run the same read-only queries using the advertised parameters.\n"
+        f"- **MCP**: When the `kb-cli` MCP server is connected to this workspace{kb_hint}, its tools can run the same read-only queries using the advertised parameters.\n"
         f"- **Read-only boundary**: Only invoke read-only `kb-cli` commands ({query_commands}).\n"
-        "- **Forbidden**: Never read `kb/sources/archive/` or invoke write/governance commands (`init`, `sync`, `ingest`, `normalize`, `meta`, `index`, `merge`, `review`, `update`, `tags retag`, `extract`, `pipeline run`).\n"
+        "- **Forbidden**: Never read `sources/archive/` (or legacy `kb/sources/archive/`) or invoke write/governance commands (`init`, `sync`, `ingest`, `normalize`, `meta`, `index`, `merge`, `review`, `update`, `tags retag`, `extract`, `pipeline run`).\n"
         f"{AGENTS_END}"
     )
 
@@ -89,10 +90,15 @@ def release_agent_skills(
     }
 
 
-def sync_agents_md(root: Path, *, skills_dir: str = DEFAULT_SKILLS_DIR) -> str:
+def sync_agents_md(
+    root: Path,
+    *,
+    skills_dir: str = DEFAULT_SKILLS_DIR,
+    kb_root: Path | None = None,
+) -> str:
     """Idempotently create or update the `<!-- KB-CLI:START/END -->` block in `<root>/AGENTS.md`."""
     agents_path = root / "AGENTS.md"
-    block = render_agents_block(skills_dir)
+    block = render_agents_block(skills_dir, kb_root=kb_root)
 
     if not agents_path.is_file():
         agents_path.write_text(f"# Project Agent Instructions\n\n{block}\n", encoding="utf-8")

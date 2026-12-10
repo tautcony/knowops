@@ -20,49 +20,54 @@ def test_cli_help() -> None:
     assert "source" in res.output
 
 
-def test_init_fresh_and_idempotent(tmp_path: Path) -> None:
-    ws = tmp_path / "ws"
-    res = runner.invoke(app, ["init", "--dir", str(ws), "--json"])
+def test_init_fresh_and_requires_new_directory(tmp_path: Path) -> None:
+    ws = tmp_path / "custom-kb-repo"
+    res = runner.invoke(app, ["init", str(ws), "--json"])
     assert res.exit_code == 0, res.output
     payload = json.loads(res.output)
     assert payload["ok"] is True
     assert payload["command"] == "init"
     assert payload["errors"] == []
+    assert payload["data"]["layout"] == "standalone"
+    assert payload["data"]["git_initialized"] is True
 
-    # Check required files and directories
-    assert (ws / "kb" / "sources" / "registry.yaml").is_file()
-    assert (ws / "kb" / "docs").is_dir()
-    assert (ws / "kb" / "index").is_dir()
+    # Check required files and directories (standalone flat layout)
+    assert (ws / ".git").is_dir()
+    assert (ws / "sources" / "registry.yaml").is_file()
+    assert (ws / "docs").is_dir()
+    assert (ws / "index").is_dir()
+    assert (ws / ".kb-cli").is_dir()
     assert (ws / "rules" / "meta.schema.json").is_file()
     assert (ws / "rules" / "taxonomy.yaml").is_file()
     assert (ws / "rules" / "templates" / "doc_code.md").is_file()
     assert (ws / "reports").is_dir()
     assert (ws / "kb-cli.yaml").is_file()
     assert (ws / ".gitignore").is_file()
+    assert not (ws / "kb").exists()
+    assert not (ws / ".agents").exists()
 
     gi_text = (ws / ".gitignore").read_text(encoding="utf-8")
     for expected in [
-        "kb/sources/git/",
-        "kb/sources/files/",
-        "kb/sources/archive/",
-        "kb/sources/sync-state.json",
-        "kb/index/",
-        "kb/docs/**/*.proposed",
-        "kb/docs/**/*.proposed.json",
+        "sources/git/",
+        "sources/files/",
+        "sources/archive/",
+        "sources/sync-state.json",
+        "index/",
+        "docs/**/*.proposed",
+        "docs/**/*.proposed.json",
         "reports/",
+        ".kb-cli/",
         ".kb-cli.lock",
         ".env*",
     ]:
         assert expected in gi_text
 
-    # Customize kb-cli.yaml and registry.yaml, then re-run init
-    (ws / "kb-cli.yaml").write_text("version: '1.1'\ncustom_marker: true\n", encoding="utf-8")
-    (ws / "kb" / "sources" / "registry.yaml").write_text("version: '1.1'\nsources: []\n# keep\n", encoding="utf-8")
-
+    # Re-running init on a non-empty directory must fail
     res2 = runner.invoke(app, ["init", "--dir", str(ws), "--json"])
-    assert res2.exit_code == 0
-    assert "custom_marker: true" in (ws / "kb-cli.yaml").read_text(encoding="utf-8")
-    assert "# keep" in (ws / "kb" / "sources" / "registry.yaml").read_text(encoding="utf-8")
+    assert res2.exit_code != 0
+    err_payload = json.loads(res2.output)
+    assert err_payload["ok"] is False
+    assert err_payload["errors"][0]["code"] == "TARGET_DIR_NOT_EMPTY"
 
 
 def test_uninitialized_workspace_error(tmp_path: Path) -> None:
@@ -113,7 +118,7 @@ def test_source_add_list_status_and_secret_rejection(tmp_path: Path) -> None:
             "--type",
             "local_dir",
             "--path",
-            "kb/sources/files/docs",
+            "sources/files/docs",
             "--category",
             "product_doc",
             "--scenario",
@@ -163,21 +168,13 @@ def test_source_add_list_status_and_secret_rejection(tmp_path: Path) -> None:
 
 def test_init_releases_only_agent_skills_and_updates_agents_md(tmp_path: Path) -> None:
     ws = tmp_path / "ws-skills"
-    ws.mkdir()
-    # Pre-existing user AGENTS.md and unrelated skill must be preserved
-    (ws / "AGENTS.md").write_text("# My Repo Rules\n\nKeep code clean.\n", encoding="utf-8")
-    unrelated = ws / ".agents" / "skills" / "openspec-explore"
-    unrelated.mkdir(parents=True)
-    (unrelated / "SKILL.md").write_text("# Custom OpenSpec Skill\n", encoding="utf-8")
-
-    res = runner.invoke(app, ["init", "--dir", str(ws), "--json"])
+    res = runner.invoke(app, ["init", "--dir", str(ws), "--skills", "--json"])
     assert res.exit_code == 0, res.output
     data = json.loads(res.output)["data"]
-    assert data["agents_md"] == "appended"
+    assert data["agents_md"] == "created"
 
     released_dirs = {p.name for p in (ws / ".agents" / "skills").iterdir() if p.is_dir()}
     assert released_dirs == {
-        "openspec-explore",
         "kb-analyze",
         "kb-browse",
         "kb-ast",
@@ -190,12 +187,13 @@ def test_init_releases_only_agent_skills_and_updates_agents_md(tmp_path: Path) -
         assert not (ws / ".agents" / "skills" / forbidden).exists()
 
     agents_text = (ws / "AGENTS.md").read_text(encoding="utf-8")
-    assert "# My Repo Rules" in agents_text
-    assert "Keep code clean." in agents_text
     assert "<!-- KB-CLI:START -->" in agents_text
     assert "<!-- KB-CLI:END -->" in agents_text
 
     # Simulate stale skill & stale managed block, then run `kb-cli skills update`
+    unrelated = ws / ".agents" / "skills" / "openspec-explore"
+    unrelated.mkdir(parents=True)
+    (unrelated / "SKILL.md").write_text("# Custom OpenSpec Skill\n", encoding="utf-8")
     (ws / ".agents" / "skills" / "kb-search" / "SKILL.md").write_text("stale content", encoding="utf-8")
     (ws / "AGENTS.md").write_text(
         "# My Repo Rules\n\n<!-- KB-CLI:START -->\nOLD\n<!-- KB-CLI:END -->\n\nTail note.\n",
@@ -234,14 +232,14 @@ def test_sync_state_store_legacy_conversion_and_recovery_priority(tmp_path: Path
     ws = tmp_path / "ws-legacy"
     assert runner.invoke(app, ["init", "--dir", str(ws)]).exit_code == 0
 
-    src_dir = ws / "kb" / "sources" / "files" / "up"
+    src_dir = ws / "sources" / "files" / "up"
     src_dir.mkdir(parents=True)
     (src_dir / "guide.md").write_text("# Guide\n\nBody.\n", encoding="utf-8")
 
     # Add an upload source and verify source_type: "upload" is preserved
     assert runner.invoke(
         app,
-        ["--root", str(ws), "source", "add", "--id", "up-src", "--type", "upload", "--path", "kb/sources/files/up", "--category", "product_doc", "--scenario", "tech_design", "--glob", "**/*"],
+        ["--root", str(ws), "source", "add", "--id", "up-src", "--type", "upload", "--path", "sources/files/up", "--category", "product_doc", "--scenario", "tech_design", "--glob", "**/*"],
     ).exit_code == 0
 
     # Write legacy flat items with is_split_parent and parent_source_key
@@ -287,7 +285,7 @@ def test_sync_state_store_legacy_conversion_and_recovery_priority(tmp_path: Path
             }
         },
     }
-    state_path = ws / "kb" / "sources" / "sync-state.json"
+    state_path = ws / "sources" / "sync-state.json"
     state_path.write_text(json.dumps(legacy_state), encoding="utf-8")
 
     store = SyncStateStore.load(ws)
@@ -314,7 +312,7 @@ def test_split_unit_pipeline_version_bump_and_full_refresh(tmp_path: Path) -> No
 
     ws = tmp_path / "ws-split-pver"
     assert runner.invoke(app, ["init", "--dir", str(ws)]).exit_code == 0
-    src_dir = ws / "kb" / "sources" / "files" / "dict"
+    src_dir = ws / "sources" / "files" / "dict"
     src_dir.mkdir(parents=True)
     xlsx_path = src_dir / "tables.xlsx"
     wb = openpyxl.Workbook()
@@ -333,16 +331,16 @@ def test_split_unit_pipeline_version_bump_and_full_refresh(tmp_path: Path) -> No
             {
                 "source_id": "dict",
                 "source_type": "local_dir",
-                "path": "kb/sources/files/dict",
+                "path": "sources/files/dict",
                 "path_mappings": [{"glob": "**/*.xlsx", "category": "product_doc", "scenario": "data_dictionary"}],
             }
         ],
     }
-    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
+    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
 
     r1 = json.loads(runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all", "--json"]).output)["data"]
     assert r1["ingest"]["processed"] == 2
-    state1 = json.loads((ws / "kb" / "sources" / "sync-state.json").read_text(encoding="utf-8"))
+    state1 = json.loads((ws / "sources" / "sync-state.json").read_text(encoding="utf-8"))
     units1 = next(iter(state1["sources"]["dict"]["files"].values()))["units"]
     doc_ids_before = {k: v["doc_id"] for k, v in units1.items()}
 
@@ -354,7 +352,7 @@ def test_split_unit_pipeline_version_bump_and_full_refresh(tmp_path: Path) -> No
     assert r2["ingest"]["processed"] == 2
     assert r2["ingest"]["skipped_units"] == 0
 
-    state2 = json.loads((ws / "kb" / "sources" / "sync-state.json").read_text(encoding="utf-8"))
+    state2 = json.loads((ws / "sources" / "sync-state.json").read_text(encoding="utf-8"))
     units2 = next(iter(state2["sources"]["dict"]["files"].values()))["units"]
     assert {k: v["doc_id"] for k, v in units2.items()} == doc_ids_before
 
@@ -362,6 +360,6 @@ def test_split_unit_pipeline_version_bump_and_full_refresh(tmp_path: Path) -> No
     r3 = json.loads(runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all", "--full", "--json"]).output)["data"]
     assert r3["ingest"]["processed"] == 2
     assert r3["ingest"]["skipped_units"] == 0
-    state3 = json.loads((ws / "kb" / "sources" / "sync-state.json").read_text(encoding="utf-8"))
+    state3 = json.loads((ws / "sources" / "sync-state.json").read_text(encoding="utf-8"))
     units3 = next(iter(state3["sources"]["dict"]["files"].values()))["units"]
     assert {k: v["doc_id"] for k, v in units3.items()} == doc_ids_before

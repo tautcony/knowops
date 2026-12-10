@@ -149,4 +149,4 @@ def test_single_executable_offline_bundle(tmp_path: Path) -> None:
     assert not target.exists()
     assert extracted.is_file()
     assert (workspace / "kb-cli.yaml").is_file()
-    assert (workspace / "kb" / "index" / "index.sqlite").is_file()
+    assert (workspace / "index" / "index.sqlite").is_file()

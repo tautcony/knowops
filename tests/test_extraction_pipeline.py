@@ -327,7 +327,7 @@ def test_task_3_1_validator_and_state_machine(tmp_path: Path) -> None:
 def test_task_3_2_pipeline_with_llm_merge_job_stale_and_superseded(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     _setup_workspace_with_profile(ws, bind_scenario="requirement_spec")
-    src_dir = ws / "kb" / "sources" / "files" / "reqs"
+    src_dir = ws / "sources" / "files" / "reqs"
     src_dir.mkdir(parents=True)
     req_file = src_dir / "reimbursement.md"
     req_file.write_text("# Reimbursement\n\nApproval threshold is 500 RMB.\n", encoding="utf-8")
@@ -338,12 +338,12 @@ def test_task_3_2_pipeline_with_llm_merge_job_stale_and_superseded(tmp_path: Pat
             {
                 "source_id": "reqs",
                 "source_type": "local_dir",
-                "path": "kb/sources/files/reqs",
+                "path": "sources/files/reqs",
                 "path_mappings": [{"glob": "**/*", "category": "product_doc", "scenario": "requirement_spec"}],
             }
         ],
     }
-    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
+    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
 
     # 1. pipeline run --with-llm auto-enqueues job
     p1 = _invoke_json(ws, ["pipeline", "run", "--all", "--with-llm"])
@@ -367,7 +367,7 @@ def test_task_3_2_pipeline_with_llm_merge_job_stale_and_superseded(tmp_path: Pat
     st2 = get_job_status(ws, jid1)
     assert st2["status"] == "succeeded"
 
-    doc_dir = ws / "kb" / "docs" / "product_doc" / "requirement_spec" / did
+    doc_dir = ws / "docs" / "product_doc" / "requirement_spec" / did
     md_after = (doc_dir / "doc.md").read_text(encoding="utf-8")
     ext_md_after = (doc_dir / "extraction.md").read_text(encoding="utf-8")
     ext_json_after = json.loads((doc_dir / "extraction.json").read_text(encoding="utf-8"))
@@ -431,7 +431,7 @@ import json, os, sys
 from pathlib import Path
 
 snap = Path(os.environ["KB_EXTRACT_SNAPSHOT_DIR"])
-assert Path.cwd() == snap.parents[2] / "kb"
+assert Path.cwd() == snap.parents[2]
 assert str(snap / "inputs" / "manifest.json") in sys.argv[-1]
 assert str(snap / "candidate.json") in sys.argv[-1]
 lines = (snap / "inputs" / "primary.md").read_text(encoding="utf-8").splitlines()
@@ -494,7 +494,7 @@ import json, os, sys
 from pathlib import Path
 
 snap = Path(os.environ["KB_EXTRACT_SNAPSHOT_DIR"])
-assert Path.cwd() == snap.parents[2] / "kb"
+assert Path.cwd() == snap.parents[2]
 prompt = sys.argv[-1]
 assert str(snap / "inputs" / "manifest.json") in prompt
 assert str(snap / "candidate.json") in prompt
@@ -742,7 +742,7 @@ for raw in sys.stdin:
     if method == "initialize":
         print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}}), flush=True)
     elif method == "session/new":
-        assert Path(req["params"]["cwd"]) == Path.cwd() == snap.parents[2] / "kb"
+        assert Path(req["params"]["cwd"]) == Path.cwd() == snap.parents[2]
         print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "sess-repair"}}), flush=True)
     elif method == "session/prompt":
         prompt_count += 1
@@ -802,7 +802,7 @@ for raw in sys.stdin:
 def test_migrate_inline_extractions_idempotent(tmp_path: Path) -> None:
     ws = tmp_path / "ws_migrate_inline"
     _invoke_json(ws, ["init"])
-    doc_dir = ws / "kb" / "docs" / "product_doc" / "requirement_spec" / "doc-legacy"
+    doc_dir = ws / "docs" / "product_doc" / "requirement_spec" / "doc-legacy"
     doc_dir.mkdir(parents=True)
     legacy_md = (
         "# Legacy Doc\n\nBody text.\n\n"
@@ -876,7 +876,7 @@ extraction:
     run_pipeline(ws, source_id="local-prod")
 
     # Find generated doc_id
-    meta_files = list((ws / "kb" / "docs").glob("*/*/*/doc.meta.json"))
+    meta_files = list((ws / "docs").glob("*/*/*/doc.meta.json"))
     assert len(meta_files) == 1
     meta = json.loads(meta_files[0].read_text(encoding="utf-8"))
     return ws, meta["doc_id"]

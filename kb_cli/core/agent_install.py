@@ -68,10 +68,27 @@ def selected_profiles(agents: list[str]) -> dict[str, agent_profiles.AgentProfil
     return {agent: profiles[agent] for agent in agents}
 
 
+def _resolve_kb_target(project: Path | None, kb_root: Path | None) -> Path | None:
+    if kb_root is not None:
+        return kb_root.resolve()
+    if project is None:
+        return None
+    if (project / "kb-cli.yaml").is_file():
+        return project
+    sub_kbs = [
+        d for d in sorted(project.iterdir())
+        if d.is_dir() and not d.name.startswith(".") and (d / "kb-cli.yaml").is_file()
+    ]
+    if len(sub_kbs) == 1:
+        return sub_kbs[0].resolve()
+    return None
+
+
 def install_project_agents(
     root: Path,
     agents: list[str],
     *,
+    kb_root: Path | None = None,
     scope: InstallScope = InstallScope.PROJECT,
     install_cli: bool = False,
     progress_step: Callable[[str], AbstractContextManager[None]] | None = None,
@@ -82,6 +99,7 @@ def install_project_agents(
     pending: dict[str, str] = {}
     actions: dict[str, str] = {}
     project = root.resolve() if scope == InstallScope.PROJECT else None
+    kb_target = _resolve_kb_target(project, kb_root)
     target = project if project is not None else Path.home().resolve()
     binary = None
     binary_note = None
@@ -102,7 +120,7 @@ def install_project_agents(
             lock_dir = target if project is not None else _project_path(target, ".agents")
             _project_path(target, (lock_dir / ".kb-cli.lock").relative_to(target).as_posix())
             stack.enter_context(workspace_lock(lock_dir, exclusive=True))
-            connection = _mcp_connection(project, launcher)
+            connection = _mcp_connection(kb_target, launcher)
             for agent, profile in profiles.items():
                 plan = profile.plan(project, connection)
                 path = _project_path(project, str(plan.path)) if project is not None else plan.path
@@ -121,19 +139,15 @@ def install_project_agents(
             initialized = False
             if project is not None:
                 _project_path(project, "AGENTS.md")
-                initialized = not _project_path(project, "kb-cli.yaml").is_file()
-        if project is not None:
+            if kb_target is not None:
+                initialized = not (kb_target / "kb-cli.yaml").is_file()
+        if kb_target is not None:
             with step("Prepare knowledge base workspace"):
                 if initialized:
-                    for relative in (
-                        ".gitignore", "rules/templates", "reports", "kb/docs", "kb/index", "kb/sources/registry.yaml",
-                        "kb/sources/git", "kb/sources/files", "kb/sources/archive", "kb/sources/staging",
-                    ):
-                        _project_path(project, relative)
-                    init_workspace(project, release_skills=False)
+                    init_workspace(kb_target, release_skills=False)
         with step("Install read-only query skills"):
             skills = release_agent_skills(target)
-            agents_md = sync_agents_md(project) if project is not None else None
+            agents_md = sync_agents_md(project, kb_root=kb_target) if project is not None else None
         for agent, plan in plans.items():
             with step(f"{profiles[agent].label}: {actions[agent].capitalize()} {plan.path}"):
                 if agent in pending:
@@ -169,15 +183,18 @@ def install_project_agents(
             activation_notes.append(f"Restart {labels} in the project and trust it when prompted.")
         else:
             activation_notes.append(f"Restart {labels} in the project you want to query.")
+    from kb_cli.core.paths import catalog_path
+
     next_steps = []
-    if project is None:
-        next_steps.append("Run kb-cli init in each project you want to query.")
-    if project is None or not (project / "kb" / "index" / "catalog.json").is_file():
+    if kb_target is None:
+        next_steps.append("Run kb-cli init <kb_dir> to initialize a standalone knowledge base repository.")
+    elif not catalog_path(kb_target).is_file():
         next_steps.append("Add a data source with kb-cli source add, then run kb-cli pipeline run --all.")
     next_steps.extend(activation_notes)
     return {
         "scope": scope.value,
         "root": str(target),
+        "kb_root": str(kb_target) if kb_target is not None else None,
         "initialized": initialized,
         "skills": skills,
         "agents_md": agents_md,

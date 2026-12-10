@@ -34,7 +34,9 @@ def _get_meta_validator(schema: dict[str, Any]) -> Any:
 
 
 def _collect_all_doc_dirs(root: Path, doc_id: str | None = None) -> list[Path]:
-    docs_root = root / "kb" / "docs"
+    from kb_cli.core.paths import docs_dir
+
+    docs_root = docs_dir(root)
     if not docs_root.is_dir():
         return []
     if doc_id:
@@ -289,7 +291,9 @@ def get_validation_report(root: Path, *, refresh: bool = False) -> dict[str, Any
         except KBError:
             pass
 
-    docs_root = root / "kb" / "docs"
+    from kb_cli.core.paths import docs_dir
+
+    docs_root = docs_dir(root)
     if docs_root.is_dir():
         proposed_dirs = sorted(
             {

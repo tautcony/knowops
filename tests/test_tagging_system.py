@@ -45,7 +45,7 @@ def _run(ws: Path, *args: str) -> dict[str, Any]:
 
 
 def _doc_meta(ws: Path, doc_id: str) -> dict[str, Any]:
-    matches = list((ws / "kb" / "docs").glob(f"*/*/{doc_id}/doc.meta.json"))
+    matches = list((ws / "docs").glob(f"*/*/{doc_id}/doc.meta.json"))
     assert matches, f"doc {doc_id} not found"
     return json.loads(matches[0].read_text(encoding="utf-8"))
 
@@ -205,7 +205,7 @@ def test_meta_applies_defaults_and_respects_exclusions(tmp_path: Path) -> None:
     meta["curated"] = {"extra_tags": ["运维"], "excluded_tags": ["req:acceptance"]}
     meta["llm_tags"] = ["req:data_model"]
     meta["llm_tag_details"] = [{"tag": "req:data_model", "confidence": 0.77}]
-    meta_path = next((ws / "kb" / "docs").glob(f"*/*/{doc_ids[0]}/doc.meta.json"))
+    meta_path = next((ws / "docs").glob(f"*/*/{doc_ids[0]}/doc.meta.json"))
     meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
 
     _run(ws, "meta", "--all")
@@ -279,7 +279,7 @@ def test_index_records_multi_origin_tags_and_symbol_tags(tmp_path: Path) -> None
     doc_ids = _pipeline(ws, {"app.py": (code, "code/python")})
     _run(ws, "index", "--rebuild")
 
-    conn = sqlite3.connect(str(ws / "kb" / "index" / "index.sqlite"))
+    conn = sqlite3.connect(str(ws / "index" / "index.sqlite"))
     conn.row_factory = sqlite3.Row
     try:
         rows = conn.execute("SELECT tag, namespace, origin FROM doc_tags WHERE doc_id = ?", (doc_ids[0],)).fetchall()
@@ -304,7 +304,7 @@ def test_index_migrates_v11_sqlite(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     doc_ids = _pipeline(ws, {"conf.md": ("# 配置\n\n## 1. 环境变量\n\nDB_HOST 与 DB_PORT。\n", "other/env_vars")})
 
-    db_path = ws / "kb" / "index" / "index.sqlite"
+    db_path = ws / "index" / "index.sqlite"
     db_path.unlink()
     conn = sqlite3.connect(str(db_path))
     conn.executescript(
@@ -384,7 +384,7 @@ def test_tags_cli_list_facets_and_retag(tmp_path: Path) -> None:
     role_tags = [item["tag"] for item in facets["namespaces"]["role"]]
     assert "role:ops" in role_tags
 
-    meta_path = next((ws / "kb" / "docs").glob(f"*/*/{doc_ids[0]}/doc.meta.json"))
+    meta_path = next((ws / "docs").glob(f"*/*/{doc_ids[0]}/doc.meta.json"))
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     before_rev = meta["governance"]["revision"]
     meta["tags"] = []
@@ -409,7 +409,7 @@ def test_tags_cli_list_facets_and_retag(tmp_path: Path) -> None:
 def test_validate_flags_secret_in_tags(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     doc_ids = _pipeline(ws, {"conf.md": ("# 配置\n\n## 1. 环境变量\n\nDB_HOST=localhost\n", "other/env_vars")})
-    meta_path = next((ws / "kb" / "docs").glob(f"*/*/{doc_ids[0]}/doc.meta.json"))
+    meta_path = next((ws / "docs").glob(f"*/*/{doc_ids[0]}/doc.meta.json"))
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     meta["tags"] = ["topic:password=supersecret123"]
     meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -498,7 +498,7 @@ def test_extraction_snapshot_injects_tag_taxonomy(tmp_path: Path) -> None:
 def test_legacy_tag_type_cleaned_by_index_rebuild_and_pipeline(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     doc_ids = _pipeline(ws, {"spec.md": ("# Spec\n\nInitial content.\n", "product_doc/tech_design")})
-    meta_path = next((ws / "kb" / "docs").glob(f"*/*/{doc_ids[0]}/doc.meta.json"))
+    meta_path = next((ws / "docs").glob(f"*/*/{doc_ids[0]}/doc.meta.json"))
     legacy_meta = json.loads(meta_path.read_text(encoding="utf-8"))
     legacy_meta["tag_type"] = "doc"
     meta_path.write_text(json.dumps(legacy_meta, ensure_ascii=False, indent=2), encoding="utf-8")

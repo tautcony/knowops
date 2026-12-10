@@ -120,8 +120,10 @@ def update_document(
                 save_sync_state(root, original_state)
             raise
 
+    from kb_cli.core.paths import archive_dir as kb_archive_dir
+
     archive_path: Path | None = None
-    archive_dir = root / "kb" / "sources" / "archive" / doc_id
+    archive_dir = kb_archive_dir(root) / doc_id
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     if old_raw and old_raw.is_file():
         archive_dir.mkdir(parents=True, exist_ok=True)

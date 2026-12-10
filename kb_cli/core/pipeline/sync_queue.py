@@ -23,7 +23,9 @@ _ACTIVE_STATUSES = ("queued", "running")
 
 
 def _legacy_jobs_path(root: Path) -> Path:
-    return root / "kb" / "sources" / "sync-jobs.json"
+    from kb_cli.core.paths import sync_jobs_path
+
+    return sync_jobs_path(root)
 
 
 def _legacy_lock_dir(root: Path) -> Path:

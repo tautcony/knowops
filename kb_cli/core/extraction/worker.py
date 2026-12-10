@@ -407,11 +407,13 @@ def process_one_job(
         inputs_map = load_snapshot_inputs(sdir)
         taxonomy = load_taxonomy(root)
         resolved_bin_override = pi_bin or (str(profile_meta.get("agent_bin") or "").strip() or None)
+        from kb_cli.core.paths import data_root
+
         configured_model = str(profile_meta.get("model") or "openai/gpt-4o-mini")
         configured_provider = str(profile_meta.get("provider") or "")
         agent_res = run_agent(
             snapshot_dir=sdir,
-            cwd=root / "kb",
+            cwd=data_root(root),
             model=configured_model,
             prompt=str(profile_meta.get("prompt") or ""),
             skill_files=skill_files,

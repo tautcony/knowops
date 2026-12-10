@@ -139,8 +139,10 @@ def _build_meta_dict(
             git_obj_old = (existing_meta.get("source") or {}).get("git")
             if isinstance(git_obj_old, dict):
                 registry_url = git_obj_old.get("repo_url", "")
+        from kb_cli.core.paths import default_git_rel_path
+
         git_obj = {
-            "repo_url": registry_url or f"kb/sources/git/{payload['source_id']}",
+            "repo_url": registry_url or default_git_rel_path(root, payload["source_id"]),
             "branch": payload.get("branch") or "main",
             "commit_sha": payload.get("commit_sha") or "0000000",
             "file_path": payload["rel_path"],
@@ -207,7 +209,9 @@ def _build_meta_dict(
 
 def strip_deprecated_meta_fields(root: Path) -> int:
     """Migrate deprecated legacy fields (``tag_type``, ``llm_tag_details``, bare ``llm_tags``) in doc metadata."""
-    docs_root = root / "kb" / "docs"
+    from kb_cli.core.paths import docs_dir
+
+    docs_root = docs_dir(root)
     if not docs_root.is_dir():
         return 0
     taxonomy: dict[str, Any] | None = None

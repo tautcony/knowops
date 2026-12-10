@@ -50,7 +50,7 @@ def test_sync_idempotent_and_unsupported_does_not_block(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     runner.invoke(app, ["init", "--dir", str(ws)])
 
-    docs_dir = ws / "kb" / "sources" / "files" / "product_doc"
+    docs_dir = ws / "sources" / "files" / "product_doc"
     docs_dir.mkdir(parents=True, exist_ok=True)
     (docs_dir / "arch_v1.0.md").write_text("# 总体架构\n\n## 1. 背景\n\n这是系统总体架构说明。\n", encoding="utf-8")
     (docs_dir / "spec.bin").write_bytes(b"\x00\x01\x02fake-binary")
@@ -61,7 +61,7 @@ def test_sync_idempotent_and_unsupported_does_not_block(tmp_path: Path) -> None:
             {
                 "source_id": "local-docs",
                 "source_type": "local_dir",
-                "path": "kb/sources/files/product_doc",
+                "path": "sources/files/product_doc",
                 "path_mappings": [
                     {
                         "glob": "**/*",
@@ -73,7 +73,7 @@ def test_sync_idempotent_and_unsupported_does_not_block(tmp_path: Path) -> None:
             }
         ],
     }
-    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
+    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
 
     res1 = runner.invoke(app, ["--root", str(ws), "sync", "--all", "--json"])
     assert res1.exit_code == 0, res1.output
@@ -83,7 +83,7 @@ def test_sync_idempotent_and_unsupported_does_not_block(tmp_path: Path) -> None:
     assert data1["unsupported"][0]["extension"] == ".bin"
 
     # Mark item done to simulate completed pipeline
-    state_path = ws / "kb" / "sources" / "sync-state.json"
+    state_path = ws / "sources" / "sync-state.json"
     state = json.loads(state_path.read_text(encoding="utf-8"))
     for it in state["sources"]["local-docs"]["files"].values():
         it["status"] = "done"
@@ -134,19 +134,19 @@ def test_git_sync_sparse_and_incremental_diff(tmp_path: Path) -> None:
             }
         ],
     }
-    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
+    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
 
     res = runner.invoke(app, ["--root", str(ws), "sync", "--repo", "core-git", "--json"])
     assert res.exit_code == 0, res.output
     data = json.loads(res.output)["data"]
     assert data["total_queued"] == 1
-    assert not (ws / "kb" / "sources" / "git" / "core-git" / "other_dir" / "ignored.txt").exists()
+    assert not (ws / "sources" / "git" / "core-git" / "other_dir" / "ignored.txt").exists()
 
 
 def test_meta_curated_preservation_human_lock_and_merge_keep_human(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     runner.invoke(app, ["init", "--dir", str(ws)])
-    docs_dir = ws / "kb" / "sources" / "files" / "config"
+    docs_dir = ws / "sources" / "files" / "config"
     docs_dir.mkdir(parents=True, exist_ok=True)
     cfg_file = docs_dir / "app.properties"
     cfg_file.write_text("APP_PORT=8080\nDB_PASSWORD=initialSecret\n", encoding="utf-8")
@@ -157,14 +157,14 @@ def test_meta_curated_preservation_human_lock_and_merge_keep_human(tmp_path: Pat
             {
                 "source_id": "local-cfg",
                 "source_type": "local_dir",
-                "path": "kb/sources/files/config",
+                "path": "sources/files/config",
                 "path_mappings": [
                     {"glob": "**/*", "category": "other", "scenario": "config_files", "owner": "ops"}
                 ],
             }
         ],
     }
-    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
+    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
 
     assert runner.invoke(app, ["--root", str(ws), "sync", "--all"]).exit_code == 0
     assert runner.invoke(app, ["--root", str(ws), "ingest"]).exit_code == 0
@@ -193,7 +193,7 @@ def test_meta_curated_preservation_human_lock_and_merge_keep_human(tmp_path: Pat
     assert rev_data["revision"] == 2
 
     # Add curated.extra_tags and human body edit manually to verify meta preserves them and triggers .proposed
-    doc_dir = ws / "kb" / "docs" / "other" / "config_files" / doc_id
+    doc_dir = ws / "docs" / "other" / "config_files" / doc_id
     meta_json = json.loads((doc_dir / "doc.meta.json").read_text(encoding="utf-8"))
     meta_json["curated"]["extra_tags"] = ["critical-config"]
     (doc_dir / "doc.meta.json").write_text(json.dumps(meta_json, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -241,7 +241,7 @@ def test_validation_failure_preserves_previous_corpus_and_can_retry(tmp_path: Pa
     (raw / "guide.md").write_text("# Guide\n\nold_evidence\n", encoding="utf-8")
     (raw / "obsolete.md").write_text("# Obsolete\n\nold_reference\n", encoding="utf-8")
     assert runner.invoke(app, ["init", "--dir", str(ws)]).exit_code == 0
-    registry_path = ws / "kb" / "sources" / "registry.yaml"
+    registry_path = ws / "sources" / "registry.yaml"
     registry_path.write_text(yaml.safe_dump({
         "sources": [{
             "source_id": "manuals",
@@ -263,9 +263,9 @@ def test_validation_failure_preserves_previous_corpus_and_can_retry(tmp_path: Pa
     hit = call("search", "old_evidence")["data"]["hits"][0]
     doc_id = hit["doc_id"]
     call("review", doc_id, "--status", "published")
-    docs = ws / "kb" / "docs"
+    docs = ws / "docs"
     corpus_before = {path: path.read_bytes() for path in docs.rglob("*") if path.is_file()}
-    staged_before = (ws / "kb" / "sources" / "staging" / doc_id / "ingested.json").read_bytes()
+    staged_before = (ws / "sources" / "staging" / doc_id / "ingested.json").read_bytes()
 
     (raw / "guide.md").write_text("# Guide\n\nnew_evidence\n", encoding="utf-8")
     (raw / "obsolete.md").unlink()
@@ -273,7 +273,7 @@ def test_validation_failure_preserves_previous_corpus_and_can_retry(tmp_path: Pa
     failure = call("pipeline", "run", "--source", "manuals", expected_exit=2)
     assert failure["errors"][0]["code"] == "VALIDATION_FAILED"
     assert {path: path.read_bytes() for path in docs.rglob("*") if path.is_file()} == corpus_before
-    assert (ws / "kb" / "sources" / "staging" / doc_id / "ingested.json").read_bytes() == staged_before
+    assert (ws / "sources" / "staging" / doc_id / "ingested.json").read_bytes() == staged_before
     assert not list((ws / ".kb-cli").glob("sync-stage-*"))
     assert not call("search", "new_evidence")["data"]["hits"]
     old_hit = call("search", "old_evidence")["data"]["hits"][0]
@@ -337,13 +337,13 @@ def test_task_1_1_sync_ref_snapshot_and_full_rescan(tmp_path: Path) -> None:
             }
         ],
     }
-    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
+    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
 
     # Initial pipeline run on main
     p1 = runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all", "--json"])
     assert p1.exit_code == 0, p1.output
 
-    state_before = json.loads((ws / "kb" / "sources" / "sync-state.json").read_text(encoding="utf-8"))
+    state_before = json.loads((ws / "sources" / "sync-state.json").read_text(encoding="utf-8"))
     assert state_before["sources"]["core-git"]["fetched_commit_sha"] == main_sha
     assert state_before["sources"]["core-git"]["processed_commit_sha"] == main_sha
 
@@ -356,7 +356,7 @@ def test_task_1_1_sync_ref_snapshot_and_full_rescan(tmp_path: Path) -> None:
     assert s_ref_data["queued"] == 1
 
     # Watermarks for default branch must NOT be modified
-    state_after = json.loads((ws / "kb" / "sources" / "sync-state.json").read_text(encoding="utf-8"))
+    state_after = json.loads((ws / "sources" / "sync-state.json").read_text(encoding="utf-8"))
     assert state_after["sources"]["core-git"]["fetched_commit_sha"] == main_sha
     assert state_after["sources"]["core-git"]["processed_commit_sha"] == main_sha
     snap_file = Path(state_after["sources"]["core-git"]["ref_snapshots"]["v1.0.0"]["files"]["core-git:src/ServiceA.java"]["raw_path"])
@@ -396,10 +396,10 @@ def test_task_1_2_git_rename_preserves_doc_id_and_curated(tmp_path: Path) -> Non
             }
         ],
     }
-    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
+    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
 
     assert runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all"]).exit_code == 0
-    meta_files = list((ws / "kb" / "docs" / "code" / "java").glob("*/doc.meta.json"))
+    meta_files = list((ws / "docs" / "code" / "java").glob("*/doc.meta.json"))
     assert len(meta_files) == 1
     meta_path = meta_files[0]
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -434,7 +434,7 @@ def test_task_1_2_git_rename_preserves_doc_id_and_curated(tmp_path: Path) -> Non
 def test_task_1_3_nongit_normalization_and_conflict_policy(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     runner.invoke(app, ["init", "--dir", str(ws)])
-    docs_dir = ws / "kb" / "sources" / "files" / "api"
+    docs_dir = ws / "sources" / "files" / "api"
     docs_dir.mkdir(parents=True)
     f1 = docs_dir / "online_pay_v1.2.md"
     f2 = docs_dir / "online_pay_v1.3.md"
@@ -448,14 +448,14 @@ def test_task_1_3_nongit_normalization_and_conflict_policy(tmp_path: Path) -> No
             {
                 "source_id": "local-api",
                 "source_type": "local_dir",
-                "path": "kb/sources/files/api",
+                "path": "sources/files/api",
                 "path_mappings": [
                     {"glob": "**/*", "category": "product_doc", "scenario": "online_api"}
                 ],
             }
         ],
     }
-    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
+    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
 
     # Default policy = error -> must abort with SOURCE_KEY_CONFLICT
     res_err = runner.invoke(app, ["--root", str(ws), "sync", "--all", "--json"])
@@ -474,7 +474,7 @@ def test_task_1_3_nongit_normalization_and_conflict_policy(tmp_path: Path) -> No
     data = json.loads(res_ok.output)["data"]
     assert data["total_queued"] == 1
     assert len(data["warnings"]) == 1
-    state = json.loads((ws / "kb" / "sources" / "sync-state.json").read_text(encoding="utf-8"))
+    state = json.loads((ws / "sources" / "sync-state.json").read_text(encoding="utf-8"))
     item = state["sources"]["local-api"]["files"]["local-api:online_pay.md"]
     assert item["rel_path"] == "online_pay_v1.3.md"
 
@@ -483,7 +483,7 @@ def test_task_1_3_nongit_normalization_and_conflict_policy(tmp_path: Path) -> No
 def test_task_1_4_update_archive_and_human_lock(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     runner.invoke(app, ["init", "--dir", str(ws)])
-    docs_dir = ws / "kb" / "sources" / "files" / "api"
+    docs_dir = ws / "sources" / "files" / "api"
     docs_dir.mkdir(parents=True)
     v1 = docs_dir / "pay_v1.md"
     v1.write_text("# 支付接口\n\n## 1. 概述\n\n版本一内容。\n", encoding="utf-8")
@@ -494,17 +494,17 @@ def test_task_1_4_update_archive_and_human_lock(tmp_path: Path) -> None:
             {
                 "source_id": "local-api",
                 "source_type": "local_dir",
-                "path": "kb/sources/files/api",
+                "path": "sources/files/api",
                 "path_mappings": [
                     {"glob": "**/*", "category": "product_doc", "scenario": "online_api"}
                 ],
             }
         ],
     }
-    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
+    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
     assert runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all"]).exit_code == 0
 
-    meta_files = list((ws / "kb" / "docs" / "product_doc" / "online_api").glob("*/doc.meta.json"))
+    meta_files = list((ws / "docs" / "product_doc" / "online_api").glob("*/doc.meta.json"))
     assert len(meta_files) == 1
     doc_id = meta_files[0].parent.name
 
@@ -518,7 +518,7 @@ def test_task_1_4_update_archive_and_human_lock(tmp_path: Path) -> None:
     v2.write_text("# 支付接口\n\n## 1. 概述\n\n版本二内容。\n", encoding="utf-8")
     u1 = runner.invoke(app, ["--root", str(ws), "update", doc_id, "--file", str(v2), "--json"])
     assert u1.exit_code == 0, u1.output
-    archived = list((ws / "kb" / "sources" / "archive" / doc_id).glob("*_pay_v1.md"))
+    archived = list((ws / "sources" / "archive" / doc_id).glob("*_pay_v1.md"))
     assert len(archived) == 1
     assert "版本二内容" in (meta_files[0].parent / "doc.md").read_text(encoding="utf-8")
 
@@ -574,7 +574,7 @@ def test_task_1_5_contracts_custom_taxonomy_ingest_type_pipeline_version_and_mig
     )
     assert ing.exit_code == 0, ing.output
     did = json.loads(ing.output)["data"]["doc_ids"][0]
-    ing_payload = json.loads((ws / "kb" / "sources" / "staging" / did / "ingested.json").read_text(encoding="utf-8"))
+    ing_payload = json.loads((ws / "sources" / "staging" / did / "ingested.json").read_text(encoding="utf-8"))
     assert ing_payload["parser_name"] == "code_java"
     pver1 = ing_payload["pipeline_version"]
     assert "+" in pver1
@@ -584,7 +584,7 @@ def test_task_1_5_contracts_custom_taxonomy_ingest_type_pipeline_version_and_mig
     assert runner.invoke(app, ["--root", str(ws), "validate", "--doc", did, "--strict"]).exit_code == 0
 
     # Create a legacy index.sqlite without llm_processing_state and test transactional migration + backfill
-    db_path = ws / "kb" / "index" / "index.sqlite"
+    db_path = ws / "index" / "index.sqlite"
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path))
     conn.execute(
@@ -632,7 +632,7 @@ def test_task_1_5_contracts_custom_taxonomy_ingest_type_pipeline_version_and_mig
         ["--root", str(ws), "ingest", "--path", str(sample_java), "--type", "custom_domain/mixed_code", "--json"],
     )
     assert ing2.exit_code == 0, ing2.output
-    ing_payload2 = json.loads((ws / "kb" / "sources" / "staging" / did / "ingested.json").read_text(encoding="utf-8"))
+    ing_payload2 = json.loads((ws / "sources" / "staging" / did / "ingested.json").read_text(encoding="utf-8"))
     assert ing_payload2["pipeline_version"] != pver1
 
 
@@ -647,7 +647,7 @@ def test_chunked_validation_report_aggregation(tmp_path: Path) -> None:
     cfg.setdefault("pipeline", {})["chunk_size"] = 1
     cfg_path.write_text(yaml.safe_dump(cfg, allow_unicode=True), encoding="utf-8")
 
-    docs_dir = ws / "kb" / "sources" / "files" / "docs"
+    docs_dir = ws / "sources" / "files" / "docs"
     docs_dir.mkdir(parents=True)
     (docs_dir / "a.md").write_text("# Doc A\n\n## 1. Overview\n\nValid doc A.\n", encoding="utf-8")
     (docs_dir / "b.md").write_text("# Doc B\n\n## 1. Overview\n\nValid doc B.\n", encoding="utf-8")
@@ -658,12 +658,12 @@ def test_chunked_validation_report_aggregation(tmp_path: Path) -> None:
             {
                 "source_id": "docs",
                 "source_type": "local_dir",
-                "path": "kb/sources/files/docs",
+                "path": "sources/files/docs",
                 "path_mappings": [{"glob": "**/*.md", "category": "product_doc", "scenario": "tech_design"}],
             }
         ],
     }
-    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
+    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
 
     res = runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all", "--json"])
     assert res.exit_code == 0, res.output

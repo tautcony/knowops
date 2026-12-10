@@ -50,10 +50,18 @@ def _make_yaml() -> YAML:
     return y
 
 
-def resolve_config_path(root: Path, config_id: str) -> Path:
+def _config_rel_path(root: Path, config_id: str) -> str:
     if config_id not in CONFIG_FILES:
         raise ValueError(f"Unknown config_id '{config_id}'.")
-    return root / CONFIG_FILES[config_id]
+    if config_id == "sources":
+        from kb_cli.core.paths import registry_rel_path
+
+        return registry_rel_path(root)
+    return CONFIG_FILES[config_id]
+
+
+def resolve_config_path(root: Path, config_id: str) -> Path:
+    return root / _config_rel_path(root, config_id)
 
 
 def compute_config_revision(path: Path) -> str:
@@ -245,7 +253,7 @@ def _validate_tag_sections(
 
 def get_config_state(root: Path, config_id: str) -> dict[str, Any]:
     path = resolve_config_path(root, config_id)
-    rel_path = CONFIG_FILES[config_id]
+    rel_path = _config_rel_path(root, config_id)
     rev = compute_config_revision(path)
     raw_yaml = path.read_text(encoding="utf-8") if path.is_file() else ""
     y = _make_yaml()
@@ -593,12 +601,13 @@ def validate_config_draft(
             errors.extend(tag_errors)
             warnings.extend(tag_warnings)
 
+    rel_path = _config_rel_path(root, config_id)
     udiff = "".join(
         difflib.unified_diff(
             original_yaml.splitlines(keepends=True),
             proposed_yaml.splitlines(keepends=True),
-            fromfile=f"{CONFIG_FILES[config_id]} (disk)",
-            tofile=f"{CONFIG_FILES[config_id]} (proposed)",
+            fromfile=f"{rel_path} (disk)",
+            tofile=f"{rel_path} (proposed)",
         )
     )
 
@@ -607,7 +616,7 @@ def validate_config_draft(
         "errors": errors,
         "warnings": warnings,
         "config_id": config_id,
-        "file_path": CONFIG_FILES[config_id],
+        "file_path": rel_path,
         "config_revision": current_rev,
         "revision_conflict": bool(expected_config_revision and expected_config_revision != current_rev),
         "effective_scope": EFFECTIVE_SCOPES.get(config_id, {}),
@@ -632,7 +641,7 @@ def save_config_patch(
             disk_state = get_config_state(root, config_id)
             raise KBError(
                 code="CONFIG_REVISION_CONFLICT",
-                message=f"Config '{CONFIG_FILES[config_id]}' changed on disk (expected {expected_config_revision[:8]}, current {current_rev[:8]}).",
+                message=f"Config '{_config_rel_path(root, config_id)}' changed on disk (expected {expected_config_revision[:8]}, current {current_rev[:8]}).",
                 details={
                     "current_revision": current_rev,
                     "disk_data": disk_state["data"],

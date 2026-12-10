@@ -344,7 +344,9 @@ async def api_upload_source_file(
             detail={"code": "FILE_TOO_LARGE", "message": f"File exceeds max upload size ({max_mb} MB)."},
         )
 
-    raw_dir = Path(src.get("path") or f"kb/sources/files/{source_id}")
+    from kb_cli.core.paths import default_upload_rel_path
+
+    raw_dir = Path(src.get("path") or default_upload_rel_path(root, source_id))
     upload_dir = raw_dir if raw_dir.is_absolute() else (root / raw_dir)
     upload_dir.mkdir(parents=True, exist_ok=True)
     target = (upload_dir / safe_name).resolve()
@@ -1023,7 +1025,9 @@ async def api_upload_doc(request: Request, doc_id: str, file: UploadFile = File(
         )
 
     with workspace_lock(root, exclusive=True):
-        uploads = root / "kb" / "sources" / "staging" / "uploads"
+        from kb_cli.core.paths import staging_dir as kb_staging_dir
+
+        uploads = kb_staging_dir(root) / "uploads"
         uploads.mkdir(parents=True, exist_ok=True)
         upload_dir = Path(mkdtemp(dir=uploads))
         target = upload_dir / safe_name

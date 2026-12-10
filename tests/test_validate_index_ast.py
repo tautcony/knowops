@@ -106,7 +106,7 @@ run_job
 def test_validate_read_only_and_exit_code_2(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     runner.invoke(app, ["init", "--dir", str(ws)])
-    docs_dir = ws / "kb" / "sources" / "files" / "docs"
+    docs_dir = ws / "sources" / "files" / "docs"
     docs_dir.mkdir(parents=True, exist_ok=True)
     (docs_dir / "guide.md").write_text("# 测试指南\n\n## 1. 说明\n\n正常文档内容。\n", encoding="utf-8")
 
@@ -116,20 +116,20 @@ def test_validate_read_only_and_exit_code_2(tmp_path: Path) -> None:
             {
                 "source_id": "local-docs",
                 "source_type": "local_dir",
-                "path": "kb/sources/files/docs",
+                "path": "sources/files/docs",
                 "path_mappings": [
                     {"glob": "**/*", "category": "product_doc", "scenario": "tech_design", "owner": "doc-owner"}
                 ],
             }
         ],
     }
-    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
+    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
 
     res = runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all", "--json"])
     assert res.exit_code == 0, res.output
 
     # Corrupt doc.meta.json with invalid category/scenario and broken relation
-    meta_files = list((ws / "kb" / "docs").glob("*/*/*/doc.meta.json"))
+    meta_files = list((ws / "docs").glob("*/*/*/doc.meta.json"))
     assert len(meta_files) == 1
     meta_path = meta_files[0]
     orig_text = meta_path.read_text(encoding="utf-8")
@@ -185,11 +185,11 @@ def test_index_rebuild_and_repo_ast_recompute(tmp_path: Path) -> None:
             }
         ],
     }
-    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
+    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
 
     assert runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all"]).exit_code == 0
 
-    conn = sqlite3.connect(str(ws / "kb" / "index" / "index.sqlite"))
+    conn = sqlite3.connect(str(ws / "index" / "index.sqlite"))
     row = conn.execute("SELECT resolution_status FROM code_edges WHERE target_name LIKE '%ping%'").fetchone()
     conn.close()
     assert row is not None and row[0] == "resolved"
@@ -204,20 +204,20 @@ def test_index_rebuild_and_repo_ast_recompute(tmp_path: Path) -> None:
 
     assert runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all"]).exit_code == 0
 
-    conn = sqlite3.connect(str(ws / "kb" / "index" / "index.sqlite"))
+    conn = sqlite3.connect(str(ws / "index" / "index.sqlite"))
     row2 = conn.execute("SELECT resolution_status FROM code_edges WHERE target_name LIKE '%ping%'").fetchone()
     conn.close()
     assert row2 is not None and row2[0] == "unresolved"
 
     # Rebuild from kb/docs/ alone (delete index.sqlite + catalog.json first)
-    (ws / "kb" / "index" / "index.sqlite").unlink()
-    (ws / "kb" / "index" / "catalog.json").unlink()
+    (ws / "index" / "index.sqlite").unlink()
+    (ws / "index" / "catalog.json").unlink()
     reb = runner.invoke(app, ["--root", str(ws), "index", "--rebuild", "--json"])
     assert reb.exit_code == 0, reb.output
     reb_data = json.loads(reb.output)["data"]
     assert reb_data["rebuild_state"] == "ready"
     assert reb_data["generation_id"] == 1
-    assert (ws / "kb" / "index" / "catalog.json").is_file()
+    assert (ws / "index" / "catalog.json").is_file()
 
 
 def test_code_auto_mapping_python_and_generic_ast(tmp_path: Path) -> None:
@@ -299,17 +299,17 @@ def test_code_auto_mapping_python_and_generic_ast(tmp_path: Path) -> None:
             }
         ],
     }
-    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
+    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
 
     run_res = runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all"])
     assert run_res.exit_code == 0, run_res.output
 
     # Verify auto mapping routed .py -> code/python, .ts -> code/js_ts, .vue -> code/vue, .go -> code/general, .md -> product_doc/requirement_spec
-    assert len(list((ws / "kb" / "docs" / "code" / "python").glob("*/doc.meta.json"))) == 2
-    assert len(list((ws / "kb" / "docs" / "code" / "js_ts").glob("*/doc.meta.json"))) == 1
-    assert len(list((ws / "kb" / "docs" / "code" / "vue").glob("*/doc.meta.json"))) == 1
-    assert len(list((ws / "kb" / "docs" / "code" / "general").glob("*/doc.meta.json"))) == 1
-    assert len(list((ws / "kb" / "docs" / "product_doc" / "requirement_spec").glob("*/doc.meta.json"))) == 1
+    assert len(list((ws / "docs" / "code" / "python").glob("*/doc.meta.json"))) == 2
+    assert len(list((ws / "docs" / "code" / "js_ts").glob("*/doc.meta.json"))) == 1
+    assert len(list((ws / "docs" / "code" / "vue").glob("*/doc.meta.json"))) == 1
+    assert len(list((ws / "docs" / "code" / "general").glob("*/doc.meta.json"))) == 1
+    assert len(list((ws / "docs" / "product_doc" / "requirement_spec").glob("*/doc.meta.json"))) == 1
 
     # Query Python symbols and callers/config in AST
     py_sym = runner.invoke(app, ["--root", str(ws), "ast", "OrderService.process", "--mode", "symbol", "--json"])
@@ -375,14 +375,14 @@ def test_source_exclude_and_gitignore_filtering(tmp_path: Path) -> None:
             }
         ],
     }
-    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
+    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
 
     res = runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all"])
     assert res.exit_code == 0, res.output
 
     # Only main.py should be ingested; .gitignore (dist/bundle.js, schema.generated.py) and exclude (static/chunk.js) are skipped
-    py_metas = list((ws / "kb" / "docs" / "code" / "python").glob("*/doc.meta.json"))
-    js_metas = list((ws / "kb" / "docs" / "code" / "js_ts").glob("*/doc.meta.json"))
+    py_metas = list((ws / "docs" / "code" / "python").glob("*/doc.meta.json"))
+    js_metas = list((ws / "docs" / "code" / "js_ts").glob("*/doc.meta.json"))
     assert len(py_metas) == 1
     assert len(js_metas) == 0
 
@@ -429,14 +429,14 @@ def test_code_doc_git_commit_fetch_branch_mismatch_and_extraction_raw(tmp_path: 
             }
         ],
     }
-    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
+    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
 
     sync_rep = sync_sources(ws, source_id="svc")
     assert any("feature/wip" in w and "main" in w for w in sync_rep["warnings"])
 
     assert runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all"]).exit_code == 0
 
-    meta_files = list((ws / "kb" / "docs" / "code" / "python").glob("*/doc.meta.json"))
+    meta_files = list((ws / "docs" / "code" / "python").glob("*/doc.meta.json"))
     assert len(meta_files) == 1
     meta = json.loads(meta_files[0].read_text(encoding="utf-8"))
     did = meta["doc_id"]
@@ -517,11 +517,11 @@ def test_doc_relation_suggestions_and_web_crud(tmp_path: Path) -> None:
             },
         ],
     }
-    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
+    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
     assert runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all"]).exit_code == 0
 
-    spec_meta = json.loads(next((ws / "kb" / "docs" / "product_doc").glob("*/*/doc.meta.json")).read_text(encoding="utf-8"))
-    code_meta = json.loads(next((ws / "kb" / "docs" / "code").glob("*/*/doc.meta.json")).read_text(encoding="utf-8"))
+    spec_meta = json.loads(next((ws / "docs" / "product_doc").glob("*/*/doc.meta.json")).read_text(encoding="utf-8"))
+    code_meta = json.loads(next((ws / "docs" / "code").glob("*/*/doc.meta.json")).read_text(encoding="utf-8"))
     spec_id = spec_meta["doc_id"]
     code_id = code_meta["doc_id"]
 
@@ -557,9 +557,9 @@ def test_task_2_1_cross_language_ast_resolution(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     runner.invoke(app, ["init", "--dir", str(ws)])
 
-    sh_dir = ws / "kb" / "sources" / "files" / "shell"
-    java_dir = ws / "kb" / "sources" / "files" / "java"
-    db_dir = ws / "kb" / "sources" / "files" / "db"
+    sh_dir = ws / "sources" / "files" / "shell"
+    java_dir = ws / "sources" / "files" / "java"
+    db_dir = ws / "sources" / "files" / "db"
     sh_dir.mkdir(parents=True)
     java_dir.mkdir(parents=True)
     db_dir.mkdir(parents=True)
@@ -606,19 +606,19 @@ END PKG_BATCH_SETTLE;
             {
                 "source_id": "repo-shell",
                 "source_type": "local_dir",
-                "path": "kb/sources/files/shell",
+                "path": "sources/files/shell",
                 "path_mappings": [{"glob": "**/*.sh", "category": "code", "scenario": "shell"}],
             },
             {
                 "source_id": "repo-java",
                 "source_type": "local_dir",
-                "path": "kb/sources/files/java",
+                "path": "sources/files/java",
                 "path_mappings": [{"glob": "**/*.java", "category": "code", "scenario": "java"}],
             },
             {
                 "source_id": "repo-db",
                 "source_type": "local_dir",
-                "path": "kb/sources/files/db",
+                "path": "sources/files/db",
                 "path_mappings": [
                     {"glob": "**/*.pkg", "category": "code", "scenario": "db_pkg_prc"},
                     {"glob": "**/*.sql", "category": "code", "scenario": "sql"},
@@ -626,7 +626,7 @@ END PKG_BATCH_SETTLE;
             },
         ],
     }
-    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
+    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
     p = runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all", "--json"])
     assert p.exit_code == 0, p.output
 
@@ -656,7 +656,7 @@ END PKG_BATCH_SETTLE;
     assert java_reads[0]["resolution_status"] == "resolved"
     assert java_reads[0]["target_symbol_id"] == "repo-db::T_ORDERS()"
 
-    java_meta = next((ws / "kb" / "docs").glob("code/java/*/doc.meta.json"))
+    java_meta = next((ws / "docs").glob("code/java/*/doc.meta.json"))
     java_doc_id = json.loads(java_meta.read_text(encoding="utf-8"))["doc_id"]
     typed_path = runner.invoke(app, [
         "--root", str(ws), "graph", f"doc:{java_doc_id}", "--depth", "3",
@@ -675,7 +675,7 @@ END PKG_BATCH_SETTLE;
 def test_task_2_2_incremental_ast_invalidation(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     runner.invoke(app, ["init", "--dir", str(ws)])
-    code_dir = ws / "kb" / "sources" / "files" / "java"
+    code_dir = ws / "sources" / "files" / "java"
     code_dir.mkdir(parents=True)
 
     (code_dir / "Caller.java").write_text(
@@ -697,15 +697,15 @@ def test_task_2_2_incremental_ast_invalidation(tmp_path: Path) -> None:
             {
                 "source_id": "core",
                 "source_type": "local_dir",
-                "path": "kb/sources/files/java",
+                "path": "sources/files/java",
                 "path_mappings": [{"glob": "**/*.java", "category": "code", "scenario": "java"}],
             }
         ],
     }
-    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
+    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
     assert runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all"]).exit_code == 0
 
-    db_path = ws / "kb" / "index" / "index.sqlite"
+    db_path = ws / "index" / "index.sqlite"
     conn = sqlite3.connect(str(db_path))
     row = conn.execute(
         "SELECT target_symbol_id, resolution_status FROM code_edges WHERE target_name = 'Target.ping'"
@@ -754,13 +754,13 @@ def test_index_read_only_and_migrate_relations(tmp_path: Path) -> None:
     ws = tmp_path / "ws-rel-sot"
     assert runner.invoke(app, ["init", "--dir", str(ws)]).exit_code == 0
 
-    src_dir = ws / "kb" / "sources" / "files" / "src"
+    src_dir = ws / "sources" / "files" / "src"
     src_dir.mkdir(parents=True)
     (src_dir / "OrderService.java").write_text(
         "package com.acme;\npublic class OrderService { public void createOrder() {} }\n",
         encoding="utf-8",
     )
-    docs_dir = ws / "kb" / "sources" / "files" / "docs"
+    docs_dir = ws / "sources" / "files" / "docs"
     docs_dir.mkdir(parents=True)
     (docs_dir / "order_spec.md").write_text(
         "# Order Spec\n\n## 1. Overview\n\nCalls OrderService.createOrder for order creation.\n",
@@ -773,22 +773,22 @@ def test_index_read_only_and_migrate_relations(tmp_path: Path) -> None:
             {
                 "source_id": "code-src",
                 "source_type": "local_dir",
-                "path": "kb/sources/files/src",
+                "path": "sources/files/src",
                 "path_mappings": [{"glob": "**/*.java", "category": "code", "scenario": "java"}],
             },
             {
                 "source_id": "doc-src",
                 "source_type": "local_dir",
-                "path": "kb/sources/files/docs",
+                "path": "sources/files/docs",
                 "path_mappings": [{"glob": "**/*.md", "category": "product_doc", "scenario": "tech_design"}],
             },
         ],
     }
-    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
+    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
     assert runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--all"]).exit_code == 0
 
     # Snapshot all kb/docs files before index --rebuild
-    docs_root = ws / "kb" / "docs"
+    docs_root = ws / "docs"
     before_bytes = {
         p.relative_to(docs_root): p.read_bytes()
         for p in sorted(docs_root.rglob("*"))
@@ -804,7 +804,7 @@ def test_index_read_only_and_migrate_relations(tmp_path: Path) -> None:
     assert after_bytes == before_bytes
 
     # Verify origin="inferred" is projected in graph_edges without touching doc.meta.json
-    db_path = ws / "kb" / "index" / "index.sqlite"
+    db_path = ws / "index" / "index.sqlite"
     with sqlite3.connect(str(db_path)) as conn:
         assert conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='doc_relations'").fetchone() is None
         inferred = conn.execute(
@@ -921,7 +921,7 @@ def test_java_long_entity_and_symbol_edge_redaction_pass_validation(tmp_path: Pa
 
     res = runner.invoke(app, ["--root", str(ws), "pipeline", "run", "--source", "java"])
     assert res.exit_code == 0, res.output
-    meta_file = next((ws / "kb" / "docs" / "code" / "java").glob("*/doc.meta.json"))
+    meta_file = next((ws / "docs" / "code" / "java").glob("*/doc.meta.json"))
     meta = json.loads(meta_file.read_text(encoding="utf-8"))
     assert any(len(e) > 128 for e in meta["entities"])
     doc_md = (meta_file.parent / "doc.md").read_text(encoding="utf-8")

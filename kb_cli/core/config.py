@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 import threading
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ import yaml
 from kb_cli.core.envelope import EXIT_ERROR, KBError
 
 DEFAULT_KB_CLI_YAML = """version: "1.1"
+layout: standalone
 search:
   default_tag_mode: all
 extraction:
@@ -26,15 +28,15 @@ sources: []
 """
 
 DEFAULT_GITIGNORE_ENTRIES = [
-    "kb/sources/git/",
-    "kb/sources/files/",
-    "kb/sources/archive/",
-    "kb/sources/sync-state.json",
-    "kb/sources/staging/",
-    "kb/index/",
-    "kb/docs/**/*.proposed",
-    "kb/docs/**/*.proposed.json",
-    "kb/docs/**/doc.meta.proposed.json",
+    "sources/git/",
+    "sources/files/",
+    "sources/archive/",
+    "sources/sync-state.json",
+    "sources/staging/",
+    "index/",
+    "docs/**/*.proposed",
+    "docs/**/*.proposed.json",
+    "docs/**/doc.meta.proposed.json",
     "reports/",
     ".kb-cli/",
     ".kb-cli.lock",
@@ -97,7 +99,9 @@ def resolve_index_db_url(root: Path) -> str:
             return str(cfg_url).strip()
     except KBError:
         pass
-    db_path = (root / "kb" / "index" / "index.sqlite").resolve()
+    from kb_cli.core.paths import index_db_path
+
+    db_path = index_db_path(root).resolve()
     from sqlalchemy.engine import URL
 
     return URL.create("sqlite", database=db_path.as_posix()).render_as_string(hide_password=False)
@@ -189,28 +193,44 @@ def load_index_schema_sql(root: Path) -> str:
 def init_workspace(
     target_dir: Path,
     *,
-    release_skills: bool = True,
+    release_skills: bool = False,
     skills_dir: str = ".agents/skills",
+    git_init: bool = True,
 ) -> dict[str, Any]:
-    """Initialize workspace directories, config, .gitignore, rules/, Agent query skills, and AGENTS.md idempotently."""
+    """Initialize a standalone knowledge base workspace in a new/empty directory."""
     from kb_cli.core.skills_release import release_agent_skills, sync_agents_md
+
     root = target_dir.resolve()
+    if root.exists():
+        if not root.is_dir():
+            raise KBError(
+                code="INVALID_TARGET_DIR",
+                message=f"Target path '{root}' exists and is not a directory.",
+                exit_code=EXIT_ERROR,
+            )
+        if any(root.iterdir()):
+            raise KBError(
+                code="TARGET_DIR_NOT_EMPTY",
+                message=f"Target directory '{root}' already exists and is not empty. 'kb-cli init' requires a new or empty directory.",
+                exit_code=EXIT_ERROR,
+            )
     root.mkdir(parents=True, exist_ok=True)
 
     created: list[str] = []
     preserved: list[str] = []
 
     dirs = [
-        "kb/sources",
-        "kb/sources/git",
-        "kb/sources/files",
-        "kb/sources/archive",
-        "kb/sources/staging",
-        "kb/docs",
-        "kb/index",
+        "sources",
+        "sources/git",
+        "sources/files",
+        "sources/archive",
+        "sources/staging",
+        "docs",
+        "index",
         "rules",
         "rules/templates",
         "reports",
+        ".kb-cli",
     ]
     for rel in dirs:
         d = root / rel
@@ -220,33 +240,27 @@ def init_workspace(
 
     # kb-cli.yaml
     cfg_path = root / "kb-cli.yaml"
-    if cfg_path.exists():
-        preserved.append("kb-cli.yaml")
-    else:
-        cfg_path.write_text(DEFAULT_KB_CLI_YAML, encoding="utf-8")
-        created.append("kb-cli.yaml")
+    cfg_path.write_text(DEFAULT_KB_CLI_YAML, encoding="utf-8")
+    created.append("kb-cli.yaml")
 
-    # kb/sources/registry.yaml
-    reg_path = root / "kb" / "sources" / "registry.yaml"
-    if reg_path.exists():
-        preserved.append("kb/sources/registry.yaml")
-    else:
-        reg_path.write_text(DEFAULT_REGISTRY_YAML, encoding="utf-8")
-        created.append("kb/sources/registry.yaml")
+    # sources/registry.yaml
+    reg_path = root / "sources" / "registry.yaml"
+    reg_path.write_text(DEFAULT_REGISTRY_YAML, encoding="utf-8")
+    created.append("sources/registry.yaml")
 
-    # .gitignore (ensure all required entries exist without wiping user lines)
+    # .gitignore
     gi_path = root / ".gitignore"
-    if gi_path.exists():
-        existing_lines = gi_path.read_text(encoding="utf-8").splitlines()
-        existing_set = {line.strip() for line in existing_lines}
-        missing = [e for e in DEFAULT_GITIGNORE_ENTRIES if e not in existing_set]
-        if missing:
-            new_text = "\n".join(existing_lines + missing) + "\n"
-            gi_path.write_text(new_text, encoding="utf-8")
-        preserved.append(".gitignore")
-    else:
-        gi_path.write_text("\n".join(DEFAULT_GITIGNORE_ENTRIES) + "\n", encoding="utf-8")
-        created.append(".gitignore")
+    gi_path.write_text("\n".join(DEFAULT_GITIGNORE_ENTRIES) + "\n", encoding="utf-8")
+    created.append(".gitignore")
+
+    git_initialized = False
+    if git_init and shutil.which("git") and not (root / ".git").exists():
+        proc = subprocess.run(["git", "init", "-b", "main"], cwd=str(root), capture_output=True, check=False)
+        if proc.returncode != 0:
+            proc = subprocess.run(["git", "init"], cwd=str(root), capture_output=True, check=False)
+        if proc.returncode == 0:
+            git_initialized = True
+            created.append(".git/")
 
     # Copy contracts and templates into rules/ if missing
     res = _resources_dir()
@@ -286,6 +300,8 @@ def init_workspace(
 
     return {
         "root": str(root),
+        "layout": "standalone",
+        "git_initialized": git_initialized,
         "created": created,
         "preserved": preserved,
         "skills": skills_result,

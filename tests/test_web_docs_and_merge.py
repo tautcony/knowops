@@ -66,7 +66,7 @@ extraction:
     run_pipeline(ws, source_id="local-prod")
 
     # Find generated doc_id
-    meta_files = list((ws / "kb" / "docs").glob("*/*/*/doc.meta.json"))
+    meta_files = list((ws / "docs").glob("*/*/*/doc.meta.json"))
     assert len(meta_files) == 1
     meta = json.loads(meta_files[0].read_text(encoding="utf-8"))
     return ws, meta["doc_id"]
@@ -77,14 +77,14 @@ def test_doc_update_noop_preserves_files_revision_and_index(tmp_path: Path) -> N
     ws, doc_id = _setup_workspace(tmp_path)
     client = TestClient(create_app(ws))
     path = f"/api/docs/{doc_id}"
-    meta_path = next((ws / "kb" / "docs").glob(f"*/*/{doc_id}/doc.meta.json"))
+    meta_path = next((ws / "docs").glob(f"*/*/{doc_id}/doc.meta.json"))
     md_path = meta_path.with_name("doc.md")
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     meta.pop("curated", None)
     meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
 
     def generation_id() -> int:
-        with sqlite3.connect(ws / "kb" / "index" / "index.sqlite") as conn:
+        with sqlite3.connect(ws / "index" / "index.sqlite") as conn:
             return int(conn.execute("SELECT value FROM index_meta WHERE key='generation_id'").fetchone()[0])
 
     detail = client.get(path).json()
@@ -456,7 +456,7 @@ def test_rejected_replacement_preserves_the_accepted_version(tmp_path: Path) -> 
     client = TestClient(create_app(ws))
     path = f"/api/docs/{doc_id}"
     before = client.get(path).json()
-    sync_state = ws / "kb" / "sources" / "sync-state.json"
+    sync_state = ws / "sources" / "sync-state.json"
     original_watermark = sync_state.read_bytes()
     response = client.post(
         f"{path}/upload",
@@ -467,8 +467,8 @@ def test_rejected_replacement_preserves_the_accepted_version(tmp_path: Path) -> 
     after = client.get(path).json()
     assert (after["meta"], after["content"]) == (before["meta"], before["content"])
     assert sync_state.read_bytes() == original_watermark
-    assert not list((ws / "kb" / "sources" / "staging" / "uploads").rglob("*"))
-    assert not (ws / "kb" / "sources" / "archive" / doc_id).exists()
+    assert not list((ws / "sources" / "staging" / "uploads").rglob("*"))
+    assert not (ws / "sources" / "archive" / doc_id).exists()
 
 
 
@@ -523,9 +523,9 @@ def test_machine_body_hash_all_seven_scenarios_and_relation_preservation(tmp_pat
     (src_file.parent / "other.md").write_text("# Other\n\n## Overview\nTarget doc.\n", encoding="utf-8")
     run_pipeline(ws)
     other_id = next(
-        d.name for d in (ws / "kb" / "docs" / "product_doc" / "requirement_spec").iterdir() if d.name != doc_id
+        d.name for d in (ws / "docs" / "product_doc" / "requirement_spec").iterdir() if d.name != doc_id
     )
-    ddir = next((ws / "kb" / "docs").glob(f"*/*/{doc_id}"))
+    ddir = next((ws / "docs").glob(f"*/*/{doc_id}"))
     m = json.loads((ddir / "doc.meta.json").read_text(encoding="utf-8"))
     m["relations"] = [{"type": "references", "target_doc_id": other_id}]
     (ddir / "doc.meta.json").write_text(json.dumps(m, ensure_ascii=False, indent=2), encoding="utf-8")

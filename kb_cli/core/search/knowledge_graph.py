@@ -86,7 +86,9 @@ _REVIEWS_WARNING_KEY = "edge_reviews_warning"
 
 
 def _canonical_reviews_path(root: Path) -> Path:
-    return root / "kb" / "edge-reviews.json"
+    from kb_cli.core.paths import edge_reviews_path
+
+    return edge_reviews_path(root)
 
 
 def _legacy_reviews_path(root: Path) -> Path:
@@ -149,9 +151,11 @@ def read_edge_reviews(root: Path) -> tuple[dict[str, dict[str, Any]], str | None
     return data, None
 
 
-def _preserve_corrupt_edge_reviews(path: Path) -> Path | None:
+def _preserve_corrupt_edge_reviews(root: Path, path: Path) -> Path | None:
     """Copy a damaged review file aside so manual repair keeps access to its bytes."""
-    backup = path.parents[1] / ".kb-cli" / "edge-reviews.corrupt.json"
+    from kb_cli.core.paths import runtime_dir
+
+    backup = runtime_dir(root) / "edge-reviews.corrupt.json"
     try:
         backup.parent.mkdir(parents=True, exist_ok=True)
         data = path.read_bytes()
@@ -169,7 +173,7 @@ def load_edge_reviews(root: Path) -> dict[str, dict[str, Any]]:
     if warning is None:
         return reviews
     path = _selected_reviews_path(root)
-    backup = _preserve_corrupt_edge_reviews(path)
+    backup = _preserve_corrupt_edge_reviews(root, path)
     raise KBError(
         code="EDGE_REVIEWS_CORRUPT",
         message=f"{warning}. Nothing was written: fix or remove the file before reviewing relationships again.",
@@ -1355,7 +1359,9 @@ def migrate_legacy_relations(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Strip legacy ``status`` fields (and optionally ``status=='draft'`` entries) from doc.meta.json relations[]."""
-    docs_root = root / "kb" / "docs"
+    from kb_cli.core.paths import docs_dir
+
+    docs_root = docs_dir(root)
     scanned_docs = 0
     modified_docs = 0
     stripped_status_count = 0

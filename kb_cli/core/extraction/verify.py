@@ -83,7 +83,9 @@ def verify_extraction_profile(
     profile: dict[str, Any],
 ) -> dict[str, Any]:
     """Verify agent binary, model availability, skill loading, and prompt injection for an extraction profile."""
-    cwd = root / "kb"
+    from kb_cli.core.paths import data_root
+
+    cwd = data_root(root)
     agent = str(profile.get("agent") or "acp").strip().lower()
     agent_bin = str(profile.get("agent_bin") or "").strip()
     agent_profile = str(profile.get("agent_profile") or "").strip()

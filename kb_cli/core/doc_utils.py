@@ -256,7 +256,9 @@ def resolve_git_source_location(
     repo_url = str(git_info.get("repo_url") or "").strip()
     source_id = str(src.get("source_id") or "").strip()
     raw_path_str = str(src.get("raw_path") or "").strip()
-    archive_dir = (root / "kb" / "sources" / "archive").resolve() if not allow_archive else None
+    from kb_cli.core.paths import archive_dir as kb_archive_dir, git_sources_dir
+
+    archive_dir = kb_archive_dir(root).resolve() if not allow_archive else None
 
     candidate_repos: list[Path] = []
     if repo_url:
@@ -264,7 +266,7 @@ def resolve_git_source_location(
         if rp.is_dir():
             candidate_repos.append(rp)
     if source_id:
-        cloned = root / "kb" / "sources" / "git" / source_id
+        cloned = git_sources_dir(root) / source_id
         if cloned.is_dir():
             candidate_repos.append(cloned)
     if raw_path_str:
@@ -292,8 +294,10 @@ def read_source_code_for_meta(
     src = meta.get("source") or {}
     git_info = src.get("git") or {}
     raw_path_str = str(src.get("raw_path") or "").strip()
+    from kb_cli.core.paths import archive_dir as kb_archive_dir
+
     commit_sha = str(git_info.get("commit_sha") or "").strip()
-    archive_dir = (root / "kb" / "sources" / "archive").resolve() if not allow_archive else None
+    archive_dir = kb_archive_dir(root).resolve() if not allow_archive else None
 
     git_loc = resolve_git_source_location(root, meta, allow_archive=allow_archive) if shutil.which("git") else None
     if git_loc is not None:
@@ -405,11 +409,15 @@ def make_doc_id(source_key: str) -> str:
 
 
 def doc_dir(root: Path, category: str, scenario: str, doc_id: str) -> Path:
-    return root / "kb" / "docs" / category / scenario / doc_id
+    from kb_cli.core.paths import doc_dir_for
+
+    return doc_dir_for(root, category, scenario, doc_id)
 
 
 def find_doc_dir(root: Path, doc_id: str) -> Path | None:
-    docs_root = root / "kb" / "docs"
+    from kb_cli.core.paths import docs_dir
+
+    docs_root = docs_dir(root)
     if not doc_id or Path(doc_id).name != doc_id or doc_id == ".." or not docs_root.is_dir():
         return None
     literal_id = escape(doc_id)
@@ -421,7 +429,9 @@ def find_doc_dir(root: Path, doc_id: str) -> Path | None:
 
 
 def staging_dir(root: Path, doc_id: str) -> Path:
-    return root / "kb" / "sources" / "staging" / doc_id
+    from kb_cli.core.paths import staging_dir as kb_staging_dir
+
+    return kb_staging_dir(root) / doc_id
 
 
 def resolve_parser_name(

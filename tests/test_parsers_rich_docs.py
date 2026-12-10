@@ -76,7 +76,7 @@ def _make_minimal_png(width: int = 2, height: int = 2) -> bytes:
 def test_task_1_1_and_1_2_multisheet_incremental_split_and_soft_delete(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     _invoke_json(ws, ["init"])
-    docs_dir = ws / "kb" / "sources" / "files" / "dict"
+    docs_dir = ws / "sources" / "files" / "dict"
     docs_dir.mkdir(parents=True)
 
     xlsx_path = docs_dir / "core_dict.xlsx"
@@ -99,20 +99,20 @@ def test_task_1_1_and_1_2_multisheet_incremental_split_and_soft_delete(tmp_path:
             {
                 "source_id": "dict-src",
                 "source_type": "local_dir",
-                "path": "kb/sources/files/dict",
+                "path": "sources/files/dict",
                 "path_mappings": [
                     {"glob": "**/*", "category": "product_doc", "scenario": "data_dictionary", "owner": "data-owner"}
                 ],
             }
         ],
     }
-    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
+    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
 
     p1 = _invoke_json(ws, ["pipeline", "run", "--all"])
     assert p1["data"]["ingest"]["processed"] == 3
     assert p1["data"]["index"]["indexed_docs"] == 3
 
-    state = json.loads((ws / "kb" / "sources" / "sync-state.json").read_text(encoding="utf-8"))
+    state = json.loads((ws / "sources" / "sync-state.json").read_text(encoding="utf-8"))
     parent_file = next(iter(state["sources"]["dict-src"]["files"].values()))
     units = parent_file["units"]
     assert len(units) == 3
@@ -137,9 +137,9 @@ def test_task_1_1_and_1_2_multisheet_incremental_split_and_soft_delete(tmp_path:
     assert p2["data"]["ingest"]["deprecated_units"] == 1  # Sheet3 deprecated
     assert p2["data"]["meta"]["updated"] == [sheet2_doc_id]
 
-    sheet3_meta = json.loads((ws / "kb" / "docs" / "product_doc" / "data_dictionary" / sheet3_doc_id / "doc.meta.json").read_text(encoding="utf-8"))
+    sheet3_meta = json.loads((ws / "docs" / "product_doc" / "data_dictionary" / sheet3_doc_id / "doc.meta.json").read_text(encoding="utf-8"))
     assert sheet3_meta["governance"]["status"] == "deprecated"
-    sheet1_meta = json.loads((ws / "kb" / "docs" / "product_doc" / "data_dictionary" / sheet1_doc_id / "doc.meta.json").read_text(encoding="utf-8"))
+    sheet1_meta = json.loads((ws / "docs" / "product_doc" / "data_dictionary" / sheet1_doc_id / "doc.meta.json").read_text(encoding="utf-8"))
     assert sheet1_meta["governance"]["revision"] == 1
 
 
@@ -204,7 +204,7 @@ def test_task_1_3_doc_api_and_doc_diagram(tmp_path: Path) -> None:
     # Diagram localization end-to-end
     ws = tmp_path / "ws"
     _invoke_json(ws, ["init"])
-    diag_dir = ws / "kb" / "sources" / "files" / "arch"
+    diag_dir = ws / "sources" / "files" / "arch"
     diag_dir.mkdir(parents=True)
     (diag_dir / "system_arch.png").write_bytes(_make_minimal_png(16, 8))
     (diag_dir / "flow.svg").write_text(
@@ -217,18 +217,18 @@ def test_task_1_3_doc_api_and_doc_diagram(tmp_path: Path) -> None:
             {
                 "source_id": "arch-src",
                 "source_type": "local_dir",
-                "path": "kb/sources/files/arch",
+                "path": "sources/files/arch",
                 "path_mappings": [
                     {"glob": "**/*", "category": "product_doc", "scenario": "overall_arch", "owner": "arch"}
                 ],
             }
         ],
     }
-    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
+    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
     res = _invoke_json(ws, ["pipeline", "run", "--all"])
     assert res["data"]["index"]["indexed_docs"] == 2
 
-    arch_docs = list((ws / "kb" / "docs" / "product_doc" / "overall_arch").iterdir())
+    arch_docs = list((ws / "docs" / "product_doc" / "overall_arch").iterdir())
     assert len(arch_docs) == 2
     assert any((d / "assets" / "system_arch.png").is_file() for d in arch_docs)
     assert any("./assets/system_arch.png" in (d / "doc.md").read_text(encoding="utf-8") for d in arch_docs)
@@ -291,7 +291,7 @@ def test_task_1_4_domain_parsers_and_normalize_reprocess(tmp_path: Path) -> None
 
     ws = tmp_path / "ws_reproc"
     _invoke_json(ws, ["init"])
-    pdir = ws / "kb" / "sources" / "files" / "p"
+    pdir = ws / "sources" / "files" / "p"
     pdir.mkdir(parents=True)
     (pdir / "req.md").write_text("# Req\n\n### Skipped Heading\n\n```\nunclosed\n", encoding="utf-8")
     reg = {
@@ -300,14 +300,14 @@ def test_task_1_4_domain_parsers_and_normalize_reprocess(tmp_path: Path) -> None
             {
                 "source_id": "p",
                 "source_type": "local_dir",
-                "path": "kb/sources/files/p",
+                "path": "sources/files/p",
                 "path_mappings": [{"glob": "**/*", "category": "product_doc", "scenario": "requirement_spec"}],
             }
         ],
     }
-    (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
+    (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg), encoding="utf-8")
     _invoke_json(ws, ["pipeline", "run", "--all"])
-    doc_dir_p = next((ws / "kb" / "docs" / "product_doc" / "requirement_spec").iterdir())
+    doc_dir_p = next((ws / "docs" / "product_doc" / "requirement_spec").iterdir())
     did = doc_dir_p.name
     # Lock human edits and inject an unnormalized heading
     _invoke_json(ws, ["review", did, "--lock"])

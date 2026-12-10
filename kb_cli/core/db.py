@@ -36,7 +36,9 @@ _ENGINE_CACHE: dict[tuple[str, bool], Engine] = {}
 
 
 def index_db_file(root: Path) -> Path:
-    return root / "kb" / "index" / "index.sqlite"
+    from kb_cli.core.paths import index_db_path
+
+    return index_db_path(root)
 
 
 def is_sqlite_url(url: str) -> bool:

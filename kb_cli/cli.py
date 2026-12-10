@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -115,7 +116,13 @@ def main_callback(
 
 def _resolve_ctx(ctx: typer.Context, root_opt: Path | None, json_opt: bool) -> tuple[Path, bool]:
     obj: CLIContext = ctx.obj or CLIContext(root=Path("."), json_mode=False)
-    root = root_opt if root_opt is not None else obj.root
+    if root_opt is not None:
+        root = root_opt
+    elif obj.root != Path("."):
+        root = obj.root
+    else:
+        env_root = os.environ.get("KB_CLI_ROOT", "").strip()
+        root = Path(env_root) if env_root else obj.root
     json_mode = obj.json_mode or json_opt
     return root, json_mode
 
@@ -193,7 +200,10 @@ def cmd_install(
     install_cli: bool | None = typer.Option(
         None, "--install-cli/--no-install-cli", help="Place the extracted executable in the command directory.",
     ),
-    root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
+    kb_opt: Path | None = typer.Option(
+        None, "--kb", help="Standalone knowledge base directory to bind in MCP configuration.",
+    ),
+    root_opt: Path | None = typer.Option(None, "--root", help="Host project directory."),
     json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
 ) -> None:
     """Set up read-only skills and MCP for Agents."""
@@ -205,7 +215,13 @@ def cmd_install(
             if not agents:
                 choices = ", ".join(agent_profiles.AGENT_PROFILES)
                 raise KBError("AGENT_SELECTION_REQUIRED", f"Select Agents with --agent: {choices}.")
-            return install_project_agents(root, agents, scope=scope or InstallScope.PROJECT, install_cli=bool(install_cli))
+            return install_project_agents(
+                root,
+                agents,
+                kb_root=kb_opt,
+                scope=scope or InstallScope.PROJECT,
+                install_cli=bool(install_cli),
+            )
 
         from kb_cli.core.agent_install_tui import run_install_wizard
 
@@ -235,19 +251,21 @@ def cmd_install_binary(
 @app.command("init")
 def cmd_init(
     ctx: typer.Context,
-    dir_path: Path | None = typer.Option(None, "--dir", help="Target directory to initialize."),
+    target_arg: Path | None = typer.Argument(None, help="New directory to initialize as a standalone KB repository."),
+    dir_path: Path | None = typer.Option(None, "--dir", help="New directory to initialize as a standalone KB repository."),
     skills_dir: str = typer.Option(DEFAULT_SKILLS_DIR, "--skills-dir", help="Relative directory for read-only Agent query skills."),
-    no_skills: bool = typer.Option(False, "--no-skills", help="Skip releasing read-only Agent query skills and updating AGENTS.md."),
+    skills: bool = typer.Option(False, "--skills/--no-skills", help="Release read-only Agent query skills and update AGENTS.md inside the KB repository."),
+    git_init: bool = typer.Option(True, "--git/--no-git", help="Initialize an independent Git repository inside the KB directory."),
     root_opt: Path | None = typer.Option(None, "--root", help="Workspace root directory."),
     json_opt: bool = typer.Option(False, "--json", help="Output structured JSON envelope."),
 ) -> None:
-    """Initialize a standard knowledge base workspace."""
+    """Initialize a standalone knowledge base repository in a new directory."""
     root, json_mode = _resolve_ctx(ctx, root_opt, json_opt)
-    target = dir_path if dir_path is not None else root
+    target = target_arg if target_arg is not None else (dir_path if dir_path is not None else root)
 
     def _exec() -> tuple[dict[str, Any], str]:
-        data = init_workspace(target, release_skills=not no_skills, skills_dir=skills_dir)
-        text = f"Initialized workspace at {data['root']} (created: {len(data['created'])}, preserved: {len(data['preserved'])})"
+        data = init_workspace(target, release_skills=skills, skills_dir=skills_dir, git_init=git_init)
+        text = f"Initialized standalone KB repository at {data['root']} (created: {len(data['created'])}, git: {data['git_initialized']})"
         return data, text
 
     _run_command(command_name="init", json_mode=json_mode, fn=_exec)

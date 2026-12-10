@@ -209,7 +209,7 @@ def test_verify_icode_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     from kb_cli.core.extraction.verify import verify_extraction_profile
 
     script = _make_fake_icode(tmp_path)
-    (tmp_path / "kb").mkdir()
+    (tmp_path / "docs").mkdir(exist_ok=True)
     monkeypatch.delenv("FAKE_ICODE_FAIL_CODE", raising=False)
 
     result = verify_extraction_profile(

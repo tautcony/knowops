@@ -69,10 +69,10 @@ def test_split_reconciles_identity_and_rejects_collisions(workspace: Path, tmp_p
         "source_id": "tables", "source_type": "local_dir", "path": str(source),
         "path_mappings": [{"glob": "**/*", "category": "product_doc", "scenario": "data_dictionary"}],
     }]}
-    (workspace / "kb/sources/registry.yaml").write_text(yaml.safe_dump(registry), encoding="utf-8")
+    (workspace / "sources/registry.yaml").write_text(yaml.safe_dump(registry), encoding="utf-8")
 
     def sync_states() -> dict[str, tuple[str, str]]:
-        metas = (workspace / "kb/docs").glob("*/*/*/doc.meta.json")
+        metas = (workspace / "docs").glob("*/*/*/doc.meta.json")
         result = {}
         for file in metas:
             meta = json.loads(file.read_text(encoding="utf-8"))
@@ -129,7 +129,7 @@ def test_unknown_configured_parser_fails_before_staging(workspace: Path, tmp_pat
     ])
     assert result.exit_code != 0
     assert json.loads(result.output)["errors"][0]["code"] == "PARSER_NOT_FOUND"
-    assert list((workspace / "kb/sources/staging").glob("*/ingested.json")) == []
+    assert list((workspace / "sources/staging").glob("*/ingested.json")) == []
 
 
 def test_rebuild_uses_registered_public_parser(workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -161,7 +161,7 @@ def test_rebuild_uses_registered_public_parser(workspace: Path, tmp_path: Path, 
     invoke(workspace, "normalize", "--doc", "doc-code")
     invoke(workspace, "meta", "--doc", "doc-code")
     assert run_index(workspace, rebuild=True)["code_symbols"] == 1
-    shutil.rmtree(workspace / "kb/sources/staging/doc-code")
+    shutil.rmtree(workspace / "sources/staging/doc-code")
     assert run_index(workspace, rebuild=True)["code_symbols"] == 1
 
 
@@ -347,7 +347,7 @@ def test_custom_parser_routing_without_core_allowlist(workspace: Path) -> None:
         }
         tax_path.write_text(yaml.safe_dump(tax, allow_unicode=True), encoding="utf-8")
 
-        src_dir = ws / "kb" / "sources" / "files" / "proto"
+        src_dir = ws / "sources" / "files" / "proto"
         src_dir.mkdir(parents=True)
         (src_dir / "order.protox").write_text("syntax = \"proto3\";\nmessage Order { string id = 1; }\n", encoding="utf-8")
 
@@ -357,12 +357,12 @@ def test_custom_parser_routing_without_core_allowlist(workspace: Path) -> None:
                 {
                     "source_id": "proto-src",
                     "source_type": "local_dir",
-                    "path": "kb/sources/files/proto",
+                    "path": "sources/files/proto",
                     "path_mappings": [{"glob": "**/*", "doc_type": "other/protox_schema"}],
                 }
             ],
         }
-        (ws / "kb" / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
+        (ws / "sources" / "registry.yaml").write_text(yaml.safe_dump(reg, allow_unicode=True), encoding="utf-8")
 
         sync_rep = sync_sources(ws)
         assert sync_rep["total_queued"] == 1
@@ -371,11 +371,11 @@ def test_custom_parser_routing_without_core_allowlist(workspace: Path) -> None:
         ing_rep = ingest_items(ws)
         assert ing_rep["processed"] == 1
         did = ing_rep["doc_ids"][0]
-        ing_payload = json.loads((ws / "kb" / "sources" / "staging" / did / "ingested.json").read_text(encoding="utf-8"))
+        ing_payload = json.loads((ws / "sources" / "staging" / did / "ingested.json").read_text(encoding="utf-8"))
         assert ing_payload["parser_name"] == "custom_protox"
 
         normalize_items(ws)
-        doc_md = (ws / "kb" / "sources" / "staging" / did / "normalized.md").read_text(encoding="utf-8")
+        doc_md = (ws / "sources" / "staging" / did / "normalized.md").read_text(encoding="utf-8")
         assert "```protobuf\n" in doc_md
     finally:
         _PARSER_REGISTRY.pop("custom_protox", None)

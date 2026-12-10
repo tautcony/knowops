@@ -25,6 +25,7 @@ pytest.importorskip("mcp")
 def test_install_merges_agent_configs_and_is_idempotent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     project = tmp_path / "工程 with spaces"
     project.mkdir()
+    kb_dir = tmp_path / "my-custom-kb"
     monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
     codex = project / ".codex" / "config.toml"
     codex.parent.mkdir()
@@ -35,13 +36,16 @@ def test_install_merges_agent_configs_and_is_idempotent(tmp_path: Path, monkeypa
     agents_md = project / "AGENTS.md"
     instructions = "# My project instructions\n\nMarkers: `<!-- KB-CLI:START -->` and `<!-- KB-CLI:END -->`."
     agents_md.write_text(instructions + "\n", encoding="utf-8")
-    arguments = ["install", "--root", str(project), "--agent", "codex", "--agent", "pi", "--agent", "icode", "--json"]
+    arguments = ["install", "--root", str(project), "--kb", str(kb_dir), "--agent", "codex", "--agent", "pi", "--agent", "icode", "--json"]
 
     result = runner.invoke(cli.app, arguments)
     assert result.exit_code == 0, result.output
     data = json.loads(result.output)["data"]
     assert data["initialized"]
-    connection = {"command": sys.executable, "args": ["-m", "kb_cli.cli", "--root", str(project.resolve()), "mcp"]}
+    assert data["kb_root"] == str(kb_dir.resolve())
+    assert (kb_dir / ".git").is_dir()
+    assert not (project / "kb-cli.yaml").exists()
+    connection = {"command": sys.executable, "args": ["-m", "kb_cli.cli", "--root", str(kb_dir.resolve()), "mcp"]}
     codex_text = codex.read_text(encoding="utf-8")
     assert codex_text.startswith("# Existing comment\n")
     codex_config = tomlkit.parse(codex_text).unwrap()
@@ -130,7 +134,7 @@ def test_standard_profile_only_needs_a_registry_entry(tmp_path: Path, monkeypatc
     result = runner.invoke(cli.app, ["install", "--root", str(tmp_path), "--agent", "registered", "--json"])
     assert result.exit_code == 0, result.output
     config = json.loads((tmp_path / ".registered" / "mcp.json").read_text(encoding="utf-8"))
-    assert config["mcpServers"]["kb-cli"]["args"][-3:] == ["--root", str(tmp_path.resolve()), "mcp"]
+    assert config["mcpServers"]["kb-cli"]["args"][-2:] == ["mcp", "--from-cwd"]
 
 
 def test_unknown_agent_fails_before_writes(tmp_path: Path) -> None:

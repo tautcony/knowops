@@ -227,9 +227,10 @@ def normalize_items(
     proposed_ids: list[str] = []
 
     if reprocess:
+        from kb_cli.core.paths import docs_dir
         from kb_cli.core.pipeline.meta import apply_meta_items
 
-        docs_root = root / "kb" / "docs"
+        docs_root = docs_dir(root)
         if not docs_root.is_dir():
             return {"normalized": 0, "doc_ids": [], "proposed": []}
 
