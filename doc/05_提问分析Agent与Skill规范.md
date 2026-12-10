@@ -1,29 +1,22 @@
 # 05. 提问分析 Agent 与 Skill 组规范
 
-> 治理和查询 Skill 通过 `SKILL.md` 编排 `kb-cli` 命令，可由 Antigravity、Claude Code、Codex 或自定义 CLI Agent 加载。内置查询和提炼 Skill 统一在 `kb_cli/resources/skills/` 维护。
+> 查询 Skill 通过 `SKILL.md` 编排 `kb-cli` 的只读命令。内置查询和提炼 Skill 统一在 `kb_cli/resources/skills/` 维护。
 
 ---
 
-## 1. Part 1：数据治理 Skill 组（`skills/governance/`）
+## 1. 数据治理与知识提炼
 
-| Skill | 核心规则职责 | 底层调用命令 |
-|---|---|---|
-| **`gov-sync`** | 确认同步范围（单仓/全量/指定 Tag），识别变更与未完成重试项并汇总清单 | `kb-cli source list/status --json`、`kb-cli source add ... --json`、`kb-cli sync [--repo\|--source\|--all] [--ref] [--full] --json` |
-| **`gov-ingest`** | 根据知识类型的路由按格式分发解析、执行前置脱敏并按配置抽取 CodeGraph；未支持格式记入 `unsupported` | `kb-cli ingest --changed --json` |
-| **`gov-normalize`** | 以确定性规则做 Markdown 结构归一（唯一 H1、标题不跳级、围栏标注语言），不改人工修订区；不套用模板 | `kb-cli normalize --changed --json` |
-| **`gov-meta`** | 提取行号、哈希、Git 坐标与 CodeGraph 实体，保留 `curated` | `kb-cli meta --changed --json` |
-| **`gov-validate`** | 执行质量门禁（Schema、taxonomy 组合、断链、脱敏漏检），对报错项给出修复建议 | `kb-cli validate --strict --json` |
-| **`gov-index`** | 校验通过后在 SQLite 单事务内刷新索引与 CodeGraph 并导出 `catalog.json` | `kb-cli index --json` |
+数据治理由 `kb-cli pipeline run` 或 Web 管理端运行。同步、解析、校验和索引问题见[维护者排障手册](./03_数据治理与更新机制设计.md#7-维护者排障手册)。
 
 文档知识提炼按所属类型绑定的配置或发起时显式选择的配置加载 Skill 组合。工作区可在 `skills/extraction/` 自定义提炼 Skill，Worker 将选中的 Skill 随启动提示词注入 CLI Agent。治理命令默认做确定性入库，用户可通过 `kb-cli extract submit` 发起提炼。`kb-cli pipeline run --with-llm` 会在入库后自动发起这项功能。详见[知识提炼配置与执行契约](./06_文档Agent知识提炼与任务队列设计.md#2-提炼配置与-cli-agent)。
 
 ---
 
-## 2. Part 2：提问分析 Agent Skill 组（`skills/agent/`）
+## 2. 提问分析 Agent Skill 组（`skills/agent/`）
 
 `skills/agent/` 链接到 `kb_cli/resources/skills/agent/`。`kb-cli init` 和 `kb-cli skills update` 从该内置目录发布技能。
 
-> **只读权限边界**：Part 2 问答 Skill 仅允许调用只读命令（`browse`、`search`、`ast`、`fetch`、`expand`、`tags list`、`tags facets` 以及只读状态查询 `source status`），严禁读取 `kb/sources/archive/` 原始未脱敏件或调用任何治理写入命令（`init`、`sync`、`ingest`、`normalize`、`meta`、`index`、`merge`、`review`、`update`、`tags retag`、`extract`、`pipeline run`）。（注：`SKILL.md` 属于 Agent 行为规范；若宿主环境开放了通用 Shell/文件工具，硬权限隔离需由宿主工具/路径白名单配合。）
+> **只读权限边界**：问答 Skill 仅允许调用只读命令（`browse`、`search`、`ast`、`fetch`、`expand`、`tags list`、`tags facets` 以及只读状态查询 `source status`），严禁读取 `kb/sources/archive/` 原始未脱敏件或调用任何治理写入命令（`init`、`sync`、`ingest`、`normalize`、`meta`、`index`、`merge`、`review`、`update`、`tags retag`、`extract`、`pipeline run`）。（注：`SKILL.md` 属于 Agent 行为规范；若宿主环境开放了通用 Shell/文件工具，硬权限隔离需由宿主工具/路径白名单配合。）
 
 ### 2.1 渐进式取数与双引擎分析流程
 

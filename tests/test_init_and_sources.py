@@ -182,9 +182,6 @@ def test_init_releases_only_agent_skills_and_updates_agents_md(tmp_path: Path) -
         "kb-fetch",
         "kb-search",
     }
-    # Internal governance and extraction skills must NEVER be released
-    for forbidden in ("gov-sync", "gov-ingest", "extract-project-knowledge", "verify-source-evidence"):
-        assert not (ws / ".agents" / "skills" / forbidden).exists()
 
     agents_text = (ws / "AGENTS.md").read_text(encoding="utf-8")
     assert "<!-- KB-CLI:START -->" in agents_text

@@ -8,7 +8,7 @@
 
 `kb-cli` 是一个标准 Python 包（`pyproject.toml` 注册 `kb-cli = kb_cli.cli:app`）。核心逻辑供以下入口复用。
 1. **终端用户**：直接运行 `kb-cli` 完成同步、治理、更新、校验、检索与启动 Web 管理端。
-2. **治理与问答 Skills**：各 `SKILL.md` 统一调用 `kb-cli <subcommand> --json`，自身不维护重复脚本。
+2. **问答 Skills**：各 `SKILL.md` 通过 `kb-cli <subcommand> --json` 调用只读查询。
 3. **本地 Web 管理端（`kb-cli web`）**：直接 import `kb_cli.core` 提供 HTTP API，保证 CLI 与 Web 行为完全一致。
 4. **本地 MCP（`kb-cli mcp`）**：从 CLI 声明生成只读工具参数，执行同一查询命令并返回 JSON 信封。
 

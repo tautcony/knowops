@@ -11,15 +11,6 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PACKAGED_SKILLS = REPO_ROOT / "kb_cli" / "resources" / "skills"
 
-GOVERNANCE_SKILLS = [
-    "gov-sync",
-    "gov-ingest",
-    "gov-normalize",
-    "gov-meta",
-    "gov-validate",
-    "gov-index",
-]
-
 AGENT_SKILLS = [
     "kb-browse",
     "kb-search",
@@ -29,20 +20,8 @@ AGENT_SKILLS = [
     "kb-analyze",
 ]
 
-VALID_CLI_COMMANDS = {
-    "init",
-    "source list",
-    "source add",
+QUERY_CLI_COMMANDS = {
     "source status",
-    "sync",
-    "ingest",
-    "normalize",
-    "meta",
-    "merge",
-    "review",
-    "validate",
-    "index",
-    "pipeline run",
     "browse",
     "search",
     "graph",
@@ -63,13 +42,9 @@ def _parse_skill(skill_path: Path) -> tuple[dict, str]:
     return fm, m.group(2)
 
 
-@pytest.mark.parametrize(
-    ("group", "name"),
-    [("governance", s) for s in GOVERNANCE_SKILLS] + [("agent", s) for s in AGENT_SKILLS],
-)
-def test_skill_frontmatter_and_cli_examples(group: str, name: str) -> None:
-    skill_root = PACKAGED_SKILLS if group == "agent" else REPO_ROOT / "skills"
-    skill_path = skill_root / group / name / "SKILL.md"
+@pytest.mark.parametrize("name", AGENT_SKILLS)
+def test_agent_skill_frontmatter_and_cli_examples(name: str) -> None:
+    skill_path = PACKAGED_SKILLS / "agent" / name / "SKILL.md"
     assert skill_path.is_file(), f"Missing skill file: {skill_path}"
 
     fm, body = _parse_skill(skill_path)
@@ -80,7 +55,7 @@ def test_skill_frontmatter_and_cli_examples(group: str, name: str) -> None:
     # Every skill must show kb-cli --json usage
     assert "--json" in body
 
-    # Extract fenced bash command lines and verify subcommands exist in kb-cli
+    # Check that fenced kb-cli examples use only query commands.
     for block in re.findall(r"```bash\n(.*?)```", body, flags=re.DOTALL):
         for raw_line in block.splitlines():
             line = raw_line.strip()
@@ -90,35 +65,11 @@ def test_skill_frontmatter_and_cli_examples(group: str, name: str) -> None:
                 continue
             tokens = line.split()[1:]
             assert tokens, f"Empty kb-cli invocation in {skill_path}"
-            if tokens[0] in ("source", "pipeline", "tags") and len(tokens) >= 2:
+            if tokens[0] in ("source", "tags") and len(tokens) >= 2:
                 cmd = f"{tokens[0]} {tokens[1]}"
             else:
                 cmd = tokens[0]
-            assert cmd in VALID_CLI_COMMANDS, f"Unknown command '{cmd}' in {skill_path}: {line}"
-
-
-def test_governance_skills_requirements() -> None:
-    gov_dir = REPO_ROOT / "skills" / "governance"
-
-    ingest_body = (gov_dir / "gov-ingest" / "SKILL.md").read_text(encoding="utf-8")
-    for kw in ("ast_enabled", "code_java", "code_sql", "code_shell", "code_pkg_prc", "<REDACTED:TYPE>"):
-        assert kw in ingest_body
-
-    norm_body = (gov_dir / "gov-normalize" / "SKILL.md").read_text(encoding="utf-8")
-    assert "extract submit" in norm_body
-    assert "--with-llm" in norm_body
-
-    meta_body = (gov_dir / "gov-meta" / "SKILL.md").read_text(encoding="utf-8")
-    for kw in ("curated", "lock_human_edits", ".proposed", "needs_review", "extract submit", "--with-llm", "3"):
-        assert kw in meta_body
-
-    val_body = (gov_dir / "gov-validate" / "SKILL.md").read_text(encoding="utf-8")
-    for kw in ("reports/validation-report.json", "2", "taxonomy_invalid_pair", "redaction_leak"):
-        assert kw in val_body
-
-    idx_body = (gov_dir / "gov-index" / "SKILL.md").read_text(encoding="utf-8")
-    for kw in ("--rebuild", "catalog.json", "generation_id", "2", "3"):
-        assert kw in idx_body
+            assert cmd in QUERY_CLI_COMMANDS, f"Unexpected query command '{cmd}' in {skill_path}: {line}"
 
 
 @pytest.mark.parametrize("name", AGENT_SKILLS)
