@@ -1,14 +1,17 @@
 ---
 name: gov-sync
-description: Synchronize Git repositories and local directories into kb/sources/sync-state.json using deterministic kb-cli source and sync commands.
+description: >-
+  用于注册 Git / 本地目录数据源、查看来源状态和执行同步。用户要求 source 或 sync 操作时使用；工作区须已初始化。不用于解析、规范化、元数据治理或索引构建。不得写入明文凭据。
 allowed-tools: Bash(kb-cli:*)
+version: 1.0.0
 ---
+
 
 # gov-sync: 数据源注册与增量同步
 
 通过确定性 `kb-cli` 命令管理数据源注册与增量同步状态（`kb/sources/registry.yaml` 与 `kb/sources/sync-state.json`）。
 
-## 允许的命令
+## 作业流程与输入
 
 ```bash
 # 1. 查看已注册数据源与水位
@@ -25,7 +28,7 @@ kb-cli sync --source <source_id> --json
 kb-cli sync --all [--ref <git_ref>] [--full] --json
 ```
 
-## 关键规则
+## 数据来源、校验与禁止事项
 
 1. **双水位追踪**：`sync-state.json` 维护 `fetched_commit_sha` 与 `processed_commit_sha`。
 2. **断点恢复优先**：`pending`、`committing`、`failed` 任务在下次同步/流水线运行时优先恢复，不被哈希跳过。
@@ -34,7 +37,7 @@ kb-cli sync --all [--ref <git_ref>] [--full] --json
    - `failed` 文件**阻断** `processed_commit_sha` 推进，需排查后重跑。
 4. **文件名归一冲突**：非 Git 目录若多个带版本/日期后缀的文件归一到同一 `source_key`，默认触发 `SOURCE_KEY_CONFLICT` 报错，需人工清理或调整命名后重试。
 
-## 退出码与修复指引
+## 输出契约与异常处理
 
 | 退出码 | 含义 | 处理建议 |
 | --- | --- | --- |

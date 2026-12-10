@@ -1,19 +1,22 @@
 ---
 name: kb-fetch
-description: Fetch exact sections or line ranges from doc.md with optimistic --revision verification via kb-cli fetch in strict read-only mode.
+description: >-
+  用于读取指定文档章节或行范围并校验 revision。用户需要精确正文或复核检索命中时使用；须提供 doc_id，检索所得行号须同时传 revision。不用于读取归档或沿用过期行号。
 allowed-tools: Bash(kb-cli:*)
+version: 1.0.0
 ---
+
 
 # kb-fetch: 只读精确正文取数与版本乐观锁校验
 
 通过 `kb-cli fetch` 在共享读锁（`LOCK_SH`）下读取指定文档的精确章节（`--section`）或行范围（`--lines A-B`），并通过 `--revision` 校验确保引用行号与当前文档版本一致。
 
-## 只读权限边界
+## 角色边界与禁止事项
 
 - **仅允许只读命令**：`browse`、`search`、`graph`、`ast`、`fetch`、`expand`、`source status`。
 - **严禁**：读取 `kb/sources/archive/`，或调用任何写入命令（`sync`、`ingest`、`normalize`、`meta`、`index`、`merge`、`review`、`update`、`init`、`source add`、`pipeline run`）。
 
-## 命令示例
+## 作业流程与示例
 
 ```bash
 # 按行范围读取并透传检索阶段拿到的 revision
@@ -26,7 +29,7 @@ kb-cli fetch <doc_id> --section "#troubleshooting" --revision 2 --with-meta --js
 kb-cli fetch <doc_id> --lines 1-30 --revision 3 --include-needs-review --json
 ```
 
-## `--revision` 透传与冲突处理规则
+## 输入校验、输出契约与异常处理
 
 1. **强制透传 `--revision`**：凡是从 `kb-search` 或 `kb-browse` 获得的 `revision`，调用 `kb-fetch` 时**必须**传入 `--revision <N>`。
 2. **处理 `REVISION_MISMATCH`**：若 `kb-fetch` 返回错误码 `REVISION_MISMATCH`（附带 `details.current_revision`），说明文档刚被更新，行号可能已漂移：

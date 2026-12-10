@@ -1,19 +1,22 @@
 ---
 name: kb-search
-description: Execute scoped ripgrep full-text search over narrowed SQLite candidates via kb-cli search in strict read-only mode.
+description: >-
+  用于检索知识库正文并返回行号与 revision。用户需要查找关键词、错误码、配置键、实体或关联文档时使用。不用于把 snippet 当作事实依据或丢弃用户明确指定的过滤条件。
 allowed-tools: Bash(kb-cli:*)
+version: 1.0.0
 ---
+
 
 # kb-search: 只读作用域 Ripgrep 精确检索
 
 通过 `kb-cli search` 先由 `index.sqlite` 缩小候选文档范围，再对磁盘上的 `doc.md` 执行精确 `rg`（ripgrep）全文匹配，返回行号、章节锚点、命中片段与 `revision`。
 
-## 只读权限边界
+## 角色边界与禁止事项
 
 - **仅允许只读命令**：`browse`、`search`、`graph`、`ast`、`fetch`、`expand`、`tags list`、`tags facets`、`source status`。
 - **严禁**：读取 `kb/sources/archive/`，或调用任何写入命令（`sync`、`ingest`、`normalize`、`meta`、`index`、`merge`、`review`、`update`、`init`、`source add`、`tags retag`、`pipeline run`）。
 
-## 命令示例
+## 作业流程与示例
 
 ```bash
 # 关键词 / 错误码精确检索（支持中英文词、错误码、配置键）
@@ -40,7 +43,7 @@ kb-cli search "timeout" --related-to <doc_id> --related-origin metadata --json
 
 `search --related-to` 默认只匹配未驳回的显式关系；带 `--related-type` 或 `--related-origin` 时也只匹配生效状态为 `active` 的边。需要检查驳回决定时，用 `graph --effective-state rejected` 或 `expand --include-rejected`。
 
-## 关键规则
+## 输入校验、输出口径与异常处理
 
 1. **`--revision` 透传准备**：每次检索命中均返回 `doc_id`、`revision`、`start_line`、`end_line`、`matched_lines`，后续调用 `kb-fetch` 时必须透传 `--revision <revision>`。
 2. **标签组合语义**：`--tags` 默认 `all`（交集），`--tag-mode any` 为并集；标签输入会先做别名归一（如 `运维` → `role:ops`）与去重，再参与过滤；`--exclude-tags` 排除优先级最高。响应中的 `applied_tags` 是归一后的实际过滤集，可用于向用户解释命中范围。

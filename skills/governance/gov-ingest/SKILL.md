@@ -1,14 +1,17 @@
 ---
 name: gov-ingest
-description: Parse whitelisted plain-text files with pre-persistence redaction and AST symbol/edge extraction using kb-cli ingest.
+description: >-
+  用于按分类解析待处理来源，并在写入 staging 前脱敏。用户要求 ingest 或定向解析时使用；输入须在同步状态中或由合法 doc_id / 路径指定。不用于同步、规范化、元数据治理或索引构建。
 allowed-tools: Bash(kb-cli:*)
+version: 1.0.0
 ---
+
 
 # gov-ingest: 分类路由解析、入库前脱敏与 AST 提取
 
 将 `kb/sources/sync-state.json` 中的待处理文件（或指定文档/路径）按知识分类路由解析、执行入库前敏感信息脱敏，并写入 `kb/sources/staging/<doc_id>/ingested.json`。
 
-## 允许的命令
+## 作业流程与输入
 
 ```bash
 # 增量解析 pending / committing / failed 项
@@ -22,7 +25,7 @@ kb-cli ingest --doc <doc_id> --json
 kb-cli ingest --path <file_path> --json
 ```
 
-## 格式路由与 AST 分发规则
+## 数据来源、校验与脱敏边界
 
 1. **M0 纯文本白名单**：仅支持 `.md`、`.txt`、`.java`、`.sql`、`.sh`、`.yaml`、`.yml`、`.json`、`.properties`、`.xml`、`.csv`、`.log`；其余扩展名标记为 `UNSUPPORTED_FORMAT` / `unsupported`。
 2. **AST 自动分发**（`category == "code"` 且 `rules/taxonomy.yaml` 中 `ast_enabled: true`）：
@@ -33,7 +36,7 @@ kb-cli ingest --path <file_path> --json
 3. **非代码文档**：`product_doc`、`log`、`test`、`release`、`other` 走确定性文本解析器提取标题、摘要、标签与实体。
 4. **入库前强制脱敏**：所有文本在写入 `staging/` 和 `kb/docs/` 前均执行确定性脱敏，替换为 `<REDACTED:TYPE>`（如密码、Token、私钥、身份证/手机号等）。
 
-## 退出码与修复指引
+## 输出契约与异常处理
 
 | 退出码 | 含义 | 处理建议 |
 | --- | --- | --- |

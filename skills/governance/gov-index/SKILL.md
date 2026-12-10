@@ -1,14 +1,17 @@
 ---
 name: gov-index
-description: Refresh transactional SQLite metadata and AST index, export catalog.json, or run the full governance pipeline via kb-cli index and pipeline run.
+description: >-
+  用于刷新派生索引或运行完整治理流水线。用户要求 index 或 pipeline 操作时使用；工作区须已初始化。不用于手工修补 SQLite 或把索引当作关系历史真源。
 allowed-tools: Bash(kb-cli:*)
+version: 1.0.0
 ---
+
 
 # gov-index: 事务性索引构建与全流程编排
 
 在单个 SQLite 事务中更新 `kb/index/index.sqlite`（7 张契约表：`index_meta`、`docs_meta`、`doc_tags`、`doc_entities`、`doc_relations`、`code_symbols`、`code_edges`），递增 `generation_id`，并导出匹配的 `kb/index/catalog.json`（不存储 `doc.md` 全文）。
 
-## 允许的命令
+## 作业流程与输入
 
 ```bash
 # 增量更新索引与 AST
@@ -23,13 +26,13 @@ kb-cli pipeline run --source <source_id> --json
 kb-cli pipeline run --all [--full] --json
 ```
 
-## 关键规则
+## 数据来源、事务约束与禁止事项
 
 1. **原子提交顺序**：写入 `.tmp` -> 标记 `committing` -> `os.replace` 更新 `doc.meta.json` 与 `doc.md` -> SQLite 事务提交 -> 导出 `catalog.json` -> 标记 `done`。
 2. **AST 仓库级事务重建**：按 `repo_id` 清理并重建 `code_symbols` 与 `code_edges`，确保已删除或修改的调用目标不会残留陈旧的 `resolved` 边。
 3. **只读索引重建**：`kb-cli index --rebuild --json` 在 `rebuild_state` 置为 `in_progress` 期间，只读查询将返回 `INDEX_REBUILDING`；完成后恢复 `ready`。
 
-## 退出码与修复指引
+## 输出契约与异常处理
 
 | 退出码 | 含义 | 处理建议 |
 | --- | --- | --- |

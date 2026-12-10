@@ -1,19 +1,22 @@
 ---
 name: kb-expand
-description: Expand explicit document relations and optional shared-entity candidates via kb-cli expand in strict read-only mode.
+description: >-
+  用于从已知文档沿显式关系或共享实体候选扩展上下文。用户需要追踪关系时使用；须提供 doc_id。不用于将共享实体候选视为已验证因果或依赖关系。
 allowed-tools: Bash(kb-cli:*)
+version: 1.0.0
 ---
+
 
 # kb-expand: 只读关系图与实体线索扩展
 
 通过 `kb-cli expand` 从已知核心文档出发，沿显式声明的 `doc_relations`（`out`/`in`/`both`）或共享实体候选（`--include-entity-candidates`）扩展关联上下文。
 
-## 只读权限边界
+## 角色边界与禁止事项
 
 - **仅允许只读命令**：`browse`、`search`、`graph`、`ast`、`fetch`、`expand`、`source status`。
 - **严禁**：读取 `kb/sources/archive/`，或调用任何写入命令（`sync`、`ingest`、`normalize`、`meta`、`index`、`merge`、`review`、`update`、`init`、`source add`、`pipeline run`）。
 
-## 命令示例
+## 作业流程与示例
 
 ```bash
 # 扩展 1 跳显式双向关联
@@ -26,7 +29,7 @@ kb-cli expand <doc_id> --include-rejected --json
 kb-cli expand <doc_id> --depth 2 --direction out --include-entity-candidates --include-needs-review --json
 ```
 
-## 关键规则
+## 输出口径与异常处理
 
 1. **驳回关系默认隐藏**：`expand` 与文档详情默认省略已驳回关系；仅在需要审阅这些决定时传 `--include-rejected`（文档详情 API 使用 `include_rejected=true`）。`search --related-to` 与全局关系图也默认只使用未驳回的关系。
 2. **区分强关系与弱线索**：

@@ -1,19 +1,22 @@
 ---
 name: kb-browse
-description: Browse knowledge base metadata and tags in read-only mode via kb-cli browse to narrow candidate documents before searching or fetching.
+description: >-
+  用于按元数据和标签浏览知识库并缩小候选范围。用户需要按分类、标签、状态或负责人定位文档时使用。不用于凭 summary 下结论或修改工作区。
 allowed-tools: Bash(kb-cli:*)
+version: 1.0.0
 ---
+
 
 # kb-browse: 只读元数据目录路由
 
 通过 `kb-cli browse` 查询 `index.sqlite` 中的文档元数据与标签目录，在全文检索前先确定候选文档范围与分类分布。
 
-## 只读权限边界
+## 角色边界与禁止事项
 
 - **仅允许只读命令**：`browse`、`search`、`graph`、`ast`、`fetch`、`expand`、`tags list`、`tags facets`、`source status`。
 - **严禁**：读取 `kb/sources/archive/`，或调用任何写入命令（`sync`、`ingest`、`normalize`、`meta`、`index`、`merge`、`review`、`update`、`init`、`source add`、`tags retag`、`pipeline run`）。
 
-## 命令示例
+## 作业流程与示例
 
 ```bash
 # 按分类、标签、状态浏览文档目录（标签支持别名，运维 → role:ops）
@@ -37,7 +40,7 @@ kb-cli browse --category product_doc --scenario batch_api --include-needs-review
 kb-cli browse --owner team-settle --exclude-needs-review --json
 ```
 
-## 输出要点与约束
+## 输出契约、数据口径与异常处理
 
 1. **返回字段**：`data.total`、`data.tag_mode`、`data.applied_tags`、`data.excluded_tags`、`data.docs[]`（含 `doc_id`、`title`、`category`、`scenario`、`summary`、`tags`、`status`、`update_state`、`revision`、`owner`、`updated_at`）；带 `--include-symbols` 时另有 `data.symbols[]`。
 2. **标签语义**：`--tags` 默认按 `all`（同时满足）取交集，`--tag-mode any` 为并集；`--preset` 展开的标签始终与显式 `--tags` 取交集，`--exclude-tags` 优先级最高。

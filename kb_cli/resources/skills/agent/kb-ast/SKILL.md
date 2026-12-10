@@ -1,19 +1,22 @@
 ---
 name: kb-ast
-description: Query structured multi-language AST symbols and call/table/config edges via kb-cli ast in strict read-only mode.
+description: >-
+  用于查询已索引的 AST 符号、调用、继承、表读写和配置引用。用户询问代码结构或调用链时使用。不用于把 unresolved 边表述为已确认运行时行为。
 allowed-tools: Bash(kb-cli:*)
+version: 1.0.0
 ---
+
 
 # kb-ast: 只读结构化代码调用链查询
 
 通过 `kb-cli ast` 查询 `index.sqlite` 中的多语言（`java`、`sql`、`shell`、`plsql`）符号表与调用/继承/表读写/配置引用边。
 
-## 只读权限边界
+## 角色边界与禁止事项
 
 - **仅允许只读命令**：`browse`、`search`、`graph`、`ast`、`fetch`、`expand`、`source status`。
 - **严禁**：读取 `kb/sources/archive/`，或调用任何写入命令（`sync`、`ingest`、`normalize`、`meta`、`index`、`merge`、`review`、`update`、`init`、`source add`、`pipeline run`）。
 
-## 命令示例
+## 作业流程与示例
 
 ```bash
 # 查询符号定义
@@ -29,7 +32,7 @@ kb-cli ast "T_SETTLE_DETAIL" --mode tables --json
 kb-cli ast "batch.settle.fetch_size" --mode config --include-needs-review --json
 ```
 
-## 关键规则
+## 输出口径与异常处理
 
 1. **代码问题优先入口**：涉及方法调用链、接口实现、表读写（`reads_table`/`writes_table`）、配置项消费（`uses_config`）时，优先使用 `kb-ast` 获取结构化精确边，再结合 `kb-fetch` 查看对应 `doc_id` 的代码正文。
 2. **区分 `resolved` 与 `unresolved`**：`edges[].resolution_status == "unresolved"` 的边仅代表静态解析线索，**不得**作为已确认的运行时调用链下结论，必须标注为待核实线索。

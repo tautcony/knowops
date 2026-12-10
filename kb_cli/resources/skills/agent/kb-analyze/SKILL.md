@@ -1,8 +1,11 @@
 ---
 name: kb-analyze
-description: Orchestrate progressive read-only multi-source troubleshooting and code-chain analysis using kb-cli, enforcing 6 analysis disciplines and a 4-part structured answer format.
+description: >-
+  用于编排只读检索和正文取证，回答跨文档排障或代码行为问题。用户要求证据链分析时使用。不用于写入治理、读取归档或超出证据作确定性断言。
 allowed-tools: Bash(kb-cli:*)
+version: 1.0.0
 ---
+
 
 # kb-analyze: 多源排障分析与渐进式取数主控编排
 
@@ -10,13 +13,13 @@ allowed-tools: Bash(kb-cli:*)
 
 若宿主已连接本工作区的 `kb-cli` MCP 服务，可按工具声明的参数调用相应查询，例如用 `kb_search` 定位命中，再用 `kb_fetch` 和 `revision` 取证。下文的 CLI 示例与 MCP 工具使用同一响应信封和取证规则。
 
-## 只读权限边界
+## 角色边界与禁止事项
 
 - **仅允许只读命令**：`browse`、`search`、`graph`、`ast`、`fetch`、`expand`、`tags list`、`tags facets`、`source status`。
 - **严禁**：读取 `kb/sources/archive/`，或调用任何写入命令（`sync`、`ingest`、`normalize`、`meta`、`index`、`merge`、`review`、`update`、`init`、`source add`、`tags retag`、`pipeline run`）。
 - **宿主隔离说明**：本规范属于行为约束层；若宿主 Agent 额外开放了通用 Shell 或文件读取工具，需配合宿主工具/路径白名单才能实现硬隔离。
 
-## 视角路由（需求分析 / 编码 / 测试 / 运维）
+## 前置条件与问题路由
 
 先判断提问视角，再用预设标签缩圈，避免把不同角色的内容混在一起。视角顺序固定为
 **需求分析 → 编码 → 测试 → 运维**（`tags list` 的 `presets[]` 即按此顺序返回；自定义预设追加在后）：
@@ -54,7 +57,7 @@ kb-cli tags list --json
 - `--tags` 默认 `all`（交集），`--tag-mode any` 为并集；标签别名会先归一（`运维` → `role:ops`、`需求` → `role:req`、`开发` → `role:dev`、`测试` → `role:test`）。
 - 响应里的 `applied_tags` 是归一后的真实过滤集，引用命中范围时应以它为准，不要复述用户原始输入。
 
-## 渐进式取数流程
+## 作业流程与数据来源
 
 ```bash
 # Step 1: 目录路由（了解分类与候选范围）
@@ -72,7 +75,7 @@ kb-cli fetch <doc_id> --lines <A-B> --revision <N> --with-meta --json
 kb-cli expand <doc_id> --depth 1 --direction both --include-entity-candidates --json
 ```
 
-## 6 项强制分析纪律
+## 证据口径、异常处理与自检
 
 1. **禁止凭摘要下结论**：`browse` 返回的 `summary` 与 `search` 返回的 `snippet` 仅用于定位候选文档；凡作为分析依据的事实，必须通过 `kb-cli fetch --revision <N>` 读取精确章节或行范围正文后才可引用。
 2. **知识提炼章节必须回核基础来源**：若在文档的“Agent 知识提炼”等派生章节中发现线索，必须按其标注的来源路径、契约或代码符号，进一步通过 `kb-fetch` / `kb-ast` 定位回核基础正文、接口契约或代码符号，不得仅凭提炼摘要直接引用。
@@ -91,7 +94,7 @@ kb-cli expand <doc_id> --depth 1 --direction both --include-entity-candidates --
    - **放宽召回护栏**：零命中时，区分“Agent 自动推断的过滤条件（如猜测的 `--category`、`--scenario`、`--tags`，可逐步放宽重查）”与“用户显式指定的过滤条件（**严禁丢弃**，零命中时如实报告）”。
    - **缺口分类披露**：每次回答必须检查并汇总所有只读命令返回顶层的 `degraded_sources`，按数据源分类披露 `failed_count`、`unsupported_count` 与 `last_error`（区分未同步、解析失败、不支持格式等缺口）。
 
-## 4 段式标准回答结构
+## 输出契约
 
 最终输出必须严格包含以下 4 个部分：
 
