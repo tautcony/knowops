@@ -105,6 +105,7 @@ def has_human_body_divergence(meta: dict[str, Any], md_text: str | None) -> bool
 
 
 def _build_meta_dict(
+    root: Path,
     payload: dict[str, Any],
     md_text: str,
     existing_meta: dict[str, Any] | None,
@@ -327,7 +328,7 @@ def apply_meta_items(
         meta_path = ddir / "doc.meta.json"
         md_path = ddir / "doc.md"
         existing_meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else None
-        new_meta = _build_meta_dict(payload, md_text, existing_meta, taxonomy)
+        new_meta = _build_meta_dict(root, payload, md_text, existing_meta, taxonomy)
         locked_meta = None
 
         if existing_meta is not None:

@@ -18,6 +18,7 @@ from kb_cli.core.extraction import publication, worker
 from kb_cli.core.extraction.agent_adapter import AgentRunResult
 from kb_cli.core.extraction.queue import get_job_status, jobs_db_path, submit_job
 from kb_cli.core.extraction.validator import validate_candidate
+from kb_cli.core.pipeline.meta import apply_meta_items
 from kb_cli.core.search.index import run_index
 from kb_cli.parsers import BaseParser
 from kb_cli.parsers import base as parser_registry
@@ -52,6 +53,46 @@ def write_workbook(path: Path, *names: str) -> None:
         sheet.append(["Field", "Description"])
         sheet.append([name, "Data dictionary sample"])
     workbook.save(path)
+
+
+@pytest.mark.parametrize(
+    ("layout", "repo_url", "expected_url"),
+    [
+        ("standalone", "", "sources/git/example"),
+        ("nested", "", "kb/sources/git/example"),
+        ("standalone", "https://example.com/repo.git", "https://example.com/repo.git"),
+    ],
+)
+def test_meta_git_repo_url_fallback(
+    workspace: Path, tmp_path: Path, layout: str, repo_url: str, expected_url: str
+) -> None:
+    config_path = workspace / "kb-cli.yaml"
+    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    config["layout"] = layout
+    config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    staging_root = tmp_path / "staging"
+    staged_doc = staging_root / "doc-example"
+    staged_doc.mkdir(parents=True)
+    payload = {
+        "doc_id": "doc-example",
+        "source_id": "example",
+        "source_key": "example:doc.md",
+        "source_type": "git",
+        "repo_url": repo_url,
+        "rel_path": "doc.md",
+        "raw_path": "doc.md",
+        "content_hash": "hash",
+        "ingested_at": "2026-01-01T00:00:00Z",
+        "category": "product_doc",
+        "scenario": "data_dictionary",
+        "parse_result": {"title": "Example", "summary": "Example"},
+    }
+    (staged_doc / "ingested.json").write_text(json.dumps(payload), encoding="utf-8")
+    (staged_doc / "normalized.md").write_text("# Example\n", encoding="utf-8")
+
+    apply_meta_items(workspace, changed=False, staging_root=staging_root, state={"sources": {}})
+
+    assert read_meta(workspace, "doc-example")["source"]["git"]["repo_url"] == expected_url
 
 
 @pytest.mark.parametrize("chunk_size", [1, 50])

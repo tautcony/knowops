@@ -1,0 +1,536 @@
+#!/usr/bin/env bash
+#
+# release.sh - 一键发版
+#
+#   bump 版本号 -> 本地校验(ruff/pytest/前端 build) -> 提交并打 tag -> 推送
+#   -> 等待 GitHub Actions -> 校验/补建 GitHub Release
+#   失败时可摘掉远端/本地 tag 与 release，修复后 --retag 重新发布同一版本。
+#
+# 用法:
+#   scripts/release.sh patch                  # 0.0.4 -> 0.0.5
+#   scripts/release.sh minor                  # 0.0.4 -> 0.1.0
+#   scripts/release.sh 1.0.0                  # 指定版本
+#   scripts/release.sh --retag                # 不 bump、不提交，用当前版本号重打 tag
+#   scripts/release.sh --drop-tag             # 只摘掉当前版本的 tag / release
+#
+# 选项:
+#   --retag             跳过 bump/提交，直接给 HEAD 打上工作区版本号并推送（仍会跑本地校验）
+#   --drop-tag          只清理当前版本的远端 tag、本地 tag 与 GitHub Release，然后退出
+#   --skip-checks       跳过 ruff/pytest/前端 build（仅 --retag 时可用，急用）
+#   -y, --yes           跳过交互确认（流水线失败时默认保留 tag，需 --auto-drop-tag 才自动摘）
+#   --auto-drop-tag     流水线失败时自动摘 tag（不再询问）
+#   --no-web            跳过前端 build（默认仅当 web/node_modules 存在时才跑）
+#   --no-wait           推完 tag 即退出，不等流水线
+#   --no-release        不校验/补建 GitHub Release
+#   --timeout <分钟>    等待流水线超时，默认 45
+#   --dry-run           只做 preflight 与版本计算，不写文件、不提交、不推送
+#   -h, --help          显示帮助
+#
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT"
+
+WEB_DIR="web"
+WORKFLOW="ci.yml"
+TIMEOUT_MIN=45
+ASSUME_YES=0
+SKIP_WEB=0
+NO_WAIT=0
+NO_RELEASE=0
+AUTO_DROP_TAG=0
+DRY_RUN=0
+RETAG=0
+DROP_TAG_ONLY=0
+SKIP_CHECKS=0
+BUMP=""
+
+if [[ -t 1 ]]; then
+  C_RED=$'\033[31m'; C_GREEN=$'\033[32m'; C_YELLOW=$'\033[33m'
+  C_CYAN=$'\033[36m'; C_DIM=$'\033[2m'; C_OFF=$'\033[0m'
+else
+  C_RED=""; C_GREEN=""; C_YELLOW=""; C_CYAN=""; C_DIM=""; C_OFF=""
+fi
+
+info() { printf '%s==>%s %s\n' "$C_CYAN" "$C_OFF" "$*"; }
+ok()   { printf '%s  ok%s %s\n' "$C_GREEN" "$C_OFF" "$*"; }
+warn() { printf '%swarn%s %s\n' "$C_YELLOW" "$C_OFF" "$*" >&2; }
+die()  { printf '%s err%s %s\n' "$C_RED" "$C_OFF" "$*" >&2; exit 1; }
+
+usage() {
+  awk 'NR == 1 { next } /^#!/ { exit } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "${BASH_SOURCE[0]}"
+}
+
+confirm() {
+  [[ $ASSUME_YES -eq 1 ]] && return 0
+  [[ -t 0 ]] || return 1
+  local answer
+  printf '%s?%s %s [y/N] ' "$C_YELLOW" "$C_OFF" "$1" >&2
+  read -r answer
+  [[ "$answer" =~ ^[Yy]([Ee][Ss])?$ ]]
+}
+
+# ---------------------------------------------------------------- args
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    --retag) RETAG=1 ;;
+    --drop-tag) DROP_TAG_ONLY=1 ;;
+    --skip-checks) SKIP_CHECKS=1 ;;
+    -y|--yes) ASSUME_YES=1 ;;
+    --auto-drop-tag) AUTO_DROP_TAG=1 ;;
+    --no-web) SKIP_WEB=1 ;;
+    --no-wait) NO_WAIT=1 ;;
+    --no-release) NO_RELEASE=1 ;;
+    --dry-run) DRY_RUN=1 ;;
+    --timeout)
+      [[ $# -ge 2 ]] || die "--timeout 需要参数"
+      TIMEOUT_MIN="$2"; shift ;;
+    patch|minor|major) BUMP="$1" ;;
+    v[0-9]*|[0-9]*) BUMP="${1#v}" ;;
+    *) die "未知参数: $1（--help 查看用法）" ;;
+  esac
+  shift
+done
+
+[[ $TIMEOUT_MIN =~ ^[0-9]+$ ]] || die "--timeout 必须是整数分钟"
+
+# ---------------------------------------------------------------- version helpers
+
+current_version() {
+  local v
+  v="$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' kb_cli/__init__.py | head -n1)"
+  [[ -n "$v" ]] || die "无法从 kb_cli/__init__.py 读取 __version__"
+  printf '%s' "$v"
+}
+
+is_semver() { [[ "$1" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; }
+
+bump_version() {
+  local cur="$1" kind="$2" major minor patch
+  IFS=. read -r major minor patch <<<"$cur"
+  case "$kind" in
+    major) major=$((major + 1)); minor=0; patch=0 ;;
+    minor) minor=$((minor + 1)); patch=0 ;;
+    patch) patch=$((patch + 1)) ;;
+    *) die "未知的版本类型: $kind" ;;
+  esac
+  printf '%s.%s.%s' "$major" "$minor" "$patch"
+}
+
+write_version() {
+  python3 - "$1" <<'PY'
+import re
+import sys
+
+new = sys.argv[1]
+targets = [
+    ("kb_cli/__init__.py", r'(?m)^__version__ = "[^"]+"$', f'__version__ = "{new}"'),
+    ("pyproject.toml", r'(?m)^version = "[^"]+"$', f'version = "{new}"'),
+]
+for path, pattern, repl in targets:
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
+    updated, count = re.subn(pattern, repl, text, count=1)
+    if count != 1:
+        sys.exit(f"{path}: 未找到可替换的版本号行")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(updated)
+PY
+}
+
+# ---------------------------------------------------------------- git / gh helpers
+
+tag_exists_local()  { git rev-parse -q --verify "refs/tags/$1" >/dev/null 2>&1; }
+tag_exists_remote() { [[ -n "$(git ls-remote --tags --refs origin "refs/tags/$1")" ]]; }
+
+drop_tag() {
+  local tag="$1" removed_release=0
+  if gh release view "$tag" >/dev/null 2>&1; then
+    info "删除 GitHub Release $tag"
+    if gh release delete "$tag" --yes --cleanup-tag >/dev/null 2>&1; then
+      removed_release=1
+    else
+      gh release delete "$tag" --yes >/dev/null
+      warn "Release 已删除，但其关联 tag 需单独处理"
+    fi
+  fi
+  if tag_exists_remote "$tag"; then
+    git push --quiet origin --delete "refs/tags/$tag" >/dev/null
+    ok "已删除远端 tag $tag"
+  elif [[ $removed_release -eq 1 ]]; then
+    ok "远端 tag 已随 Release 一并删除"
+  else
+    warn "远端没有 tag $tag"
+  fi
+  if tag_exists_local "$tag"; then
+    git tag -d "$tag" >/dev/null
+    ok "已删除本地 tag $tag"
+  fi
+}
+
+preflight() {
+  local light="${1:-0}"
+  command -v git >/dev/null || die "缺少 git"
+  command -v gh  >/dev/null || die "缺少 GitHub CLI (gh)"
+  command -v uv  >/dev/null || die "缺少 uv"
+  gh auth status >/dev/null 2>&1 || die "gh 未登录，先执行 gh auth login"
+
+  git rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "$REPO_ROOT 不是 git 仓库"
+
+  info "同步远端引用"
+  git fetch --prune --tags --quiet origin
+
+  BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+  [[ "$BRANCH" != "HEAD" ]] || die "处于 detached HEAD，无法发版"
+
+  REMOTE_SLUG="$(gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null || true)"
+  [[ -n "$REMOTE_SLUG" ]] || die "无法解析 GitHub 仓库（gh repo view 失败）"
+
+  if [[ "$light" == "1" ]]; then
+    return 0
+  fi
+
+  if [[ "$BRANCH" != "master" && "$BRANCH" != "main" ]]; then
+    warn "当前分支是 ${BRANCH}（CI 只在 master/main 上跑分支构建）"
+  fi
+
+  git rev-parse -q --verify '@{u}' >/dev/null 2>&1 \
+    || die "分支 $BRANCH 没有 upstream，先 git push -u origin $BRANCH"
+
+  UPSTREAM="$(git rev-parse --abbrev-ref '@{u}')"
+  local local_sha remote_sha
+  local_sha="$(git rev-parse HEAD)"
+  remote_sha="$(git rev-parse '@{u}')"
+  if [[ "$local_sha" != "$remote_sha" ]]; then
+    local counts ahead behind
+    counts="$(git rev-list --left-right --count HEAD...@{u})"
+    ahead="${counts%%$'\t'*}"
+    behind="${counts##*$'\t'}"
+    die "本地 $BRANCH 与 $UPSTREAM 不一致（领先 ${ahead}，落后 ${behind}）；先 git pull --rebase / git push 同步"
+  fi
+
+  local dirty untracked
+  dirty="$(git status --porcelain | grep -v '^??' || true)"
+  if [[ -n "$dirty" ]]; then
+    printf '%s\n' "$dirty" >&2
+    die "工作区有未提交改动，先提交或 stash"
+  fi
+  untracked="$(git status --porcelain | grep '^??' || true)"
+  if [[ -n "$untracked" ]]; then
+    warn "存在未跟踪文件（不会被打包进提交）:"
+    printf '%s\n' "$untracked" >&2
+  fi
+
+  ok "仓库 ${REMOTE_SLUG}，分支 ${BRANCH}，HEAD ${local_sha:0:7}"
+}
+
+run_checks() {
+  info "ruff check"
+  uv run ruff check kb_cli/ tests/ scripts/
+
+  info "pytest"
+  uv run --extra mcp pytest -q
+
+  info "CLI 入口自检"
+  uv run --extra mcp kb-cli --help >/dev/null
+  ok "后端校验通过"
+
+  if [[ $SKIP_WEB -eq 1 ]]; then
+    warn "已跳过前端 build（--no-web）"
+  elif [[ -d "$WEB_DIR/node_modules" ]]; then
+    info "前端 build（vue-tsc + vite）"
+    npm --prefix "$WEB_DIR" run build
+    ok "前端校验通过"
+  else
+    warn "跳过前端 build：$WEB_DIR/node_modules 不存在（CI 会跑）"
+  fi
+}
+
+# ---------------------------------------------------------------- pipeline
+
+pick_run_id() {
+  local sha="$1" tag="$2" id=""
+  # tag 推送产生的 run，headBranch 就是 tag 名；分支推送的 run 也算同 headSha，
+  # 所以优先按 tag 匹配，避免误等分支构建（那条不会产出 Release）。
+  id="$(gh run list --workflow="$WORKFLOW" --limit 30 \
+        --json databaseId,headBranch \
+        --jq "[.[] | select(.headBranch == \"$tag\")] | sort_by(.databaseId) | last | .databaseId // empty" \
+        2>/dev/null || true)"
+  if [[ -z "$id" ]]; then
+    id="$(gh run list --workflow="$WORKFLOW" --commit "$sha" --limit 30 \
+          --json databaseId,headSha \
+          --jq "[.[] | select(.headSha == \"$sha\")] | sort_by(.databaseId) | last | .databaseId // empty" \
+          2>/dev/null || true)"
+  fi
+  printf '%s' "$id"
+}
+
+wait_for_run_id() {
+  local sha="$1" tag="$2" deadline id=""
+  deadline=$(( $(date +%s) + 180 ))
+  while [[ $(date +%s) -lt "$deadline" ]]; do
+    id="$(pick_run_id "$sha" "$tag")"
+    if [[ -n "$id" ]]; then
+      printf '%s' "$id"
+      return 0
+    fi
+    sleep 5
+  done
+  return 1
+}
+
+# 返回 0=成功 1=失败 2=超时
+poll_run() {
+  local run_id="$1" timeout_s=$(( TIMEOUT_MIN * 60 ))
+  local start now run_status conclusion url last_status="" last_beat
+  start=$(date +%s); last_beat=$start
+  url="$(gh run view "$run_id" --json url --jq .url 2>/dev/null)"
+  info "流水线地址: $url"
+
+  local payload misses=0
+  while :; do
+    payload="$(gh run view "$run_id" --json status,conclusion --jq '[.status, (.conclusion // "-")] | @tsv' 2>/dev/null || true)"
+    if [[ -z "$payload" ]]; then
+      misses=$((misses + 1))
+      if [[ $misses -ge 6 ]]; then
+        warn "连续读取流水线状态失败，请手动检查: gh run view $run_id"
+        return 1
+      fi
+      sleep 10
+      continue
+    fi
+    misses=0
+    run_status="${payload%%$'\t'*}"
+    conclusion="${payload#*$'\t'}"
+
+    if [[ "$run_status" != "$last_status" ]]; then
+      printf '    %s[%s]%s %s\n' "$C_DIM" "$(date +%H:%M:%S)" "$C_OFF" "$run_status"
+      last_status="$run_status"
+      last_beat=$(date +%s)
+    fi
+
+    if [[ "$run_status" == "completed" ]]; then
+      case "$conclusion" in
+        success) return 0 ;;
+        *) warn "流水线结论: $conclusion"; return 1 ;;
+      esac
+    fi
+
+    now=$(date +%s)
+    if [[ $(( now - start )) -gt $timeout_s ]]; then
+      warn "等待超时（${TIMEOUT_MIN} 分钟），流水线仍在 $run_status"
+      return 2
+    fi
+    if [[ $(( now - last_beat )) -ge 60 ]]; then
+      printf '    %s[%s]%s 仍在 %s（已等待 %dm）\n' \
+        "$C_DIM" "$(date +%H:%M:%S)" "$C_OFF" "$run_status" "$(( (now - start) / 60 ))"
+      last_beat=$now
+    fi
+    sleep 10
+  done
+}
+
+ensure_release() {
+  local tag="$1" meta url draft
+  meta="$(gh release view "$tag" --json url,isDraft --jq '[.url, (.isDraft | tostring)] | @tsv' 2>/dev/null || true)"
+
+  if [[ -z "$meta" ]]; then
+    warn "流水线没有生成 Release，脚本补建（不含构建产物）"
+    gh release create "$tag" --verify-tag --generate-notes >/dev/null
+    meta="$(gh release view "$tag" --json url,isDraft --jq '[.url, (.isDraft | tostring)] | @tsv' 2>/dev/null)"
+  fi
+
+  url="${meta%%$'\t'*}"
+  draft="${meta#*$'\t'}"
+  if [[ "$draft" == "true" ]]; then
+    info "Release 是草稿，转为正式发布"
+    gh release edit "$tag" --draft=false >/dev/null
+    url="$(gh release view "$tag" --json url --jq .url)"
+  fi
+  ok "Release 已发布: $url"
+}
+
+print_jobs() {
+  gh run view "$1" --json jobs \
+    --jq '.jobs[] | "    \(if .conclusion == null then "-" else .conclusion end)\t\(.name)"' 2>/dev/null || true
+}
+
+handle_failure() {
+  local run_id="$1" tag="$2" want_drop=$AUTO_DROP_TAG
+
+  printf '\n'
+  warn "流水线失败，job 状态:"
+  print_jobs "$run_id"
+  printf '\n%s失败日志（末 40 行）%s\n' "$C_DIM" "$C_OFF"
+  gh run view "$run_id" --log-failed 2>/dev/null | tail -n 40 || true
+  printf '\n'
+
+  if [[ $want_drop -eq 0 ]] && [[ $ASSUME_YES -eq 0 ]]; then
+    if confirm "摘掉 tag ${tag}（删除远端/本地 tag 与 Release）以便修复后重发？"; then
+      want_drop=1
+    fi
+  fi
+
+  if [[ $want_drop -eq 1 ]]; then
+    drop_tag "$tag"
+    printf '\n下一步:\n'
+    printf '  1) 修复问题并提交: git commit -am "fix: ..." && git push\n'
+    printf '  2) 重新发版: scripts/release.sh --retag   # 复用版本号 %s\n' "$tag"
+    printf '  如需放弃该版本号，请用 git revert 而不是 reset（版本提交已推送）\n'
+  else
+    printf '\n保留 tag %s。修复后:\n' "$tag"
+    printf '  scripts/release.sh --drop-tag && scripts/release.sh --retag\n'
+  fi
+  exit 1
+}
+
+# ---------------------------------------------------------------- main
+
+if [[ $DROP_TAG_ONLY -eq 1 ]]; then
+  preflight 1
+  CURRENT="$(current_version)"
+  tag="v$CURRENT"
+  if ! tag_exists_local "$tag" && ! tag_exists_remote "$tag"; then
+    die "没有找到 tag $tag"
+  fi
+  if [[ $DRY_RUN -eq 1 ]]; then
+    info "[dry-run] 将删除 tag $tag 及其 Release"
+    exit 0
+  fi
+  confirm "确定删除 $tag 的远端/本地 tag 与 GitHub Release？" || die "已取消"
+  drop_tag "$tag"
+  exit 0
+fi
+
+preflight 0
+
+CURRENT="$(current_version)"
+is_semver "$CURRENT" || die "当前版本号格式不合法: $CURRENT"
+
+if [[ $RETAG -eq 1 ]]; then
+  [[ -n "$BUMP" ]] && die "--retag 不能同时指定版本号"
+  NEW="$CURRENT"
+  TAG="v$NEW"
+  tag_exists_local "$TAG" && die "本地已存在 tag ${TAG}（先 --drop-tag）"
+  tag_exists_remote "$TAG" && die "远端已存在 tag ${TAG}（先 --drop-tag）"
+else
+  if [[ -z "$BUMP" ]]; then
+    NEW="$(bump_version "$CURRENT" patch)"
+    info "未指定版本类型，默认 patch"
+  elif is_semver "$BUMP"; then
+    NEW="$BUMP"
+  else
+    case "$BUMP" in
+      major|minor|patch) NEW="$(bump_version "$CURRENT" "$BUMP")" ;;
+      *) die "版本参数不合法: $BUMP" ;;
+    esac
+  fi
+  is_semver "$NEW" || die "目标版本号不合法: ${NEW}（CI 要求 vX.Y.Z 且无前导零）"
+  if [[ "$NEW" == "$CURRENT" ]]; then
+    die "目标版本与当前版本相同: $NEW"
+  fi
+  TAG="v$NEW"
+  tag_exists_local "$TAG" && die "本地已存在 tag $TAG"
+  tag_exists_remote "$TAG" && die "远端已存在 tag $TAG"
+fi
+
+CHECKS_DESC="ruff + pytest + kb-cli --help"
+if [[ $SKIP_CHECKS -eq 1 ]]; then
+  [[ $RETAG -eq 1 ]] || die "--skip-checks 只能与 --retag 一起使用"
+  CHECKS_DESC="跳过（--skip-checks）"
+elif [[ $SKIP_WEB -eq 0 && -d "$WEB_DIR/node_modules" ]]; then
+  CHECKS_DESC="$CHECKS_DESC + npm build"
+fi
+
+printf '\n%s发布计划%s\n' "$C_CYAN" "$C_OFF"
+printf '  仓库     %s\n' "$REMOTE_SLUG"
+printf '  分支     %s\n' "$BRANCH"
+printf '  版本     %s -> %s\n' "$CURRENT" "$NEW"
+printf '  标签     %s -> HEAD %s\n' "$TAG" "$(git rev-parse --short HEAD)"
+if [[ $RETAG -eq 1 ]]; then
+  printf '  模式     retag（不 bump、不提交，直接打标签）\n'
+else
+  printf '  改动     pyproject.toml, kb_cli/__init__.py, uv.lock\n'
+fi
+printf '  校验     %s\n' "$CHECKS_DESC"
+printf '  等待     %s 分钟\n\n' "$TIMEOUT_MIN"
+
+if [[ $DRY_RUN -eq 1 ]]; then
+  info "[dry-run] 到此为止，未修改任何文件"
+  exit 0
+fi
+
+if [[ $RETAG -eq 0 ]]; then
+  info "写入版本号 $NEW"
+  write_version "$NEW"
+
+  info "同步 uv.lock"
+  uv lock --quiet
+  grep -q "^version = \"$NEW\"$" uv.lock || die "uv.lock 未同步到 $NEW"
+
+  ok "版本号已更新"
+fi
+
+if [[ $SKIP_CHECKS -eq 1 ]]; then
+  warn "已跳过本地校验（--skip-checks）"
+else
+  run_checks
+fi
+
+confirm "开始提交并推送 $TAG ？" || { [[ $RETAG -eq 0 ]] && warn "版本号已改动，如需撤销: git checkout -- pyproject.toml kb_cli/__init__.py uv.lock"; exit 1; }
+
+if [[ $RETAG -eq 0 ]]; then
+  info "提交版本号"
+  git add pyproject.toml kb_cli/__init__.py uv.lock
+  git diff --cached --quiet && die "没有可提交的版本改动"
+  git commit -m "chore(release): $TAG" >/dev/null
+  ok "提交 $(git rev-parse --short HEAD)"
+fi
+
+info "打标签 $TAG"
+git tag -a "$TAG" -m "kb-cli $NEW"
+
+info "推送 $BRANCH 与 $TAG"
+if ! git push --quiet origin "$BRANCH" >/dev/null; then
+  die "推送分支失败。本地已有提交与 tag ${TAG}；解决冲突后执行: git push origin $BRANCH && git push origin refs/tags/$TAG"
+fi
+if ! git push --quiet origin "refs/tags/$TAG" >/dev/null; then
+  die "推送 tag 失败。分支已推送；修复后执行: git push origin refs/tags/$TAG"
+fi
+ok "已推送，等待 GitHub Actions"
+
+if [[ $NO_WAIT -eq 1 ]]; then
+  printf '\n查看进度: gh run list --workflow=%s --limit 3\n' "$WORKFLOW"
+  exit 0
+fi
+
+SHA="$(git rev-parse HEAD)"
+if ! RUN_ID="$(wait_for_run_id "$SHA" "$TAG")"; then
+  warn "3 分钟内没找到 tag $TAG 对应的流水线，跳过等待"
+  printf '手动查看: gh run list --workflow=%s --limit 5\n' "$WORKFLOW"
+  exit 1
+fi
+info "流水线 run $RUN_ID"
+
+set +e
+poll_run "$RUN_ID"
+RESULT=$?
+set -e
+
+if [[ $RESULT -ne 0 ]]; then
+  handle_failure "$RUN_ID" "$TAG"
+fi
+
+ok "流水线全部通过"
+print_jobs "$RUN_ID"
+
+if [[ $NO_RELEASE -eq 0 ]]; then
+  ensure_release "$TAG"
+fi
+
+RELEASE_URL="$(gh release view "$TAG" --json url --jq .url 2>/dev/null || true)"
+[[ -n "$RELEASE_URL" ]] || RELEASE_URL="https://github.com/$REMOTE_SLUG/releases/tag/$TAG"
+printf '\n%s发布完成 %s%s\n' "$C_GREEN" "$TAG" "$C_OFF"
+printf '  %s\n' "$RELEASE_URL"
