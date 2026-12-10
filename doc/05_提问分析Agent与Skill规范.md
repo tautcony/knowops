@@ -23,7 +23,7 @@
 
 `skills/agent/` 链接到 `kb_cli/resources/skills/agent/`。`kb-cli init` 和 `kb-cli skills update` 从该内置目录发布技能。
 
-> **只读权限边界**：Part 2 问答 Skill 仅允许调用只读命令（`browse`、`search`、`codegraph`、`fetch`、`expand`、`tags list`、`tags facets` 以及只读状态查询 `source status`），严禁读取 `kb/sources/archive/` 原始未脱敏件或调用任何治理写入命令（`init`、`sync`、`ingest`、`normalize`、`meta`、`index`、`merge`、`review`、`update`、`tags retag`、`extract`、`pipeline run`）。（注：`SKILL.md` 属于 Agent 行为规范；若宿主环境开放了通用 Shell/文件工具，硬权限隔离需由宿主工具/路径白名单配合。）
+> **只读权限边界**：Part 2 问答 Skill 仅允许调用只读命令（`browse`、`search`、`ast`、`fetch`、`expand`、`tags list`、`tags facets` 以及只读状态查询 `source status`），严禁读取 `kb/sources/archive/` 原始未脱敏件或调用任何治理写入命令（`init`、`sync`、`ingest`、`normalize`、`meta`、`index`、`merge`、`review`、`update`、`tags retag`、`extract`、`pipeline run`）。（注：`SKILL.md` 属于 Agent 行为规范；若宿主环境开放了通用 Shell/文件工具，硬权限隔离需由宿主工具/路径白名单配合。）
 
 ### 2.1 渐进式取数与双引擎分析流程
 
@@ -36,7 +36,7 @@
   │                            充分利用分类分层、tag_type 与标签先锁定候选大类与 doc_id
   ├─ Step 2a: kb-search    ──▶ kb-cli search "ORA-01555" --category product_doc,log,test,other --top-k 10 --json
   │                            先按分类/标签/实体/关联缩圈，再对候选 doc.md 直接 rg 命中精确行号与章节
-  ├─ Step 2b: kb-codegraph ──▶ kb-cli codegraph "PKG_BATCH_SETTLE" --mode callers --depth 2 --json
+  ├─ Step 2b: kb-ast       ──▶ kb-cli ast "PKG_BATCH_SETTLE" --mode callers --depth 2 --json
   │                            对 code 类（Java/SQL/Shell/PKG、JS/TS/Vue/Python）通过 CodeGraph 追查符号定义、调用链、表读写与配置引用
   ├─ Step 3: kb-fetch      ──▶ kb-cli fetch <doc_id> --lines <start>-<end> --revision <rev> --with-meta --json
   │                            读取最新原文片段 + curated.notes；若返回 REVISION_MISMATCH 则重查最新行号
@@ -51,7 +51,7 @@
 |---|---|---|
 | **`kb-browse`** | 面对宽泛/探索性问题，先用分类分层与标签体系摸清覆盖范围与候选文档 | `kb-cli browse --category <c1,c2> --scenario <s1,s2> --tags <t1,t2> --status published --json` |
 | **`kb-search`** | 充分利用分类、标签、实体与关联邻域缩圈后，直接对候选 `doc.md` 定向 `rg` 检索（支持任意长度中文词、错误码、配置键与正则） | `kb-cli search "<query>" --category <c1,c2> --tags <t1,t2> --top-k 10 --json` |
-| **`kb-codegraph`** | 涉及代码实现（Java/SQL/Shell/PKG\PRC、JavaScript/TypeScript、Vue、Python）、方法调用链、表读写或配置引用时**优先使用** | `kb-cli codegraph "<symbol>" --mode symbol\|callers\|callees\|refs\|tables\|config --depth 2 --json` |
+| **`kb-ast`** | 涉及代码实现（Java/SQL/Shell/PKG\PRC、JavaScript/TypeScript、Vue、Python）、方法调用链、表读写或配置引用时**优先使用** | `kb-cli ast "<symbol>" --mode symbol\|callers\|callees\|refs\|tables\|config --depth 2 --json` |
 | **`kb-fetch`** | 已锁定候选 `doc_id` 与章节/行号，拉取最新原文核验（透传 `revision` 防并发错行） | `kb-cli fetch <doc_id> --section "<anchor>" --revision <rev> --with-meta --json` |
 | **`kb-expand`** | 单篇文档信息不足，需要跨类追查上下游依赖（代码 ↔ 接口 ↔ 配置 ↔ 生产问题） | `kb-cli expand <doc_id> --depth 1 --direction both --json` |
 | **`kb-analyze`** | 最终综合分析与回答生成（主控编排 Skill） | 编排调用上述 5 个只读 Skill |
@@ -66,9 +66,9 @@
 
 ## 3. `kb-analyze` 强制分析纪律（写入 `SKILL.md`）
 
-1. **禁止凭摘要下结论**：`browse` 返回的 `summary` 仅用于路由；凡涉及具体参数、逻辑、错误码、处置步骤的结论，必须经 `kb-cli fetch` 或 `kb-cli codegraph` 核验最新原文/符号定义。
+1. **禁止凭摘要下结论**：`browse` 返回的 `summary` 仅用于路由；凡涉及具体参数、逻辑、错误码、处置步骤的结论，必须经 `kb-cli fetch` 或 `kb-cli ast` 核验最新原文/符号定义。
    - Agent 知识提炼章节可用于发现证据。引用其中的事实时，按标注的来源定位回核基础正文、契约或代码符号。冲突和待确认项按其状态披露。
-2. **代码问题优先走 CodeGraph**：涉及类/方法/存储过程调用链、表读写或配置消费关系时，必须通过 `kb-cli codegraph` 获取结构化边证据，禁止仅凭全文关键词猜测调用关系；对 `resolution_status=unresolved` 的边，只能作为待核验线索，不得直接断言为已证实调用。
+2. **代码问题优先走 CodeGraph**：涉及类/方法/存储过程调用链、表读写或配置消费关系时，必须通过 `kb-cli ast` 获取结构化边证据，禁止仅凭全文关键词猜测调用关系；对 `resolution_status=unresolved` 的边，只能作为待核验线索，不得直接断言为已证实调用。
 3. **强制精确引用与并发一致性**：
    - `search → fetch` 必须透传 `revision`；若因并发更新返回 `REVISION_MISMATCH`，须重新检索最新位置后再作答，确保引用始终指向最新文档。
    - 标准格式：`[<doc_id>@rev<N>#<章节>](kb/docs/<category>/<scenario>/<doc_id>/doc.md#L<start>-L<end>)`
