@@ -30,6 +30,8 @@ dependencies = [
     "alembic>=1.13.0",
     "pymysql>=1.1.0",
     "windows-curses>=2.4.2; sys_platform == 'win32'",
+    "tree-sitter-javascript>=0.23.0",
+    "tree-sitter-typescript>=0.23.0",
 ]
 
 [project.optional-dependencies]

@@ -929,3 +929,88 @@ def test_java_long_entity_and_symbol_edge_redaction_pass_validation(tmp_path: Pa
     assert "custom-token-value" not in doc_md
 
 
+def test_tree_sitter_js_ts_tsx_vue_ast_extraction() -> None:
+    from kb_cli.parsers.code.js_ts import JsTsCodeParser
+    from kb_cli.parsers.models import ParserContext
+
+    parser = JsTsCodeParser()
+
+    ts_src = """\
+import { BaseClient } from "./base";
+export interface IRunner extends Runnable, Serializable<string> {
+  run(): void;
+}
+export class ServiceClient extends BaseClient implements IRunner {
+  async run(id: string): Promise<void> {
+    const endpoint = process.env.SERVICE_URL;
+    this.helper(id, endpoint);
+  }
+  private helper(id: string, url?: string): void {
+    dispatchRequest(id, url);
+  }
+}
+export const fetchSummary = async (
+  key: string,
+): Promise<string> => {
+  return loadCache(key);
+};
+"""
+    ts_unit = parser.parse_text(
+        ts_src,
+        ParserContext(doc_id="d1", source_id="repo1", commit_sha="abc", rel_path="src/client.ts"),
+    )[0]
+    sym_by_name = {s.name: s for s in ts_unit.symbols}
+    assert sym_by_name["ServiceClient"].kind == "class"
+    assert sym_by_name["ServiceClient"].end_line > sym_by_name["ServiceClient"].start_line
+    assert sym_by_name["IRunner"].kind == "interface"
+    assert sym_by_name["run"].kind == "method"
+    assert sym_by_name["fetchSummary"].kind == "function"
+    assert sym_by_name["fetchSummary"].end_line > sym_by_name["fetchSummary"].start_line
+    edge_pairs = {(e.edge_type, e.target_name) for e in ts_unit.edges}
+    assert ("imports", "./base") in edge_pairs
+    assert ("extends", "BaseClient") in edge_pairs
+    assert ("implements", "IRunner") in edge_pairs
+    assert ("extends", "Runnable") in edge_pairs
+    assert ("extends", "Serializable") in edge_pairs
+    assert ("uses_config", "SERVICE_URL") in edge_pairs
+    assert ("calls", "helper") in edge_pairs
+    assert ("calls", "dispatchRequest") in edge_pairs
+    assert ("calls", "loadCache") in edge_pairs
+
+    tsx_src = """\
+export const Card = ({ title }: { title: string }) => {
+  const tag = import.meta.env.VITE_TAG;
+  return <div title={tag}>{formatTitle(title)}</div>;
+};
+"""
+    tsx_unit = parser.parse_text(
+        tsx_src,
+        ParserContext(doc_id="d2", source_id="repo1", commit_sha="abc", rel_path="src/Card.tsx"),
+    )[0]
+    assert any(s.name == "Card" and s.kind == "function" for s in tsx_unit.symbols)
+    assert any(e.edge_type == "calls" and e.target_name == "formatTitle" for e in tsx_unit.edges)
+    assert any(e.edge_type == "uses_config" and e.target_name == "VITE_TAG" for e in tsx_unit.edges)
+
+    vue_src = """\
+<template><div>{{ count }}</div></template>
+<script setup lang="ts">
+import { ref } from "vue";
+const count = ref<number>(0);
+const increment = (): void => {
+  count.value += 1;
+  notifyChange(count.value);
+};
+</script>
+"""
+    vue_unit = parser.parse_text(
+        vue_src,
+        ParserContext(doc_id="d3", source_id="repo1", commit_sha="abc", rel_path="src/Counter.vue"),
+    )[0]
+    inc_sym = next(s for s in vue_unit.symbols if s.name == "increment")
+    assert inc_sym.start_line == 5
+    assert inc_sym.end_line == 8
+    assert any(e.edge_type == "imports" and e.target_name == "vue" for e in vue_unit.edges)
+    assert any(e.edge_type == "calls" and e.source_symbol_id == inc_sym.symbol_id and e.target_name == "notifyChange" for e in vue_unit.edges)
+
+
+
