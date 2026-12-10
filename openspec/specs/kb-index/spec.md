@@ -7,11 +7,11 @@ Maintains transactional SQLite metadata and codegraph indexes alongside catalog 
 ## Requirements
 
 ### Requirement: Transactional SQLite Index and Catalog Export
-The system SHALL maintain `kb/index/index.sqlite` with the 7 contract tables (`index_meta`, `docs_meta`, `doc_tags`, `doc_entities`, `doc_relations`, `code_symbols`, `code_edges`) inside atomic SQLite transactions, increment `index_meta.generation_id`, and export a matching-generation `kb/index/catalog.json` without storing `doc.md` full text.
+The system SHALL maintain `kb/index/index.sqlite` with the derived contract tables (`index_meta`, `docs_meta`, `doc_tags`, `symbol_tags`, `doc_entities`, `code_symbols`, `code_edges`, `graph_nodes`, `graph_edges`, `graph_evidence`, `doc_reference_deps`) inside atomic SQLite transactions without a redundant `doc_relations` table, increment `index_meta.generation_id`, and export a matching-generation `kb/index/catalog.json` without storing `doc.md` full text or writing back to `kb/docs/`.
 
 #### Scenario: Rebuilding index from Git-tracked kb/docs
 - **WHEN** `kb-cli index --rebuild` runs on a newly cloned workspace containing only `kb/docs/`
-- **THEN** `index.sqlite` and `catalog.json` are rebuilt from `kb/docs/` with `rebuild_state` transitioning from `in_progress` to `ready`
+- **THEN** `index.sqlite` and `catalog.json` are rebuilt from `kb/docs/` with `rebuild_state` transitioning from `in_progress` to `ready`, no `doc_relations` table is created, and zero files under `kb/docs/` are modified
 
 ### Requirement: Workspace File Locking and Atomic Commit Ordering
 The system SHALL coordinate concurrent access via `.kb-cli.lock` (`LOCK_EX` for writes, `LOCK_SH` for reads) and commit document updates in strict order (`tmp` write -> `sync-state.json` `committing` -> `os.replace` `doc.meta.json` -> `os.replace` `doc.md` -> SQLite transaction -> `catalog.json` -> `done`).
@@ -21,27 +21,27 @@ The system SHALL coordinate concurrent access via `.kb-cli.lock` (`LOCK_EX` for 
 - **THEN** the next pipeline run recovers that item from the source file, ensures `doc.meta.json` and `doc.md` match, and commits the index without duplicating `revision`
 
 ### Requirement: Extended Tag Columns, AST Symbol Tag Table, and Safe Migration
-The system SHALL store `namespace`, `origin` (`rule | ast | llm | curated`), and `confidence` on `doc_tags`, SHALL maintain a `symbol_tags (symbol_id, tag, tag_lower, namespace, origin)` table in `kb/index/index.sqlite` inside the same atomic indexing transactions, and SHALL compute `doc_tags` and `docs_meta.tags_json` from `(tags ∪ ast_tags ∪ llm_tags ∪ curated.extra_tags) - curated.excluded_tags`. Existing v1.1 `index.sqlite` databases SHALL be detected and migrated idempotently (`ALTER TABLE doc_tags ADD COLUMN ...` before creating indexes on new columns).
+The system SHALL store `namespace`, `origin` (`rule | ast | llm | curated`), and `confidence` on `doc_tags` without the redundant `is_curated` column and without `docs_meta.tag_type`, SHALL maintain `symbol_tags (symbol_id, tag, tag_lower, namespace, origin)` in `kb/index/index.sqlite` inside the same atomic indexing transactions, and SHALL compute `doc_tags` and `docs_meta.tags_json` from `(tags ∪ ast_tags ∪ llm_tags ∪ curated.extra_tags) - curated.excluded_tags`. Legacy indexes containing removed columns SHALL require `kb-cli index --rebuild`.
 
 #### Scenario: Transactional index rebuild with multi-origin tags
-- **WHEN** `kb-cli index --rebuild` runs on documents containing `tags`, `llm_tags`, `curated.extra_tags`, and `curated.excluded_tags`
-- **THEN** `doc_tags` contains the deduplicated effective tags with accurate `namespace`, `confidence`, and highest-precedence `origin` (`curated > llm > ast > rule`), and `symbol_tags` is populated for all extracted code symbols
+- **WHEN** `kb-cli index --rebuild` runs on documents containing `tags`, structured `llm_tags`, `curated.extra_tags`, and `curated.excluded_tags`
+- **THEN** `doc_tags` contains the deduplicated effective tags with accurate `namespace`, `confidence`, and highest-precedence `origin` (`curated > llm > ast > rule`) without an `is_curated` column, and `symbol_tags` is populated for all extracted code symbols
 
 #### Scenario: Incremental index ordering and repo-scoped cleanup
 - **WHEN** `kb-cli index` runs incrementally or rebuilds CodeGraph for a `repo_id`
 - **THEN** stale `symbol_tags` for invalidated documents or that `repo_id` are replaced before finalizing `doc_tags` and `docs_meta.tags_json` so document-level AST tags stay consistent
 
 #### Scenario: Upgrading an existing v1.1 SQLite index
-- **WHEN** `open_index_db` or `kb-cli index` opens a v1.1 `index.sqlite` lacking `doc_tags.namespace`, `doc_tags.origin`, or `symbol_tags`
-- **THEN** the database is migrated in a transaction without `OperationalError` before any tag queries execute
+- **WHEN** `open_index_db` opens a pre-Stage-2 `index.sqlite` containing removed schema columns
+- **THEN** the system reports that `kb-cli index --rebuild` is required rather than running partial column shims
 
 ### Requirement: Index Extraction Reference Dependencies
-The index SHALL project cited reference dependencies and base fingerprints from committed document records. Incremental indexing SHALL refresh the extraction state of direct dependents when a reference's base fingerprint or availability changes. A full rebuild SHALL derive equivalent states from the committed documents.
+The index SHALL project cited reference dependencies and base fingerprints from committed document records and pass its active connection or `doc_id -> doc_dir` map into staleness checks without opening nested SQLite connections. Incremental indexing SHALL refresh the extraction state of direct dependents via `doc_reference_deps` only when a cited reference's base fingerprint or availability changes, and a full rebuild SHALL derive equivalent states.
 
 #### Scenario: A reference changes during an incremental update
 - **GIVEN** documents A and C both exist in the index, and only A's last applied extraction cites B
 - **WHEN** an incremental index update changes B's base fingerprint or records its deprecation or removal
-- **THEN** A's derived extraction state is refreshed before export, including when B is the only document reindexed
+- **THEN** A's derived extraction state is refreshed before export using the active index context without nested SQLite connections, including when B is the only document reindexed
 - **AND** C's state is unaffected by B's change
 
 #### Scenario: A dependency is transitive

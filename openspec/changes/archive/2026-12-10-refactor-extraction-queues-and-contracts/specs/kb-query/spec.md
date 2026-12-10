@@ -9,12 +9,20 @@ The system SHALL provide `kb-cli browse` using the shared `query_docs_meta` filt
 - **WHEN** the user runs `kb-cli browse --category code --tags auth --status published --json`
 - **THEN** the CLI returns matching `docs` with `doc_id`, `title`, `category`, `scenario`, `summary`, `status`, `update_state`, `revision`, `owner`, and `updated_at` (without `tag_type`)
 
+#### Scenario: Browse remains available when graph projection is pending
+- **WHEN** `graph_projection_state` is pending and the user runs `kb-cli browse --category code --json`
+- **THEN** `browse` succeeds and returns matching documents without raising `GRAPH_PROJECTION_PENDING`
+
 ### Requirement: Scoped Ripgrep Search
 The system SHALL provide `kb-cli search <query>` that narrows candidates using the shared `query_docs_meta` filter (`category`, `scenario`, `tags`, `entity`, `related-to`, `status`, without `tag_type` or `include_needs_review`), resolves `--related-to` exclusively from `graph_edges` (`effective_state="active"` with non-`deprecated` document endpoints), trusts indexed `docs_meta.llm_processing_state`, and executes targeted `rg` (ripgrep) on candidate `doc.md` and current `extraction.md` files on disk.
 
 #### Scenario: Searching two-character Chinese term and error code
 - **WHEN** the user runs `kb-cli search "鉴权" --category code --json` or `kb-cli search "KP_AUTH_001" --json`
 - **THEN** `rg` matches exact line numbers and section headings on disk and returns ranked `hits` with `revision`, `content_hash`, `start_line`, `end_line`, `matched_lines`, and `snippet`
+
+#### Scenario: Related search excludes deprecated endpoints and rejected edges
+- **WHEN** document A links to deprecated document B and has a deleted edge to document C, and the user runs `kb-cli search "auth" --related-to A --json`
+- **THEN** neither B nor C is included in search candidates or `relationship_paths`
 
 ### Requirement: Unified Needs-Review Visibility and Degraded Source Disclosure
 The system SHALL expose all non-`deprecated` documents directly across `browse`, `search`, `fetch`, `expand`, and `codegraph` without `include_needs_review` query interception branches or `search.include_needs_review` config gating (retaining `governance.status` and `update_state` solely as secondary metadata), and SHALL populate `degraded_sources` in every read-only `--json` response.

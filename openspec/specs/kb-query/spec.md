@@ -7,32 +7,48 @@ Provides structured metadata browsing, scoped ripgrep full-text search, optimist
 ## Requirements
 
 ### Requirement: Metadata Directory Routing via Browse
-The system SHALL provide `kb-cli browse` to filter `docs_meta` and `doc_tags` by `category`, `scenario`, `tag_type`, `tags`, `owner`, and `status`, returning matching document summaries and `generation_id`.
+The system SHALL provide `kb-cli browse` using the shared `query_docs_meta` filter over `docs_meta` and `doc_tags` by `category`, `scenario`, `tags`, `owner`, and `status` (without `tag_type` or `include_needs_review` filtering), returning matching non-`deprecated` document summaries (without `tag_type`) and `generation_id` even when `graph_projection_state` is pending.
 
 #### Scenario: Browsing published documents by category and tag
 - **WHEN** the user runs `kb-cli browse --category code --tags auth --status published --json`
-- **THEN** the CLI returns matching `docs` with `doc_id`, `title`, `category`, `scenario`, `summary`, `status`, `update_state`, `revision`, `owner`, and `updated_at`
+- **THEN** the CLI returns matching `docs` with `doc_id`, `title`, `category`, `scenario`, `summary`, `status`, `update_state`, `revision`, `owner`, and `updated_at` (without `tag_type`)
+
+#### Scenario: Browse remains available when graph projection is pending
+- **WHEN** `graph_projection_state` is pending and the user runs `kb-cli browse --category code --json`
+- **THEN** `browse` succeeds and returns matching documents without raising `GRAPH_PROJECTION_PENDING`
 
 ### Requirement: Scoped Ripgrep Search
-The system SHALL provide `kb-cli search <query>` that narrows candidates using `index.sqlite` (`category`, `scenario`, `tag_type`, `tags`, `entity`, `related-to`, `status`) and executes targeted `rg` (ripgrep) on candidate `doc.md` files on disk, supporting arbitrary-length Chinese terms, error codes, config keys, and `--regex`.
+The system SHALL provide `kb-cli search <query>` that narrows candidates using the shared `query_docs_meta` filter (`category`, `scenario`, `tags`, `entity`, `related-to`, `status`, without `tag_type` or `include_needs_review`), resolves `--related-to` exclusively from `graph_edges` (`effective_state="active"` with non-`deprecated` document endpoints), trusts indexed `docs_meta.llm_processing_state`, and executes targeted `rg` (ripgrep) on candidate `doc.md` and current `extraction.md` files on disk.
 
 #### Scenario: Searching two-character Chinese term and error code
 - **WHEN** the user runs `kb-cli search "鉴权" --category code --json` or `kb-cli search "KP_AUTH_001" --json`
 - **THEN** `rg` matches exact line numbers and section headings on disk and returns ranked `hits` with `revision`, `content_hash`, `start_line`, `end_line`, `matched_lines`, and `snippet`
 
+#### Scenario: Related search excludes deprecated endpoints and rejected edges
+- **WHEN** document A links to deprecated document B and has a deleted edge to document C, and the user runs `kb-cli search "auth" --related-to A --json`
+- **THEN** neither B nor C is included in search candidates or `relationship_paths`
+
 ### Requirement: Optimistic Revision-Checked Fetch and Relation Expand
-The system SHALL provide `kb-cli fetch <doc_id> [--section <anchor> | --lines A-B] [--revision <N>] [--with-meta]` holding `LOCK_SH` during version check and file read, and `kb-cli expand <doc_id> [--depth 1] [--direction both|out|in] [--include-entity-candidates]`.
+The system SHALL provide `kb-cli fetch <doc_id> [--section <anchor> | --lines A-B] [--revision <N>] [--with-meta]` holding `LOCK_SH` during version check and file read, and `kb-cli expand <doc_id> [--depth 1] [--direction both|out|in] [--include-entity-candidates] [--include-rejected]` reading document-to-document edges exclusively from `graph_edges` and excluding `deprecated` endpoints by default.
 
 #### Scenario: Concurrent update causes revision mismatch on fetch
 - **WHEN** `kb-cli fetch <doc_id> --lines 10-20 --revision 2 --json` is called after the document has updated to `revision: 3`
 - **THEN** the CLI returns error code `REVISION_MISMATCH` along with `current_revision: 3`
 
+#### Scenario: Expand traverses active non-deprecated graph edges
+- **WHEN** `kb-cli expand <doc_id> --json` runs on a document with active, rejected, and deprecated-target edges in `graph_edges`
+- **THEN** only `active` edges whose peer document is not `deprecated` are returned and traversed
+
 ### Requirement: Unified Needs-Review Visibility and Degraded Source Disclosure
-The system SHALL apply `search.include_needs_review` from `kb-cli.yaml` (default `true`, overridable via `--include-needs-review` / `--exclude-needs-review`) consistently across `browse`, `search`, `fetch`, `expand`, and `codegraph`, and populate `degraded_sources` in every read-only `--json` response.
+The system SHALL expose all non-`deprecated` documents directly across `browse`, `search`, `fetch`, `expand`, and `codegraph` without `include_needs_review` query interception branches or `search.include_needs_review` config gating (retaining `governance.status` and `update_state` solely as secondary metadata), and SHALL populate `degraded_sources` in every read-only `--json` response.
 
 #### Scenario: Zero hits with failed source reports degraded_sources
 - **WHEN** `kb-cli search "nonexistent" --json` returns zero hits while a source in scope has `failed_count > 0`
 - **THEN** `data.hits` is empty and `degraded_sources` lists the affected `source_id`, `failed_count`, `unsupported_count`, and `last_error`
+
+#### Scenario: Non-deprecated document with needs_review state is returned by default
+- **WHEN** a non-`deprecated` document has `update_state: "needs_review"` and a user runs `kb-cli browse --json` or `kb-cli search <query> --json`
+- **THEN** the document is included in results without requiring an `--include-needs-review` flag
 
 ### Requirement: Multi-Mode Tag Filtering, Exclusion, Presets, and Symbol Matching
 The system SHALL extend `kb-cli browse` and `kb-cli search` to accept `--tag-mode <all|any>` (defaulting to `search.default_tag_mode` in `kb-cli.yaml`, which defaults to `all`), `--exclude-tags <t1,t2>`, `--preset <name>` (expanding presets from `kb-cli.yaml` `search.presets` or `taxonomy.yaml` `tag_presets`), and `--include-symbols` (returning matching code symbols from `symbol_tags` in a top-level `symbols` array). All tag inputs SHALL be alias-normalized and deduplicated prior to SQLite filtering, and `--preset` filters SHALL always intersect with explicit `--tags`.
@@ -43,7 +59,7 @@ The system SHALL extend `kb-cli browse` and `kb-cli search` to accept `--tag-mod
 
 #### Scenario: Excluding tags and including symbol-level matches
 - **WHEN** a user runs `kb-cli browse --tags role:ops --exclude-tags stage:deprecated --include-symbols --json`
-- **THEN** the system excludes documents carrying `stage:deprecated`, includes `tags` and `tag_type` on returned `docs` items, and returns matching code symbols from `symbol_tags` in `symbols`
+- **THEN** the system excludes documents carrying `stage:deprecated`, includes `tags` (without `tag_type`) on returned `docs` items, and returns matching code symbols from `symbol_tags` in `symbols`
 
 ### Requirement: Read-only query index access
 Queries SHALL read the existing index without applying schema migrations. An index query that requires a migration to run SHALL report `INDEX_NOT_READY` and direct the operator to `kb-cli index`. `tags facets` SHALL retain its `index_ready: false` result when the index is unavailable.
@@ -220,3 +236,21 @@ After a relationship is rejected, `kb-cli expand`, the document details API, `GE
 - **GIVEN** the index was migrated by a newer version and has not been reindexed
 - **WHEN** document details or `expand` are requested
 - **THEN** relationships without a stored rejection are still reported
+
+### Requirement: Unified Consumer Visibility Matrix and Diagnostic Overrides
+The system SHALL enforce `effective_state="active"` and non-`deprecated` document endpoints by default across all retrieval consumers (`search --related-to`, `expand`, `graph`, `/api/knowledge/edges`, `/api/knowledge/paths`, `codegraph`, `/api/codegraph`, and read-only MCP), while supporting explicit diagnostic flags (`--effective-state rejected`, `--include-rejected`, `--include-deprecated`) to inspect excluded edges or deprecated endpoints.
+
+#### Scenario: Path query and codegraph API exclude deprecated endpoints by default
+- **WHEN** a client calls `GET /api/knowledge/paths` or `GET /api/codegraph` across documents where one target document is `deprecated`
+- **THEN** paths and resolved code edges touching the `deprecated` document are omitted by default
+
+#### Scenario: Diagnostic graph query inspects rejected edges and deprecated endpoints
+- **WHEN** a user runs `kb-cli graph doc:<id> --effective-state rejected --include-deprecated --json` (or equivalent MCP/API call)
+- **THEN** excluded edges and edges targeting `deprecated` documents are returned for diagnosis
+
+### Requirement: Consistent GRAPH_PROJECTION_PENDING Failure on Relation Queries
+The system SHALL return error code `GRAPH_PROJECTION_PENDING` without runtime `kb/edge-reviews.json` fallback whenever `graph_projection_state` is pending and a caller invokes a relation-dependent query (`search --related-to`, `expand`, `graph`, `/api/knowledge/edges`, `/api/knowledge/paths`, `codegraph`, `/api/codegraph`, or read-only MCP relation tools), while `browse`, ordinary `search`, and `fetch` remain available.
+
+#### Scenario: Relation-dependent CLI, Web, and MCP queries fail cleanly when projection is pending
+- **WHEN** `index_meta.graph_projection_state` is pending and a caller invokes `kb-cli expand`, `kb-cli codegraph --mode callers`, `GET /api/codegraph`, or `GET /api/knowledge/paths`
+- **THEN** each returns `GRAPH_PROJECTION_PENDING` advising `kb-cli index`, while `kb-cli browse`, `kb-cli search <query>` (without `--related-to`), and `kb-cli fetch` continue to succeed

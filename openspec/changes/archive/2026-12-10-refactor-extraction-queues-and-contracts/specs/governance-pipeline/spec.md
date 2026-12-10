@@ -21,6 +21,10 @@ The system SHALL replace the explicit `lock_human_edits` toggle with automatic c
 - **WHEN** the user runs `kb-cli merge <doc_id> --accept-proposed` (or Web merge)
 - **THEN** `doc.md` is replaced with the proposed body, `governance.machine_body_hash` and `source.content_hash` update to the accepted baseline, and latest committed `relations[]`, `curated`, and `llm_tags` are preserved
 
+#### Scenario: Accepting proposed update preserves post-staging relation edits
+- **WHEN** a user adds or edits a human relation on a locked document after `.proposed` was generated and then runs `kb-cli merge <doc_id> --accept-proposed`
+- **THEN** the merged `doc.meta.json` retains the latest committed `relations[]` rather than reverting to the stale `.proposed` relations
+
 #### Scenario: Custom merge sets machine_body_hash to upstream proposed body
 - **WHEN** a user submits a custom merged Markdown body via `POST /api/docs/{doc_id}/merge` (`action="custom"`)
 - **THEN** `doc.md` saves the custom body, `source.content_hash` updates to the merged proposed upstream hash, `governance.machine_body_hash` is set to the SHA-256 of the upstream `doc.md.proposed` body (so `sha256(doc.md) != machine_body_hash` whenever custom edits differ from upstream), `.proposed*` files are removed, `governance.revision` increments by 1, and the next upstream change triggers `.proposed` instead of overwriting the custom merge

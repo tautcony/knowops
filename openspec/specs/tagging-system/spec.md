@@ -6,15 +6,15 @@ Provides a multi-dimensional namespaced tagging taxonomy, alias normalization, r
 ## Requirements
 
 ### Requirement: Controlled Namespaced Tag Taxonomy and Alias Normalization
-The system SHALL define controlled namespaces (`role`, `stage`, `ops`, `req`), semi-controlled/open namespaces (`domain`, `tech`, `topic`), `tag_aliases` (e.g., `运维` -> `role:ops`, `需求` -> `role:req`), `tag_presets` (`req`, `dev`, `test`, `ops`, i.e. 需求分析/编码/测试/运维, exposed in that canonical order by `tags list` and every consumer), and per-scenario `default_tags` and `default_tag_type` in `rules/taxonomy.yaml`. `load_taxonomy` SHALL deep-merge missing tag taxonomy defaults from the bundled contract for existing workspaces, and tag normalization SHALL resolve aliases case-insensitively and coerce valid unprefixed non-alias tags to `topic:<normalized_value>`.
+The system SHALL define controlled namespaces (`role`, `stage`, `ops`, `req`), semi-controlled/open namespaces (`domain`, `tech`, `topic`), `tag_aliases`, `tag_presets` (`req`, `dev`, `test`, `ops`), and per-scenario `default_tags` in `rules/taxonomy.yaml` without redundant `default_tag_type` or `tag_type` fields and without silent deep-merge or legacy key-pop shims on config load. Rich parsers SHALL emit only valid namespaced tags (never unprefixed format tags such as `docx`, `excel`, or `pdf`), and tag normalization SHALL resolve aliases case-insensitively and coerce explicit user unprefixed non-alias tags to `topic:<normalized_value>`.
 
 #### Scenario: Alias resolution and open-namespace coercion
 - **WHEN** a user or pipeline provides `运维` or `Clock Skew`
 - **THEN** the system normalizes `运维` to `role:ops` (namespace `role`) and coerces `Clock Skew` to `topic:clock_skew` (namespace `topic`)
 
 #### Scenario: Scenario default tags and tag_type assignment
-- **WHEN** a document under `release/deploy_log` or `product_doc/requirement_spec` is processed by `kb-cli meta` without an existing `tag_type`
-- **THEN** the document receives the scenario's configured `default_tags` and `default_tag_type` from `taxonomy.yaml`
+- **WHEN** a document under `release/deploy_log` or `product_doc/requirement_spec` is processed by `kb-cli meta`
+- **THEN** the document receives the scenario's configured `default_tags` from `taxonomy.yaml` without leaking raw format tags (`docx`/`excel`/`pdf`) into `topic:*` and without writing `tag_type`
 
 ### Requirement: Multi-Source Tag Generation with Curated Protection
 The system SHALL generate tags from three sources—deterministic metadata/content rules (`origin=rule`), AST CodeGraph symbol analysis (`origin=ast`), and LLM knowledge extraction (`origin=llm`)—and SHALL merge them with human-curated tags (`curated.extra_tags`, `origin=curated`) while filtering out any tag listed in `curated.excluded_tags` and validating all tags against secret redaction rules.
@@ -28,7 +28,7 @@ The system SHALL generate tags from three sources—deterministic metadata/conte
 - **THEN** the system assigns derived tags (such as `role:ops` + `ops:config`, `req:data_model`, or `req:interface_contract`) to that symbol in `symbol_tags` and aggregates them to the owning code document
 
 ### Requirement: Tag Facets and CLI Tag Management
-The system SHALL provide `kb-cli tags list` (listing configured namespaces, controlled tags, presets, and aliases), `kb-cli tags facets` (reporting document and symbol counts per tag grouped by namespace), and `kb-cli tags retag [--doc <id>] [--force]` (re-evaluating deterministic rule tags directly on `kb/docs/` without requiring `staging/`, respecting `lock_human_edits` unless `--force`, incrementing `revision` on change, and refreshing `index.sqlite`).
+The system SHALL separate pure tag algebra (`core/tags.py`), facet querying (`core/search/query.py` via `kb-cli tags facets`), and batch retagging (`core/pipeline/retag.py` via `kb-cli tags retag [--doc <id>] [--force]`), where retagging re-evaluates deterministic rule tags directly on `kb/docs/` without `tag_type`, respects human body divergence unless `--force`, increments `revision` on change, and refreshes `index.sqlite`.
 
 #### Scenario: Viewing tag facets
 - **WHEN** the user runs `kb-cli tags facets --json`
@@ -36,4 +36,4 @@ The system SHALL provide `kb-cli tags list` (listing configured namespaces, cont
 
 #### Scenario: Retagging existing documents without staging
 - **WHEN** the user runs `kb-cli tags retag --json` on a workspace with no files in `kb/sources/staging/`
-- **THEN** unlocked documents in `kb/docs/` have their `tags` and `tag_type` re-evaluated, `curated` and `llm_tags` preserved, and `index.sqlite` updated
+- **THEN** eligible documents in `kb/docs/` have their deterministic `tags` re-evaluated, `curated` and structured `llm_tags` preserved, and `index.sqlite` updated
