@@ -37,10 +37,11 @@ const props = withDefaults(
   defineProps<{
     nodes: GraphNode[]
     edges: GraphEdge[]
+    fitRequest?: number
     selectedId?: string | null
     highlightIds?: string[]
   }>(),
-  { selectedId: null, highlightIds: () => [] },
+  { fitRequest: 0, selectedId: null, highlightIds: () => [] },
 )
 
 const emit = defineEmits<{
@@ -106,6 +107,7 @@ const LOD_STROKE_PX = 3
 let runner: LayoutRunner | null = null
 let framePrep: GraphPrep | null = null
 let pendingFit = false
+let lastFitRequest = props.fitRequest
 // True while a fresh layout is still settling: the camera follows the cloud as
 // it contracts and releases the view once the simulation rests.
 let followFit = false
@@ -1057,16 +1059,19 @@ function rebuild(keepPositions = true, autoFit = false, initialAlpha = 1, previo
 }
 
 function syncGraphProps(): void {
+  const fitRequested = props.fitRequest !== lastFitRequest
   if (props.nodes === lastNodesRef && props.edges === lastEdgesRef) return
+  lastFitRequest = props.fitRequest
 
   if (runner && lastNodeIds.length > 0 && sameNodeOrderAndIds(lastNodeIds, props.nodes)) {
-    // Only edges changed (e.g. toggling edge relation types): rebuild GraphPrep
-    // and redraw without restarting the physics simulation.
+    // The node set is unchanged, so rebuild GraphPrep and keep the current
+    // simulation. A requested fit still applies to this updated graph view.
     framePrep = buildPrep(props.edges, props.nodes)
     labelWidthCache = null
     neighborCache = null
     lastNodesRef = props.nodes
     lastEdgesRef = props.edges
+    if (fitRequested) fit()
     scheduleDraw({ base: true, overlay: true })
     return
   }
@@ -1084,7 +1089,7 @@ function syncGraphProps(): void {
   if (coverage >= 0.7) {
     // View filter (group toggle / hideIsolated / focus): preserve camera and gently relax.
     const alpha = prevInfo.matched === prevInfo.total ? 0.2 : 0.35
-    rebuild(true, false, alpha, prevInfo.flat)
+    rebuild(true, fitRequested, alpha, prevInfo.flat)
     return
   }
   // Mostly brand-new nodes (e.g. limit raised 1000 -> 10000): clear old positions
@@ -1413,7 +1418,7 @@ function resume(): void {
 }
 
 watch(
-  () => [props.nodes, props.edges] as const,
+  () => [props.nodes, props.edges, props.fitRequest] as const,
   () => syncGraphProps(),
 )
 

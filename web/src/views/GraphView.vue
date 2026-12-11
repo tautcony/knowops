@@ -74,13 +74,54 @@
           @update:value="load"
         />
 
-        <n-select
-          v-model:value="filters.limit"
-          size="small"
-          style="width: 112px"
-          :options="limitOptions"
-          @update:value="load"
-        />
+        <n-popover v-model:show="nodeLimitPopoverOpen" trigger="click" placement="bottom" style="width: 304px">
+          <template #trigger>
+            <n-button size="small" secondary aria-label="调整节点上限">
+              <span class="node-limit-trigger">
+                <span>节点 {{ nodeLimitLabel }}</span>
+                <svg
+                  class="node-limit-caret"
+                  :class="{ 'is-open': nodeLimitPopoverOpen }"
+                  viewBox="0 0 12 12"
+                  width="12"
+                  height="12"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <path
+                    d="M2.75 4.5L6 7.75L9.25 4.5"
+                    stroke="currentColor"
+                    stroke-width="1.5"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+              </span>
+            </n-button>
+          </template>
+          <div class="node-limit-popover">
+            <div class="node-limit-popover__head">
+              <span class="node-limit-popover__title">节点上限</span>
+              <span v-if="payload?.stats.total_nodes != null" class="node-limit-popover__count">
+                共 {{ payload.stats.total_nodes.toLocaleString() }} 个
+              </span>
+            </div>
+            <div class="node-limit-presets" role="radiogroup" aria-label="节点上限预设">
+              <button
+                v-for="preset in nodeLimitPresets"
+                :key="preset.value"
+                type="button"
+                role="radio"
+                :aria-checked="filters.limit === preset.value"
+                class="node-limit-preset"
+                :class="{ 'is-active': filters.limit === preset.value }"
+                @click="applyNodeLimit(preset.value)"
+              >
+                {{ preset.label }}
+              </button>
+            </div>
+          </div>
+        </n-popover>
 
         <n-button
           size="small"
@@ -132,6 +173,7 @@
           ref="canvasRef"
           :nodes="graph.nodes"
           :edges="graph.edges"
+          :fit-request="fitRequest"
           :selected-id="selectedId"
           :highlight-ids="localMatchIds"
           @select="selectNode"
@@ -439,6 +481,7 @@ interface NeighborEntry {
 const route = useRoute()
 const message = useMessage()
 const canvasRef = ref<InstanceType<typeof GraphCanvas> | null>(null)
+const fitRequest = ref(0)
 
 const loading = ref(false)
 const loadError = ref('')
@@ -465,14 +508,26 @@ const filters = reactive({
   limit: 1000,
 })
 
-const limitOptions = [
-  { label: '240 节点', value: 240 },
-  { label: '500 节点', value: 500 },
-  { label: '1000 节点', value: 1000 },
-  { label: '3000 节点', value: 3000 },
-  { label: '10000 节点', value: 10000 },
-  { label: '全部节点', value: 0 },
+const nodeLimitPopoverOpen = ref(false)
+
+const nodeLimitPresets = [
+  { label: '240', value: 240 },
+  { label: '500', value: 500 },
+  { label: '1k', value: 1000 },
+  { label: '3k', value: 3000 },
+  { label: '10k', value: 10000 },
+  { label: '全部', value: 0 },
 ]
+
+const nodeLimitLabel = computed(() => {
+  if (filters.limit === 0) return '全部'
+  const matched = nodeLimitPresets.find(({ value }) => value === filters.limit)
+  if (matched) return matched.label
+  if (filters.limit >= 1000) {
+    return `${(filters.limit / 1000).toFixed(1).replace(/\.0$/, '')}k`
+  }
+  return String(filters.limit)
+})
 
 const EMPTY_NODES: GraphNode[] = markRaw([])
 const EMPTY_EDGES: GraphEdge[] = markRaw([])
@@ -757,6 +812,13 @@ async function load(): Promise<void> {
 
 function applySearch(): void {
   appliedQuery.value = filters.q.trim()
+  void load()
+}
+
+function applyNodeLimit(value: number): void {
+  if (filters.limit === value) return
+  filters.limit = value
+  fitRequest.value += 1
   void load()
 }
 
@@ -1101,6 +1163,84 @@ onBeforeUnmount(() => {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+}
+
+.node-limit-trigger {
+  align-items: center;
+  display: inline-flex;
+  gap: 4px;
+}
+
+.node-limit-caret {
+  color: #6b776f;
+  transition: transform 0.16s ease;
+}
+
+.node-limit-caret.is-open {
+  transform: rotate(180deg);
+}
+
+.node-limit-popover {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 2px;
+}
+
+.node-limit-popover__head {
+  align-items: baseline;
+  display: flex;
+  justify-content: space-between;
+}
+
+.node-limit-popover__title {
+  color: #1f2922;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.node-limit-popover__count {
+  color: #718076;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.node-limit-presets {
+  background: #f1f4f2;
+  border-radius: 8px;
+  display: grid;
+  gap: 2px;
+  grid-template-columns: repeat(6, 1fr);
+  padding: 3px;
+}
+
+.node-limit-preset {
+  appearance: none;
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  color: #4f5c54;
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  line-height: 1;
+  padding: 7px 0;
+  text-align: center;
+  transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.node-limit-preset:hover:not(.is-active) {
+  background: rgba(255, 255, 255, 0.6);
+  color: #1f2922;
+}
+
+.node-limit-preset.is-active {
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(16, 24, 20, 0.08), 0 0 0 1px rgba(16, 24, 20, 0.04);
+  color: #157347;
+  font-weight: 600;
 }
 
 .search-box {

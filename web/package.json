@@ -10,7 +10,11 @@
     "bench": "node --expose-gc bench/forceLayout.bench.ts && node bench/workerFrame.bench.ts && node bench/rebuildMainThread.bench.ts",
     "bench:layout": "node --expose-gc bench/forceLayout.bench.ts",
     "bench:worker": "node bench/workerFrame.bench.ts",
-    "bench:rebuild": "node bench/rebuildMainThread.bench.ts"
+    "bench:rebuild": "node bench/rebuildMainThread.bench.ts",
+    "bench:hash": "node --expose-gc bench/spatialHash.bench.ts",
+    "bench:hash:accuracy": "node bench/repulsionAccuracy.bench.ts",
+    "bench:isolation": "node bench/backendIsolation.bench.ts",
+    "bench:levels": "node bench/multilevelPlan.bench.ts"
   },
   "dependencies": {
     "dompurify": "^3.2.0",

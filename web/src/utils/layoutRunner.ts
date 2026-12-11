@@ -7,8 +7,9 @@
  * of positions is available. Both transports feed the same mirror array, so the
  * drawing and hit-testing code has a single code path.
  */
-import { ForceLayout, type CompactLayoutSpec, type SimNode } from './forceLayout'
-import { createLayout } from './multilevel'
+import { ForceLayout, type CompactLayoutSpec, type SimNode } from './forceLayout.ts'
+import { createLayout, presettleTicks } from './multilevel.ts'
+import { layoutNow, layoutStage, layoutTraceReset } from './layoutTrace.ts'
 
 /**
  * Compact build request: node ids plus typed arrays for the numeric fields.
@@ -53,6 +54,8 @@ interface WorkerFrameMessage {
   gen: number
   alpha: number
   ready: boolean
+  /** Ticks run since the build started; used by the progress trace. */
+  ticks?: number
   pos: Float32Array
 }
 
@@ -89,6 +92,12 @@ export class ForceLayoutRunner implements LayoutRunner {
   private ackRaf = 0
   private pinnedId: string | null = null
   private pinnedIdx = -1
+  // Progress tracing (console): stages, first frame, settle and wake totals.
+  private buildStartedAt = 0
+  private settleTicks = 0
+  private firstFrameLogged = false
+  private wakeStartedAt = 0
+  private wakeTicks = 0
 
   constructor() {
     this.worker = createLayoutWorker()
@@ -99,6 +108,22 @@ export class ForceLayoutRunner implements LayoutRunner {
   }
 
   build(spec: LayoutBuildSpec): void {
+    layoutTraceReset()
+    // Multilevel builds arrive already arranged: cap the warm-up so the first
+    // frame is not held back by six full-size ticks.
+    const preTicks = presettleTicks(spec)
+    this.buildStartedAt = layoutNow()
+    this.settleTicks = 0
+    this.firstFrameLogged = false
+    this.wakeStartedAt = 0
+    this.wakeTicks = 0
+    layoutStage('build requested', {
+      nodes: spec.ids.length,
+      edges: spec.edgeSrc.length,
+      preTicks,
+      initialAlpha: +(spec.initialAlpha ?? 1).toFixed(3),
+      lastFrame: spec.previous ? 'previous' : 'seed',
+    })
     this.stopLocalLoop()
     // An ack queued for the previous build must not reach the new one: it would
     // release a frame the canvas has not painted yet.
@@ -150,7 +175,7 @@ export class ForceLayoutRunner implements LayoutRunner {
         width: spec.width,
         height: spec.height,
         previous: spec.previous ?? null,
-        preTicks: spec.preTicks,
+        preTicks,
         initialAlpha: spec.initialAlpha,
         clusterId: spec.clusterId,
         clusterCount: spec.clusterCount,
@@ -160,12 +185,20 @@ export class ForceLayoutRunner implements LayoutRunner {
 
     // No worker: run the layout on this thread instead.
     const sim = this.initLocalSim(spec)
-    sim.settle(spec.preTicks)
+    const settleAt = layoutNow()
+    sim.settle(preTicks)
+    layoutStage(
+      'presettle done',
+      { ticks: preTicks, alpha: +sim.alpha.toFixed(4), nodes: sim.nodeCount },
+      settleAt,
+    )
     sim.syncNodes()
     this.alpha = sim.alpha
     this.settling = sim.alpha > 0
     this.emitState()
     this.onReady?.()
+    this.firstFrameLogged = true
+    layoutStage('first frame', { nodes: sim.nodeCount, alpha: +sim.alpha.toFixed(4) }, this.buildStartedAt)
     this.onFrame?.()
     if (sim.alpha > 0) this.startLocalLoop()
   }
@@ -299,6 +332,14 @@ export class ForceLayoutRunner implements LayoutRunner {
     this.settling = data.alpha > 0
     if (!this.settling) this.paused = false
     this.emitState()
+    if (data.ready && !this.firstFrameLogged) {
+      this.firstFrameLogged = true
+      layoutStage(
+        'first frame',
+        { path: 'worker', ticks: data.ticks ?? 0, alpha: +data.alpha.toFixed(4), nodes: count },
+        this.buildStartedAt,
+      )
+    }
     if (data.ready) this.onReady?.()
     this.onFrame?.()
     this.scheduleAck()
@@ -361,16 +402,33 @@ export class ForceLayoutRunner implements LayoutRunner {
       if (!sim || this.paused) return
       if (sim.alpha <= 0) {
         if (sim.wakeActive) {
+          if (this.wakeStartedAt === 0) {
+            this.wakeStartedAt = layoutNow()
+            this.wakeTicks = 0
+            layoutStage('wake start', { awake: sim.awakeCount(), pinned: this.pinnedId !== null })
+          }
           const startedAt = performance.now()
           let ticks = 0
           while (sim.wakeActive && ticks < 3 && performance.now() - startedAt < LOCAL_FRAME_BUDGET_MS) {
             sim.wakeTick()
             ticks += 1
           }
+          this.wakeTicks += ticks
+          if (!this.firstFrameLogged) {
+            this.firstFrameLogged = true
+            layoutStage('first frame', { nodes: sim.nodeCount, alpha: 0 }, this.buildStartedAt)
+          }
           sim.syncNodes()
           this.onFrame?.()
           if (sim.wakeActive && !this.paused) {
             this.localRaf = requestAnimationFrame(run)
+          } else if (this.wakeStartedAt !== 0) {
+            layoutStage(
+              'wake end',
+              { ticks: this.wakeTicks, awake: sim.awakeCount(), nodes: sim.nodeCount },
+              this.wakeStartedAt,
+            )
+            this.wakeStartedAt = 0
           }
           return
         }
@@ -380,6 +438,11 @@ export class ForceLayoutRunner implements LayoutRunner {
         this.paused = false
         this.emitState()
         this.onFrame?.()
+        layoutStage(
+          'settled',
+          { ticks: this.settleTicks, nodes: sim.nodeCount },
+          this.buildStartedAt,
+        )
         return
       }
       const maxTicks = sim.nodeCount < 500 ? 2 : 6
@@ -388,6 +451,18 @@ export class ForceLayoutRunner implements LayoutRunner {
       while (sim.alpha > 0 && ticks < maxTicks && performance.now() - startedAt < LOCAL_FRAME_BUDGET_MS) {
         sim.tick()
         ticks += 1
+      }
+      this.settleTicks += ticks
+      if (sim.alpha <= 0) {
+        layoutStage(
+          'settled',
+          { ticks: this.settleTicks, nodes: sim.nodeCount, backend: sim.repulsionBackend },
+          this.buildStartedAt,
+        )
+      }
+      if (!this.firstFrameLogged) {
+        this.firstFrameLogged = true
+        layoutStage('first frame', { nodes: sim.nodeCount, alpha: +sim.alpha.toFixed(4) }, this.buildStartedAt)
       }
       sim.syncNodes()
       this.alpha = sim.alpha

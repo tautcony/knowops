@@ -92,6 +92,11 @@ const Q_BODY = 6
 // mega-hubs (up to r=56) do not inflate cellSize for tens of thousands of small nodes.
 const LARGE_RADIUS_THRESHOLD = 18
 
+// Nodes per finest lattice cell. One node per cell measured fastest: every
+// extra node in a bucket is a full pairwise force in the near field, while an
+// extra lattice level only adds cheap aggregate reads.
+const HS_TARGET_PER_CELL = 1
+
 /**
  * Temporal-coherence tuning for Barnes-Hut repulsion. Late in a simulation most
  * nodes barely move, so their repulsion force is nearly unchanged between ticks.
@@ -120,6 +125,23 @@ export const DEFAULT_ADAPTIVE_REPULSION: AdaptiveRepulsionOptions = {
 export class ForceLayout {
   /** Set to `null` to force exact repulsion on every tick (used for A/B benches). */
   adaptiveRepulsion: AdaptiveRepulsionOptions | null = DEFAULT_ADAPTIVE_REPULSION
+  /**
+   * Repulsion structure: `quadtree` keeps the Barnes-Hut tree, `hash` uses the
+   * multi-level uniform grid. Both run the same force law and the same theta
+   * acceptance test, so they can be A/B compared tick for tick.
+   *
+   * The backend covers every repulsion path, including `wakeTick` (drag on a
+   * settled graph) and the adaptive cache: switching to `hash` means no tree is
+   * ever built. `bench/backendIsolation.bench.ts` traps the tree entry points
+   * and fails if one is reached in hash mode.
+   */
+  repulsionBackend: 'quadtree' | 'hash' = 'hash'
+  /**
+   * Collision projection. Coarse multilevel levels turn this off: they only need
+   * an approximate global arrangement, and at their density the projection pass
+   * (twice per tick below 15k nodes) costs more than the whole repulsion query.
+   */
+  collisionsEnabled = true
   width: number
   height: number
   alpha = 1
@@ -179,6 +201,27 @@ export class ForceLayout {
   private qCount = 0
   private readonly qStack = new Int32Array(256)
 
+  // Multi-level uniform grid ("mipmap") repulsion, the spatial-hash counterpart
+  // to the Barnes-Hut tree above. Level 0 is a single root cell, level
+  // `hsLevels` is the finest dim x dim lattice. Every level is a dense slice of
+  // one Float32Array with a 4-float stride (mass, cx, cy, pad) built bottom-up
+  // from a counting sort, so a tick allocates nothing, recurses nothing and
+  // walks contiguous memory instead of a tree.
+  private hsCell = new Float32Array(0)
+  private hsStart = new Int32Array(0)
+  private hsLevelSizeSq = new Float64Array(0)
+  private hsLevels = 0
+  private hsCellStart = new Int32Array(0)
+  private hsCounts = new Int32Array(0)
+  private hsCursor = new Int32Array(0)
+  private hsNodes = new Int32Array(0)
+  private readonly hsStack = new Int32Array(512)
+  private readonly hsLevelOf = new Int32Array(512)
+  // Force accumulated by the last `hashForceForNode` call (x, y). The helper
+  // serves the wake path only, so the buffer is allocated once and reused
+  // across however many nodes are awake.
+  private readonly hsOut = new Float64Array(2)
+
   // Cached raw (unscaled by alpha) repulsion per node plus the position it was
   // computed at and its age in ticks; see AdaptiveRepulsionOptions.
   private repFx = new Float64Array(0)
@@ -188,6 +231,7 @@ export class ForceLayout {
   private repAge = new Int32Array(0)
   private repCacheValid = false
   private repCacheRepulsion = 0
+  private repCacheBackend: 'quadtree' | 'hash' = 'quadtree'
 
   // Collision buckets as a hash grid: `gridHead` is the bucket table, `gridNext`
   // chains the nodes of a bucket, and the cell coordinates are kept so a hash
@@ -667,6 +711,14 @@ export class ForceLayout {
     return false
   }
 
+  /** How many nodes currently hold wake energy, for progress tracing. */
+  awakeCount(): number {
+    const energy = this.nodeEnergy
+    let count = 0
+    for (let i = 0; i < this.nodeCount; i += 1) if (energy[i] > 0.005) count += 1
+    return count
+  }
+
   /**
    * Single-node physics tick restricted to awake nodes (`nodeEnergy[i] > 0.005`),
    * using the exact same force equations as `tick()`. Energy propagates only
@@ -722,10 +774,17 @@ export class ForceLayout {
     const ryBoost = 1 / Math.pow(ex, 0.25)
     const minGap = n > 400 ? 18 : 12
 
-    // 1. Barnes-Hut quadtree repulsion on awake nodes (against all n nodes).
-    // Reuse the quadtree across up to 3 wake ticks since most nodes are asleep.
+    // 1. Repulsion on awake nodes (against all n nodes), on the same backend as
+    // the full tick: a hash workspace must never build a quadtree here.
+    const theta = n > 15000 ? 1.2 : n > 5000 ? 1.05 : 0.85
+    const thetaSq = theta * theta
+    const useHash = this.repulsionBackend === 'hash'
     let qRoot = 0
-    if (this.qCount === 0 || this.wakeQuadAge >= 3) {
+    if (useHash) {
+      // Rebuilding the lattice is ~6x cheaper than rebuilding the tree, so it is
+      // rebuilt every wake tick instead of being reused across 3 of them.
+      this.buildGridPyramid()
+    } else if (this.qCount === 0 || this.wakeQuadAge >= 3) {
       qRoot = this.buildQuadtree()
       this.wakeQuadAge = 0
     } else {
@@ -733,9 +792,8 @@ export class ForceLayout {
     }
     const q = this.qCell
     const child = this.qChild
-    const theta = n > 15000 ? 1.2 : n > 5000 ? 1.05 : 0.85
-    const thetaSq = theta * theta
     const stack = this.qStack
+    const hsOut = this.hsOut
     for (let idx = 0; idx < awake.length; idx += 1) {
       const i = awake[idx]
       const ax = xs[i]
@@ -743,47 +801,53 @@ export class ForceLayout {
       const ei = energy[i]
       let fx = 0
       let fy = 0
-      let top = 0
-      stack[top] = qRoot
-      top += 1
-      while (top > 0) {
-        top -= 1
-        const cell = stack[top]
-        const base = cell * Q_STRIDE
-        const mass = q[base + Q_MASS]
-        if (mass === 0 || q[base + Q_BODY] === i) continue
-        const dx = q[base + Q_CX] - ax
-        const dy = q[base + Q_CY] - ay
-        const d2 = Math.max(dx * dx + dy * dy, 1)
-        const c = cell * 4
-        const size = q[base + Q_SIZE]
-        const nw = child[c]
-        const ne = child[c + 1]
-        const sw = child[c + 2]
-        const se = child[c + 3]
-        const isLeaf = nw < 0 && ne < 0 && sw < 0 && se < 0
-        if (isLeaf || size * size < thetaSq * d2) {
-          const force = Math.min(110, (repulsion * mass) / d2)
-          const invD = 1 / Math.sqrt(d2)
-          const scale = force * invD
-          fx += dx * scale
-          fy += dy * scale
-        } else {
-          if (nw >= 0) {
-            stack[top] = nw
-            top += 1
-          }
-          if (ne >= 0) {
-            stack[top] = ne
-            top += 1
-          }
-          if (sw >= 0) {
-            stack[top] = sw
-            top += 1
-          }
-          if (se >= 0) {
-            stack[top] = se
-            top += 1
+      if (useHash) {
+        this.hashForceForNode(i, ax, ay, repulsion, thetaSq)
+        fx = hsOut[0]
+        fy = hsOut[1]
+      } else {
+        let top = 0
+        stack[top] = qRoot
+        top += 1
+        while (top > 0) {
+          top -= 1
+          const cell = stack[top]
+          const base = cell * Q_STRIDE
+          const mass = q[base + Q_MASS]
+          if (mass === 0 || q[base + Q_BODY] === i) continue
+          const dx = q[base + Q_CX] - ax
+          const dy = q[base + Q_CY] - ay
+          const d2 = Math.max(dx * dx + dy * dy, 1)
+          const c = cell * 4
+          const size = q[base + Q_SIZE]
+          const nw = child[c]
+          const ne = child[c + 1]
+          const sw = child[c + 2]
+          const se = child[c + 3]
+          const isLeaf = nw < 0 && ne < 0 && sw < 0 && se < 0
+          if (isLeaf || size * size < thetaSq * d2) {
+            const force = Math.min(110, (repulsion * mass) / d2)
+            const invD = 1 / Math.sqrt(d2)
+            const scale = force * invD
+            fx += dx * scale
+            fy += dy * scale
+          } else {
+            if (nw >= 0) {
+              stack[top] = nw
+              top += 1
+            }
+            if (ne >= 0) {
+              stack[top] = ne
+              top += 1
+            }
+            if (sw >= 0) {
+              stack[top] = sw
+              top += 1
+            }
+            if (se >= 0) {
+              stack[top] = se
+              top += 1
+            }
           }
         }
       }
@@ -1054,6 +1118,11 @@ export class ForceLayout {
       return
     }
 
+    if (this.repulsionBackend === 'hash') {
+      this.buildGridPyramid()
+      this.applyHashRepulsion(repulsion, alpha, rxBoost, ryBoost)
+      return
+    }
     const root = this.buildQuadtree()
     this.applyQuadtreeRepulsion(root, repulsion, alpha, rxBoost, ryBoost)
   }
@@ -1192,6 +1261,12 @@ export class ForceLayout {
 
     const period = this.adaptivePeriod(n, alpha, pinned, repulsion)
     const adaptive = period > 1
+    // A cached force was produced by one structure; switching backends must not
+    // reuse it.
+    if (this.repCacheBackend !== 'quadtree') {
+      this.repCacheBackend = 'quadtree'
+      this.repCacheValid = false
+    }
     const maxDriftSq = (this.adaptiveRepulsion?.maxDrift ?? 0) ** 2
     const fresh = !this.repCacheValid
     const cacheFx = this.repFx
@@ -1270,6 +1345,368 @@ export class ForceLayout {
         refY[i] = ay
         // First adaptive tick computes everyone; stagger ages so later
         // recomputes spread across the period instead of spiking together.
+        age[i] = fresh ? i % period : 0
+      }
+    }
+    if (adaptive) this.repCacheValid = true
+  }
+
+  /**
+   * Build the multi-level uniform grid used by `applyHashRepulsion`.
+   *
+   * Level `k` is a dense 2^k x 2^k lattice covering the same square the quadtree
+   * would use, stored as one contiguous slice; level 0 is the root cell. The
+   * finest level is filled by a counting sort (histogram -> prefix sum ->
+   * scatter) and every coarser level is a 4-child mass/centre-of-mass reduction.
+   * Buffers are reused across ticks, so a steady-state tick performs no
+   * allocation and no pointer walk.
+   */
+  private buildGridPyramid(): void {
+    const n = this.nodeCount
+    const xs = this.xs
+    const ys = this.ys
+    let minX = Infinity
+    let minY = Infinity
+    let maxX = -Infinity
+    let maxY = -Infinity
+    for (let i = 0; i < n; i += 1) {
+      const x = xs[i]
+      const y = ys[i]
+      if (x < minX) minX = x
+      if (y < minY) minY = y
+      if (x > maxX) maxX = x
+      if (y > maxY) maxY = y
+    }
+    const span = Math.max(maxX - minX, maxY - minY, 1) + 2
+    const originX = minX - 1
+    const originY = minY - 1
+
+    // Cap the lattice at 256^2: the coordinate packing below uses one byte per
+    // axis, and past that only the near field shrinks.
+    let dim = 16
+    while (dim < 256 && dim * dim * HS_TARGET_PER_CELL < n) dim <<= 1
+    let levels = 0
+    while ((1 << levels) < dim) levels += 1
+
+    if (this.hsStart.length < levels + 2) this.hsStart = new Int32Array(levels + 2)
+    if (this.hsLevelSizeSq.length < levels + 1) this.hsLevelSizeSq = new Float64Array(levels + 1)
+    if (this.hsCellStart.length < dim * dim + 1) {
+      this.hsCellStart = new Int32Array(dim * dim + 1)
+      this.hsCounts = new Int32Array(dim * dim)
+      this.hsCursor = new Int32Array(dim * dim)
+    }
+    if (this.hsNodes.length < n) this.hsNodes = new Int32Array(n)
+
+    let total = 0
+    for (let k = 0; k <= levels; k += 1) {
+      const w = 1 << k
+      this.hsStart[k] = total
+      this.hsLevelSizeSq[k] = (span / w) * (span / w)
+      total += w * w
+    }
+    this.hsStart[levels + 1] = total
+    if (this.hsCell.length < total * 4) this.hsCell = new Float32Array(total * 4)
+    this.hsCell.fill(0, 0, total * 4)
+
+    const W = dim
+    const cells = W * W
+    const inv = W / span
+    const counts = this.hsCounts
+    counts.fill(0, 0, cells)
+    for (let i = 0; i < n; i += 1) {
+      let cx = ((xs[i] - originX) * inv) | 0
+      let cy = ((ys[i] - originY) * inv) | 0
+      if (cx < 0) cx = 0
+      else if (cx >= W) cx = W - 1
+      if (cy < 0) cy = 0
+      else if (cy >= W) cy = W - 1
+      counts[cy * W + cx] += 1
+    }
+
+    const cellStart = this.hsCellStart
+    let sum = 0
+    for (let c = 0; c < cells; c += 1) {
+      cellStart[c] = sum
+      sum += counts[c]
+    }
+    cellStart[cells] = sum
+
+    const cursor = this.hsCursor
+    for (let c = 0; c < cells; c += 1) cursor[c] = cellStart[c]
+
+    const grid = this.hsCell
+    const masses = this.masses
+    const cellNodes = this.hsNodes
+    const finest = this.hsStart[levels]
+    for (let i = 0; i < n; i += 1) {
+      let cx = ((xs[i] - originX) * inv) | 0
+      let cy = ((ys[i] - originY) * inv) | 0
+      if (cx < 0) cx = 0
+      else if (cx >= W) cx = W - 1
+      if (cy < 0) cy = 0
+      else if (cy >= W) cy = W - 1
+      const c = cy * W + cx
+      cellNodes[cursor[c]] = i
+      cursor[c] += 1
+      const m = masses[i]
+      const base = (finest + c) * 4
+      grid[base] += m
+      grid[base + 1] += xs[i] * m
+      grid[base + 2] += ys[i] * m
+    }
+    for (let c = 0; c < cells; c += 1) {
+      const base = (finest + c) * 4
+      const m = grid[base]
+      if (m > 0) {
+        grid[base + 1] /= m
+        grid[base + 2] /= m
+      }
+    }
+
+    // Bottom-up reduction: each coarse cell absorbs its four children.
+    for (let k = levels - 1; k >= 0; k -= 1) {
+      const w = 1 << k
+      const w2 = w * 2
+      const rowFloats = w2 * 4
+      const startK = this.hsStart[k]
+      const startK1 = this.hsStart[k + 1]
+      for (let y = 0; y < w; y += 1) {
+        for (let x = 0; x < w; x += 1) {
+          const b0 = (startK1 + (y * 2) * w2 + x * 2) * 4
+          const b1 = b0 + 4
+          const b2 = b0 + rowFloats
+          const b3 = b2 + 4
+          const m0 = grid[b0]
+          const m1 = grid[b1]
+          const m2 = grid[b2]
+          const m3 = grid[b3]
+          const m = m0 + m1 + m2 + m3
+          const out = (startK + y * w + x) * 4
+          grid[out] = m
+          if (m > 0) {
+            grid[out + 1] = (grid[b0 + 1] * m0 + grid[b1 + 1] * m1 + grid[b2 + 1] * m2 + grid[b3 + 1] * m3) / m
+            grid[out + 2] = (grid[b0 + 2] * m0 + grid[b1 + 2] * m1 + grid[b2 + 2] * m2 + grid[b3 + 2] * m3) / m
+          }
+        }
+      }
+    }
+
+    this.hsLevels = levels
+  }
+
+  /**
+   * Grid repulsion for a single node, used by the wake (drag) path where only a
+   * handful of nodes are awake. `applyHashRepulsion` keeps its own inlined copy
+   * of this descent: at 30k nodes the per-node call plus the `hsOut` round-trip
+   * costs ~1.9ms per tick, so the hot path does not pay for the factoring.
+   */
+  private hashForceForNode(i: number, ax: number, ay: number, repulsion: number, thetaSq: number): void {
+    const xs = this.xs
+    const ys = this.ys
+    const masses = this.masses
+    const grid = this.hsCell
+    const levelStart = this.hsStart
+    const levelSizeSq = this.hsLevelSizeSq
+    const levels = this.hsLevels
+    const cellStart = this.hsCellStart
+    const cellNodes = this.hsNodes
+    const stack = this.hsStack
+    const levelOf = this.hsLevelOf
+    const out = this.hsOut
+
+    let fx = 0
+    let fy = 0
+    let top = 0
+    stack[top] = 0
+    levelOf[top] = 0
+    top += 1
+    while (top > 0) {
+      top -= 1
+      const cell = stack[top]
+      const level = levelOf[top]
+      const base = cell * 4
+      const mass = grid[base]
+      if (mass === 0) continue
+      if (level === levels) {
+        // `cell` is absolute in the shared buffer; the bucket offsets are
+        // indexed by the finest lattice's local id.
+        const local = cell - levelStart[levels]
+        const from = cellStart[local]
+        const to = cellStart[local + 1]
+        for (let k = from; k < to; k += 1) {
+          const j = cellNodes[k]
+          if (j === i) continue
+          const ex = xs[j] - ax
+          const ey = ys[j] - ay
+          let e2 = ex * ex + ey * ey
+          if (e2 < 1) e2 = 1
+          const eScale = Math.min(110, (repulsion * masses[j]) / e2) / Math.sqrt(e2)
+          fx += ex * eScale
+          fy += ey * eScale
+        }
+        continue
+      }
+      const dx = grid[base + 1] - ax
+      const dy = grid[base + 2] - ay
+      let d2 = dx * dx + dy * dy
+      if (d2 < 1) d2 = 1
+      if (levelSizeSq[level] < thetaSq * d2) {
+        const scale = Math.min(110, (repulsion * mass) / d2) / Math.sqrt(d2)
+        fx += dx * scale
+        fy += dy * scale
+      } else {
+        // Child cells of local id `l` (with x = l & (w-1)) sit at
+        // 4*l - 2*x, +1, +2w, +2w+1: pure index arithmetic, no coordinate
+        // unpacking.
+        const local = cell - levelStart[level]
+        const x = local & ((1 << level) - 1)
+        const row = 1 << (level + 1)
+        const child = levelStart[level + 1] + (local << 2) - (x << 1)
+        const nextLevel = level + 1
+        stack[top] = child
+        levelOf[top] = nextLevel
+        top += 1
+        stack[top] = child + 1
+        levelOf[top] = nextLevel
+        top += 1
+        stack[top] = child + row
+        levelOf[top] = nextLevel
+        top += 1
+        stack[top] = child + row + 1
+        levelOf[top] = nextLevel
+        top += 1
+      }
+    }
+    out[0] = fx
+    out[1] = fy
+  }
+
+  /**
+   * Barnes-Hut equivalent on the uniform grid: same force law, same theta
+   * acceptance test, same distance clamp and cap. Far cells contribute as one
+   * (mass, centre of mass) body; the finest level is resolved node by node so a
+   * bucket never folds a node into its own aggregate.
+   */
+  private applyHashRepulsion(repulsion: number, alpha: number, rxBoost: number, ryBoost: number): void {
+    const n = this.nodeCount
+    const xs = this.xs
+    const ys = this.ys
+    const vxs = this.vxs
+    const vys = this.vys
+    const masses = this.masses
+    const grid = this.hsCell
+    const levelStart = this.hsStart
+    const levelSizeSq = this.hsLevelSizeSq
+    const levels = this.hsLevels
+    const cellStart = this.hsCellStart
+    const cellNodes = this.hsNodes
+    const stack = this.hsStack
+    const levelOf = this.hsLevelOf
+    const theta = n > 15000 ? 1.2 : n > 5000 ? 1.05 : 0.85
+    const thetaSq = theta * theta
+    const pinned = this.pinnedIndex
+    const rxAlpha = rxBoost * alpha
+    const ryAlpha = ryBoost * alpha
+
+    const period = this.adaptivePeriod(n, alpha, pinned, repulsion)
+    const adaptive = period > 1
+    if (this.repCacheBackend !== 'hash') {
+      this.repCacheBackend = 'hash'
+      this.repCacheValid = false
+    }
+    const maxDriftSq = (this.adaptiveRepulsion?.maxDrift ?? 0) ** 2
+    const fresh = !this.repCacheValid
+    const cacheFx = this.repFx
+    const cacheFy = this.repFy
+    const refX = this.repRefX
+    const refY = this.repRefY
+    const age = this.repAge
+
+    for (let i = 0; i < n; i += 1) {
+      if (i === pinned) continue
+      const ax = xs[i]
+      const ay = ys[i]
+      if (adaptive && !fresh) {
+        const a = age[i] + 1
+        const ddx = ax - refX[i]
+        const ddy = ay - refY[i]
+        if (a < period && ddx * ddx + ddy * ddy <= maxDriftSq) {
+          age[i] = a
+          vxs[i] -= cacheFx[i] * rxAlpha
+          vys[i] -= cacheFy[i] * ryAlpha
+          continue
+        }
+      }
+      let fx = 0
+      let fy = 0
+      let top = 0
+      stack[top] = 0
+      levelOf[top] = 0
+      top += 1
+      while (top > 0) {
+        top -= 1
+        const cell = stack[top]
+        const level = levelOf[top]
+        const base = cell * 4
+        const mass = grid[base]
+        if (mass === 0) continue
+        if (level === levels) {
+          // `cell` is absolute in the shared buffer; the bucket offsets are
+          // indexed by the finest lattice's local id.
+          const local = cell - levelStart[levels]
+          const from = cellStart[local]
+          const to = cellStart[local + 1]
+          for (let k = from; k < to; k += 1) {
+            const j = cellNodes[k]
+            if (j === i) continue
+            const ex = xs[j] - ax
+            const ey = ys[j] - ay
+            let e2 = ex * ex + ey * ey
+            if (e2 < 1) e2 = 1
+            const eScale = Math.min(110, (repulsion * masses[j]) / e2) / Math.sqrt(e2)
+            fx += ex * eScale
+            fy += ey * eScale
+          }
+          continue
+        }
+        const dx = grid[base + 1] - ax
+        const dy = grid[base + 2] - ay
+        let d2 = dx * dx + dy * dy
+        if (d2 < 1) d2 = 1
+        if (levelSizeSq[level] < thetaSq * d2) {
+          const scale = Math.min(110, (repulsion * mass) / d2) / Math.sqrt(d2)
+          fx += dx * scale
+          fy += dy * scale
+        } else {
+          // Child cells of local id `l` (with x = l & (w-1)) sit at
+          // 4*l - 2*x, +1, +2w, +2w+1: pure index arithmetic, no coordinate
+          // unpacking.
+          const local = cell - levelStart[level]
+          const x = local & ((1 << level) - 1)
+          const row = 1 << (level + 1)
+          const child = levelStart[level + 1] + (local << 2) - (x << 1)
+          const nextLevel = level + 1
+          stack[top] = child
+          levelOf[top] = nextLevel
+          top += 1
+          stack[top] = child + 1
+          levelOf[top] = nextLevel
+          top += 1
+          stack[top] = child + row
+          levelOf[top] = nextLevel
+          top += 1
+          stack[top] = child + row + 1
+          levelOf[top] = nextLevel
+          top += 1
+        }
+      }
+      vxs[i] -= fx * rxAlpha
+      vys[i] -= fy * ryAlpha
+      if (adaptive) {
+        cacheFx[i] = fx
+        cacheFy[i] = fy
+        refX[i] = ax
+        refY[i] = ay
         age[i] = fresh ? i % period : 0
       }
     }
@@ -1619,7 +2056,7 @@ export class ForceLayout {
     // during early formation (alpha >= 0.35) for graphs <= 15k nodes so
     // decompression finishes upfront; for > 15k nodes a single fine-grid pass
     // per tick avoids doubling collision cost while preserving ~0% visual overlap.
-    if (n > 180) {
+    if (n > 180 && this.collisionsEnabled) {
       const minGap = n > 400 ? 22 : 14
       this.applyCollisions(minGap, alpha)
       if (alpha >= 0.35 && n <= 15000) {

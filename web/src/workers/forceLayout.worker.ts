@@ -7,6 +7,7 @@
  */
 import { ForceLayout } from '../utils/forceLayout'
 import { createLayout } from '../utils/multilevel'
+import { layoutNow, layoutStage, layoutTraceReset } from '../utils/layoutTrace.ts'
 
 // The web build compiles against lib.dom, so DedicatedWorkerGlobalScope is not
 // available here. Declare the tiny surface this worker actually uses.
@@ -88,6 +89,13 @@ let rateTimer: ReturnType<typeof setTimeout> | null = null
 // while another is waiting replaces it.
 let pendingBuild: BuildMessage | null = null
 let buildTimer: ReturnType<typeof setTimeout> | null = null
+// Progress tracing: one console line per stage so a slow build is not a
+// mysterious gap before the first frame.
+let buildAt = 0
+let settleTicks = 0
+let wakeStartedAt = 0
+let wakeTicks = 0
+let doneLogged = false
 
 // Slices are chained through a message port, so back-to-back slices resume at
 // once; a nested `setTimeout(0)` waits 4 ms.
@@ -150,6 +158,11 @@ function runSlice(): void {
     allowed = Math.floor(tickCredit)
   }
   if (runningWake) {
+    if (wakeStartedAt === 0) {
+      wakeStartedAt = layoutNow()
+      wakeTicks = 0
+      layoutStage('wake start', { awake: sim.awakeCount(), nodes: sim.nodeCount, paused })
+    }
     const startedAt = performance.now()
     let ticks = 0
     while (sim.alpha <= 0 && sim.wakeActive && ticks < allowed) {
@@ -157,8 +170,13 @@ function runSlice(): void {
       ticks += 1
       if (performance.now() - startedAt >= SLICE_TARGET_MS) break
     }
+    wakeTicks += ticks
     tickCredit -= ticks
     postFrame(false)
+    if (!sim.wakeActive) {
+      layoutStage('wake end', { ticks: wakeTicks, awake: sim.awakeCount(), nodes: sim.nodeCount }, wakeStartedAt)
+      wakeStartedAt = 0
+    }
     if ((sim.alpha > 0 || sim.wakeActive) && !paused) schedule()
     return
   }
@@ -174,6 +192,7 @@ function runSlice(): void {
   }
   if (throttled) tickCredit -= ticks
   if (ticks > 0) {
+    settleTicks += ticks
     tickCost = tickCost * 0.5 + ((performance.now() - startedAt) / ticks) * 0.5
   }
   if (!readySent) {
@@ -182,6 +201,11 @@ function runSlice(): void {
       readySent = true
       tickCredit = SLICE_MAX_TICKS
       creditAt = performance.now()
+      layoutStage(
+        'first frame',
+        { warmTicks, ticks: totalTicks, alpha: +sim.alpha.toFixed(4), tickMs: +tickCost.toFixed(2) },
+        buildAt,
+      )
       postFrame(true)
     } else if (warmTicks >= WARMUP_FIRST_TICKS) {
       postFrame(false)
@@ -192,6 +216,12 @@ function runSlice(): void {
   // Slices run back to back: the worker owns the simulation clock, and the
   // canvas paints whatever positions have arrived. Pacing is handled at the
   // post, not here, so a slow consumer never stretches the settle time.
+  if (sim.alpha <= 0 && !sim.wakeActive && !doneLogged) {
+    doneLogged = true
+    if (wakeStartedAt === 0) {
+      layoutStage('settled', { ticks: settleTicks, totalTicks, nodes: sim.nodeCount }, buildAt)
+    }
+  }
   if ((sim.alpha > 0 || sim.wakeActive) && !paused) schedule()
 }
 
@@ -221,6 +251,21 @@ function queueBuild(message: BuildMessage): void {
 }
 
 function build(message: BuildMessage): void {
+  // The trace baseline is module init by default; reset it per build so the
+  // worker's absolute offsets line up with the main thread's request line.
+  layoutTraceReset()
+  buildAt = layoutNow()
+  settleTicks = 0
+  wakeStartedAt = 0
+  wakeTicks = 0
+  doneLogged = false
+  layoutStage('worker build start', {
+    nodes: message.ids.length,
+    edges: message.edgeSrc.length,
+    preTicks: message.preTicks,
+    initialAlpha: +(message.initialAlpha ?? 1).toFixed(3),
+    warmTarget: Math.max(1, message.preTicks),
+  })
   const sim = createLayout(message)
   layout = sim
   indexById = new Map()
