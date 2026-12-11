@@ -12,6 +12,7 @@
  * by returning coarse -> fine `LayoutLevel`s without touching the refiner.
  */
 import { ForceLayout, MAX_NODE_RADIUS, type CompactLayoutSpec } from './forceLayout.ts'
+import type { ParallelRepulsion } from './hashRepulsion.ts'
 import { layoutElapsed, layoutNow, layoutStage, layoutTraceReset } from './layoutTrace.ts'
 
 export interface LayoutLevel {
@@ -115,23 +116,43 @@ function coarsenOnce(fine: CompactLayoutSpec, depth: number): { spec: CompactLay
   const radius = new Float32Array(coarseCount)
   for (let p = 0; p < coarseCount; p += 1) radius[p] = Math.min(MAX_NODE_RADIUS, Math.sqrt(radiusSq[p]))
 
-  const merged = new Map<number, number>()
+  // Keep insertion order in dense arrays and use the table only for lookup.
+  // Both the order of springs and the order of weight additions affect the
+  // floating-point results in the next level.
+  const capacity = 2 ** Math.ceil(Math.log2(Math.max(1, m * 2)))
+  const slots = new Int32Array(capacity)
+  const keys = new Float64Array(m)
+  const weights = new Float64Array(m)
+  const mask = capacity - 1
+  let mergedCount = 0
   for (let e = 0; e < m; e += 1) {
     const a = parentOf[fine.edgeSrc[e]]
     const b = parentOf[fine.edgeDst[e]]
     if (a === b) continue
     const key = Math.min(a, b) * coarseCount + Math.max(a, b)
-    merged.set(key, (merged.get(key) ?? 0) + fine.edgeWeight[e])
+    const bits = (key | 0) ^ Math.imul(Math.floor(key / 4294967296), 0x8da6b343)
+    const hash = Math.imul(bits ^ (bits >>> 16), 0x85ebca6b)
+    let slot = (hash ^ (hash >>> 13)) & mask
+    let index = slots[slot] - 1
+    while (index >= 0 && keys[index] !== key) {
+      slot = (slot + 1) & mask
+      index = slots[slot] - 1
+    }
+    if (index < 0) {
+      index = mergedCount
+      mergedCount += 1
+      slots[slot] = mergedCount
+      keys[index] = key
+    }
+    weights[index] += fine.edgeWeight[e]
   }
-  const edgeSrc = new Int32Array(merged.size)
-  const edgeDst = new Int32Array(merged.size)
-  const edgeWeight = new Float64Array(merged.size)
-  let k = 0
-  for (const [key, w] of merged) {
+  const edgeSrc = new Int32Array(mergedCount)
+  const edgeDst = new Int32Array(mergedCount)
+  const edgeWeight = weights.slice(0, mergedCount)
+  for (let k = 0; k < mergedCount; k += 1) {
+    const key = keys[k]
     edgeSrc[k] = Math.floor(key / coarseCount)
     edgeDst[k] = key % coarseCount
-    edgeWeight[k] = w
-    k += 1
   }
   const ids = new Array<string>(coarseCount)
   for (let p = 0; p < coarseCount; p += 1) ids[p] = `L${depth}:${p}`
@@ -154,6 +175,7 @@ function coarsenOnce(fine: CompactLayoutSpec, depth: number): { spec: CompactLay
 
 export interface MultilevelOptions {
   coarsen?: Coarsener
+  parallelRepulsion?: ParallelRepulsion
   /** Fixed ticks spent on every coarse level; ignored when `budgetMs` is set. */
   ticksPerLevel?: number
   /**
@@ -285,6 +307,7 @@ export function layoutMultilevel(spec: CompactLayoutSpec, options: MultilevelOpt
   // the last settled level (per node), so the next level can be sized from
   // measurement instead of a hard-coded 40.
   let spentMs = 0
+  let referenceSpentMs = 0
   let msPerTick = 0
   let msPerTickNodes = 0
   for (let li = 0; li < levels.length; li += 1) {
@@ -298,6 +321,7 @@ export function layoutMultilevel(spec: CompactLayoutSpec, options: MultilevelOpt
     }
     const levelAt = layoutNow()
     sim = ForceLayout.fromCompact(levelSpec)
+    sim.parallelRepulsion = options.parallelRepulsion
     if (!isFinest) sim.collisionsEnabled = options.coarseCollisions ?? true
     const built = layoutNow()
     if (isFinest) {
@@ -318,15 +342,17 @@ export function layoutMultilevel(spec: CompactLayoutSpec, options: MultilevelOpt
     if (budgetMs !== undefined) {
       const scaled = msPerTickNodes > 0 ? msPerTick * (sim.nodeCount / msPerTickNodes) : 0
       const remaining = Math.max(coarseLevels - li, 1)
-      const slice = Math.max(budgetMs - spentMs, 8) / remaining
+      const slice = Math.max(budgetMs - referenceSpentMs, 8) / remaining
       ticks = scaled > 0 ? Math.round(Math.min(maxTicks, Math.max(minTicks, slice / scaled))) : maxTicks
     }
     const settleAt = layoutNow()
     sim.settle(ticks)
     const settleMs = layoutNow() - settleAt
     spentMs += settleMs + (built - levelAt)
+    const referenceSettleMs = settleMs + sim.serialRepulsionOverheadMs
+    referenceSpentMs += referenceSettleMs + (built - levelAt)
     if (ticks > 0) {
-      msPerTick = settleMs / ticks
+      msPerTick = referenceSettleMs / ticks
       msPerTickNodes = sim.nodeCount
     }
     const positions = new Float32Array(sim.nodeCount * 2)
@@ -366,7 +392,7 @@ export function layoutMultilevel(spec: CompactLayoutSpec, options: MultilevelOpt
  * the multilevel path; small graphs and incremental updates (previous positions
  * present) keep the direct path so their behavior is unchanged.
  */
-export function createLayout(spec: CompactLayoutSpec): ForceLayout {
+export function createLayout(spec: CompactLayoutSpec, parallelRepulsion?: ParallelRepulsion): ForceLayout {
   layoutTraceReset()
   const builtAt = layoutNow()
   const fineTickBudget = spec.maxTicks ?? fineTicksFor(spec.ids.length)
@@ -393,8 +419,10 @@ export function createLayout(spec: CompactLayoutSpec): ForceLayout {
         // Coarse levels only need a rough global arrangement; collision
         // projection at their density costs more than the repulsion query.
         coarseCollisions: false,
+        parallelRepulsion,
       })
     : ForceLayout.fromCompact(layoutSpec)
+  sim.parallelRepulsion = parallelRepulsion
   layoutStage(
     'layout built',
     { nodes: sim.nodeCount, backend: sim.repulsionBackend, alpha: +sim.alpha.toFixed(4) },

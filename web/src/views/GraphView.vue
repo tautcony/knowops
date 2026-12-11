@@ -1030,8 +1030,8 @@ function fitView(): void {
   canvasRef.value?.fit()
 }
 
-function relayout(): void {
-  canvasRef.value?.relayout()
+function relayout(event: MouseEvent): void {
+  canvasRef.value?.relayout(event.timeStamp)
 }
 
 function zoomIn(): void {

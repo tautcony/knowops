@@ -21,6 +21,10 @@ export default defineConfig({
   },
   server: {
     host: '127.0.0.1',
+    headers: {
+      'Cross-Origin-Opener-Policy': 'same-origin',
+      'Cross-Origin-Embedder-Policy': 'credentialless',
+    },
     proxy: {
       '/api': `http://127.0.0.1:${process.env.KB_CLI_WEB_PORT || '8765'}`,
     },

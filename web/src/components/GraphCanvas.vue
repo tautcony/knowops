@@ -32,6 +32,7 @@ import type { SimNode } from '../utils/forceLayout'
 import { buildPrep, collectPreviousPositions, type EdgeSlot, type GraphPrep } from '../utils/graphPrep'
 import { ForceLayoutRunner, type LayoutRunner } from '../utils/layoutRunner'
 import { colorForGroup, groupLabel } from '../utils/graphTheme'
+import { layoutNow, layoutSummary, layoutTraceLevel } from '../utils/layoutTrace'
 
 const props = withDefaults(
   defineProps<{
@@ -106,6 +107,14 @@ const LOD_STROKE_PX = 3
 
 let runner: LayoutRunner | null = null
 let framePrep: GraphPrep | null = null
+let layoutTiming: {
+  startedAt: number
+  nodes: number
+  edges: number
+  receivedFrame: boolean
+  firstFrameDrawn: boolean
+  ticks?: number
+} | null = null
 let pendingFit = false
 let lastFitRequest = props.fitRequest
 // True while a fresh layout is still settling: the camera follows the cloud as
@@ -473,24 +482,24 @@ function drawActiveEdges(
  * precomputed color/shape buckets, viewport culling, and zoom-based LOD.
  * Never redrawn on pure hover/selection changes.
  */
-function drawBase(): void {
+function drawBase(): boolean {
   const canvas = canvasRef.value
   const sim = runner
   const prep = framePrep
-  if (!canvas || !sim || !prep) return
+  if (!canvas || !sim || !prep) return false
   const ctx = canvas.getContext('2d')
-  if (!ctx) return
+  if (!ctx) return false
   const nodes = sim.nodes
 
   // While a new layout warms up in the runner, keep the previous frame on
   // screen. Only a cold start (nothing painted yet) shows the empty backdrop.
-  if (!layoutReady && painted) return
+  if (!layoutReady && painted) return false
 
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
   ctx.fillStyle = '#f7faf8'
   ctx.fillRect(0, 0, width, height)
 
-  if (!layoutReady) return
+  if (!layoutReady) return false
   painted = true
 
   const k = view.k
@@ -612,6 +621,7 @@ function drawBase(): void {
   }
 
   ctx.restore()
+  return true
 }
 
 function drawOverlayNode(
@@ -910,6 +920,22 @@ function drawOverlay(): void {
   ctx.globalAlpha = 1
 }
 
+function drawLayers(base: boolean, overlay: boolean): void {
+  const drewGraph = base && drawBase()
+  if (overlay) drawOverlay()
+
+  const timing = layoutTiming
+  if (!drewGraph || !timing?.receivedFrame) return
+  if (!timing.firstFrameDrawn) {
+    timing.firstFrameDrawn = true
+    layoutSummary('first frame drawn', timing.startedAt, { nodes: timing.nodes, edges: timing.edges })
+  }
+  if (runner?.alpha === 0) {
+    layoutSummary('settled', timing.startedAt, timing.ticks === undefined ? {} : { ticks: timing.ticks })
+    layoutTiming = null
+  }
+}
+
 function flushFrame(): void {
   drawRaf = 0
 
@@ -934,14 +960,11 @@ function flushFrame(): void {
     }
   }
 
-  if (dirtyBase) {
-    dirtyBase = false
-    drawBase()
-  }
-  if (dirtyOverlay) {
-    dirtyOverlay = false
-    drawOverlay()
-  }
+  const base = dirtyBase
+  const overlay = dirtyOverlay
+  dirtyBase = false
+  dirtyOverlay = false
+  drawLayers(base, overlay)
 }
 
 function scheduleDraw(opts: { base?: boolean; overlay?: boolean; pick?: boolean }): void {
@@ -972,10 +995,14 @@ function sameNodeOrderAndIds(prevIds: string[], nextNodes: GraphNode[]): boolean
 function ensureRunner(): LayoutRunner {
   if (runner) return runner
   runner = new ForceLayoutRunner()
-  runner.onFrame = () => {
+  runner.onFrame = (ticks) => {
     // The runner only ever reports simulated positions, so the first frame it
     // delivers is safe to paint.
     layoutReady = true
+    if (layoutTiming) {
+      layoutTiming.receivedFrame = true
+      layoutTiming.ticks = ticks
+    }
     if (pendingFit || followFit) {
       updateFitView()
       if (runner?.alpha === 0) {
@@ -1004,7 +1031,13 @@ function ensureRunner(): LayoutRunner {
   return runner
 }
 
-function rebuild(keepPositions = true, autoFit = false, initialAlpha = 1, previousOverride?: Float32Array): void {
+function rebuild(
+  keepPositions = true,
+  autoFit = false,
+  initialAlpha = 1,
+  previousOverride?: Float32Array,
+  startedAt = layoutNow(),
+): void {
   let previous = previousOverride
   if (previous === undefined && keepPositions && runner && layoutReady) {
     snapshotPositions()
@@ -1021,7 +1054,9 @@ function rebuild(keepPositions = true, autoFit = false, initialAlpha = 1, previo
   // the first warm-up frame from the runner.
   layoutReady = previous !== undefined
 
-  framePrep = buildPrep(props.edges, props.nodes)
+  if (!framePrep || props.nodes !== lastNodesRef || props.edges !== lastEdgesRef) {
+    framePrep = buildPrep(props.edges, props.nodes)
+  }
   labelWidthCache = null
   prevVisibleLabels.clear()
   neighborCache = null
@@ -1032,6 +1067,15 @@ function rebuild(keepPositions = true, autoFit = false, initialAlpha = 1, previo
   lastNodeIds = framePrep.ids
 
   const nodeCount = props.nodes.length
+  layoutTiming = nodeCount > 0 && layoutTraceLevel() !== 'off'
+    ? {
+        startedAt,
+        nodes: nodeCount,
+        edges: framePrep.edgeSrc.length,
+        receivedFrame: false,
+        firstFrameDrawn: false,
+      }
+    : null
   activeRunner.build({
     ids: framePrep.ids,
     radius: framePrep.radius,
@@ -1059,6 +1103,7 @@ function rebuild(keepPositions = true, autoFit = false, initialAlpha = 1, previo
 }
 
 function syncGraphProps(): void {
+  const startedAt = layoutNow()
   const fitRequested = props.fitRequest !== lastFitRequest
   if (props.nodes === lastNodesRef && props.edges === lastEdgesRef) return
   lastFitRequest = props.fitRequest
@@ -1082,20 +1127,20 @@ function syncGraphProps(): void {
   const prevInfo = collectPreviousPositions(prevNodes, props.nodes, positionMemory)
   if (prevInfo.matched === 0) {
     // Fresh dataset (e.g. initial load after empty mount, or disjoint scope).
-    rebuild(false, true, 1)
+    rebuild(false, true, 1, undefined, startedAt)
     return
   }
   const coverage = prevInfo.matched / Math.max(1, prevInfo.total)
   if (coverage >= 0.7) {
     // View filter (group toggle / hideIsolated / focus): preserve camera and gently relax.
     const alpha = prevInfo.matched === prevInfo.total ? 0.2 : 0.35
-    rebuild(true, fitRequested, alpha, prevInfo.flat)
+    rebuild(true, fitRequested, alpha, prevInfo.flat, startedAt)
     return
   }
   // Mostly brand-new nodes (e.g. limit raised 1000 -> 10000): clear old positions
   // so initial load and explicit relayout start from the exact same deterministic seed.
   positionMemory.clear()
-  rebuild(false, true, 1)
+  rebuild(false, true, 1, undefined, startedAt)
 }
 
 function resize(): void {
@@ -1228,8 +1273,7 @@ function panTo(id: string): void {
     }
     dirtyBase = false
     dirtyOverlay = false
-    drawBase()
-    drawOverlay()
+    drawLayers(true, true)
     if (t < 1) {
       animRaf = requestAnimationFrame(animate)
     } else {
@@ -1398,7 +1442,7 @@ function onWheel(event: WheelEvent): void {
   scheduleDraw({ base: true, overlay: true })
 }
 
-function relayout(): void {
+function relayout(startedAt = layoutNow()): void {
   if (animRaf) {
     cancelAnimationFrame(animRaf)
     animRaf = 0
@@ -1406,7 +1450,7 @@ function relayout(): void {
   dragNode = null
   pendingPin = null
   positionMemory.clear()
-  rebuild(false, true, 1)
+  rebuild(false, true, 1, undefined, startedAt)
 }
 
 function pause(): void {

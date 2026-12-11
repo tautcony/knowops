@@ -7,7 +7,8 @@
  */
 import { ForceLayout } from '../utils/forceLayout'
 import { createLayout } from '../utils/multilevel'
-import { layoutNow, layoutStage, layoutTraceReset } from '../utils/layoutTrace.ts'
+import { layoutNow, layoutStage, layoutTraceReset, type LayoutTraceLevel } from '../utils/layoutTrace.ts'
+import { HashRepulsionPool } from './hashRepulsionPool'
 
 // The web build compiles against lib.dom, so DedicatedWorkerGlobalScope is not
 // available here. Declare the tiny surface this worker actually uses.
@@ -34,6 +35,7 @@ interface BuildMessage {
   initialAlpha?: number
   clusterId?: Int32Array
   clusterCount?: number
+  traceLevel?: LayoutTraceLevel
 }
 
 type IncomingMessage =
@@ -63,6 +65,7 @@ const FRAME_MS = 1000 / 60
 const WARMUP_FIRST_TICKS = 6
 
 let layout: ForceLayout | null = null
+let repulsionPool: HashRepulsionPool | null = null
 let indexById = new Map<string, number>()
 let warmTicks = 0
 let warmTarget = 0
@@ -89,13 +92,11 @@ let rateTimer: ReturnType<typeof setTimeout> | null = null
 // while another is waiting replaces it.
 let pendingBuild: BuildMessage | null = null
 let buildTimer: ReturnType<typeof setTimeout> | null = null
-// Progress tracing: one console line per stage so a slow build is not a
-// mysterious gap before the first frame.
-let buildAt = 0
-let settleTicks = 0
+let building = false
+// Timing for the optional Worker diagnostics.
+let warmStartedAt = 0
 let wakeStartedAt = 0
 let wakeTicks = 0
-let doneLogged = false
 
 // Slices are chained through a message port, so back-to-back slices resume at
 // once; a nested `setTimeout(0)` waits 4 ms.
@@ -192,7 +193,6 @@ function runSlice(): void {
   }
   if (throttled) tickCredit -= ticks
   if (ticks > 0) {
-    settleTicks += ticks
     tickCost = tickCost * 0.5 + ((performance.now() - startedAt) / ticks) * 0.5
   }
   if (!readySent) {
@@ -202,9 +202,9 @@ function runSlice(): void {
       tickCredit = SLICE_MAX_TICKS
       creditAt = performance.now()
       layoutStage(
-        'first frame',
-        { warmTicks, ticks: totalTicks, alpha: +sim.alpha.toFixed(4), tickMs: +tickCost.toFixed(2) },
-        buildAt,
+        'warm-up done',
+        { nodes: sim.nodeCount, ticks: totalTicks, tickMs: +tickCost.toFixed(2) },
+        warmStartedAt,
       )
       postFrame(true)
     } else if (warmTicks >= WARMUP_FIRST_TICKS) {
@@ -216,12 +216,6 @@ function runSlice(): void {
   // Slices run back to back: the worker owns the simulation clock, and the
   // canvas paints whatever positions have arrived. Pacing is handled at the
   // post, not here, so a slow consumer never stretches the settle time.
-  if (sim.alpha <= 0 && !sim.wakeActive && !doneLogged) {
-    doneLogged = true
-    if (wakeStartedAt === 0) {
-      layoutStage('settled', { ticks: settleTicks, totalTicks, nodes: sim.nodeCount }, buildAt)
-    }
-  }
   if ((sim.alpha > 0 || sim.wakeActive) && !paused) schedule()
 }
 
@@ -241,36 +235,40 @@ function queueBuild(message: BuildMessage): void {
   clearRateTimer()
   generation = message.gen
   pendingBuild = message
-  if (buildTimer !== null) return
+  if (building) return
+  building = true
   buildTimer = setTimeout(() => {
     buildTimer = null
-    const next = pendingBuild
-    pendingBuild = null
-    if (next) build(next)
+    void buildPending().catch((error: unknown) => {
+      // Preserve the runner's uncaught Worker error fallback.
+      queueMicrotask(() => { throw error })
+    })
   }, 0)
 }
 
+async function buildPending(): Promise<void> {
+  while (pendingBuild) {
+    const next = pendingBuild
+    layoutTraceReset(next.traceLevel)
+    if (!repulsionPool || repulsionPool.capacity < next.ids.length) {
+      repulsionPool?.dispose()
+      repulsionPool = new HashRepulsionPool(next.ids.length)
+      await repulsionPool.ready
+    }
+    if (pendingBuild !== next) continue
+    pendingBuild = null
+    build(next)
+  }
+  building = false
+}
+
 function build(message: BuildMessage): void {
-  // The trace baseline is module init by default; reset it per build so the
-  // worker's absolute offsets line up with the main thread's request line.
-  layoutTraceReset()
-  buildAt = layoutNow()
-  settleTicks = 0
   wakeStartedAt = 0
   wakeTicks = 0
-  doneLogged = false
-  layoutStage('worker build start', {
-    nodes: message.ids.length,
-    edges: message.edgeSrc.length,
-    preTicks: message.preTicks,
-    initialAlpha: +(message.initialAlpha ?? 1).toFixed(3),
-    warmTarget: Math.max(1, message.preTicks),
-  })
-  const sim = createLayout(message)
+  const sim = createLayout(message, repulsionPool?.run)
   layout = sim
   indexById = new Map()
   for (let i = 0; i < message.ids.length; i += 1) indexById.set(message.ids[i], i)
-  paused = false
   generation = message.gen
   // `preTicks` bounds the warm-up: `ready` is posted only once that many ticks
   // have run, so the canvas can hold its previous frame until the new layout
@@ -286,6 +284,7 @@ function build(message: BuildMessage): void {
   pendingReady = false
   tickCredit = SLICE_MAX_TICKS
   creditAt = performance.now()
+  warmStartedAt = creditAt
   schedule()
 }
 
@@ -355,9 +354,12 @@ scope.onmessage = (event: MessageEvent) => {
       }
       break
     case 'dispose':
+      repulsionPool?.dispose()
+      repulsionPool = null
       pendingBuild = null
       if (buildTimer !== null) clearTimeout(buildTimer)
       buildTimer = null
+      building = false
       clearRateTimer()
       paused = false
       layout = null

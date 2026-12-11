@@ -5,6 +5,8 @@
  * web build without pulling a full graph library into the bundle.
  */
 
+import { MAX_HASH_GRID_SIDE, repelHashRange, type HashRepulsionBuffers, type HashRepulsionTask, type ParallelRepulsion } from './hashRepulsion.ts'
+
 export interface LayoutNodeInput {
   id: string
   radius: number
@@ -92,6 +94,11 @@ const Q_BODY = 6
 // mega-hubs (up to r=56) do not inflate cellSize for tens of thousands of small nodes.
 const LARGE_RADIUS_THRESHOLD = 18
 
+const MAX_SPRING_WEIGHT = 12
+const SPRING_WEIGHT_REST = Object.freeze(
+  Array.from({ length: MAX_SPRING_WEIGHT + 1 }, (_, weight) => 12 * Math.log2(1 + weight)),
+)
+
 // Nodes per finest lattice cell. One node per cell measured fastest: every
 // extra node in a bucket is a full pairwise force in the near field, while an
 // extra lattice level only adds cheap aggregate reads.
@@ -136,6 +143,8 @@ export class ForceLayout {
    * and fails if one is reached in hash mode.
    */
   repulsionBackend: 'quadtree' | 'hash' = 'hash'
+  parallelRepulsion?: ParallelRepulsion
+  serialRepulsionOverheadMs = 0
   /**
    * Collision projection. Coarse multilevel levels turn this off: they only need
    * an approximate global arrangement, and at their density the projection pass
@@ -181,7 +190,7 @@ export class ForceLayout {
   private edgeRest: Float64Array = new Float64Array(0)
   private edgeStiff: Float64Array = new Float64Array(0)
 
-  // CSR adjacency for per-node wake propagation along edges during drag.
+  // CSR adjacency for wake propagation, allocated when a settled node is first dragged.
   private adjStart = new Int32Array(0)
   private adjEdge = new Int32Array(0)
   private adjOther = new Int32Array(0)
@@ -272,7 +281,7 @@ export class ForceLayout {
       ids,
       (i) => nodes[i].radius,
       (i) => nodes[i].degree ?? 0,
-      (i) => previous?.get(nodes[i].id),
+      previous,
     )
 
     const pairs = edges.filter((edge) => edge.source !== edge.target)
@@ -301,7 +310,6 @@ export class ForceLayout {
     )
     this.edgeRest = tables.rest
     this.edgeStiff = tables.stiff
-    this.buildAdjacency()
   }
 
   /**
@@ -313,18 +321,12 @@ export class ForceLayout {
     const count = spec.ids.length
     if (count === 0) return sim
 
-    const previous = spec.previous
     sim.seedNodes(
       count,
       spec.ids,
       (i) => spec.radius[i],
       (i) => spec.degree[i],
-      previous
-        ? (i) => {
-            const x = previous[i * 2]
-            return Number.isNaN(x) ? undefined : { x, y: previous[i * 2 + 1] }
-          }
-        : () => undefined,
+      spec.previous,
     )
 
     if (spec.clusterId && spec.clusterCount && spec.clusterCount > 1 && spec.clusterId.length === count) {
@@ -358,7 +360,6 @@ export class ForceLayout {
     )
     sim.edgeRest = tables.rest
     sim.edgeStiff = tables.stiff
-    sim.buildAdjacency()
     const initAlpha = spec.initialAlpha !== undefined ? Math.max(0, Math.min(1, spec.initialAlpha)) : 1
     sim.alpha = initAlpha
     sim.initialAlpha = initAlpha
@@ -429,7 +430,7 @@ export class ForceLayout {
     ids: string[],
     radiusAt: (i: number) => number,
     degreeAt: (i: number) => number,
-    prevAt: (i: number) => { x: number; y: number } | undefined,
+    previous?: Float32Array | Map<string, { x: number; y: number }> | null,
   ): void {
     this.nodeCount = count
     this.ids = ids
@@ -444,26 +445,36 @@ export class ForceLayout {
     const degrees = new Int32Array(count)
     const masses = new Float32Array(count)
 
+    const isFlat = ArrayBuffer.isView(previous)
+    const flat = isFlat ? previous : undefined
+    const byId = isFlat ? undefined : previous
+    const needsSeed =
+      !flat ||
+      flat.length < count * 2 ||
+      flat.subarray(0, count * 2).some((value, i) => i % 2 === 0 && Number.isNaN(value))
+    const rankOf = new Int32Array(needsSeed ? count : 0)
+    let base = 0
+    if (needsSeed) {
+      const densityScale = count <= 160 ? 1 : Math.sqrt(count / 160)
+      const minGapSeed = count > 400 ? 22 : 14
+      let packedArea = 0
+      for (let i = 0; i < count; i += 1) {
+        const effR = radiusAt(i) + minGapSeed * 0.5
+        packedArea += Math.PI * effR * effR
+      }
+      // Start near the natural non-overlapping footprint so large graphs do not
+      // have to spend late ticks slowly inflating outward.
+      const areaBase = Math.sqrt(packedArea / Math.PI) * 1.15
+      base = Math.max(Math.min(this.width, this.height) * 0.36 * densityScale, areaBase)
+
+      const order = new Int32Array(count)
+      for (let i = 0; i < count; i += 1) order[i] = i
+      order.sort((a, b) => degreeAt(b) - degreeAt(a))
+      for (let rank = 0; rank < count; rank += 1) rankOf[order[rank]] = rank
+    }
+
     const cx = this.width / 2
     const cy = this.height / 2
-    const densityScale = count <= 160 ? 1 : Math.sqrt(count / 160)
-    const minGapSeed = count > 400 ? 22 : 14
-    let packedArea = 0
-    for (let i = 0; i < count; i += 1) {
-      const effR = radiusAt(i) + minGapSeed * 0.5
-      packedArea += Math.PI * effR * effR
-    }
-    // Start near the natural non-overlapping footprint so large graphs do not
-    // have to spend late ticks slowly inflating outward.
-    const areaBase = Math.sqrt(packedArea / Math.PI) * 1.15
-    const base = Math.max(Math.min(this.width, this.height) * 0.36 * densityScale, areaBase)
-
-    const order = new Int32Array(count)
-    for (let i = 0; i < count; i += 1) order[i] = i
-    order.sort((a, b) => degreeAt(b) - degreeAt(a))
-    const rankOf = new Int32Array(count)
-    for (let rank = 0; rank < count; rank += 1) rankOf[order[rank]] = rank
-
     const aspect = Math.max(1.25, Math.min(2.4, this.width / Math.max(this.height, 1)))
     const scaleT = count <= 120 ? 0 : Math.min(1, (count - 120) / 880)
     const ex = 1 + (aspect - 1) * scaleT * 0.9
@@ -478,25 +489,29 @@ export class ForceLayout {
       const id = ids[i]
       const degree = degreeAt(i)
       const r = radiusAt(i)
-      const prev = prevAt(i)
-      const rank = rankOf[i]
-      // Degree rank drives the radius so hubs start near the centre; the angle
-      // comes from the node id, so the seed is a scattered cloud rather than a
-      // regular spiral.
-      const angle = hashUnit(id) * Math.PI * 2
-      const radialJitter = (hashUnit(`${id}#r`) - 0.5) * 0.8
-      const u = Math.min(1, Math.max(0.5 / total, (rank + 0.5 + radialJitter) / total))
-      // A log-normal radial wobble gives the seed clumps and voids, so the
-      // first painted frame reads as a simulation in motion instead of a
-      // uniform disc with a hard rim.
-      const wobble = Math.exp((hashUnit(`${id}#w`) - 0.5) * 0.7)
-      const spread = base * Math.sqrt(u) * wobble
+      const prev = byId?.get(id)
+      let x = flat ? flat[i * 2] : prev?.x
+      let y = flat ? flat[i * 2 + 1] : prev?.y
+      if (flat && Number.isNaN(x)) {
+        x = undefined
+        y = undefined
+      }
+      if (x == null || y == null) {
+        // Degree ranks place hubs near the centre. ID-derived jitter makes a scattered cloud.
+        const angle = hashUnit(id) * Math.PI * 2
+        const radialJitter = (hashUnit(`${id}#r`) - 0.5) * 0.8
+        const u = Math.min(1, Math.max(0.5 / total, (rankOf[i] + 0.5 + radialJitter) / total))
+        const wobble = Math.exp((hashUnit(`${id}#w`) - 0.5) * 0.7)
+        const spread = base * Math.sqrt(u) * wobble
+        x ??= cx + Math.cos(angle) * spread * ex
+        y ??= cy + Math.sin(angle) * spread * ey
+      }
 
       radii[i] = r
       degrees[i] = degree
       masses[i] = 1 + Math.min(1.2, (r - 5) * 0.08)
-      xs[i] = prev?.x ?? cx + Math.cos(angle) * spread * ex
-      ys[i] = prev?.y ?? cy + Math.sin(angle) * spread * ey
+      xs[i] = x
+      ys[i] = y
       if (r > maxR) maxR = r
       if (r > LARGE_RADIUS_THRESHOLD) {
         isLarge[i] = 1
@@ -538,16 +553,18 @@ export class ForceLayout {
       const ti = edgeDst[e]
       const minDeg = Math.min(degrees[si], degrees[ti])
       const isPeripheral = minDeg <= 2
+      const weight = Math.min(weights[e], MAX_SPRING_WEIGHT)
       rest[e] =
         (isPeripheral ? 42 : restBase) +
-        12 * Math.log2(1 + Math.min(weights[e], 12)) +
+        (SPRING_WEIGHT_REST[weight] ?? 12 * Math.log2(1 + weight)) +
         (radii[si] + radii[ti]) * 1.25
       stiff[e] = isPeripheral ? 0.028 : 0.015 * Math.max(0.35, 1 / Math.sqrt(Math.max(1, minDeg * 0.3)))
     }
     return { rest, stiff }
   }
 
-  private buildAdjacency(): void {
+  private ensureWakeAdjacency(): void {
+    if (this.adjStart.length > 0) return
     const n = this.nodeCount
     const m = this.edgeSrc.length
     const counts = new Int32Array(n)
@@ -644,6 +661,7 @@ export class ForceLayout {
     // dragged node via (1) incident edges or (2) close spatial proximity
     // (collision / strong repulsion). An isolated node far from other nodes
     // wakes nobody.
+    this.ensureWakeAdjacency()
     const energy = this.nodeEnergy
     energy[index] = 0
     let wokeAny = this.wakeActive
@@ -693,6 +711,7 @@ export class ForceLayout {
       // (and its direct neighbors) so stretched edges elastically pull it back.
       // An isolated node (0 edges) stays right where the user placed it.
       if (this.alpha <= 0 && released >= 0 && released < this.nodeCount) {
+        this.ensureWakeAdjacency()
         const from = this.adjStart[released]
         const to = this.adjStart[released + 1]
         if (to > from) {
@@ -1384,7 +1403,7 @@ export class ForceLayout {
     // Cap the lattice at 256^2: the coordinate packing below uses one byte per
     // axis, and past that only the near field shrinks.
     let dim = 16
-    while (dim < 256 && dim * dim * HS_TARGET_PER_CELL < n) dim <<= 1
+    while (dim < MAX_HASH_GRID_SIDE && dim * dim * HS_TARGET_PER_CELL < n) dim <<= 1
     let levels = 0
     while ((1 << levels) < dim) levels += 1
 
@@ -1589,128 +1608,48 @@ export class ForceLayout {
    */
   private applyHashRepulsion(repulsion: number, alpha: number, rxBoost: number, ryBoost: number): void {
     const n = this.nodeCount
-    const xs = this.xs
-    const ys = this.ys
-    const vxs = this.vxs
-    const vys = this.vys
-    const masses = this.masses
-    const grid = this.hsCell
-    const levelStart = this.hsStart
-    const levelSizeSq = this.hsLevelSizeSq
-    const levels = this.hsLevels
-    const cellStart = this.hsCellStart
-    const cellNodes = this.hsNodes
-    const stack = this.hsStack
-    const levelOf = this.hsLevelOf
-    const theta = n > 15000 ? 1.2 : n > 5000 ? 1.05 : 0.85
-    const thetaSq = theta * theta
     const pinned = this.pinnedIndex
-    const rxAlpha = rxBoost * alpha
-    const ryAlpha = ryBoost * alpha
-
     const period = this.adaptivePeriod(n, alpha, pinned, repulsion)
-    const adaptive = period > 1
     if (this.repCacheBackend !== 'hash') {
       this.repCacheBackend = 'hash'
       this.repCacheValid = false
     }
-    const maxDriftSq = (this.adaptiveRepulsion?.maxDrift ?? 0) ** 2
-    const fresh = !this.repCacheValid
-    const cacheFx = this.repFx
-    const cacheFy = this.repFy
-    const refX = this.repRefX
-    const refY = this.repRefY
-    const age = this.repAge
-
-    for (let i = 0; i < n; i += 1) {
-      if (i === pinned) continue
-      const ax = xs[i]
-      const ay = ys[i]
-      if (adaptive && !fresh) {
-        const a = age[i] + 1
-        const ddx = ax - refX[i]
-        const ddy = ay - refY[i]
-        if (a < period && ddx * ddx + ddy * ddy <= maxDriftSq) {
-          age[i] = a
-          vxs[i] -= cacheFx[i] * rxAlpha
-          vys[i] -= cacheFy[i] * ryAlpha
-          continue
-        }
-      }
-      let fx = 0
-      let fy = 0
-      let top = 0
-      stack[top] = 0
-      levelOf[top] = 0
-      top += 1
-      while (top > 0) {
-        top -= 1
-        const cell = stack[top]
-        const level = levelOf[top]
-        const base = cell * 4
-        const mass = grid[base]
-        if (mass === 0) continue
-        if (level === levels) {
-          // `cell` is absolute in the shared buffer; the bucket offsets are
-          // indexed by the finest lattice's local id.
-          const local = cell - levelStart[levels]
-          const from = cellStart[local]
-          const to = cellStart[local + 1]
-          for (let k = from; k < to; k += 1) {
-            const j = cellNodes[k]
-            if (j === i) continue
-            const ex = xs[j] - ax
-            const ey = ys[j] - ay
-            let e2 = ex * ex + ey * ey
-            if (e2 < 1) e2 = 1
-            const eScale = Math.min(110, (repulsion * masses[j]) / e2) / Math.sqrt(e2)
-            fx += ex * eScale
-            fy += ey * eScale
-          }
-          continue
-        }
-        const dx = grid[base + 1] - ax
-        const dy = grid[base + 2] - ay
-        let d2 = dx * dx + dy * dy
-        if (d2 < 1) d2 = 1
-        if (levelSizeSq[level] < thetaSq * d2) {
-          const scale = Math.min(110, (repulsion * mass) / d2) / Math.sqrt(d2)
-          fx += dx * scale
-          fy += dy * scale
-        } else {
-          // Child cells of local id `l` (with x = l & (w-1)) sit at
-          // 4*l - 2*x, +1, +2w, +2w+1: pure index arithmetic, no coordinate
-          // unpacking.
-          const local = cell - levelStart[level]
-          const x = local & ((1 << level) - 1)
-          const row = 1 << (level + 1)
-          const child = levelStart[level + 1] + (local << 2) - (x << 1)
-          const nextLevel = level + 1
-          stack[top] = child
-          levelOf[top] = nextLevel
-          top += 1
-          stack[top] = child + 1
-          levelOf[top] = nextLevel
-          top += 1
-          stack[top] = child + row
-          levelOf[top] = nextLevel
-          top += 1
-          stack[top] = child + row + 1
-          levelOf[top] = nextLevel
-          top += 1
-        }
-      }
-      vxs[i] -= fx * rxAlpha
-      vys[i] -= fy * ryAlpha
-      if (adaptive) {
-        cacheFx[i] = fx
-        cacheFy[i] = fy
-        refX[i] = ax
-        refY[i] = ay
-        age[i] = fresh ? i % period : 0
-      }
+    const theta = n > 15000 ? 1.2 : n > 5000 ? 1.05 : 0.85
+    const task: HashRepulsionTask = {
+      nodeCount: n,
+      levels: this.hsLevels,
+      pinned,
+      period,
+      fresh: !this.repCacheValid,
+      maxDriftSq: (this.adaptiveRepulsion?.maxDrift ?? 0) ** 2,
+      repulsion,
+      thetaSq: theta * theta,
+      rxAlpha: rxBoost * alpha,
+      ryAlpha: ryBoost * alpha,
     }
-    if (adaptive) this.repCacheValid = true
+    const buffers: HashRepulsionBuffers = {
+      xs: this.xs,
+      ys: this.ys,
+      vxs: this.vxs,
+      vys: this.vys,
+      masses: this.masses,
+      grid: this.hsCell,
+      levelStart: this.hsStart,
+      levelSizeSq: this.hsLevelSizeSq,
+      cellStart: this.hsCellStart,
+      cellNodes: this.hsNodes,
+      cacheFx: this.repFx,
+      cacheFy: this.repFy,
+      refX: this.repRefX,
+      refY: this.repRefY,
+      age: this.repAge,
+    }
+    const result = this.parallelRepulsion?.(task, buffers)
+    this.serialRepulsionOverheadMs += result?.serialTimeAdjustment ?? 0
+    if (!result?.completed) {
+      repelHashRange(task, buffers, this.hsStack, this.hsLevelOf, 0, n)
+    }
+    if (period > 1) this.repCacheValid = true
   }
 
   /**

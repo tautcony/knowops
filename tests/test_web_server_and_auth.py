@@ -100,8 +100,12 @@ def test_spa_serving_and_health_without_auth(tmp_path: Path) -> None:
         r = client.get(spa_route)
         assert r.status_code == 200
         assert r.text == index_html
+        assert r.headers["cross-origin-opener-policy"] == "same-origin"
+        assert r.headers["cross-origin-embedder-policy"] == "credentialless"
 
-    assert client.get("/assets/app.js").text == "console.log('kb-cli')"
+    asset = client.get("/assets/app.js")
+    assert asset.text == "console.log('kb-cli')"
+    assert asset.headers["cross-origin-embedder-policy"] == "credentialless"
 
 
 
@@ -143,6 +147,8 @@ def test_web_token_gate_and_spa_token_injection(tmp_path: Path) -> None:
     assert page.status_code == 200
     assert '"s3cret"' in page.text
     assert "__KB_TOKEN__" in page.text
+    assert "cross-origin-opener-policy" not in page.headers
+    assert "cross-origin-embedder-policy" not in page.headers
 
 
 

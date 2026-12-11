@@ -73,6 +73,10 @@ def create_app(
     root = workspace_root.resolve()
     spa_dir = (static_dir or STATIC_DIR).resolve()
     token = (auth_token or "").strip()
+    spa_headers = None if token else {
+        "Cross-Origin-Opener-Policy": "same-origin",
+        "Cross-Origin-Embedder-Policy": "credentialless",
+    }
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -170,11 +174,11 @@ def create_app(
             if full_path:
                 candidate = (spa_dir / full_path).resolve()
                 if str(candidate).startswith(str(spa_dir) + os.sep) and candidate.is_file():
-                    return FileResponse(candidate)
+                    return FileResponse(candidate, headers=spa_headers)
             index_file = spa_dir / "index.html"
             if index_file.is_file():
                 if not token:
-                    return FileResponse(index_file)
+                    return FileResponse(index_file, headers=spa_headers)
                 # Hand the token to the same-origin UI so its fetch calls can authenticate.
                 html = index_file.read_text(encoding="utf-8")
                 inject = f"<script>window.__KB_TOKEN__={json.dumps(token)};</script>"

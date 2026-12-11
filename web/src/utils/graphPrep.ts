@@ -258,14 +258,14 @@ export function buildPrep(edgeList: GraphEdge[], nodeList: GraphNode[]): GraphPr
   const nodePrep = prepareNodes(nodeList)
   const nodeCount = nodeList.length
   const edgeCount = edgeList.length
+  const straightOnly = edgeCount > STRAIGHT_ONLY_EDGES
   const sourceIdx = new Int32Array(edgeCount).fill(-1)
   const targetIdx = new Int32Array(edgeCount).fill(-1)
   const edgeSlot = new Int32Array(edgeCount).fill(-1)
   const edgeColor = new Array<string>(edgeCount).fill('#9aa8a0')
   const curveOffset = new Float32Array(edgeCount)
-  const edgePairKey = new Float64Array(edgeCount)
+  const curvature = straightOnly ? null : { pairs: new PairTable(edgeCount), keys: new Float64Array(edgeCount) }
   const span = Math.max(nodeCount, 1)
-  const pairTable = new PairTable(edgeCount)
 
   // Self loops and edges pointing at filtered-out nodes never get painted.
   const incidentCount = new Int32Array(nodeCount)
@@ -277,9 +277,11 @@ export function buildPrep(edgeList: GraphEdge[], nodeList: GraphNode[]): GraphPr
     if (si === undefined || ti === undefined || si === ti) continue
     sourceIdx[i] = si
     targetIdx[i] = ti
-    const pairKey = si < ti ? si * span + ti : ti * span + si
-    edgePairKey[i] = pairKey
-    pairTable.increment(pairKey)
+    if (curvature) {
+      const pairKey = si < ti ? si * span + ti : ti * span + si
+      curvature.keys[i] = pairKey
+      curvature.pairs.increment(pairKey)
+    }
     incidentCount[si] += 1
     incidentCount[ti] += 1
     paintedCount += 1
@@ -322,7 +324,9 @@ export function buildPrep(edgeList: GraphEdge[], nodeList: GraphNode[]): GraphPr
     edgeSlot[i] = slot
     edgeColor[i] = color
 
-    curveOffset[i] = pairTable.nextCurveOffset(edgePairKey[i], edge.source < edge.target ? 1 : -1)
+    if (curvature) {
+      curveOffset[i] = curvature.pairs.nextCurveOffset(curvature.keys[i], edge.source < edge.target ? 1 : -1)
+    }
 
     incidentEdges[incidentStart[si] + incidentCount[si]] = i
     incidentCount[si] += 1
@@ -337,7 +341,7 @@ export function buildPrep(edgeList: GraphEdge[], nodeList: GraphNode[]): GraphPr
 
   return {
     edgeCount,
-    straightOnly: edgeCount > STRAIGHT_ONLY_EDGES,
+    straightOnly,
     edges: edgeList,
     slots,
     sourceIdx,
